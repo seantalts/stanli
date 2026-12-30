@@ -25,6 +25,10 @@ VEX_EXCLUDED = {
     "vmxoff", "vmxon",
 }
 FMA_PREFIXES = ("vfmadd", "vfmsub", "vfnmadd", "vfnmsub", "vfmaddsub", "vfmsubadd")
+AVX512_MASK_RE = re.compile(
+    r"^k(?:mov|and|andn|or|xor|xnor|not|add|shiftl|shiftr|test|ortest|unpck)[bwdq]?$"
+)
+AVX512_KREG_RE = re.compile(r"%k[0-7]\b")
 EXTENSIONS = {
     "bmi1": {"andn", "bextr", "blsi", "blsmsk", "blsr"},
     "bmi2": {"bzhi", "mulx", "pdep", "pext", "rorx", "sarx", "shlx", "shrx"},
@@ -92,6 +96,8 @@ def classify(mnemonic, operands):
         if mnemonic.startswith(FMA_PREFIXES):
             return "fma"
         return "avx"
+    if AVX512_MASK_RE.match(mnemonic) or AVX512_KREG_RE.search(operands):
+        return "avx512"
     if mnemonic in LOOKUP:
         return LOOKUP[mnemonic]
     if mnemonic[-1:] in "bwlq" and mnemonic[:-1] in LOOKUP:

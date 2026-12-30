@@ -39,7 +39,8 @@ static void expect_nan(const std::string& what, double got, double want) {
 // checks); this bounds the all-rvar evaluation-order divergence.
 static void expect_close(const std::string& what, double got, double want) {
   const double tol = 1e-13 * (std::abs(want) > 1 ? std::abs(want) : 1.0);
-  if (std::abs(got - want) > tol) {
+  if (!std::isfinite(got) || !std::isfinite(want) ||
+      !(std::abs(got - want) <= tol)) {
     ++failures;
     std::printf("FAIL %-32s got %.17g want %.17g (tol %g)\n", what.c_str(), got,
                 want, tol);
@@ -1311,8 +1312,8 @@ static void check_neg_binomial_2_cancellation() {
                                c.n, c.mu, stan::math::var(phi2_val))
                                .val();
     const double lp_scale = std::max(1.0, std::fabs(lp.val()));
-    if (std::fabs((p2.value - p.value) - (lp2_ref - lp.val())) >
-        1e-12 * lp_scale) {
+    if (!(std::fabs((p2.value - p.value) - (lp2_ref - lp.val())) <=
+          1e-12 * lp_scale)) {
       ++failures;
       std::printf("FAIL %s propto phi-only lp diff got %.17g want %.17g\n",
                   tag.c_str(), p2.value - p.value, lp2_ref - lp.val());

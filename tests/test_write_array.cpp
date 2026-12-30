@@ -572,7 +572,7 @@ void test_compiled_extra_rng() {
   expect_val("dirichlet[1]", row[3], want_d[1]);
   expect_val("dirichlet[2]", row[4], want_d[2]);
   expect_val("beta_binomial draw", row[5], (double)want_bb);
-  if (std::abs((row[2] + row[3] + row[4]) - 1.0) > 1e-12) {
+  if (!(std::abs((row[2] + row[3] + row[4]) - 1.0) <= 1e-12)) {
     ++failures;
     std::printf("FAIL gqrng_extra: dirichlet draw is not a simplex\n");
   }
@@ -700,7 +700,7 @@ void test_compiled_gq_densities() {
   const double want_mvn = 2.0 * stan::math::multi_normal_lpdf(y, m, S);
 
   auto expect_close = [&](const char* what, double got, double want) {
-    if (std::abs(got - want) > 1e-12) {
+    if (!(std::abs(got - want) <= 1e-12)) {
       ++failures;
       std::printf("FAIL gqdensity %s: got %.17g want %.17g\n", what, got, want);
     }
@@ -744,8 +744,8 @@ void test_compiled_gq_gp_covariances() {
       for (int i = 0; i < 3; ++i) {
         const double got = row[(size_t)(8 + 9 * k + 3 * j + i)];
         const double expected = want[k](i, j);
-        if (std::abs(got - expected) >
-            1e-13 * std::max(1.0, std::abs(expected))) {
+        if (!(std::abs(got - expected) <=
+              1e-13 * std::max(1.0, std::abs(expected)))) {
           ++failures;
           std::printf("FAIL gpmatern %s(%d,%d): got %.17g want %.17g\n",
                       labels[k], i + 1, j + 1, got, expected);
@@ -3432,7 +3432,7 @@ void test_compiled_lkj() {
   const double want_chol = stan::math::lkj_corr_cholesky_lpdf<false>(L, eta);
   const double want_corr = stan::math::lkj_corr_lpdf<false>(R, eta);
   const auto expect_close = [&](const char* what, double got, double want) {
-    if (std::abs(got - want) > 1e-13 * std::max(1.0, std::abs(want))) {
+    if (!(std::abs(got - want) <= 1e-13 * std::max(1.0, std::abs(want)))) {
       ++failures;
       std::printf("FAIL gqlkj %s: got %.17g want %.17g\n", what, got, want);
     }

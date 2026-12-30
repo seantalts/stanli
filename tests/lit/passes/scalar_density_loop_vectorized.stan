@@ -14,4 +14,8 @@ model {
   for (n in 1:N) {
     y[n] ~ normal(mu, 1);
   }
+  real ref = -0.5 * dot_self(y - mu);
+  if (!(abs(target() - ref) <= 1e-12 * (1.0 + abs(ref)))) {
+    reject("vectorized density loop mismatch: got ", target(), " want ", ref);
+  }
 }

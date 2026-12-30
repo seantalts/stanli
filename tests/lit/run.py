@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
+import math
 import pathlib
 import subprocess
 import tempfile
@@ -30,6 +30,7 @@ PREFIX = "// STANLI-LIT: "
 EXPECT_PREFIX = "// STANLI-LIT-EXPECT: "
 DATA_PREFIX = "// STANLI-LIT-DATA: "
 TIMEOUT_PREFIX = "// STANLI-LIT-TIMEOUT: "
+ALLOW_NONFINITE_PREFIX = "// STANLI-LIT-ALLOW-NONFINITE"
 # The legacy graph engine's pass dumps, which CHECK directives matched, were
 # deleted with it. A case that still names them is refused.
 REMOVED_PREFIXES = ("// STANLI-LIT-DUMP:", "// STANLI-LIT-CHECK")
@@ -44,25 +45,84 @@ def directive(lines: list[str], prefix: str) -> str | None:
     return values[0] if values else None
 
 
-def wa_names(stdout: str) -> str:
+def load_status(status_path: pathlib.Path) -> tuple[dict | None, list[dict]]:
+    if not status_path.is_file():
+        return None, []
+    compile_rec = None
+    points = []
+    for raw in status_path.read_text(encoding="utf-8").splitlines():
+        if not raw.strip():
+            continue
+        rec = json.loads(raw)
+        if rec.get("record") == "compile":
+            compile_rec = rec
+        elif rec.get("record") == "point":
+            points.append(rec)
+    return compile_rec, points
+
+
+def wa_names(points: list[dict], stdout: str) -> str:
+    if points:
+        pt = points[0]
+        wa_meta = pt.get("write_array") or {}
+        if wa_meta.get("ok") is False:
+            return f"FAIL {wa_meta.get('message', '')}".strip()
+        wa = pt.get("wa")
+        if isinstance(wa, dict) and isinstance(wa.get("names"), list):
+            return ",".join(wa["names"])
+        return "no write_array row"
     for line in stdout.splitlines():
         if line == "WANAMES" or line.startswith("WANAMES "):
             return line[len("WANAMES"):].strip()
     return "no write_array row"
 
 
-def result_line(completed: subprocess.CompletedProcess[str]) -> str:
-    for line in reversed(completed.stdout.splitlines()):
-        if line.startswith(("OK ", "COMPILE_FAIL ", "EVAL_FAIL ")):
-            return line
+def result_from_status(
+    compile_rec: dict | None,
+    points: list[dict],
+    completed: subprocess.CompletedProcess[str],
+    allow_nonfinite: bool,
+) -> str:
+    if compile_rec is not None and compile_rec.get("ok") is False:
+        return f"COMPILE_FAIL {compile_rec.get('message', '').splitlines()[0] if compile_rec.get('message') else ''}".strip()
     if completed.returncode < 0:
         return f"CRASH signal={-completed.returncode}"
-    return f"NO_RESULT returncode={completed.returncode}"
+    if compile_rec is None or not points:
+        for line in reversed(completed.stdout.splitlines()):
+            if line.startswith(("OK ", "COMPILE_FAIL ", "EVAL_FAIL ")):
+                return line
+        return f"NO_RESULT returncode={completed.returncode}"
+    for pt in points:
+        if pt.get("ok") is not True:
+            msg = str(pt.get("message", "")).splitlines()
+            return f"EVAL_FAIL {msg[0] if msg else ''}".strip()
+    for pt in points:
+        wa_meta = pt.get("write_array")
+        if isinstance(wa_meta, dict) and wa_meta.get("ok") is False:
+            msg = str(wa_meta.get("message", "")).splitlines()
+            return f"WA_FAIL {msg[0] if msg else ''}".strip()
+    if not allow_nonfinite:
+        for pt in points:
+            vals = pt.get("lp_grad") or []
+            for idx, raw in enumerate(vals):
+                try:
+                    fv = float(raw)
+                except ValueError:
+                    return f"NONFINITE_{'LP' if idx == 0 else f'GRAD[{idx - 1}]'} {raw}"
+                if not math.isfinite(fv):
+                    what = "LP" if idx == 0 else f"GRAD[{idx - 1}]"
+                    return f"NONFINITE_{what} {raw}"
+    first_vals = " ".join(str(x) for x in (points[0].get("lp_grad") or []))
+    return f"OK {first_vals}".strip()
 
 
 def matches(expect: str, result: str, returncode: int) -> bool:
     if expect == "OK":
         return returncode == 0 and result.startswith("OK ")
+    if expect.startswith("WA_FAIL"):
+        # stanli_check exits 0 when lp/grad evaluation succeeded and only
+        # write_array threw; result_from_status surfaces that as WA_FAIL.
+        return result.startswith("WA_FAIL") and expect in result
     if expect == "CRASH":
         # POSIX reports a signal as a negative code; Windows reports an
         # exception status as a nonzero unsigned-looking value. In both cases
@@ -87,6 +147,7 @@ def main() -> int:
         data_text = directive(lines, DATA_PREFIX) or "{}"
         timeout_text = directive(lines, TIMEOUT_PREFIX) or "30"
         want_names = directive(lines, WANAMES_PREFIX)
+        allow_nonfinite = any(line.startswith(ALLOW_NONFINITE_PREFIX) for line in lines)
         if any(line.startswith(REMOVED_PREFIXES) for line in lines):
             raise ValueError("STANLI-LIT-DUMP and STANLI-LIT-CHECK were "
                              "removed with the graph engine's pass dumps")
@@ -112,9 +173,11 @@ def main() -> int:
         root = pathlib.Path(tmp)
         source = root / args.case.name
         data_path = root / f"{args.case.stem}.json"
+        status_path = root / "status.jsonl"
         source.write_text(source_text, encoding="utf-8")
         data_path.write_text(json.dumps(data), encoding="utf-8")
-        command = [str(args.stanli_check), str(source), str(data_path)]
+        command = [str(args.stanli_check), str(source), str(data_path),
+                   "--status-json", str(status_path)]
         if want_names is not None:
             command.append("--wa-values")
         try:
@@ -129,16 +192,21 @@ def main() -> int:
         except subprocess.TimeoutExpired:
             print(f"FAIL {args.case}: timed out after {timeout:g} seconds")
             return 1
+        try:
+            compile_rec, points = load_status(status_path)
+        except (OSError, json.JSONDecodeError) as error:
+            print(f"FAIL {args.case}: malformed status JSON: {error}")
+            return 1
 
-    result = result_line(completed)
+    result = result_from_status(compile_rec, points, completed, allow_nonfinite)
 
     if args.discover:
         print(f"{args.case}: {result}")
         return 0
 
-    if want_names is not None and wa_names(completed.stdout) != want_names:
+    if want_names is not None and wa_names(points, completed.stdout) != want_names:
         print(f"FAIL {args.case}: write_array names "
-              f"{wa_names(completed.stdout)!r}, expected {want_names!r}")
+              f"{wa_names(points, completed.stdout)!r}, expected {want_names!r}")
         return 1
 
     if matches(expect, result, completed.returncode):

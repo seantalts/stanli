@@ -5134,7 +5134,7 @@ void expect_unconstrain_inits_partial() {
         std::printf("FAIL partial unconstrain with rejecting tp: %s\n", err);
       } else {
         if (out[0] != fb[0] || out[1] != fb[1] ||
-            std::abs(out[2] - 0.4) > 1e-9) {
+            !(std::abs(out[2] - 0.4) <= 1e-9)) {
           ++failures;
           std::printf(
               "FAIL partial unconstrain values: got [%.17g, %.17g, %.17g]\n",
@@ -5248,7 +5248,7 @@ void expect_unconstrain_inits_partial() {
             std::printf("FAIL tuple omitted coord %zu mismatch\n", i);
           }
         }
-        if (std::abs(out[8] - 0.6) > 1e-9) {
+        if (!(std::abs(out[8] - 0.6) <= 1e-9)) {
           ++failures;
           std::printf("FAIL after_at got %.17g want 0.6\n", out[8]);
         }
@@ -5285,7 +5285,7 @@ void expect_unconstrain_inits_partial() {
         ++failures;
         std::printf("FAIL LowerUpper cancellation: rejected valid b: %s\n",
                     err);
-      } else if (std::abs(out[1] - std::log(1e-17)) > 1e-9) {
+      } else if (!(std::abs(out[1] - std::log(1e-17)) <= 1e-9)) {
         ++failures;
         std::printf("FAIL LowerUpper cancellation: got %.17g want %.17g\n",
                     out[1], std::log(1e-17));
@@ -5331,7 +5331,7 @@ void expect_unconstrain_inits_partial() {
         ++failures;
         std::printf("FAIL runtime-guarded unit_vector(0,0) threw: %s\n", err);
       } else if (out[0] != 0.0 || out[1] != 0.0 ||
-                 std::abs(out[2] - 0.0) > 1e-12) {
+                 !(std::abs(out[2] - 0.0) <= 1e-12)) {
         ++failures;
         std::printf("FAIL runtime-guarded unit_vector(0,0) values mismatch\n");
       }
@@ -5355,7 +5355,7 @@ void expect_unconstrain_inits_partial() {
         ++failures;
         std::printf("FAIL UDF param shadowing omitted u threw: %s\n", err);
       } else if (out[0] != 0.0 || out[1] != 0.0 ||
-                 std::abs(out[2] - 0.0) > 1e-12) {
+                 !(std::abs(out[2] - 0.0) <= 1e-12)) {
         ++failures;
         std::printf("FAIL UDF param shadowing omitted u values mismatch\n");
       }
@@ -5383,7 +5383,7 @@ void expect_unconstrain_inits_partial() {
         ++failures;
         std::printf("FAIL zero-size omitted param sum(z) threw: %s\n", err);
       } else if (out[0] != 0.0 || out[1] != 0.0 ||
-                 std::abs(out[2] - 0.0) > 1e-12) {
+                 !(std::abs(out[2] - 0.0) <= 1e-12)) {
         ++failures;
         std::printf("FAIL zero-size omitted param sum(z) values mismatch\n");
       }
@@ -5413,7 +5413,7 @@ void expect_unconstrain_inits_partial() {
         ++failures;
         std::printf("FAIL conditional tuple bound (flag=0) threw: %s\n", err);
       } else if (out[0] != 0.0 || out[1] != 0.0 ||
-                 std::abs(out[2] - 0.0) > 1e-12) {
+                 !(std::abs(out[2] - 0.0) <= 1e-12)) {
         ++failures;
         std::printf("FAIL conditional tuple bound (flag=0) got %.17g want 0\n",
                     out[2]);
@@ -5430,7 +5430,7 @@ void expect_unconstrain_inits_partial() {
         ++failures;
         std::printf("FAIL conditional tuple bound (flag=1) threw: %s\n", err);
       } else if (out[0] != 0.6 || out[1] != 0.8 ||
-                 std::abs(out[2] - 0.0) > 1e-12) {
+                 !(std::abs(out[2] - 0.0) <= 1e-12)) {
         ++failures;
         std::printf("FAIL conditional tuple bound (flag=1) got %.17g want 0\n",
                     out[2]);
@@ -5495,8 +5495,8 @@ void expect_unconstrain_inits_partial() {
         std::printf("FAIL chained omitted deps (untaken branch) threw: %s\n",
                     err);
       } else if (out[0] != 0.5 || out[1] != 0.25 ||
-                 std::abs(out[2] - 0.75) > 1e-9 || out[3] != 0.0 ||
-                 out[4] != 0.0 || std::abs(out[5] - std::log(2.0)) > 1e-9) {
+                 !(std::abs(out[2] - 0.75) <= 1e-9) || out[3] != 0.0 ||
+                 out[4] != 0.0 || !(std::abs(out[5] - std::log(2.0)) <= 1e-9)) {
         ++failures;
         std::printf("FAIL chained omitted deps values mismatch\n");
       }
@@ -5514,7 +5514,7 @@ void expect_unconstrain_inits_partial() {
                                          sizeof err) != 0) {
         ++failures;
         std::printf("FAIL runtime branch valid u threw: %s\n", err);
-      } else if (std::abs(out[5] - std::log(2.0 - 0.6)) > 1e-9) {
+      } else if (!(std::abs(out[5] - std::log(2.0 - 0.6)) <= 1e-9)) {
         ++failures;
         std::printf("FAIL runtime branch d got %.17g want %.17g\n", out[5],
                     std::log(2.0 - 0.6));
@@ -5550,8 +5550,8 @@ void expect_unconstrain_inits_partial() {
                                            sizeof err) != 0) {
           ++failures;
           std::printf("FAIL whitened empty partial init: %s\n", err);
-        } else if (std::abs(z_out[0] - z_fb[0]) > 1e-12 ||
-                   std::abs(z_out[1] - z_fb[1]) > 1e-12) {
+        } else if (!(std::abs(z_out[0] - z_fb[0]) <= 1e-12) ||
+                   !(std::abs(z_out[1] - z_fb[1]) <= 1e-12)) {
           ++failures;
           std::printf("FAIL whitened empty partial init did not preserve z\n");
         }
@@ -5563,8 +5563,8 @@ void expect_unconstrain_inits_partial() {
           // stanli_model_whiten uses precision factor L: z = L^T (q - q_hat).
           // At z_fb = [0.4, -0.7], dq1 = -7/30. Supplying a = 2.5 sets dq0
           // = 2.0, so z_out = [2*2.0 + 1*(-7/30), 3*(-7/30)] = [113/30, -0.7].
-        } else if (std::abs(z_out[0] - (113.0 / 30.0)) > 1e-12 ||
-                   std::abs(z_out[1] - (-0.7)) > 1e-12) {
+        } else if (!(std::abs(z_out[0] - (113.0 / 30.0)) <= 1e-12) ||
+                   !(std::abs(z_out[1] - (-0.7)) <= 1e-12)) {
           ++failures;
           std::printf("FAIL whitened partial init got [%.17g, %.17g]\n",
                       z_out[0], z_out[1]);
@@ -5681,7 +5681,7 @@ void expect_unconstrain_inits_partial() {
           // Last 5 unconstrained coords are d_szm..d_L1 -> 0.1..0.5.
           for (size_t k = 0; k < 5; ++k) {
             const double want = 0.1 * (double)(k + 1);
-            if (std::abs(out[n - 5 + k] - want) > 1e-9) {
+            if (!(std::abs(out[n - 5 + k] - want) <= 1e-9)) {
               ++failures;
               std::printf("FAIL structured bound %zu got %.17g want %.17g\n", k,
                           out[n - 5 + k], want);

@@ -156,19 +156,19 @@ def run(source, data, extra_env):
     for line in (proc.stdout + proc.stderr).splitlines():
         head, _, tail = line.partition(" ")
         lines[head] = tail
-    return lines
+    return proc.returncode, lines
 
 
 failures = 0
 for name, source, data, want in CASES:
     label = name
-    got = run(source, data, want.get("env", {}))
+    rc, got = run(source, data, want.get("env", {}))
     names = got.get("WANAMES", "")
     if "error" in want:
         refused = got.get("COMPILE_FAIL", "")
         ok = (names.startswith("FAIL") and want["error"] in names) or (
-            want["error"] in refused)
-    elif names.startswith("FAIL") or "WAVALS" not in got:
+            rc != 0 and want["error"] in refused)
+    elif rc != 0 or names.startswith("FAIL") or "WAVALS" not in got:
         ok = False
     else:
         columns = names.split(",")

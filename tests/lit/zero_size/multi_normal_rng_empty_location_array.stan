@@ -1,5 +1,5 @@
 // STANLI-LIT: PASS
-// STANLI-LIT-EXPECT: OK
+// STANLI-LIT-EXPECT: WA_FAIL multi_normal_rng: Size of location parameter (0) and rows of covariance parameter (2) must match in size
 // STANLI-LIT-WANAMES: FAIL multi_normal_rng: Size of location parameter (0) and rows of covariance parameter (2) must match in size
 // The interpreter passes the flattened array as one location. Stan Math
 // does not compare its size with the covariance, so the draw used to write
