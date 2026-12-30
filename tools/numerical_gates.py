@@ -96,13 +96,14 @@ EXCEPTIONS: dict[str, ModelException] = {
             "eigenvectors_sym of a covariance with eigenvalue gaps near 1e-17: against a "
             "160-digit reference CmdStan's d/d var1 is -27.2 where the truth is -11.44")),
         # Floor is 4x the largest deviation measured on another platform,
-        # 8.2e-3 at point 2 on x86_64 (CI run 32637919029), because the
-        # amplification is not proportional to arm64's 1.05e-3 deviation.
+        # 4.97e-2 at point 0 on Linux x86_64 under CmdStan a170029c3 (previously
+        # 8.2e-3 at point 2 in CI run 32637919029), because the amplification is
+        # not proportional to arm64's 1.05e-3 deviation.
         mismatch=Mismatch(
             (1, 2),
             "the two gradient entries that flow through eigenvectors_sym "
             "of a covariance with eigenvalue gaps down to 6.5e-17",
-            floor=4.0 * 8.2e-3,
+            floor=4.0 * 5.0e-2,
         ),
         corpus_note=(
             "lp matches CmdStan to 1e-13 and 436/438 gradients match; the two "
