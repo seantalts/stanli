@@ -806,25 +806,44 @@ void test_dense_laplace_parity() {
   bool ok = (got.return_code == 0 && status == 0 && got.rows() == cfg.draws &&
              sample_writer.rows.size() == static_cast<size_t>(cfg.draws));
   double max_draw_diff = 0.0, max_lp_diff = 0.0, max_lq_diff = 0.0;
+  bool all_finite = true, widths_ok = true;
   if (ok) {
     for (int m = 0; m < cfg.draws; ++m) {
       const auto& want = sample_writer.rows[static_cast<size_t>(m)];
-      max_lp_diff = std::max(
-          max_lp_diff, std::fabs(got.lp[static_cast<size_t>(m)] - want[0]));
-      max_lq_diff =
-          std::max(max_lq_diff,
-                   std::fabs(got.lp_approx[static_cast<size_t>(m)] - want[1]));
-      for (int64_t j = 0; j < n; ++j)
-        max_draw_diff =
-            std::max(max_draw_diff,
-                     std::fabs(got.values[static_cast<size_t>(m * n + j)] -
-                               want[static_cast<size_t>(2 + j)]));
+      if (want.size() != static_cast<size_t>(2 + n)) {
+        widths_ok = false;
+        break;
+      }
+      const double g_lp = got.lp[static_cast<size_t>(m)];
+      const double g_lq = got.lp_approx[static_cast<size_t>(m)];
+      if (!std::isfinite(g_lp) || !std::isfinite(want[0]) ||
+          !std::isfinite(g_lq) || !std::isfinite(want[1])) {
+        all_finite = false;
+        break;
+      }
+      max_lp_diff = std::max(max_lp_diff, std::fabs(g_lp - want[0]));
+      max_lq_diff = std::max(max_lq_diff, std::fabs(g_lq - want[1]));
+      for (int64_t j = 0; j < n; ++j) {
+        const double g_v = got.values[static_cast<size_t>(m * n + j)];
+        const double w_v = want[static_cast<size_t>(2 + j)];
+        if (!std::isfinite(g_v) || !std::isfinite(w_v)) {
+          all_finite = false;
+          break;
+        }
+        max_draw_diff = std::max(max_draw_diff, std::fabs(g_v - w_v));
+      }
+      if (!all_finite) break;
     }
-    ok = max_draw_diff <= 1e-6 && max_lp_diff <= 1e-6 && max_lq_diff <= 1e-6;
+    // Enforces 1e-6 parity tolerance against Stan's laplace_sample.
+    ok = widths_ok && all_finite && max_draw_diff <= 1e-6 &&
+         max_lp_diff <= 1e-6 && max_lq_diff <= 1e-6;
   }
-  char buf[160];
-  std::snprintf(buf, sizeof(buf), "max_draw=%.3e max_lp=%.3e max_lq=%.3e",
-                max_draw_diff, max_lp_diff, max_lq_diff);
+  char buf[192];
+  std::snprintf(buf, sizeof(buf),
+                "widths_ok=%d finite=%d max_draw=%.3e max_lp=%.3e max_lq=%.3e "
+                "(tol=1e-6)",
+                int(widths_ok), int(all_finite), max_draw_diff, max_lp_diff,
+                max_lq_diff);
   check("dense Laplace parity", ok, buf);
   if (ok) std::printf("PASS dense Laplace parity (%s)\n", buf);
 }

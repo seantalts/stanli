@@ -2818,6 +2818,146 @@ void check_negbin_large_y_exact() {
   run_case(y_uniq, false, 16.1234567, "negbin large-y unique");
 }
 
+void check_propto_nonfinite_x() {
+  // All-data propto=true GLMs must reject non-finite X in both the direct
+  // unfused kernel and the fused GLM gather kernel across Bernoulli, Poisson,
+  // and Normal.
+  for (GlmFamily fam : {GlmFamily::BernoulliLogit, GlmFamily::PoissonLog,
+                        GlmFamily::NormalId}) {
+    for (double bad_x : {std::numeric_limits<double>::quiet_NaN(),
+                         std::numeric_limits<double>::infinity()}) {
+      const int64_t N = 4, K = 2;
+      std::vector<double> X(static_cast<size_t>(N * K), 0.25);
+      X[1] = bad_x;
+      std::vector<double> beta(static_cast<size_t>(K), 0.1);
+      std::vector<double> alpha(static_cast<size_t>(N), 0.0);
+      std::vector<double> y_real(static_cast<size_t>(N), 0.5);
+      std::vector<double> sigma{1.0};
+      std::vector<int> y_int(static_cast<size_t>(N), 1);
+
+      // Direct unfused kernel.
+      {
+        const uint16_t code = opcode_of(fam);
+        const Kernel* k = find_kernel(code);
+        expect_true("direct kernel exists", k != nullptr);
+        std::vector<int> dir_idata;
+        if (fam != GlmFamily::NormalId)
+          dir_idata.insert(dir_idata.end(), y_int.begin(), y_int.end());
+        dir_idata.push_back(static_cast<int>(N));
+        dir_idata.push_back(static_cast<int>(K));
+        dir_idata.push_back(0);
+        double lp = 0.0;
+        KernelCtx ctx{};
+        ctx.variant = DensityMode{0, false, true}.byte();
+        ctx.out = {&lp, 1};
+        ctx.out_adj = 1.0;
+        ctx.idata = dir_idata.data();
+        ctx.n_idata = static_cast<int64_t>(dir_idata.size());
+        if (fam == GlmFamily::NormalId) {
+          ctx.n_in = 5;
+          ctx.in[0] = {y_real.data(), N};
+          ctx.in[1] = {X.data(), N * K};
+          ctx.in[2] = {alpha.data(), N};
+          ctx.in[3] = {beta.data(), K};
+          ctx.in[4] = {sigma.data(), 1};
+        } else {
+          ctx.n_in = 3;
+          ctx.in[0] = {X.data(), N * K};
+          ctx.in[1] = {alpha.data(), N};
+          ctx.in[2] = {beta.data(), K};
+        }
+        bool threw = false;
+        try {
+          k->forward(ctx);
+        } catch (const std::exception&) {
+          threw = true;
+        }
+        expect_true(std::string(glm_family_name(fam)) +
+                        " direct propto rejects nonfinite X",
+                    threw);
+      }
+
+      // Fused GLM kernel.
+      {
+        const Kernel* k = find_kernel(OP_FUSED_GLM_GATHER);
+        expect_true("fused kernel exists", k != nullptr);
+        std::vector<int> idata;
+        int32_t n_glm_idata = 0;
+        if (fam == GlmFamily::NormalId) {
+          idata.push_back(static_cast<int32_t>(N));
+          idata.push_back(static_cast<int32_t>(K));
+          idata.push_back(0);
+          n_glm_idata = 3;
+        } else {
+          idata.insert(idata.end(), y_int.begin(), y_int.end());
+          idata.push_back(static_cast<int32_t>(N));
+          idata.push_back(static_cast<int32_t>(K));
+          idata.push_back(0);
+          n_glm_idata = static_cast<int32_t>(N + 3);
+        }
+        const int32_t glm_variant = DensityMode{0, false, true}.byte();
+        idata.push_back(static_cast<int32_t>(fam));
+        idata.push_back(0);  // n_gathers
+        idata.push_back(0);  // flags
+        idata.push_back(n_glm_idata);
+        idata.push_back(glm_variant);
+        for (int r = 0; r < kFusedGlmRoles; ++r) {
+          if (fam == GlmFamily::NormalId && r == kRoleAux) {
+            idata.push_back(3);
+            idata.push_back(0);
+            idata.push_back(1);
+          } else if (fam == GlmFamily::NormalId && r == kRoleY) {
+            idata.push_back(4);
+            idata.push_back(0);
+            idata.push_back(static_cast<int32_t>(N));
+          } else {
+            idata.push_back(-1);
+            idata.push_back(0);
+            idata.push_back(0);
+          }
+        }
+        const KernelShape shape{OP_FUSED_GLM_GATHER,
+                                0,
+                                0,
+                                fam == GlmFamily::NormalId ? 5 : 3,
+                                {N, K, N, 1},
+                                0,
+                                idata.data(),
+                                static_cast<int64_t>(idata.size()),
+                                nullptr};
+        std::vector<double> scratch(
+            static_cast<size_t>(std::max<int64_t>(1, k->scratch_size(shape))),
+            0.0);
+        double lp = 0.0;
+        KernelCtx ctx{};
+        ctx.variant = glm_variant;
+        ctx.scratch = scratch.data();
+        ctx.idata = idata.data();
+        ctx.n_idata = static_cast<int64_t>(idata.size());
+        ctx.out = {&lp, 1};
+        ctx.out_adj = 1.0;
+        ctx.n_in = fam == GlmFamily::NormalId ? 5 : 3;
+        ctx.in[0] = {X.data(), N * K};
+        ctx.in[1] = {beta.data(), K};
+        ctx.in[2] = {alpha.data(), N};
+        if (fam == GlmFamily::NormalId) {
+          ctx.in[3] = {sigma.data(), 1};
+          ctx.in[4] = {y_real.data(), N};
+        }
+        bool threw = false;
+        try {
+          k->forward(ctx);
+        } catch (const std::exception&) {
+          threw = true;
+        }
+        expect_true(std::string(glm_family_name(fam)) +
+                        " fused propto rejects nonfinite X",
+                    threw);
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2842,6 +2982,7 @@ int main() {
   check_rating_scale_models();
   check_elementwise_categorical_glm_long_sums();
   check_elementwise_categorical_glm_rows();
+  check_propto_nonfinite_x();
   std::printf("%d cases\n", cases_run);
   print_ulp_stats();
   return finish("test_stanlir_fuse_glm");

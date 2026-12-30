@@ -152,19 +152,25 @@ const MAX_WASM_ALLOC_BYTES = 0x7fffffff;
 
 function checkedBytes(label, ...factors) {
   let total = 1;
+  let overflow = false;
   for (const f of factors) {
     if (!Number.isSafeInteger(f) || f < 0)
       throw new RangeError(`diagnose: invalid ${label}`);
     if (f === 0) return 0;
-    if (total > Math.floor(MAX_WASM_ALLOC_BYTES / f))
-      throw new RangeError(`diagnose: ${label} allocation overflows`);
+    if (overflow || total > Math.floor(MAX_WASM_ALLOC_BYTES / f))
+      overflow = true;
     total *= f;
+  }
+  if (overflow) {
+    const exact = factors.reduce((a, b) => a * BigInt(b), 1n);
+    throw new RangeError(`cannot allocate ${exact} bytes in 32-bit`);
   }
   return total;
 }
 
 function isNumericSeries(v) {
-  return v instanceof Float64Array || Array.isArray(v);
+  return Array.isArray(v) ||
+         Object.prototype.toString.call(v) === "[object Float64Array]";
 }
 
 function diagnose(M, req) {

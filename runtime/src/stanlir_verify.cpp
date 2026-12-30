@@ -2767,17 +2767,69 @@ struct Verifier {
       }
       // Otherwise src must be the While body's conditional Insert at k_next-1.
       ValueId ins_v{};
+      RegionId then_r{};
+      ValueId ins_idx_v{};
       if (!seq_lse::match_while_body_insert(v.m, def_op, wop.region_id(1),
-                                            /*strict=*/false, &ins_v) ||
+                                            /*strict=*/false, &ins_v, &then_r,
+                                            &ins_idx_v) ||
           src.v != ins_v.v)
         return false;
       // Match pull index: ISub(IAdd(k_prev, 1), 1) where k_prev is a While
-      // backward-loop counter arg or non-const scalar derived from the pop.
+      // backward-loop counter arg, or (when remat_tape is ablated) the exact
+      // TapePopF64/TapeReadF64 output whose matching TapePushF64 in the
+      // forward While body's then-branch pushed ins_idx_v at the same slot.
       const ValueId sidx = seq_lse::strip_check(v.m, def_op, idx);
       if (!has_def(sidx)) return false;
-      const Op sd = v.m.op(def_op[sidx.v]);
-      if (sd.kind == OpKind::TapePopF64 || sd.kind == OpKind::TapeReadF64)
-        return true;
+      const OpId sd_oi = def_op[sidx.v];
+      const Op sd = v.m.op(sd_oi);
+      if (sd.kind == OpKind::TapePopF64 || sd.kind == OpKind::TapeReadF64) {
+        if (sd_oi.v == def_op[ri.lo.v].v) return false;
+        int out_k = -1;
+        for (int k = 0; k < sd.n_out; ++k) {
+          if (v.m.out(sd, k).v == sidx.v) {
+            out_k = k;
+            break;
+          }
+        }
+        if (out_k < 0) return false;
+        // Reject if the tape pop sits inside the forward While itself.
+        bool in_fwd_while = false;
+        for (int k = 0; k < wop.n_regions; ++k) {
+          v.walk_subtree_ops(wop.region_id(k),
+                             [&](RegionId, OpId qoi, const Op&) {
+                               if (qoi.v == sd_oi.v) {
+                                 in_fwd_while = true;
+                                 return false;
+                               }
+                               return true;
+                             });
+        }
+        if (in_fwd_while || !then_r.valid()) return false;
+        const ValueId want_idx = seq_lse::strip_check(v.m, def_op, ins_idx_v);
+        bool matched_push = false;
+        for (OpId poi : v.m.regions[then_r.v].ops) {
+          const Op pop = v.m.op(poi);
+          if (pop.kind != OpKind::TapePushF64 || pop.n_in != sd.n_out) continue;
+          bool shapes_match = true;
+          for (int k = 0; k < pop.n_in; ++k) {
+            const ValueId pv = v.m.in(pop, k);
+            const ValueId qv = v.m.out(sd, k);
+            if (pv.v >= v.m.types.size() || qv.v >= v.m.types.size() ||
+                v.m.types[pv.v].size() != v.m.types[qv.v].size()) {
+              shapes_match = false;
+              break;
+            }
+          }
+          if (!shapes_match) continue;
+          const ValueId pushed =
+              seq_lse::strip_check(v.m, def_op, v.m.in(pop, out_k));
+          if (pushed.v == want_idx.v) {
+            matched_push = true;
+            break;
+          }
+        }
+        return matched_push;
+      }
       if (sd.kind != OpKind::Binary ||
           static_cast<BinaryOp>(sd.sub) != BinaryOp::ISub || sd.n_in != 2 ||
           !seq_lse::is_const_eq(v.m, def_op, v.m.in(sd, 1), 1.0))

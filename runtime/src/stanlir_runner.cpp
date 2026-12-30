@@ -213,34 +213,36 @@ namespace {
 
 // The program's slot, made with the policy of the environment when its
 // first runner is built; null when the JIT is off.
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+// Serialize JitSlot publication against fork() so a child cannot observe a
+// half-constructed program.native_code shared_ptr.
+pthread_mutex_t g_slot_mu = PTHREAD_MUTEX_INITIALIZER;
+std::once_flag g_slot_atfork_once;
+void slot_atfork_prepare() { pthread_mutex_lock(&g_slot_mu); }
+void slot_atfork_release() { pthread_mutex_unlock(&g_slot_mu); }
 struct SlotLock {
-  std::atomic<uint64_t> held_epoch{0};
-  void lock() noexcept {
-#if defined(_WIN32) || defined(__EMSCRIPTEN__)
-    uint64_t expected = 0;
-    while (!held_epoch.compare_exchange_weak(
-        expected, 1, std::memory_order_acquire, std::memory_order_relaxed)) {
-      expected = 0;
-      std::this_thread::yield();
-    }
-#else
-    const uint64_t me = static_cast<uint64_t>(::getpid());
-    for (;;) {
-      uint64_t cur = held_epoch.load(std::memory_order_relaxed);
-      if (cur != me &&
-          held_epoch.compare_exchange_weak(cur, me, std::memory_order_acquire,
-                                           std::memory_order_relaxed))
-        return;
-      std::this_thread::yield();
-    }
-#endif
+  SlotLock() noexcept {
+    std::call_once(g_slot_atfork_once, [] {
+      pthread_atfork(slot_atfork_prepare, slot_atfork_release,
+                     slot_atfork_release);
+    });
+    pthread_mutex_lock(&g_slot_mu);
   }
-  void unlock() noexcept { held_epoch.store(0, std::memory_order_release); }
+  ~SlotLock() noexcept { pthread_mutex_unlock(&g_slot_mu); }
 };
+#else
+struct SlotLock {
+  static std::mutex& mu() {
+    static std::mutex m;
+    return m;
+  }
+  SlotLock() noexcept { mu().lock(); }
+  ~SlotLock() noexcept { mu().unlock(); }
+};
+#endif
 
 std::shared_ptr<JitSlot> jit_slot(const StanLirProgram& program) {
-  static SlotLock mu;
-  std::lock_guard<SlotLock> lock(mu);
+  SlotLock lock;
   if (!program.native_code) {
     auto slot = std::make_shared<JitSlot>();
     slot->policy.compile = jit_compile_default();

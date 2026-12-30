@@ -1101,6 +1101,7 @@ bool early_checks(const Site& s) {
         bool nf = false;
         for (int64_t k = 0; k < s.K; ++k) nf |= !std::isfinite(s.beta[k]);
         for (int64_t n = 0; n < N; ++n) nf |= !std::isfinite(alpha_at(s, n));
+        for (int64_t i = 0; i < N * s.K; ++i) nf |= !std::isfinite(s.X[i]);
         if (nf) expect_throw(s);
         return true;
       }
@@ -1116,6 +1117,7 @@ bool early_checks(const Site& s) {
         bool nf = false;
         for (int64_t k = 0; k < s.K; ++k) nf |= !std::isfinite(s.beta[k]);
         for (int64_t n = 0; n < N; ++n) nf |= !std::isfinite(alpha_at(s, n));
+        for (int64_t i = 0; i < N * s.K; ++i) nf |= !std::isfinite(s.X[i]);
         if (nf) expect_throw(s);
         return true;
       }
@@ -1134,6 +1136,7 @@ bool early_checks(const Site& s) {
         for (int64_t k = 0; k < s.K; ++k) nf |= !std::isfinite(s.beta[k]);
         for (int64_t n = 0; n < N; ++n) nf |= !std::isfinite(alpha_at(s, n));
         for (int64_t n = 0; n < N; ++n) nf |= !std::isfinite(s.y_real[n]);
+        for (int64_t i = 0; i < N * s.K; ++i) nf |= !std::isfinite(s.X[i]);
         if (nf) expect_throw(s);
         return true;
       }

@@ -4,6 +4,7 @@
 #include <stanli/portable_mir_tags.hpp>
 
 #include "mir_reader_internal.hpp"
+#include "mir_tuples.hpp"
 
 #include <cstddef>
 #include <stdexcept>
@@ -142,6 +143,16 @@ void clear_program_iterative(mir::Program& program) {
   move_stmts(program.transform_inits);
   for (auto& f : program.fun_defs) move_stmts(f.body);
   for (auto& o : program.output_vars) push_sized_type_children(o.type, exprs);
+  if (program.tuples && program.tuples.use_count() == 1) {
+    auto* ti = const_cast<mir::detail::TupleInterface*>(program.tuples.get());
+    for (auto& [_, leaf] : ti->leaves) {
+      push_sized_type_children(leaf.type, exprs);
+      push_transform_children(leaf.read_transform, exprs);
+      for (auto& d : leaf.read_dims) exprs.push_back(std::move(d));
+      leaf.read_dims.clear();
+    }
+    program.tuples.reset();
+  }
   drain_stmts(stmts, exprs, items);
   drain_exprs(exprs);
   drain_print_items(items);

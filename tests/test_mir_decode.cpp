@@ -8,6 +8,7 @@
 
 #include <stan/math.hpp>
 #include <stanli/mir_decode.hpp>
+#include <stanli/large_stack.hpp>
 #include <stanli/rng_draw.hpp>
 
 #include "../runtime/src/mir_reader_internal.hpp"
@@ -2837,6 +2838,43 @@ void check_v2_rejections() {
   }
 }
 
+void check_deep_tuple_destroy() {
+  // Deeply nested expression trees in TupleInterface::leaves (dims,
+  // read_transform.args, read_dims) must be destroyed iteratively without
+  // overflowing a small thread stack.
+  constexpr int kDepth = 60000;
+  auto make_deep_expr = [](int depth) {
+    mir::Expr e;
+    e.kind = mir::Expr::LitInt;
+    e.lit_i = 1;
+    for (int i = 0; i < depth; ++i) {
+      mir::Expr wrap;
+      wrap.kind = mir::Expr::FunApp;
+      wrap.name = "Plus__";
+      wrap.args.push_back(std::move(e));
+      e = std::move(wrap);
+    }
+    return e;
+  };
+  mir::Program p;
+  p.nesting = kDepth;
+  auto ti = std::make_shared<mir::detail::TupleInterface>();
+  mir::detail::TupleLeaf leaf;
+  leaf.variable = "t_1";
+  leaf.base = "t";
+  leaf.key = "t.1";
+  leaf.type.base = "SVector";
+  leaf.type.dims.push_back(make_deep_expr(kDepth));
+  mir::Transform tf;
+  tf.kind = mir::Transform::Lower;
+  tf.args.push_back(make_deep_expr(kDepth));
+  leaf.read_transform = std::move(tf);
+  leaf.read_dims.push_back(make_deep_expr(kDepth));
+  ti->leaves.emplace("t_1", std::move(leaf));
+  p.tuples = std::move(ti);
+  destroy_program_safely(std::move(p));
+}
+
 }  // namespace
 
 int main() {
@@ -2878,6 +2916,7 @@ int main() {
   check_unexpanded_vectorize_diagnostic();
   check_structural_rejections();
   check_v2_rejections();
+  check_deep_tuple_destroy();
 
   if (failures) {
     std::printf("%d failure(s)\n", failures);

@@ -441,17 +441,32 @@ int main() {
                        "from_json rejects whitespace followed by raw NUL");
     expect_json_reject("{\"x\":1} 2", "from_json rejects trailing token");
 
-    const std::string tmp_path = "/tmp/stanli_test_data_nul.json";
-    if (std::FILE* f = std::fopen(tmp_path.c_str(), "wb")) {
-      std::fwrite(raw_nul_garbage, 1, sizeof(raw_nul_garbage) - 1, f);
-      std::fclose(f);
+    const auto tmp_dir = std::filesystem::temp_directory_path();
+    const auto tag =
+        std::to_string((unsigned long long)std::chrono::steady_clock::now()
+                           .time_since_epoch()
+                           .count()) +
+        "_" +
+        std::to_string(
+            (unsigned long long)std::hash<const void*>{}(raw_nul_garbage));
+    const auto tmp_path = tmp_dir / ("stanli_test_data_nul_" + tag + ".json");
+    const std::string tmp_path_str = tmp_path.string();
+    std::FILE* f = std::fopen(tmp_path_str.c_str(), "wb");
+    check(f != nullptr, "open temp file for raw NUL JSON test");
+    if (f) {
+      const size_t nbytes = sizeof(raw_nul_garbage) - 1;
+      const size_t wrote = std::fwrite(raw_nul_garbage, 1, nbytes, f);
+      const int closed = std::fclose(f);
+      check(wrote == nbytes && closed == 0,
+            "write temp file for raw NUL JSON test");
       bool file_rejected = false;
       try {
-        (void)DataMap::from_json_file(tmp_path);
+        (void)DataMap::from_json_file(tmp_path_str);
       } catch (const std::exception&) {
         file_rejected = true;
       }
-      std::remove(tmp_path.c_str());
+      std::error_code ec;
+      std::filesystem::remove(tmp_path, ec);
       check(file_rejected,
             "from_json_file rejects embedded NUL with trailing garbage");
     }

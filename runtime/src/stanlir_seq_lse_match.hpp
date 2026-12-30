@@ -156,7 +156,9 @@ inline bool requires_stop_zero(const Module& m, const std::vector<OpId>& def_op,
 inline bool match_while_body_insert(const Module& m,
                                     const std::vector<OpId>& def_op,
                                     RegionId body_r, bool strict,
-                                    ValueId* out_ins_v = nullptr) {
+                                    ValueId* out_ins_v = nullptr,
+                                    RegionId* out_then_r = nullptr,
+                                    ValueId* out_ins_idx = nullptr) {
   const auto& breg = m.regions[body_r.v];
   if (breg.args.size() != 3 || breg.ops.empty()) return false;
   const ValueId k_b = breg.args[0], vec_b = breg.args[1], stop_b = breg.args[2];
@@ -227,6 +229,8 @@ inline bool match_while_body_insert(const Module& m,
     if (!ok) return false;
   }
   if (out_ins_v) *out_ins_v = ins_v;
+  if (out_then_r) *out_then_r = if_op.region_id(0);
+  if (out_ins_idx) *out_ins_idx = m.in(ins_op, 1);
   return true;
 }
 
