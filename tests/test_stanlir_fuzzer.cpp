@@ -1843,6 +1843,17 @@ bool verify_uncontracted_fma_match(const EvalOutcome& unopt,
                                    std::string& err_out) {
   if (!has_contracted_fma(*opt_cp.m) || !within_fma_cancel_bound(unopt, opt, x))
     return false;
+  std::string unused_err;
+  // First require strict agreement between `opt` (possibly JIT) and the
+  // original contracted optimized interpreter so a genuine JIT codegen bug
+  // can never be masked by the FMA-contraction exception.
+  InterpRunner contracted_runner(*opt_cp.m, opt_cp.ad, fn);
+  const EvalOutcome contracted_opt =
+      run_eval(contracted_runner, opt_cp.joint, x, run_double, seed);
+  if (!check_unopt_vs_opt(contracted_opt, opt, rtol, label, unused_err, false,
+                          false, hoisted_unary_past_gather)) {
+    return false;
+  }
   Module uncontracted = *opt_cp.m;
   expand_contracted_fmas(uncontracted);
   std::string verify_err;
@@ -1854,7 +1865,6 @@ bool verify_uncontracted_fma_match(const EvalOutcome& unopt,
   InterpRunner runner(uncontracted, opt_cp.ad, fn);
   const EvalOutcome uncontracted_opt =
       run_eval(runner, opt_cp.joint, x, run_double, seed);
-  std::string unused_err;
   return check_unopt_vs_opt(unopt, uncontracted_opt, rtol, label, unused_err,
                             false, false, hoisted_unary_past_gather);
 }

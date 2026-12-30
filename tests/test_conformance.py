@@ -2231,7 +2231,47 @@ class LiveMpmathTests(unittest.TestCase):
                 got = evaluate_scalar_case_mpmath(case, pt_idx, dps=80)
                 self.assertIsNotNone(got, (vec_sig_text, pt_idx))
                 self.assertIsNone(got.error, (vec_sig_text, pt_idx, got.error))
-                self.assertTrue(math.isfinite(got.value), (vec_sig_text, pt_idx))
+                self.assertTrue(
+                    all(self.mp.isfinite(x)
+                        for x in (got.value,) + got.gradient),
+                    (vec_sig_text, pt_idx))
+
+    def test_beta_proportion_cdf_domain_and_endpoints(self):
+        from conformance import mpmath_arbitrate
+
+        hp = mpmath_arbitrate._hp()
+        self.assertIsNotNone(hp)
+        from mpvals import StanReject
+
+        lcdf = hp.mpextra.CDFS["beta_proportion_lcdf"]
+        lccdf = hp.mpextra.CDFS["beta_proportion_lccdf"]
+        mpf = self.mp.mpf
+
+        # Valid boundary endpoints.
+        self.assertEqual(lcdf(mpf(0), mpf("0.5"), mpf(2)), mpf("-inf"))
+        self.assertEqual(lcdf(mpf(1), mpf("0.5"), mpf(2)), mpf(0))
+        self.assertEqual(lccdf(mpf(0), mpf("0.5"), mpf(2)), mpf(0))
+        self.assertEqual(lccdf(mpf(1), mpf("0.5"), mpf(2)), mpf("-inf"))
+
+        # Empty vector yields log-probability 0.
+        self.assertEqual(lcdf([], mpf("0.5"), mpf(2)), mpf(0))
+        self.assertEqual(lccdf([], mpf("0.5"), mpf(2)), mpf(0))
+
+        # Out-of-domain inputs reject with StanReject.
+        for fn in (lcdf, lccdf):
+            for bad_args in (
+                (mpf("-0.1"), mpf("0.5"), mpf(2)),
+                (mpf(2), mpf("0.5"), mpf(2)),
+                (mpf("nan"), mpf("0.5"), mpf(2)),
+                (mpf("0.5"), mpf(0), mpf(2)),
+                (mpf("0.5"), mpf(1), mpf(2)),
+                (mpf("0.5"), mpf("nan"), mpf(2)),
+                (mpf("0.5"), mpf("0.5"), mpf(0)),
+                (mpf("0.5"), mpf("0.5"), mpf("-1")),
+                (mpf("0.5"), mpf("0.5"), mpf("inf")),
+            ):
+                with self.assertRaises(StanReject, msg=(fn, bad_args)):
+                    fn(*bad_args)
 
     def test_live_arbitration_end_to_end(self):
         from conformance.mpmath_arbitrate import (default_mpmath_evaluator,

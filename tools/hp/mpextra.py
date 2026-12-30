@@ -326,6 +326,33 @@ def std_cdf(z):
     return Phi(z)
 
 
+def _check_beta_proportion_cdf_domain(name, y, mu, kappa):
+    if not (mp.isfinite(mu) and 0 < mu < 1):
+        raise StanReject(f"{name}: mu must be finite and in (0, 1)")
+    if not (mp.isfinite(kappa) and kappa > 0):
+        raise StanReject(f"{name}: kappa must be finite and positive")
+    if not (mp.isfinite(y) and 0 <= y <= 1):
+        raise StanReject(f"{name}: y must be in [0, 1]")
+
+
+def _beta_proportion_lcdf(y, mu, kappa):
+    _check_beta_proportion_cdf_domain("beta_proportion_lcdf", y, mu, kappa)
+    if y == 0:
+        return mpf("-inf")
+    if y == 1:
+        return mpf(0)
+    return mp.log(mp.betainc(mu * kappa, (1 - mu) * kappa, 0, y, regularized=True))
+
+
+def _beta_proportion_lccdf(y, mu, kappa):
+    _check_beta_proportion_cdf_domain("beta_proportion_lccdf", y, mu, kappa)
+    if y == 0:
+        return mpf(0)
+    if y == 1:
+        return mpf("-inf")
+    return mp.log(mp.betainc((1 - mu) * kappa, mu * kappa, 0, 1 - y, regularized=True))
+
+
 CDFS.update({
     "student_t_lcdf": summed(lambda y, nu, m, s: mp.log(t_cdf((y - m) / s, nu))),
     "student_t_lccdf": summed(lambda y, nu, m, s: mp.log(t_ccdf((y - m) / s, nu))),
@@ -355,8 +382,8 @@ CDFS.update({
     "poisson_lccdf": summed(lambda n, l: mp.log(reg_lower(n + 1, l))),
     "beta_lcdf": summed(lambda y, a, b: mp.log(mp.betainc(a, b, 0, y, regularized=True))),
     "beta_lccdf": summed(lambda y, a, b: mp.log(mp.betainc(b, a, 0, 1 - y, regularized=True))),
-    "beta_proportion_lcdf": summed(lambda y, mu, kappa: mp.log(mp.betainc(mu * kappa, (1 - mu) * kappa, 0, y, regularized=True))),
-    "beta_proportion_lccdf": summed(lambda y, mu, kappa: mp.log(mp.betainc((1 - mu) * kappa, mu * kappa, 0, 1 - y, regularized=True))),
+    "beta_proportion_lcdf": summed(_beta_proportion_lcdf),
+    "beta_proportion_lccdf": summed(_beta_proportion_lccdf),
     "binomial_lcdf": summed(lambda n, N, t: mp.log(mp.betainc(N - n, n + 1, 0, 1 - t, regularized=True)) if n < N else mpf(0)),
     "binomial_lccdf": summed(lambda n, N, t: mp.log(mp.betainc(n + 1, N - n, 0, t, regularized=True)) if n < N else mpf("-inf")),
     "neg_binomial_lcdf": summed(lambda n, a, b: mp.log(mp.betainc(a, n + 1, 0, b / (b + 1), regularized=True)) if n >= 0 else mpf("-inf")),
