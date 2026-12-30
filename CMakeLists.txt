@@ -722,6 +722,20 @@ function(stanli_embed_stanc TGT)
     endif()
   endif()
 endfunction()
+
+# Link embedded stanc3 when available, or fall back to shelling out to the
+# cached portable `stanli-compile` binary (used by ASan/TSan jobs to run the
+# high-value memory/buffer/SUNDIALS suites without linking OCaml).
+function(stanli_test_stanc TGT)
+  if(STANLI_EMBED_OBJECT)
+    stanli_embed_stanc(${TGT})
+  elseif(STANLI_PORTABLE_COMPILER)
+    target_sources(${TGT} PRIVATE tests/stanc_portable_fallback.cpp)
+    target_link_libraries(${TGT} PRIVATE stanli_stanc_process)
+    target_compile_definitions(${TGT} PRIVATE
+      STANLI_PORTABLE_COMPILER_PATH="${STANLI_PORTABLE_COMPILER}")
+  endif()
+endfunction()
 stanli_embed_stanc(stanli_shared)
 endif()  # NOT EMSCRIPTEN
 
@@ -1889,6 +1903,51 @@ endforeach()
 # @vjp functions, compiled from Stan source by the embedded stanc3: once on
 # the interpreter and once with every program on the JIT, both verifying the
 # IR after each pass.
+if(STANLI_EMBED_OBJECT OR STANLI_PORTABLE_COMPILER)
+  # High-value buffer/SUNDIALS/control-flow suites run both with the embedded
+  # compiler and via the portable `stanli-compile` fallback in ASan/TSan builds.
+  function(stanli_add_engine_test_portable name)
+    cmake_parse_arguments(_et "VERIFY" "" "" ${ARGN})
+    stanli_add_test(${name})
+    stanli_test_stanc(${name})
+    set(_prefix "")
+    if(_et_VERIFY)
+      set(_prefix "STANLI_VERIFY_IR=1;")
+    endif()
+    set_tests_properties(${name} PROPERTIES ENVIRONMENT
+                         "${_prefix}STANLI_DISABLE_JIT=1")
+    if(STANLI_ENABLE_JIT)
+      add_test(NAME ${name}_jit COMMAND ${name}
+               WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+      set_tests_properties(${name}_jit PROPERTIES ENVIRONMENT
+                           "${_prefix}STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
+    endif()
+  endfunction()
+  # The quadrature kernel: values, gradients and errors of integrate_1d and
+  # its variants, against Stan Math and closed forms, on the interpreter and
+  # the JIT.
+  stanli_add_engine_test_portable(test_quadrature)
+  # The ODE, adjoint ODE, algebra and DAE kernels, which run on doubles
+  # only, against Stan Math's var solvers: values, adjoints and errors.
+  stanli_add_test(test_novar_p3)
+  stanli_test_stanc(test_novar_p3)
+  # Control-flow x feature interaction matrix across interpreter and JIT.
+  stanli_add_test(test_cf_matrix)
+  stanli_test_stanc(test_cf_matrix)
+  set_tests_properties(test_cf_matrix PROPERTIES ENVIRONMENT
+                       "STANLI_VERIFY_IR=1;STANLI_POISON_SCRATCH=1")
+  # Bounded runtime containers, upper-bound tracking, slicing, and ops.
+  stanli_add_test(test_bounded_containers)
+  stanli_test_stanc(test_bounded_containers)
+  set_tests_properties(test_bounded_containers PROPERTIES ENVIRONMENT
+                       "STANLI_VERIFY_IR=1;STANLI_POISON_SCRATCH=1")
+  # Runtime solver controls, callback args, DAE times, map_rect int data,
+  # nested/standalone/reduce_sum solvers, and @vjp callbacks.
+  stanli_add_test(test_solver_runtime)
+  stanli_test_stanc(test_solver_runtime)
+  set_tests_properties(test_solver_runtime PROPERTIES ENVIRONMENT
+                       "STANLI_VERIFY_IR=1;STANLI_POISON_SCRATCH=1")
+endif()
 if(STANLI_EMBED_OBJECT)
   # Register an embedded-stanc C++ test on the interpreter and (when enabled)
   # on the JIT; pass VERIFY to set STANLI_VERIFY_IR=1 for both runs.
@@ -1910,14 +1969,6 @@ if(STANLI_EMBED_OBJECT)
     endif()
   endfunction()
   stanli_add_engine_test(test_custom_vjp VERIFY)
-  # The quadrature kernel: values, gradients and errors of integrate_1d and
-  # its variants, against Stan Math and closed forms, on the interpreter and
-  # the JIT.
-  stanli_add_engine_test(test_quadrature)
-  # The ODE, adjoint ODE, algebra and DAE kernels, which run on doubles
-  # only, against Stan Math's var solvers: values, adjoints and errors.
-  stanli_add_test(test_novar_p3)
-  stanli_embed_stanc(test_novar_p3)
   # End-to-end complex front-door desugaring tests compile Stan source (and
   # exercise both interpreter and JIT in one process).
   stanli_add_test(test_complex)
@@ -1948,26 +1999,10 @@ if(STANLI_EMBED_OBJECT)
   stanli_embed_stanc(test_stanlir_unique_row)
   set_tests_properties(test_stanlir_unique_row PROPERTIES ENVIRONMENT
                        "STANLI_VERIFY_IR=1")
-  # Control-flow x feature interaction matrix across interpreter and JIT.
-  stanli_add_test(test_cf_matrix)
-  stanli_embed_stanc(test_cf_matrix)
-  set_tests_properties(test_cf_matrix PROPERTIES ENVIRONMENT
-                       "STANLI_VERIFY_IR=1;STANLI_POISON_SCRATCH=1")
-  # Bounded runtime containers, upper-bound tracking, slicing, and ops.
-  stanli_add_test(test_bounded_containers)
-  stanli_embed_stanc(test_bounded_containers)
-  set_tests_properties(test_bounded_containers PROPERTIES ENVIRONMENT
-                       "STANLI_VERIFY_IR=1;STANLI_POISON_SCRATCH=1")
   # Metamorphic Producer x Consumer x Context oracle for bounded runtime slices.
   stanli_add_test(test_bounded_metamorphic)
   stanli_embed_stanc(test_bounded_metamorphic)
   set_tests_properties(test_bounded_metamorphic PROPERTIES ENVIRONMENT
-                       "STANLI_VERIFY_IR=1;STANLI_POISON_SCRATCH=1")
-  # Runtime solver controls, callback args, DAE times, map_rect int data,
-  # nested/standalone/reduce_sum solvers, and @vjp callbacks.
-  stanli_add_test(test_solver_runtime)
-  stanli_embed_stanc(test_solver_runtime)
-  set_tests_properties(test_solver_runtime PROPERTIES ENVIRONMENT
                        "STANLI_VERIFY_IR=1;STANLI_POISON_SCRATCH=1")
   # First-class --ablate-pass bitmask parsing, pass gating, and gradient parity.
   stanli_add_test(test_ablate_pass)
@@ -2000,11 +2035,18 @@ add_test(NAME test_capi COMMAND test_capi
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 # Unloading the library while its JIT worker compiles (dlclose or
 # FreeLibrary, as R does).
-if(STANLI_ENABLE_JIT AND STANLI_EMBED_STANC)
+if(STANLI_ENABLE_JIT AND (STANLI_EMBED_STANC OR STANLI_PORTABLE_COMPILER))
   add_executable(test_jit_unload tests/test_jit_unload.cpp)
   target_include_directories(test_jit_unload PRIVATE runtime/include libs/veclift/include)
   target_link_libraries(test_jit_unload PRIVATE ${CMAKE_DL_LIBS}
                         Threads::Threads)
+  if(STANLI_EMBED_STANC)
+    target_compile_definitions(test_jit_unload PRIVATE STANLI_EMBED_STANC)
+  elseif(STANLI_PORTABLE_COMPILER)
+    target_link_libraries(test_jit_unload PRIVATE stanli_stanc_process)
+    target_compile_definitions(test_jit_unload PRIVATE
+      STANLI_PORTABLE_COMPILER_PATH="${STANLI_PORTABLE_COMPILER}")
+  endif()
   add_dependencies(test_jit_unload stanli_shared)
   add_test(NAME test_jit_unload
            COMMAND test_jit_unload $<TARGET_FILE:stanli_shared>)
@@ -2771,6 +2813,7 @@ set(STANLI_SAN_PR_TESTS
   test_stdlib_gp test_stdlib_gp_jit
   test_cf_matrix test_bounded_containers test_bounded_metamorphic
   test_solver_runtime test_bounded_linalg
+  test_novar_p3 test_quadrature test_jit_unload
   test_lyapunov test_ablate_pass)
 foreach(_stanli_san_pr_test IN LISTS STANLI_SAN_PR_TESTS)
   if(TEST ${_stanli_san_pr_test})
