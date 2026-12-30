@@ -11,8 +11,10 @@
 #include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 
+#ifndef _WIN32
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #include <cmath>
 #include <cstddef>
@@ -186,6 +188,7 @@ void suite_types(EvidenceReporter& rep) {
 
   // Subprocess death test proving unhandled Type::dyn_vec().size() aborts.
   rep.begin_case("p1.types.death_size_on_dyn", "interp");
+#ifndef _WIN32
   const pid_t pid = ::fork();
   if (pid == 0) {
     // Child: intentionally call size() on a dynamic type without catching.
@@ -198,6 +201,10 @@ void suite_types(EvidenceReporter& rep) {
       (w == pid) &&
       (WIFSIGNALED(status) || (WIFEXITED(status) && WEXITSTATUS(status) != 0));
   rep.record_check(died_abnormally, "subprocess death on Type::dyn().size()");
+#else
+  rep.record_check(throws_any([] { (void)Type::dyn_vec().size(); }),
+                   "Type::dyn().size() throws on Windows");
+#endif
   rep.end_case();
 }
 
