@@ -1434,6 +1434,118 @@ def meta_bounded_padded_local(
     return render_blocks(blk), dict(seed_model.data)
 
 
+def meta_materialize_subexpr(
+    seed_model: SeedModel, rng: random.Random, tag: int
+) -> Optional[tuple[str, dict]]:
+    """Hoist a slice, call argument, or target expression into a typed local."""
+    blk = stan_source.blocks(seed_model.code)
+    model = blk.get("model")
+    if not model:
+        return None
+    local = fresh_name("mat", tag)
+
+    # 1. Prefer hoisting a static slice v[1:D] into a typed vector/row_vector local
+    #    to expose view/slice/fusion/alias bugs.
+    tvecs = _find_typed_data_vecs(blk, seed_model.data)
+    for kind, vname, dim_expr, _vlen in tvecs:
+        static_re = re.compile(
+            rf"\b{re.escape(vname)}\s*\[\s*1\s*:\s*{re.escape(dim_expr)}\s*\]"
+        )
+        m = static_re.search(model)
+        if m:
+            new_model = static_re.sub(local, model)
+            blk["model"] = new_model
+            _prepend_model_decls(
+                blk, f"{kind}[{dim_expr}] {local} = {vname}[1:{dim_expr}];"
+            )
+            return render_blocks(blk), dict(seed_model.data)
+
+    # 2. Hoist a runtime slice v[lo:hi] inside a target += statement or call.
+    rt_slice_re = re.compile(
+        r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z_][A-Za-z0-9_]*)\s*\]"
+    )
+    tvec_kinds = {name: kind for kind, name, _, _ in tvecs}
+    for m in rt_slice_re.finditer(model):
+        vname, lo_e, hi_e = m.group(1), m.group(2), m.group(3)
+        if vname not in tvec_kinds:
+            continue
+        # Find the enclosing line start so we insert right before the statement.
+        line_start = model.rfind("\n", 0, m.start()) + 1
+        prefix = model[line_start:m.start()]
+        if prefix.lstrip().startswith("for "):
+            continue
+        kind = tvec_kinds[vname]
+        indent = re.match(r"^\s*", prefix).group(0)
+        decl = f"{indent}{kind}[({hi_e}) - ({lo_e}) + 1] {local} = {m.group(0)};\n"
+        new_model = (
+            model[:line_start]
+            + decl
+            + model[line_start:m.start()]
+            + local
+            + model[m.end():]
+        )
+        blk["model"] = new_model
+        return render_blocks(blk), dict(seed_model.data)
+
+    # 3. Fall back to hoisting the RHS of a `target += <expr>;` statement.
+    tgt_re = re.compile(r"^([ \t]*)target\s*\+=\s*([^;]+);", re.MULTILINE)
+    matches = list(tgt_re.finditer(model))
+    if not matches:
+        return None
+    m = rng.choice(matches)
+    indent, rhs = m.group(1), m.group(2).strip()
+    replacement = f"{indent}real {local} = {rhs};\n{indent}target += {local};"
+    blk["model"] = model[:m.start()] + replacement + model[m.end():]
+    return render_blocks(blk), dict(seed_model.data)
+
+
+_PROPDF_RE = re.compile(r"(target\s*\+=\s*)([A-Za-z0-9_]+)_(lpdf|lpmf)\s*\(")
+
+
+def meta_propto_diff(
+    seed_model: SeedModel, rng: random.Random, tag: int
+) -> Optional[tuple[str, dict]]:
+    """Rewrite direct target += _lpdf/_lpmf calls to _lupdf/_lupmf.
+
+    Only rewrites top-level additive `target += dist_lpdf(...)` /
+    `target += dist_lpmf(...)` terms so constant offsets remain strictly
+    additive (never inside `log_mix`/`log_sum_exp`/nonlinear expressions).
+    """
+    blk = stan_source.blocks(seed_model.code)
+    model = blk.get("model")
+    if not model:
+        return None
+    matches = list(_PROPDF_RE.finditer(model))
+    if not matches:
+        return None
+
+    def _repl(match: re.Match) -> str:
+        prefix, dist, kind = match.group(1), match.group(2), match.group(3)
+        new_kind = "lupdf" if kind == "lpdf" else "lupmf"
+        return f"{prefix}{dist}_{new_kind}("
+
+    # Rewrite all _lpdf/_lpmf calls (or a random non-empty subset) to _lupdf/_lupmf.
+    if len(matches) == 1 or rng.random() < 0.7:
+        new_model = _PROPDF_RE.sub(_repl, model)
+    else:
+        chosen = {rng.randrange(len(matches))}
+        parts: list[str] = []
+        last = 0
+        for idx, m in enumerate(matches):
+            parts.append(model[last:m.start()])
+            if idx in chosen:
+                parts.append(_repl(m))
+            else:
+                parts.append(m.group(0))
+            last = m.end()
+        parts.append(model[last:])
+        new_model = "".join(parts)
+    if new_model == model:
+        return None
+    blk["model"] = new_model
+    return render_blocks(blk), dict(seed_model.data)
+
+
 def meta_for_to_while(
     seed_model: SeedModel, rng: random.Random, tag: int
 ) -> Optional[tuple[str, dict]]:
@@ -1464,9 +1576,15 @@ METAMORPHIC_MUTATORS: tuple[tuple[str, MetamorphicFn], ...] = (
     ("meta_bounded_vector_container", meta_bounded_vector_container),
     ("meta_bounded_matrix_container", meta_bounded_matrix_container),
     ("meta_bounded_padded_local", meta_bounded_padded_local),
+    ("meta_materialize_subexpr", meta_materialize_subexpr),
+    ("meta_propto_diff", meta_propto_diff),
     ("meta_for_to_while", meta_for_to_while),
     ("meta_while_to_for", meta_while_to_for),
 )
+
+METAMORPHIC_MODE: dict[str, str] = {
+    "meta_propto_diff": "propto_diff",
+}
 
 
 def generate_metamorphic_pair(
@@ -1662,6 +1780,122 @@ class StanliLib:
         finally:
             self.lib.stanli_model_free(m)
 
+    def check_propto_diff(
+        self,
+        name: str,
+        oracle_mir: str,
+        oracle_data_json: str,
+        mutant_mir: str,
+        mutant_data_json: str,
+        seed: int,
+        n_points: int = 2,
+        rel_tol: float = 1e-9,
+        abs_tol: float = 1e-10,
+    ) -> tuple[bool, Optional[str], int]:
+        """Check lp(p1)-lp(p2) == lupdf(p1)-lupdf(p2) and grad equality."""
+        err_o = ctypes.create_string_buffer(2048)
+        mo = self.lib.stanli_model_new_with_opts(
+            oracle_mir.encode("utf-8"),
+            oracle_data_json.encode("utf-8"),
+            None,
+            err_o,
+            len(err_o),
+        )
+        if not mo:
+            return True, None, 0
+        try:
+            err_m = ctypes.create_string_buffer(2048)
+            mm = self.lib.stanli_model_new_with_opts(
+                mutant_mir.encode("utf-8"),
+                mutant_data_json.encode("utf-8"),
+                None,
+                err_m,
+                len(err_m),
+            )
+            if not mm:
+                return True, None, 0
+            try:
+                p_o = int(self.lib.stanli_n_unconstrained(mo))
+                p_m = int(self.lib.stanli_n_unconstrained(mm))
+                if p_o != p_m:
+                    return (
+                        False,
+                        f"unconstrained dim mismatch: oracle={p_o} mutant={p_m}",
+                        0,
+                    )
+                if p_o <= 0:
+                    return True, None, 0
+                rng = random.Random(seed)
+                checked = 0
+                for _ in range(max(1, n_points)):
+                    p1 = [
+                        (mag if rng.random() < 0.5 else -mag)
+                        for mag in (rng.uniform(0.08, 0.45) for _i in range(p_o))
+                    ]
+                    p2 = [
+                        (mag if rng.random() < 0.5 else -mag)
+                        for mag in (rng.uniform(0.08, 0.45) for _i in range(p_o))
+                    ]
+                    if p1 == p2:
+                        p2[0] = -p2[0]
+                    vals = []
+                    for pt in (p1, p2):
+                        buf = (ctypes.c_double * p_o)(*pt)
+                        go = (ctypes.c_double * p_o)()
+                        gm = (ctypes.c_double * p_o)()
+                        lpo = ctypes.c_double()
+                        lpm = ctypes.c_double()
+                        rco = self.lib.stanli_grad(
+                            mo, buf, 1, ctypes.byref(lpo), go, err_o, len(err_o)
+                        )
+                        rcm = self.lib.stanli_grad(
+                            mm, buf, 1, ctypes.byref(lpm), gm, err_m, len(err_m)
+                        )
+                        if rco == STANLI_EVAL_INTERNAL_ERROR:
+                            msg = err_o.value.decode("utf-8", errors="replace")
+                            return (
+                                False,
+                                f"oracle STANLI_EVAL_INTERNAL_ERROR at theta={pt}: {msg}",
+                                checked,
+                            )
+                        if rcm == STANLI_EVAL_INTERNAL_ERROR:
+                            msg = err_m.value.decode("utf-8", errors="replace")
+                            return (
+                                False,
+                                f"mutant STANLI_EVAL_INTERNAL_ERROR at theta={pt}: {msg}",
+                                checked,
+                            )
+                        if rco != rcm:
+                            msg_o = err_o.value.decode("utf-8", errors="replace")
+                            msg_m = err_m.value.decode("utf-8", errors="replace")
+                            return (
+                                False,
+                                f"eval rc mismatch at theta={pt}: "
+                                f"oracle={rco} ({msg_o}) mutant={rcm} ({msg_m})",
+                                checked,
+                            )
+                        vals.append((rco, lpo.value, [go[i] for i in range(p_o)],
+                                     lpm.value, [gm[i] for i in range(p_o)], pt))
+                    if vals[0][0] != 0 or vals[1][0] != 0:
+                        continue
+                    ok, detail = compare_propto_pair(
+                        vals[0][1], vals[0][2], vals[1][1], vals[1][2],
+                        vals[0][3], vals[0][4], vals[1][3], vals[1][4],
+                        rel_tol=rel_tol, abs_tol=abs_tol,
+                    )
+                    if not ok:
+                        return (
+                            False,
+                            f"{detail} at p1={vals[0][5]} p2={vals[1][5]}",
+                            checked,
+                        )
+                    checked += 1
+                return True, None, checked
+            finally:
+                self.lib.stanli_model_free(mm)
+        finally:
+            self.lib.stanli_model_free(mo)
+
     def check_metamorphic_pair(
         self,
         name: str,
@@ -1817,6 +2051,279 @@ def compare_eval_results(
                 f"diff={diff:.3e} tol={tol:.3e}",
             )
     return True, None
+
+
+def compare_propto_pair(
+    lp_o1: float,
+    g_o1: list[float],
+    lp_o2: float,
+    g_o2: list[float],
+    lp_m1: float,
+    g_m1: list[float],
+    lp_m2: float,
+    g_m2: list[float],
+    rel_tol: float = 1e-9,
+    abs_tol: float = 1e-10,
+) -> tuple[bool, Optional[str]]:
+    """Pure check: lp_o(p1)-lp_o(p2)==lp_m(p1)-lp_m(p2) and grad equality."""
+    for label, lp_a, lp_b in (("p1", lp_o1, lp_m1), ("p2", lp_o2, lp_m2)):
+        if math.isfinite(lp_a) != math.isfinite(lp_b):
+            return (
+                False,
+                f"propto {label} lp finiteness mismatch: oracle={lp_a:.12g} mutant={lp_b:.12g}",
+            )
+    if math.isfinite(lp_o1) and math.isfinite(lp_o2):
+        d_o = lp_o1 - lp_o2
+        d_m = lp_m1 - lp_m2
+        scale = max(1.0, abs(lp_o1), abs(lp_o2), abs(lp_m1), abs(lp_m2))
+        tol = abs_tol + rel_tol * scale
+        diff = abs(d_o - d_m)
+        if diff > tol:
+            return (
+                False,
+                f"propto lp diff mismatch: oracle_diff={d_o:.15g} "
+                f"mutant_diff={d_m:.15g} diff={diff:.3e} tol={tol:.3e}",
+            )
+    for label, go, gm in (("p1", g_o1, g_m1), ("p2", g_o2, g_m2)):
+        if len(go) != len(gm):
+            return False, f"propto {label} grad length mismatch: oracle={len(go)} mutant={len(gm)}"
+        for i, (vo, vm) in enumerate(zip(go, gm)):
+            if math.isfinite(vo) != math.isfinite(vm):
+                return (
+                    False,
+                    f"propto {label} grad[{i}] finiteness mismatch: oracle={vo:.12g} mutant={vm:.12g}",
+                )
+            if not math.isfinite(vo):
+                if not (math.isnan(vo) and math.isnan(vm)) and vo != vm:
+                    return False, f"propto {label} grad[{i}] non-finite mismatch: oracle={vo} mutant={vm}"
+                continue
+            tol = abs_tol + rel_tol * max(1.0, abs(vo), abs(vm))
+            diff = abs(vo - vm)
+            if diff > tol:
+                return (
+                    False,
+                    f"propto {label} grad[{i}] mismatch: oracle={vo:.15g} "
+                    f"mutant={vm:.15g} diff={diff:.3e} tol={tol:.3e}",
+                )
+    return True, None
+
+
+# ---------------------------------------------------------------------------
+# Domain-rejection parity helper (propto x active x interp/JIT).
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class DomainRejectionCase:
+    name: str
+    code: str
+    data: dict
+    propto_code: str
+    theta: tuple[float, ...]
+
+
+DEFAULT_DOMAIN_REJECTION_CASES: tuple[DomainRejectionCase, ...] = (
+    DomainRejectionCase(
+        name="nan_param",
+        code="parameters { real x; } model { target += normal_lpdf(x | 0, 1); }",
+        propto_code="parameters { real x; } model { target += normal_lupdf(x | 0, 1); }",
+        data={},
+        theta=(float("nan"),),
+    ),
+    DomainRejectionCase(
+        name="non_pd_cov",
+        code=(
+            "data { matrix[1, 1] S; } parameters { vector[1] y; } "
+            "model { target += multi_normal_lpdf(y | [0.0]', S); }"
+        ),
+        propto_code=(
+            "data { matrix[1, 1] S; } parameters { vector[1] y; } "
+            "model { target += multi_normal_lupdf(y | [0.0]', S); }"
+        ),
+        data={"S": [[-1.0]]},
+        theta=(0.1,),
+    ),
+    DomainRejectionCase(
+        name="asymmetric_cov",
+        code=(
+            "data { matrix[2, 2] S; } parameters { vector[2] y; } "
+            "model { target += multi_normal_lpdf(y | [0.0, 0.0]', S); }"
+        ),
+        propto_code=(
+            "data { matrix[2, 2] S; } parameters { vector[2] y; } "
+            "model { target += multi_normal_lupdf(y | [0.0, 0.0]', S); }"
+        ),
+        data={"S": [[1.0, 2.0], [0.0, 1.0]]},
+        theta=(0.1, -0.1),
+    ),
+    DomainRejectionCase(
+        name="slice_lo_zero",
+        code=(
+            "data { int<lower=2> N; vector[N] y; int lo; } parameters { real mu; } "
+            "model { target += normal_lpdf(y[lo:N] | mu, 1.0); }"
+        ),
+        propto_code=(
+            "data { int<lower=2> N; vector[N] y; int lo; } parameters { real mu; } "
+            "model { target += normal_lupdf(y[lo:N] | mu, 1.0); }"
+        ),
+        data={"N": 4, "y": [0.1, 0.2, 0.3, 0.4], "lo": 0},
+        theta=(0.1,),
+    ),
+    DomainRejectionCase(
+        name="slice_hi_oob",
+        code=(
+            "data { int<lower=2> N; vector[N] y; int hi; } parameters { real mu; } "
+            "model { target += normal_lpdf(y[1:hi] | mu, 1.0); }"
+        ),
+        propto_code=(
+            "data { int<lower=2> N; vector[N] y; int hi; } parameters { real mu; } "
+            "model { target += normal_lupdf(y[1:hi] | mu, 1.0); }"
+        ),
+        data={"N": 4, "y": [0.1, 0.2, 0.3, 0.4], "hi": 5},
+        theta=(0.1,),
+    ),
+    DomainRejectionCase(
+        name="shape_mismatch",
+        code=(
+            "data { int<lower=2> N; vector[N] a; int<lower=2> M; vector[M] b; } "
+            "parameters { real mu; } "
+            "model { target += normal_lpdf(a + b | mu, 1.0); }"
+        ),
+        propto_code=(
+            "data { int<lower=2> N; vector[N] a; int<lower=2> M; vector[M] b; } "
+            "parameters { real mu; } "
+            "model { target += normal_lupdf(a + b | mu, 1.0); }"
+        ),
+        data={"N": 3, "a": [0.1, 0.2, 0.3], "M": 4, "b": [0.1, 0.2, 0.3, 0.4]},
+        theta=(0.1,),
+    ),
+)
+
+
+def check_domain_rejection_matrix(
+    cases: list[DomainRejectionCase] | tuple[DomainRejectionCase, ...],
+    eval_fn: Callable[[DomainRejectionCase, bool, int, str], tuple[str, int, str]],
+) -> tuple[bool, list[str]]:
+    """Verify invalid cases reject consistently across propto x active x backend.
+
+    `eval_fn(case, propto, active, backend)` returns `(stage, rc, message)` where
+    `stage` is `'compile'` or `'eval'`. A valid rejection is `rc != 0` and
+    `rc != STANLI_EVAL_INTERNAL_ERROR` (for `'eval'`).
+    """
+    failures: list[str] = []
+    for case in cases:
+        observed: dict[tuple[bool, int, str], tuple[str, int, str]] = {}
+        for backend in ("interp", "jit"):
+            for propto in (False, True):
+                for active in (0, 1):
+                    stage, rc, msg = eval_fn(case, propto, active, backend)
+                    observed[(propto, active, backend)] = (stage, rc, msg)
+                    if rc == 0:
+                        failures.append(
+                            f"FAIL_DOMAIN_ACCEPT [{case.name}] "
+                            f"propto={propto} active={active} backend={backend}: "
+                            f"invalid input was accepted (rc=0)"
+                        )
+                    elif stage == "eval" and rc == STANLI_EVAL_INTERNAL_ERROR:
+                        failures.append(
+                            f"FAIL_DOMAIN_INTERNAL [{case.name}] "
+                            f"propto={propto} active={active} backend={backend}: {msg}"
+                        )
+        # Verify stage parity across the entire matrix for each case.
+        stages = {k: v[0] for k, v in observed.items()}
+        unique_stages = set(stages.values())
+        if len(unique_stages) > 1:
+            failures.append(
+                f"FAIL_DOMAIN_PARITY [{case.name}] inconsistent stages: {stages}"
+            )
+    return not failures, failures
+
+
+def run_domain_rejection_parity(
+    stanli_check: Path,
+    lib_path: Path,
+    cases: tuple[DomainRejectionCase, ...] = DEFAULT_DOMAIN_REJECTION_CASES,
+) -> tuple[bool, list[str]]:
+    """Run DEFAULT_DOMAIN_REJECTION_CASES via stanli_check + libstanli subprocesses."""
+    with tempfile.TemporaryDirectory(prefix="stanli-domain-parity-") as tmp:
+        root = Path(tmp)
+        mir_cache: dict[tuple[str, bool], tuple[bool, str]] = {}
+        for case in cases:
+            for propto in (False, True):
+                sp = root / f"{case.name}_{int(propto)}.stan"
+                sp.write_text(case.propto_code if propto else case.code, encoding="utf-8")
+                status, payload = emit_mir(stanli_check, sp, 20.0)
+                mir_cache[(case.name, propto)] = (status == "ok", payload)
+
+        script = (
+            "import ctypes, json, sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import fuzz_stan_mutations as fsm\n"
+            "slib = fsm.StanliLib(sys.argv[2])\n"
+            "req = json.loads(sys.stdin.read())\n"
+            "out = []\n"
+            "for item in req:\n"
+            "  err = ctypes.create_string_buffer(2048)\n"
+            "  m = slib.lib.stanli_model_new_with_opts(\n"
+            "    item['mir'].encode(), item['data'].encode(), None, err, len(err))\n"
+            "  if not m:\n"
+            "    out.append(['compile', 1, err.value.decode('utf-8', 'replace')])\n"
+            "    continue\n"
+            "  try:\n"
+            "    th = item['theta']\n"
+            "    p = len(th)\n"
+            "    buf = (ctypes.c_double * p)(*th)\n"
+            "    lp = ctypes.c_double()\n"
+            "    grad = (ctypes.c_double * p)() if item['active'] else None\n"
+            "    rc = slib.lib.stanli_grad(m, buf, 1, ctypes.byref(lp), grad, err, len(err))\n"
+            "    out.append(['eval', int(rc), err.value.decode('utf-8', 'replace')])\n"
+            "  finally:\n"
+            "    slib.lib.stanli_model_free(m)\n"
+            "print(json.dumps(out))\n"
+        )
+        req_items = []
+        keys = []
+        for case in cases:
+            for propto in (False, True):
+                ok_mir, payload = mir_cache[(case.name, propto)]
+                if not ok_mir:
+                    continue
+                for active in (0, 1):
+                    req_items.append({
+                        "mir": payload,
+                        "data": json.dumps(case.data),
+                        "theta": list(case.theta),
+                        "active": active,
+                    })
+                    keys.append((case.name, propto, active))
+        req_json = json.dumps(req_items)
+        results: dict[tuple[str, bool, int, str], tuple[str, int, str]] = {}
+        for backend in ("interp", "jit"):
+            env = os.environ.copy()
+            env.setdefault("STANLI_VERIFY_IR", "1")
+            env.setdefault("STANLI_POISON_SCRATCH", "1")
+            if backend == "interp":
+                env["STANLI_DISABLE_JIT"] = "1"
+            else:
+                env.pop("STANLI_DISABLE_JIT", None)
+            proc = subprocess.run(
+                [sys.executable, "-c", script, str(Path(__file__).resolve().parent), str(lib_path)],
+                input=req_json,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            rows = json.loads(proc.stdout)
+            for k, row in zip(keys, rows):
+                results[(k[0], k[1], k[2], backend)] = (row[0], row[1], row[2])
+
+        def _lookup(case: DomainRejectionCase, propto: bool, active: int, backend: str):
+            ok_mir, payload = mir_cache[(case.name, propto)]
+            if not ok_mir:
+                return ("compile", 1, payload)
+            return results[(case.name, propto, active, backend)]
+
+        return check_domain_rejection_matrix(cases, _lookup)
 
 
 def _central_fd_one(
@@ -2175,7 +2682,13 @@ def _run_metamorphic_worker(
         if use_alarm and per_model_timeout > 0:
             _signal.setitimer(_signal.ITIMER_REAL, per_model_timeout)
         try:
-            ok, reason, points = slib.check_metamorphic_pair(
+            mode = entry.get("mode", "equiv")
+            checker = (
+                slib.check_propto_diff
+                if mode == "propto_diff"
+                else slib.check_metamorphic_pair
+            )
+            ok, reason, points = checker(
                 name,
                 oracle_mir,
                 oracle_json,
@@ -2229,6 +2742,7 @@ def _run_metamorphic_checks_subprocess(
             {
                 "name": name,
                 "op": op_name,
+                "mode": METAMORPHIC_MODE.get(op_name, "equiv"),
                 "oracle_mir": str(o_mir_p),
                 "oracle_json": str(o_json_p),
                 "mutant_mir": str(m_mir_p),

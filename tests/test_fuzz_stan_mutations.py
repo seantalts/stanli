@@ -462,6 +462,8 @@ class TestFuzzStanMutations(unittest.TestCase):
             "meta_bounded_vector_container": "seed_normal_loop",
             "meta_bounded_matrix_container": "seed_matrix_mvn",
             "meta_bounded_padded_local": "seed_normal_loop",
+            "meta_materialize_subexpr": "seed_slice_reductions",
+            "meta_propto_diff": "seed_normal_loop",
             "meta_for_to_while": "seed_normal_loop",
             "meta_while_to_for": "seed_while_acc",
         }
@@ -731,6 +733,138 @@ class TestFuzzStanMutations(unittest.TestCase):
             self.assertTrue((rdir / "oracle.stan").is_file())
             self.assertTrue((rdir / "mutant.stan").is_file())
             self.assertTrue((rdir / "meta.json").is_file())
+
+    def test_materialize_and_propto_markers(self):
+        s_slice = self._seed_by_name("seed_slice_reductions")
+        m_mat, _ = fsm.meta_materialize_subexpr(s_slice, random.Random(3), 12)
+        self.assertIn("vector[N] fz_mat_12 = a[1:N];", m_mat)
+
+        s_norm = self._seed_by_name("seed_normal_loop")
+        m_mat2, _ = fsm.meta_materialize_subexpr(s_norm, random.Random(3), 13)
+        self.assertIn("fz_mat_13", m_mat2)
+
+        m_prop, _ = fsm.meta_propto_diff(s_norm, random.Random(3), 14)
+        self.assertTrue("_lupdf(" in m_prop or "_lupmf(" in m_prop)
+        self.assertEqual(fsm.METAMORPHIC_MODE["meta_propto_diff"], "propto_diff")
+
+        # Never rewrite _lpdf nested inside log_mix(...) where offsets are non-additive.
+        s_mix = self._seed_by_name("seed_log_mix")
+        for s in range(10):
+            m_mix, _ = fsm.meta_propto_diff(s_mix, random.Random(s), 15 + s)
+            self.assertIn("normal_lpdf(y[n] | mu1, sigma)", m_mix)
+            self.assertIn("normal_lpdf(y[n] | mu2, sigma + 0.3)", m_mix)
+
+    def test_compare_propto_pair_and_check_propto_diff(self):
+        # Constant offset C = 12.345 cancels in lp(p1)-lp(p2).
+        c = 12.345
+        ok, err = fsm.compare_propto_pair(
+            -5.0, [0.5, -0.25], -7.0, [0.1, 0.2],
+            -5.0 + c, [0.5, -0.25], -7.0 + c, [0.1, 0.2],
+        )
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+
+        # Non-constant offset breaks lp difference.
+        ok_d, err_d = fsm.compare_propto_pair(
+            -5.0, [0.5], -7.0, [0.1],
+            -5.0 + c, [0.5], -7.0 + c + 0.01, [0.1],
+        )
+        self.assertFalse(ok_d)
+        self.assertIn("lp diff mismatch", err_d)
+
+        # Gradient mismatch caught even when lp diff matches.
+        ok_g, err_g = fsm.compare_propto_pair(
+            -5.0, [0.5], -7.0, [0.1],
+            -5.0 + c, [0.5], -7.0 + c, [0.2],
+        )
+        self.assertFalse(ok_g)
+        self.assertIn("grad[0] mismatch", err_g)
+
+        class ProptoFakeLib:
+            def __init__(self, drop_param_term: bool):
+                self._next = 1
+                self._is_mut = {}
+                self._bad = drop_param_term
+
+            def stanli_model_new_with_opts(self, mir, *args):
+                h = self._next
+                self._next += 1
+                self._is_mut[h] = b"LUPDF" in mir
+                return h
+
+            def stanli_model_free(self, m):
+                pass
+
+            def stanli_n_unconstrained(self, m):
+                return 2
+
+            def stanli_grad(self, m, q, jac, lp_ptr, grad_ptr, err_buf, err_len):
+                base_lp = -0.5 * (q[0] * q[0] + q[1] * q[1]) - 1.8378770664093453
+                if self._is_mut[m]:
+                    lp_ptr._obj.value = base_lp + 1.8378770664093453 + (0.2 * q[0] if self._bad else 0.0)
+                    grad_ptr[0] = -q[0] + (0.2 if self._bad else 0.0)
+                    grad_ptr[1] = -q[1]
+                else:
+                    lp_ptr._obj.value = base_lp
+                    grad_ptr[0] = -q[0]
+                    grad_ptr[1] = -q[1]
+                return 0
+
+        slib_ok = object.__new__(fsm.StanliLib)
+        slib_ok.lib = ProptoFakeLib(drop_param_term=False)
+        ok_p, reason_p, pts_p = slib_ok.check_propto_diff(
+            "p_ok", "STANLI6:O", "{}", "STANLI6:LUPDF", "{}", seed=7, n_points=2
+        )
+        self.assertTrue(ok_p, msg=reason_p)
+        self.assertEqual(pts_p, 2)
+
+        slib_bad = object.__new__(fsm.StanliLib)
+        slib_bad.lib = ProptoFakeLib(drop_param_term=True)
+        ok_b, reason_b, _ = slib_bad.check_propto_diff(
+            "p_bad", "STANLI6:O", "{}", "STANLI6:LUPDF", "{}", seed=7, n_points=2
+        )
+        self.assertFalse(ok_b)
+        self.assertIn("propto", reason_b)
+
+    def test_domain_rejection_matrix_catches_accept_internal_and_parity_drift(self):
+        cases = fsm.DEFAULT_DOMAIN_REJECTION_CASES
+        self.assertEqual(len(cases), 6)
+
+        ok_all, fails_all = fsm.check_domain_rejection_matrix(
+            cases, lambda c, p, a, b: ("eval", 2, "domain error")
+        )
+        self.assertTrue(ok_all)
+        self.assertEqual(fails_all, [])
+
+        # Simulate silent accept on propto=True, active=0, jit.
+        def accept_one(c, p, a, b):
+            if c.name == "non_pd_cov" and p and a == 0 and b == "jit":
+                return ("eval", 0, "")
+            return ("eval", 2, "domain error")
+
+        ok_acc, fails_acc = fsm.check_domain_rejection_matrix(cases, accept_one)
+        self.assertFalse(ok_acc)
+        self.assertTrue(any("FAIL_DOMAIN_ACCEPT" in f and "non_pd_cov" in f for f in fails_acc))
+
+        # Simulate internal error on NaN.
+        def internal_one(c, p, a, b):
+            if c.name == "nan_param" and b == "interp":
+                return ("eval", fsm.STANLI_EVAL_INTERNAL_ERROR, "boom")
+            return ("eval", 2, "domain error")
+
+        ok_int, fails_int = fsm.check_domain_rejection_matrix(cases, internal_one)
+        self.assertFalse(ok_int)
+        self.assertTrue(any("FAIL_DOMAIN_INTERNAL" in f and "nan_param" in f for f in fails_int))
+
+        # Simulate stage mismatch (compile vs eval) between interp and jit.
+        def parity_drift(c, p, a, b):
+            if c.name == "slice_lo_zero" and b == "jit":
+                return ("compile", 1, "rejected")
+            return ("eval", 2, "domain error")
+
+        ok_par, fails_par = fsm.check_domain_rejection_matrix(cases, parity_drift)
+        self.assertFalse(ok_par)
+        self.assertTrue(any("FAIL_DOMAIN_PARITY" in f and "slice_lo_zero" in f for f in fails_par))
 
 
 if __name__ == "__main__":
