@@ -8,7 +8,7 @@ versions pinned in [`deps/pins.env`](deps/pins.env).
 - **Whole-model parity:** <!--gen:testing_models-->431<!--/gen--> reference models
   checked against CmdStan at 3 points each (<!--gen:testing_points-->1293<!--/gen-->
   points, <!--gen:testing_values-->1,602,072<!--/gen--> values), plus 80-digit
-  true-value checks on <!--gen:testing_truth_entries-->534<!--/gen--> entries
+  true-value checks on <!--gen:testing_truth_entries-->521<!--/gen--> entries
   across <!--gen:testing_truth_models-->96<!--/gen--> models.
 - **posteriordb match:** <!--gen:corpus_verified-->118/120<!--/gen-->
   posteriordb models match CmdStan's log density and full gradient
@@ -392,7 +392,7 @@ entry, which is at least 10 ULP of the true value.**
   entry got true values where stanli was closer to the true value than
   CmdStan. A gradient entry also needed a full finite-difference gradient
   from the 80-digit evaluation at every point that CmdStan accepts.
-- <!--gen:testing_truth_entries-->534<!--/gen--> entries of <!--gen:testing_truth_models-->96<!--/gen--> models store true
+- <!--gen:testing_truth_entries-->521<!--/gen--> entries of <!--gen:testing_truth_models-->96<!--/gen--> models store true
   values. The bounds of <!--gen:testing_truth_over-->36<!--/gen--> of them are over 10.
 - `tools/hp/ledger_accuracy.py --write-true-values` refreshes the existing
   entries ([`tools/hp`](tools/hp/README.md#the-ulp-ledger)). It never raises
@@ -489,7 +489,7 @@ answers at 3 points for each model. That makes <!--gen:testing_points-->1293<!--
 and <!--gen:testing_values-->1,602,072<!--/gen--> values. CmdStan rejects <!--gen:testing_rejected_points-->12<!--/gen-->
 of the points.
 
-The ledger stores [true values](#true-values) for <!--gen:testing_truth_entries-->534<!--/gen-->
+The ledger stores [true values](#true-values) for <!--gen:testing_truth_entries-->521<!--/gen-->
 entries of <!--gen:testing_truth_models-->96<!--/gen--> models, and the run checks those values
 against them.
 
@@ -694,7 +694,7 @@ table and those files disagree.
 | `seeds_stanified_model` | posteriordb | 26 | 26 | 0.38 | 0.66 | 0.21 | 0.20 | 0.01 | 0.01 | 1e-9 |  |
 | `sesame_one_pred_a` | posteriordb | 3 | 3 | 6.58 | 0.58 | 7.17 | 0.64 | 0.04 | 0.04 | lp 10 from the true value, gradient 10 from the true value |  |
 | `sir` | posteriordb |  |  |  |  |  |  |  |  |  | CmdStan rejects every point, and stanli must too |
-| `soil_incubation` | posteriordb | 6 | 31 |  |  |  |  |  |  | lp 10 from the true value, gradient 10 from the true value, outputs 10 from the true value |  |
+| `soil_incubation` | posteriordb | 6 | 31 |  |  |  |  |  |  | lp 10 from the true value, gradient 10 from the true value |  |
 | `state_space_stochastic_level_stochastic_seasonal` | posteriordb | 389 | 581 | 6.01 | 1.01 |  |  | 0.16 | 0.16 | 1e-9 |  |
 | `surgical_model` | posteriordb | 14 | 28 | 0.37 | 0.32 | 0.09 | 0.09 | 0.12 | 0.12 | 1e-9 |  |
 | `Survey_model` | posteriordb | 1 | 1002 | 2.58 | 2.58 | 57.9 | 72.2 | 85.1 | 85.1 | 1e-9 |  |
@@ -1353,7 +1353,7 @@ the tests.
 ### Most values have no true value
 
 The replay holds a value to its true value only where the ledger stores
-one: <!--gen:testing_truth_entries-->534<!--/gen--> entries of <!--gen:testing_truth_models-->96<!--/gen--> models. Every other value is held
+one: <!--gen:testing_truth_entries-->521<!--/gen--> entries of <!--gen:testing_truth_models-->96<!--/gen--> models. Every other value is held
 only to 1e-9 relative error against CmdStan, which is far looser than
 10 ULP. When we removed the strict tier, we counted 3,921 of the 1,504,551
 values that the replay compares that were more than 10 scaled ULP from

@@ -998,7 +998,6 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                      "tools/check_status.py", "tools/toolchain.py",
                      "tools/gen_fixtures.py", "tools/hp/metrics.py",
                      "tests/ulp_ledger.json",
-                     "docs/internal/artifacts/corpus-refs-darwin-x86_64.json.gz",
                      ".github/macos/build-ocaml-zstd.sh",
                      ".github/actions/stanc-embed/action.yml",
                      ".github/workflows/wheels.yml", "tools/dev_setup.sh",
