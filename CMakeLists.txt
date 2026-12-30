@@ -2878,7 +2878,8 @@ list(APPEND STANLI_DEBUG_SWITCH_TESTS
   # Suites configured with STANLI_POISON_SCRATCH=1: must also run in the
   # debug_switches build where scratch poisoning is compiled in (non-ASan
   # Release builds with STANLI_DEBUG_SWITCHES=OFF compile it out).
-  test_cf_matrix test_bounded_containers test_solver_runtime test_ablate_pass
+  test_cf_matrix test_bounded_containers test_bounded_metamorphic
+  test_solver_runtime test_ablate_pass
   test_stanlir_dyn test_stanlir_dyn_fuzzer test_stanlir_dyn_jit)
 foreach(_stanli_switch_test IN LISTS STANLI_DEBUG_SWITCH_TESTS)
   if(TEST ${_stanli_switch_test})

@@ -2193,7 +2193,7 @@ void Emitter::plan_adj_read_aliases() {
             mode != AdjMode::Assign)
           break;
         const ValueId d = in(q, 0), s = in(q, 1);
-        if (s.v != y.v || !has_cell(d)) break;
+        if (s.v != y.v || !has_cell(d) || is_dyn(d)) break;
         const int64_t ld = L(d);
         if (ld <= 16) break;  // keep small ops in lower_adj_accum
         const int64_t off = mode == AdjMode::Slice ? (int64_t)q.aux : 0;

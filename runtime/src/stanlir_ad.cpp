@@ -1100,6 +1100,7 @@ class VersionCoalescer {
 }  // namespace
 
 void coalesce_versions(Module& m, uint32_t fn_idx) {
+  if (has_dyn_types(m, fn_idx)) return;
   const FnInfo info = pass_detail::analyze(m, fn_idx, /*activity=*/false);
   VersionCoalescer c(m, fn_idx, info, {});
   if (c.empty()) return;
@@ -3972,7 +3973,7 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
     return accum(AdjMode::DynFillPull, {in(op.n_in - 1), adj_read(y)});
   if (op.kind == OpKind::DynView)
     return accum(AdjMode::DynViewPull,
-                 {in(0), m_.type(in(0)).is_dyn() ? P(in(0)) : in(0),
+                 {in(0), P(in(0)),
                   adj_read(y), P(in(1))});
   if (op.kind == OpKind::DynLoad) {
     std::vector<ValueId> ins{in(0), P(in(0)), seed};
@@ -3981,22 +3982,22 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
   }
   if (op.kind == OpKind::DynGather)
     return accum(AdjMode::DynGatherPull,
-                 {in(0), m_.type(in(0)).is_dyn() ? P(in(0)) : in(0),
+                 {in(0), P(in(0)),
                   adj_read(y), P(in(1))});
   if (op.kind == OpKind::DynScatterAdd) {
     const ValueId sy = adj_read(y);
     if (act(in(0))) accum(AdjMode::Whole, {in(0), sy});
     if (act(in(2)))
       accum(AdjMode::DynScatterAddPull,
-            {in(2), m_.type(in(2)).is_dyn() ? P(in(2)) : in(2), sy, P(in(1))});
+            {in(2), P(in(2)), sy, P(in(1))});
     return;
   }
   if (op.kind == OpKind::DynScatterAssign) {
     const bool aa = act(in(0)), ab = act(in(2));
     return accum(
         AdjMode::DynScatterAssignPull,
-        {in(0), in(2), m_.type(in(0)).is_dyn() ? P(in(0)) : in(0),
-         m_.type(in(2)).is_dyn() ? P(in(2)) : in(2), adj_read(y), P(in(1))},
+        {in(0), in(2), P(in(0)),
+         P(in(2)), adj_read(y), P(in(1))},
         0, static_cast<uint8_t>((aa ? 1u : 0u) | (ab ? 2u : 0u)));
   }
   if (op.kind == OpKind::DynMaterialize ||

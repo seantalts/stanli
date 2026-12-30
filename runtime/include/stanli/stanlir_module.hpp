@@ -398,14 +398,17 @@ inline bool is_unused_primal_operand(const Module& m, const Op& op, int k) {
       case AdjMode::InsertPull:
       case AdjMode::Lp:
       case AdjMode::SelectRoute:
-      case AdjMode::DynFillPull:
       case AdjMode::DynViewPull:
+      case AdjMode::DynGatherPull:
+      case AdjMode::DynScatterAddPull:
+        return k == 1 && !m.type(m.in(op, 0)).is_dyn();
+      case AdjMode::DynScatterAssignPull:
+        return (k == 2 && !m.type(m.in(op, 0)).is_dyn()) ||
+               (k == 3 && !m.type(m.in(op, 1)).is_dyn());
+      case AdjMode::DynFillPull:
       case AdjMode::DynLoadPull:
       case AdjMode::DynStorePull:
       case AdjMode::DynSkipIdx:
-      case AdjMode::DynGatherPull:
-      case AdjMode::DynScatterAddPull:
-      case AdjMode::DynScatterAssignPull:
       case AdjMode::DynZeroSlot:
       case AdjMode::Count_:
         return false;

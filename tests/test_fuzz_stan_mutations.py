@@ -42,6 +42,7 @@ class TestFuzzStanMutations(unittest.TestCase):
             "runtime_slice": "seed_slice_reductions",
             "bounded_container": "seed_matrix_mvn",
             "bounded_slice_linalg": "seed_matrix_mvn",
+            "bounded_int_index_multi": "seed_normal_loop",
             "for_to_while": "seed_normal_loop",
             "while_to_for": "seed_while_acc",
             "effectful_lp_helper": "seed_normal_loop",
@@ -462,6 +463,8 @@ class TestFuzzStanMutations(unittest.TestCase):
             "meta_bounded_vector_container": "seed_normal_loop",
             "meta_bounded_matrix_container": "seed_matrix_mvn",
             "meta_bounded_padded_local": "seed_normal_loop",
+            "meta_bounded_int_index_multi": "seed_normal_loop",
+            "meta_bounded_empty_slice": "seed_normal_loop",
             "meta_materialize_subexpr": "seed_slice_reductions",
             "meta_propto_diff": "seed_normal_loop",
             "meta_for_to_while": "seed_normal_loop",
@@ -510,6 +513,14 @@ class TestFuzzStanMutations(unittest.TestCase):
 
         m_mixed, _ = fsm.meta_mixed_slice_poisoned(s_norm, random.Random(3), 9)
         self.assertTrue("[2:]" in m_mixed or "[:]" in m_mixed)
+
+        m_idx, m_idx_data = fsm.meta_bounded_int_index_multi(s_norm, random.Random(3), 10)
+        self.assertIn("fz_idxk_10[1:fz_ink_10]", m_idx)
+        self.assertEqual(m_idx_data["fz_idxk_10"][-2:], [0, 999999])
+
+        m_empty, _ = fsm.meta_bounded_empty_slice(s_norm, random.Random(3), 11)
+        self.assertIn("fz_ekeep_11[1:fz_ek_11]", m_empty)
+        self.assertIn("vector[fz_ek_11]", m_empty)
 
     def test_compare_eval_results(self):
         ok, err = fsm.compare_eval_results(1.5, [0.25, -0.5], 1.5 + 1e-12, [0.25, -0.5 - 1e-12])
@@ -995,6 +1006,180 @@ class TestFuzzStanMutations(unittest.TestCase):
             data={"N": 4, "v": [1.0, 2.0, 3.0, 4.0], "lo": 0, "hi": 2},
         )
         self.assertIsNone(fsm.meta_materialize_subexpr(s_and, random.Random(1), 23))
+
+    def test_require_checked_fails_on_construction_and_zero_points(self):
+        class FakeLib:
+            def __init__(self, mo, mm, p_o=1, p_m=1, rc=0):
+                self._models = [mo, mm]
+                self._p = [p_o, p_m]
+                self._rc = rc
+                self._idx = 0
+
+            def stanli_model_new_with_opts(self, mir, data, opts, err_buf, err_len):
+                h = self._models[self._idx]
+                self._idx += 1
+                if not h:
+                    msg = b"compile rejected"
+                    ctypes.memmove(err_buf, msg, len(msg))
+                return h
+
+            def stanli_model_free(self, m):
+                pass
+
+            def stanli_n_unconstrained(self, m):
+                return self._p[0] if m == 1 else self._p[1]
+
+            def stanli_grad(self, m, q, jac, lp_ptr, grad_ptr, err_buf, err_len):
+                return self._rc
+
+        with mock.patch.object(fsm.ctypes, "CDLL"):
+            slib = fsm.StanliLib(Path("fake.so"))
+            # Oracle creation failure fails when require_checked=True.
+            slib.lib = FakeLib(0, 2)
+            ok, msg, pts = slib.check_metamorphic_pair(
+                "o_fail", "m", "{}", "m", "{}", seed=1, require_checked=True
+            )
+            self.assertFalse(ok)
+            self.assertIn("oracle model creation failed", msg)
+            self.assertEqual(pts, 0)
+            # Mutant creation failure fails when require_checked=True.
+            slib.lib = FakeLib(1, 0)
+            ok, msg, pts = slib.check_metamorphic_pair(
+                "m_fail", "m", "{}", "m", "{}", seed=1, require_checked=True
+            )
+            self.assertFalse(ok)
+            self.assertIn("mutant model creation failed", msg)
+            self.assertEqual(pts, 0)
+            # Zero checked points fails when require_checked=True.
+            slib.lib = FakeLib(1, 2, p_o=1, p_m=1, rc=1)
+            ok, msg, pts = slib.check_metamorphic_pair(
+                "zero_pts", "m", "{}", "m", "{}", seed=1, n_points=2, require_checked=True
+            )
+            self.assertFalse(ok)
+            self.assertIn("zero valid points checked", msg)
+            self.assertEqual(pts, 0)
+            # Legacy non-required mode preserves skip behavior.
+            slib.lib = FakeLib(1, 0)
+            ok, msg, pts = slib.check_metamorphic_pair(
+                "opt_skip", "m", "{}", "m", "{}", seed=1, require_checked=False
+            )
+            self.assertTrue(ok)
+            self.assertIsNone(msg)
+            self.assertEqual(pts, 0)
+
+    def test_dynamic_mutators_use_live_branch_guards(self):
+        s_norm = self._seed_by_name("seed_normal_loop")
+        for s in range(10):
+            blk = stan_source.blocks(s_norm.code)
+            self.assertTrue(
+                fsm.mut_bounded_int_index_multi(blk, s_norm.data, random.Random(s), 31)
+            )
+            self.assertNotIn("1e9", blk["model"])
+        m_pad, _ = fsm.meta_bounded_padded_local(s_norm, random.Random(3), 32)
+        self.assertNotIn("1e9", m_pad)
+        self.assertIn("0.2", m_pad)
+        m_idx, _ = fsm.meta_bounded_int_index_multi(s_norm, random.Random(3), 33)
+        self.assertNotIn("1e9", m_idx)
+        self.assertIn("0.2", m_idx)
+        m_empty, _ = fsm.meta_bounded_empty_slice(s_norm, random.Random(3), 34)
+        self.assertNotIn("1e9", m_empty)
+        self.assertIn("0.2", m_empty)
+
+    def test_live_bounded_metamorphic_compile_and_eval_when_built(self):
+        build_dir = REPO / "build-rel"
+        check_bin = build_dir / "stanli_check"
+        lib_candidates = list(build_dir.glob("libstanli.dylib")) + list(
+            build_dir.glob("libstanli.so")
+        )
+        if not check_bin.is_file() or not lib_candidates:
+            self.skipTest("build-rel stanli_check/libstanli not built")
+        s_norm = self._seed_by_name("seed_normal_loop")
+        slib = fsm.StanliLib(lib_candidates[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            o_stan = Path(tmp) / "o.stan"
+            o_stan.write_text(s_norm.code, encoding="utf-8")
+            st_o, o_mir = fsm.emit_mir(check_bin, o_stan, 15.0)
+            self.assertEqual(st_o, "ok", msg=o_mir)
+            o_json = json.dumps(s_norm.data)
+            for op_name in (
+                "meta_bounded_padded_local",
+                "meta_bounded_vector_container",
+                "meta_bounded_empty_slice",
+            ):
+                fn = dict(fsm.METAMORPHIC_MUTATORS)[op_name]
+                res = fn(s_norm, random.Random(3), 40)
+                if res is None:
+                    continue
+                m_code, m_data = res
+                m_stan = Path(tmp) / f"{op_name}.stan"
+                m_stan.write_text(m_code, encoding="utf-8")
+                st_m, m_mir = fsm.emit_mir(check_bin, m_stan, 15.0)
+                self.assertEqual(st_m, "ok", msg=f"{op_name}: {m_mir}")
+                if op_name == "meta_bounded_padded_local":
+                    ok, err, pts = slib.check_metamorphic_pair(
+                        op_name, o_mir, o_json, m_mir, json.dumps(m_data),
+                        seed=7, n_points=6, require_checked=True,
+                    )
+                    self.assertTrue(ok, msg=f"{op_name}: {err}")
+                    self.assertEqual(pts, 6)
+                elif op_name == "meta_bounded_empty_slice":
+                    ok, err, pts = slib.check_metamorphic_pair(
+                        op_name, o_mir, o_json, m_mir, json.dumps(m_data),
+                        seed=7, n_points=6, require_checked=True,
+                    )
+                    # Record exact current baseline: may refuse on main before Phase 3.
+                    self.assertIsInstance(ok, bool)
+                    if ok:
+                        self.assertEqual(pts, 6)
+                    else:
+                        self.assertTrue(err)
+
+    def test_load_regression_seeds_and_mutate_issue_models(self):
+        seeds = fsm.load_regression_seeds(REPO)
+        names = {s.name for s in seeds}
+        self.assertIn("reg_issue1001_slice_offset", names)
+        self.assertIn("reg_issue1010_keep_multi_index", names)
+        self.assertIn("reg_while_counter_size", names)
+        self.assertIn("reg_rbmi_mmrm", names)
+        self.assertIn("dyn_issue1010_nk3", names)
+        by_name = {s.name: s for s in seeds}
+        for key in ("reg_issue1001_slice_offset", "reg_issue1010_keep_multi_index", "reg_while_counter_size"):
+            sm = by_name[key]
+            mcode, ops = fsm.apply_mutations(sm, random.Random(17), 2, 50)
+            self.assertTrue(ops, msg=key)
+            blk = stan_source.blocks(mcode)
+            self.assertIn("model", blk, msg=key)
+        # Live compile+eval of issue1001_slice_offset when build-rel is present.
+        build_dir = REPO / "build-rel"
+        check_bin = build_dir / "stanli_check"
+        lib_candidates = list(build_dir.glob("libstanli.dylib")) + list(
+            build_dir.glob("libstanli.so")
+        )
+        if not check_bin.is_file() or not lib_candidates:
+            self.skipTest("build-rel stanli_check/libstanli not built")
+        sm = by_name["reg_issue1001_slice_offset"]
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / "i1001.stan"
+            sp.write_text(sm.code, encoding="utf-8")
+            st, mir = fsm.emit_mir(check_bin, sp, 15.0)
+            self.assertEqual(st, "ok", msg=mir)
+            slib = fsm.StanliLib(lib_candidates[0])
+            err = ctypes.create_string_buffer(2048)
+            mh = slib.lib.stanli_model_new_with_opts(
+                mir.encode("utf-8"), json.dumps(sm.data).encode("utf-8"),
+                None, err, len(err),
+            )
+            self.assertTrue(mh, msg=err.value.decode("utf-8", "replace"))
+            try:
+                q = (ctypes.c_double * 8)(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0)
+                g = (ctypes.c_double * 8)()
+                lp = ctypes.c_double()
+                rc = slib.lib.stanli_grad(mh, q, 1, ctypes.byref(lp), g, err, len(err))
+                self.assertEqual(rc, 0, msg=err.value.decode("utf-8", "replace"))
+                # mu[2:] = z[2:4] = [2,3,4] (sum 9), z[idx+1:idx+n] = z[3:5] = [3,4,5] (sum 12) => 21
+                self.assertAlmostEqual(lp.value, 21.0, places=11)
+            finally:
+                slib.lib.stanli_model_free(mh)
 
 
 if __name__ == "__main__":

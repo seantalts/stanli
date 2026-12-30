@@ -372,6 +372,10 @@ bool Emitter::lower(OpId oi, const Op& op, int depth) {
           const Value iv = it != env_.end() ? it->second.i : Value{};
           const bool exact = it != env_.end() && it->second.iexact;
           put(out(op), 0, get(in(op, 0)), iv, exact);
+        } else if (auto it = env_.find(voff(out(op))); it != env_.end()) {
+          // Preserve the live output ValueId so flush() does not discard it
+          // when remaining_[in(op, 0)] reaches 0 right after this op.
+          it->second.val = kNone;
         }
         return true;
       }
@@ -1120,10 +1124,16 @@ bool Emitter::lower_check_index(const Op& op) {
              mj::sig_of(&h_throw_check_index),
              {F_, r, ci((int64_t)op.aux), ci32((int32_t)op.sub)});
   });
-  if (op.n_out > 0 && voff(out(op)) != voff(in(op, 0))) {
-    Value iv;
-    const bool exact = get_exact_int(in(op, 0), 0, &iv);
-    put(out(op), 0, r, iv, exact);
+  if (op.n_out > 0) {
+    if (voff(out(op)) != voff(in(op, 0))) {
+      Value iv;
+      const bool exact = get_exact_int(in(op, 0), 0, &iv);
+      put(out(op), 0, r, iv, exact);
+    } else if (auto it = env_.find(voff(out(op))); it != env_.end()) {
+      // Preserve the live output ValueId so flush() does not discard it when
+      // remaining_[in(op, 0)] reaches 0 right after this op.
+      it->second.val = kNone;
+    }
   }
   return true;
 }
