@@ -1904,7 +1904,7 @@ set(STANLI_TESTS
   test_mnc test_stan240
   test_eight_schools test_glm test_normal_glm test_nuts test_walnuts
   test_model_adapter test_sampler_parity
-  test_stanlir_eval test_mir_decode test_transforms test_eltwise test_sort test_scalar_binary
+  test_stanlir_eval test_transforms test_eltwise test_sort test_scalar_binary
   test_kernel_dynamic_length
   test_novar_p2
   test_sum_accuracy
@@ -1947,6 +1947,8 @@ set(STANLI_TESTS
 foreach(STANLI_TEST IN LISTS STANLI_TESTS)
   stanli_add_test(${STANLI_TEST})
 endforeach()
+# Deeply nested MIR decode/destroy trees overflow MinGW's 2 MB stack at -O0.
+stanli_add_test(test_mir_decode OPTIMIZED)
 stanli_add_test(test_novar_p2_matrix OPTIMIZED)
 stanli_add_test(test_sampler_extreme_parity OPTIMIZED)
 if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
