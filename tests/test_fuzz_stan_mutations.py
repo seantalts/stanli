@@ -1134,6 +1134,53 @@ class TestFuzzStanMutations(unittest.TestCase):
                     else:
                         self.assertTrue(err)
 
+    def test_load_regression_seeds_and_mutate_issue_models(self):
+        seeds = fsm.load_regression_seeds(REPO)
+        names = {s.name for s in seeds}
+        self.assertIn("reg_issue1001_slice_offset", names)
+        self.assertIn("reg_issue1010_keep_multi_index", names)
+        self.assertIn("reg_while_counter_size", names)
+        self.assertIn("reg_rbmi_mmrm", names)
+        self.assertIn("dyn_issue1010_nk3", names)
+        by_name = {s.name: s for s in seeds}
+        for key in ("reg_issue1001_slice_offset", "reg_issue1010_keep_multi_index", "reg_while_counter_size"):
+            sm = by_name[key]
+            mcode, ops = fsm.apply_mutations(sm, random.Random(17), 2, 50)
+            self.assertTrue(ops, msg=key)
+            blk = stan_source.blocks(mcode)
+            self.assertIn("model", blk, msg=key)
+        # Live compile+eval of issue1001_slice_offset when build-rel is present.
+        build_dir = REPO / "build-rel"
+        check_bin = build_dir / "stanli_check"
+        lib_candidates = list(build_dir.glob("libstanli.dylib")) + list(
+            build_dir.glob("libstanli.so")
+        )
+        if not check_bin.is_file() or not lib_candidates:
+            self.skipTest("build-rel stanli_check/libstanli not built")
+        sm = by_name["reg_issue1001_slice_offset"]
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / "i1001.stan"
+            sp.write_text(sm.code, encoding="utf-8")
+            st, mir = fsm.emit_mir(check_bin, sp, 15.0)
+            self.assertEqual(st, "ok", msg=mir)
+            slib = fsm.StanliLib(lib_candidates[0])
+            err = ctypes.create_string_buffer(2048)
+            mh = slib.lib.stanli_model_new_with_opts(
+                mir.encode("utf-8"), json.dumps(sm.data).encode("utf-8"),
+                None, err, len(err),
+            )
+            self.assertTrue(mh, msg=err.value.decode("utf-8", "replace"))
+            try:
+                q = (ctypes.c_double * 8)(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0)
+                g = (ctypes.c_double * 8)()
+                lp = ctypes.c_double()
+                rc = slib.lib.stanli_grad(mh, q, 1, ctypes.byref(lp), g, err, len(err))
+                self.assertEqual(rc, 0, msg=err.value.decode("utf-8", "replace"))
+                # mu[2:] = z[2:4] = [2,3,4] (sum 9), z[idx+1:idx+n] = z[3:5] = [3,4,5] (sum 12) => 21
+                self.assertAlmostEqual(lp.value, 21.0, places=11)
+            finally:
+                slib.lib.stanli_model_free(mh)
+
 
 if __name__ == "__main__":
     unittest.main()

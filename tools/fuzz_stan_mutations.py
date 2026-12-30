@@ -1902,6 +1902,45 @@ def load_fixture_seeds(fixtures_dir: Path, max_seeds: int = 80) -> list[SeedMode
     return seeds
 
 
+def load_regression_seeds(repo_root: Path = REPO, max_seeds: int = 80) -> list[SeedModel]:
+    """Load real regression & dynamic-E2E models as mutation seeds."""
+    seeds: list[SeedModel] = []
+    sources = (
+        ("reg", repo_root / "tests" / "regressions"),
+        ("dyn", repo_root / "tests" / "fixtures" / "dyn_e2e"),
+    )
+    for prefix, directory in sources:
+        if not directory.is_dir():
+            continue
+        for stan_path in sorted(directory.glob("*.stan")):
+            if stan_path.stem in KNOWN_FIXTURE_SKIPS:
+                continue
+            json_path = stan_path.with_suffix(".json")
+            if not json_path.is_file():
+                continue
+            try:
+                text = stan_path.read_text(encoding="utf-8", errors="replace")
+                if "STANLI-LIT: FAIL" in text:
+                    continue
+                data = json.loads(json_path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    continue
+                blk = stan_source.blocks(text)
+                if "model" not in blk:
+                    continue
+                # Allow scalar or vector/row_vector params (e.g. issue1001, rbmi_mmrm).
+                if not find_scalar_params(blk):
+                    continue
+                if len(text) > 8000:
+                    continue
+                seeds.append(SeedModel(name=f"{prefix}_{stan_path.stem}", code=text, data=data))
+            except Exception:
+                continue
+            if len(seeds) >= max_seeds:
+                return seeds
+    return seeds
+
+
 # ---------------------------------------------------------------------------
 # Public C ABI central finite-difference gradient checker
 # ---------------------------------------------------------------------------
@@ -2829,6 +2868,10 @@ def parse_args(argv=None):
     ap.add_argument("--jobs", type=int, default=min(6, os.cpu_count() or 2))
     ap.add_argument("--include-fixtures", action="store_true",
                     help="Also sample seed models from tests/fixtures/*.stan")
+    ap.add_argument("--include-regressions", action="store_true", default=True,
+                    help="Include tests/regressions/ and tests/fixtures/dyn_e2e/ as seeds (default: on)")
+    ap.add_argument("--no-regressions", action="store_true",
+                    help="Exclude tests/regressions/ and tests/fixtures/dyn_e2e/ seeds")
     ap.add_argument("--fixtures-dir", default=str(REPO / "tests" / "fixtures"))
     ap.add_argument("--out-dir", default="",
                     help="Directory to preserve failing reproducers (default: temp)")
@@ -3303,6 +3346,8 @@ def main(argv=None) -> int:
 
     rng = random.Random(args.seed)
     seeds = list(BUILTIN_SEEDS)
+    if (args.include_regressions and not args.no_regressions) or args.include_fixtures:
+        seeds.extend(load_regression_seeds(REPO))
     if args.include_fixtures:
         seeds.extend(load_fixture_seeds(Path(args.fixtures_dir)))
 

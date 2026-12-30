@@ -31,8 +31,11 @@ import check_status  # noqa: E402
 import cmdstan_ref  # noqa: E402
 
 FIXTURES_DIR = REPO / "tests" / "fixtures" / "dyn_e2e"
+REGRESSIONS_DIR = REPO / "tests" / "regressions"
+EXTRA_REGRESSION_MODELS = ("issue1001_slice_offset", "issue1010_keep_multi_index")
 REFS_PATH = REPO / "tests" / "fixtures" / "dyn_cmdstan_refs.json"
 DEFAULT_POINTS = (0, 1, 2, 3, 4)
+ISSUE1010_SWEEP_M = (0.5, 1.5, 2.5, 3.5, 4.5)
 REL_TOL = 1e-8
 ABS_TOL = 1e-9
 
@@ -48,6 +51,12 @@ def _discover_fixtures(fixtures_dir: pathlib.Path) -> list[tuple[str, pathlib.Pa
         if not data.is_file():
             raise SystemExit(f"missing matching data JSON for {stan}")
         out.append((stan.stem, stan, data))
+    if fixtures_dir == FIXTURES_DIR and REGRESSIONS_DIR.is_dir():
+        for stem in EXTRA_REGRESSION_MODELS:
+            stan = REGRESSIONS_DIR / f"{stem}.stan"
+            data = REGRESSIONS_DIR / f"{stem}.json"
+            if stan.is_file() and data.is_file():
+                out.append((stem, stan, data))
     if not out:
         raise SystemExit(f"no .stan fixtures found in {fixtures_dir}")
     return out
@@ -313,7 +322,74 @@ def replay_refs(fixtures_dir: pathlib.Path, refs_path: pathlib.Path,
                 passed += 1
 
     print(f"test_dyn_cmdstan_parity: {passed}/{total} PASS, {failed} FAIL ({time.monotonic() - t0:.1f}s)")
+    if not only or "issue1010_keep_multi_index" in only:
+        sweep_ok = check_issue1010_param_sweep(check_bin)
+        if not sweep_ok:
+            failed += 1
     return 1 if failed else 0
+
+
+def check_issue1010_param_sweep(check_bin: pathlib.Path) -> bool:
+    """Verify issue1010_keep_multi_index at m=0.5..4.5 (nk=4..0) via libstanli."""
+    import ctypes
+    lib_candidates = list(check_bin.parent.glob("libstanli.dylib")) + list(
+        check_bin.parent.glob("libstanli.so")
+    )
+    stan = REGRESSIONS_DIR / "issue1010_keep_multi_index.stan"
+    data_path = REGRESSIONS_DIR / "issue1010_keep_multi_index.json"
+    if not lib_candidates or not stan.is_file() or not data_path.is_file():
+        print("  SKIP issue1010_keep_multi_index m-sweep (libstanli not found)")
+        return True
+    data = json.loads(data_path.read_text(encoding="utf-8"))
+    ys = data["y"]
+    mir_proc = subprocess.run([str(check_bin), "--emit-mir", str(stan)],
+                              capture_output=True, text=True, timeout=15)
+    if mir_proc.returncode != 0:
+        print(f"  FAIL issue1010_sweep emit-mir: {mir_proc.stderr.strip()[:120]}")
+        return False
+    lib = ctypes.CDLL(str(lib_candidates[0]))
+    lib.stanli_model_new_with_opts.argtypes = [
+        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p,
+        ctypes.c_char_p, ctypes.c_size_t,
+    ]
+    lib.stanli_model_new_with_opts.restype = ctypes.c_void_p
+    lib.stanli_model_free.argtypes = [ctypes.c_void_p]
+    lib.stanli_grad.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_double), ctypes.c_int,
+        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+        ctypes.c_char_p, ctypes.c_size_t,
+    ]
+    lib.stanli_grad.restype = ctypes.c_int
+    err = ctypes.create_string_buffer(2048)
+    m_handle = lib.stanli_model_new_with_opts(
+        mir_proc.stdout.encode("utf-8"),
+        json.dumps(data).encode("utf-8"),
+        None, err, len(err),
+    )
+    if not m_handle:
+        print(f"  FAIL issue1010_sweep COMPILE: {err.value.decode('utf-8', 'replace')[:120]}")
+        return False
+    try:
+        for m_val in ISSUE1010_SWEEP_M:
+            kept = [v for v in ys if v > m_val]
+            want_lp = sum(v - m_val for v in kept)
+            want_g = -float(len(kept))
+            q = (ctypes.c_double * 1)(m_val)
+            g = (ctypes.c_double * 1)()
+            lp = ctypes.c_double()
+            rc = lib.stanli_grad(m_handle, q, 1, ctypes.byref(lp), g, err, len(err))
+            if rc != 0:
+                print(f"  FAIL issue1010_sweep m={m_val} nk={len(kept)} rc={rc}: "
+                      f"{err.value.decode('utf-8', 'replace')[:120]}")
+                return False
+            if abs(lp.value - want_lp) > 1e-11 or abs(g[0] - want_g) > 1e-11:
+                print(f"  FAIL issue1010_sweep m={m_val} nk={len(kept)} "
+                      f"lp={lp.value}!={want_lp} g={g[0]}!={want_g}")
+                return False
+        print(f"  PASS issue1010_sweep m={ISSUE1010_SWEEP_M} (nk=4..0)")
+        return True
+    finally:
+        lib.stanli_model_free(m_handle)
 
 
 def main(argv: list[str] | None = None) -> int:
