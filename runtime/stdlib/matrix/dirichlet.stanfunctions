@@ -47,7 +47,7 @@ real dirichlet_log_normalizer(vector alpha) {
 real dirichlet_lpdf(vector theta, vector alpha) {
   check_consistent_sizes_mvt("dirichlet_lpdf", "probabilities", rows(theta),
                              "prior sample sizes", rows(alpha));
-  check_positive_vector("dirichlet_lpdf", "prior sample sizes", alpha);
+  check_positive_finite_vector("dirichlet_lpdf", "prior sample sizes", alpha);
   check_simplex("dirichlet_lpdf", "probabilities", theta);
   // The theta term comes first, so that the reverse pass adds the two
   // digamma terms of the gradient, psi(sum(alpha)) - psi(alpha[k]), to each
@@ -77,7 +77,7 @@ real dirichlet_lpdf(array[] vector theta, array[] vector alpha) {
                              rows(theta[1]), "prior sample sizes",
                              rows(alpha[1]));
   for (t in 1:T) {
-    check_positive_vector("dirichlet_lpdf", "prior sample sizes",
+    check_positive_finite_vector("dirichlet_lpdf", "prior sample sizes",
                           alpha[n_alpha == 1 ? 1 : t]);
     check_simplex("dirichlet_lpdf", "probabilities",
                   theta[n_theta == 1 ? 1 : t]);

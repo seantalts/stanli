@@ -3,7 +3,7 @@
 
 // Inline veclift::blas::small_ir lowerings for small dense linear algebra
 // (OP_CHOLESKY, OP_MDIVIDE_{LEFT,RIGHT}_{TRI_LOW,SPD}, single-vector
-// OP_MULTI_NORMAL_CHOL_LPDF, and OP_BOUNDED_{CHOLESKY,MDIVIDE_LEFT_*}),
+// and OP_MULTI_NORMAL_CHOL_LPDF),
 // included inside stanli::ir::cppjit::Emit in jit_veclift_ops.cpp.
 //
 // Every non-trivial validation/cancellation/non-finite check branches once to
@@ -423,112 +423,6 @@ bool emit_mnc_fwd(mj::Builder& b, const KernelSite& site, const KernelSlot& k,
       b.store(logp, out_ptr, 0, out_tag);
     });
   });
-  return true;
-}
-
-// Inline OP_BOUNDED_{CHOLESKY,MDIVIDE_LEFT_TRI_LOW,MDIVIDE_LEFT_SPD} forward
-// using veclift::blas::small_ir DynLoops + StackMat (max_n, max_m <= 16).
-template <typename VrunFn, typename InArrFn, typename FallbackFn>
-bool emit_bounded_fwd(mj::Builder& b, const KernelSite& site,
-                      const KernelSlot& k, Value V_, VrunFn&& vrun,
-                      InArrFn&& in_arr, FallbackFn&& with_fallback) {
-  if (site.udata || site.scratch_len != 0) return false;
-  const bool is_chol = site.opcode == OP_BOUNDED_CHOLESKY;
-  const bool is_spd = site.opcode == OP_BOUNDED_MDIVIDE_LEFT_SPD;
-  if (is_chol) {
-    if (site.idata.size() != 1 || k.n != 2) return false;
-  } else if (site.idata.size() != 2 || k.n != 4) {
-    return false;
-  }
-  const int64_t max_n = site.idata[0];
-  const int64_t max_m = is_chol ? max_n : site.idata[1];
-  if (max_n < 1 || max_n > 16 || max_m < 1 || max_m > 16) return false;
-  if (k.in_len[0] != max_n * max_n || k.out_len != max_n * max_m) return false;
-  if (!is_chol && k.in_len[1] != max_n * max_m) return false;
-  if (!k.in_src[0] &&
-      spans_overlap(k.out_off, k.out_len, k.in_off[0], k.in_len[0]))
-    return false;
-  if (!is_chol && !k.in_src[1] &&
-      spans_overlap(k.out_off, k.out_len, k.in_off[1], k.in_len[1]))
-    return false;
-
-  const auto [a_ptr, a_tag] = in_arr(0);
-  const auto [kd_ptr, kd_tag] = in_arr(is_chol ? 1 : 2);
-  const Value kd_raw = b.load(Type::F64, kd_ptr, 0, kd_tag);
-  Value k_val = b.ci64(0);
-  Value bad_dim = is_bad_bounded_dim(b, kd_raw, max_n, k_val);
-  Value m_val = b.ci64(0);
-  if (!is_chol) {
-    const auto [md_ptr, md_tag] = in_arr(3);
-    const Value md_raw = b.load(Type::F64, md_ptr, 0, md_tag);
-    bad_dim = b.bor(bad_dim, is_bad_bounded_dim(b, md_raw, max_m, m_val));
-  }
-  const Value max_nv = b.ci64(max_n);
-  const Value max_mv = b.ci64(max_m);
-  const Value out_ptr = b.add(V_, b.ci64(k.out_off * 8));
-  const mj::MemTag out_tag = vrun(k.out_off, k.out_len);
-  const mj::MemTag s_tag = scratch_tag();
-  const Value l_buf = b.alloca_(static_cast<uint32_t>(max_n * max_n * 8), 16);
-  const Value v_buf = b.alloca_(static_cast<uint32_t>(max_n * 8), 16);
-  StackMat A{a_ptr, max_nv, a_tag};
-  StackMat L{l_buf, k_val, s_tag};
-  StackVec X{v_buf, s_tag};
-  const Value z = b.ci64(0);
-
-  with_fallback(bad_dim, [&]() {
-    if (is_chol || is_spd) {
-      const Value bad_f = emit_potrf_dyn_checked(
-          b, k_val, A, L, true, b.cf64(stanli::checks::kConstraintTolerance));
-      with_fallback(bad_f, [&]() {
-        ir_for(b, z, b.ci64(k.out_len), [&](Value i) {
-          ir_store_d(b, b.cf64(0.0), out_ptr, i, out_tag);
-        });
-        if (is_chol) {
-          ir_for(b, z, k_val, [&](Value c) {
-            ir_for(b, c, k_val, [&](Value r) {
-              ir_store_d(b, L.load(b, r, c), out_ptr, ir_idx2d(b, r, c, max_nv),
-                         out_tag);
-            });
-          });
-        } else {
-          const auto b_in = in_arr(1);
-          const Value b_ptr = b_in.first;
-          const mj::MemTag b_tag = b_in.second;
-          const DynLoops dl{k_val};
-          ir_for(b, z, m_val, [&](Value c) {
-            ir_for(b, z, k_val, [&](Value r) {
-              X.store(b, r,
-                      ir_load_d(b, b_ptr, ir_idx2d(b, r, c, max_nv), b_tag));
-            });
-            emit_tri_sub(b, dl, L, X, true, false);
-            emit_tri_sub(b, dl, L, X, true, true);
-            ir_for(b, z, k_val, [&](Value r) {
-              ir_store_d(b, X.load(b, r), out_ptr, ir_idx2d(b, r, c, max_nv),
-                         out_tag);
-            });
-          });
-        }
-      });
-    } else {
-      const auto b_in = in_arr(1);
-      const Value b_ptr = b_in.first;
-      const mj::MemTag b_tag = b_in.second;
-      const DynLoops dl{k_val};
-      ir_for(b, z, b.ci64(k.out_len),
-             [&](Value i) { ir_store_d(b, b.cf64(0.0), out_ptr, i, out_tag); });
-      ir_for(b, z, m_val, [&](Value c) {
-        ir_for(b, z, k_val, [&](Value r) {
-          X.store(b, r, ir_load_d(b, b_ptr, ir_idx2d(b, r, c, max_nv), b_tag));
-        });
-        emit_tri_sub(b, dl, A, X, true, false);
-        ir_for(b, z, k_val, [&](Value r) {
-          ir_store_d(b, X.load(b, r), out_ptr, ir_idx2d(b, r, c, max_nv),
-                     out_tag);
-        });
-      });
-    }
-  });
-  (void)max_mv;
   return true;
 }
 

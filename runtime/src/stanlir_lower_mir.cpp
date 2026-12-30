@@ -139,7 +139,7 @@ enum class UnrollSite {
   RuntimeSliceLoop,       // composed runtime-slice reductions and densities
   BoundedDeclare,         // dynamic container declaration with static cap
   BoundedSlice,           // 1D/2D runtime slice on non-bounded base
-  BoundedLinalg,          // active-dimension OP_BOUNDED_* linalg and MVN
+  BoundedLinalg,          // dynamic-dimension linalg and MVN
   RuntimeOutcomeDensity,  // non-scalar outcome or GLM layout density
 };
 
@@ -449,14 +449,11 @@ ViewKind leaf_of_unsized(UnsizedLeaf leaf) {
 
 inline constexpr int64_t kUnboundedLo = std::numeric_limits<int64_t>::min();
 inline constexpr int64_t kUnboundedHi = std::numeric_limits<int64_t>::max();
-inline constexpr int64_t kMaxBoundedCap = 65536;
 
 struct ValMeta {
   bool has_int_range = false;
   int64_t int_lo = kUnboundedLo;
   int64_t int_hi = kUnboundedHi;
-  ValueId rt_rows;
-  ValueId rt_cols;
   // Non-zero (1..4) means v is a first-class kDyn DynBuf handle of this rank.
   uint8_t dyn_rank = 0;
 };
@@ -514,20 +511,14 @@ struct Val {
  public:
   int64_t static_len() const {
     if (is_dyn()) refuse("dynamic container reached static-only lowering path");
-    if (is_bounded())
-      refuse("bounded container reached static-only lowering path");
     return len_;
   }
   int64_t static_rows() const {
     if (is_dyn()) refuse("dynamic container reached static-only lowering path");
-    if (is_bounded())
-      refuse("bounded container reached static-only lowering path");
     return rows_;
   }
   int64_t static_cols() const {
     if (is_dyn()) refuse("dynamic container reached static-only lowering path");
-    if (is_bounded())
-      refuse("bounded container reached static-only lowering path");
     return cols_;
   }
   int64_t cap_len() const { return len_; }
@@ -544,33 +535,24 @@ struct Val {
  public:
   const vector<int64_t>& static_dims() const {
     if (is_dyn()) refuse("dynamic container reached static-only lowering path");
-    if (is_bounded())
-      refuse("bounded container reached static-only lowering path");
     return dims_;
   }
   const vector<int64_t>& cap_dims() const { return dims_; }
   vector<int64_t>& mut_cap_dims() { return dims_; }
   void set_cap_dims(vector<int64_t> d) { dims_ = std::move(d); }
   vector<double> kv;
-  // Rare metadata (integer bounds and bounded-container runtime extents) kept
+  // Rare metadata (integer bounds and dynamic container rank) kept
   // out-of-line so Val stays compact in deeply recursive lowering frames.
   CopyBox<ValMeta> meta;
 
   bool scalar() const { return kind == ViewKind::Flat; }
   bool is_dyn() const { return meta.ptr && meta.ptr->dyn_rank != 0; }
   uint8_t dyn_rank() const { return meta.ptr ? meta.ptr->dyn_rank : 0; }
-  bool is_bounded() const {
-    return !is_dyn() && meta.ptr &&
-           (meta.ptr->rt_rows.valid() || meta.ptr->rt_cols.valid());
-  }
   bool has_int_range() const { return meta.ptr && meta.ptr->has_int_range; }
   int64_t int_lo() const { return meta.ptr ? meta.ptr->int_lo : kUnboundedLo; }
   int64_t int_hi() const { return meta.ptr ? meta.ptr->int_hi : kUnboundedHi; }
-  ValueId rt_rows() const { return meta.ptr ? meta.ptr->rt_rows : ValueId{}; }
-  ValueId rt_cols() const { return meta.ptr ? meta.ptr->rt_cols : ValueId{}; }
   void maybe_reset_meta() {
-    if (meta.ptr && !meta.ptr->has_int_range && !meta.ptr->rt_rows.valid() &&
-        !meta.ptr->rt_cols.valid() && meta.ptr->dyn_rank == 0)
+    if (meta.ptr && !meta.ptr->has_int_range && meta.ptr->dyn_rank == 0)
       meta.reset();
   }
   void set_dyn_rank(uint8_t r) {
@@ -581,16 +563,6 @@ struct Val {
       maybe_reset_meta();
     }
   }
-  void set_rt_dim(ValueId ValMeta::* slot, ValueId id) {
-    if (id.valid())
-      meta.ensure().*slot = id;
-    else if (meta.ptr) {
-      meta.ptr->*slot = ValueId{};
-      maybe_reset_meta();
-    }
-  }
-  void set_rt_rows(ValueId id) { set_rt_dim(&ValMeta::rt_rows, id); }
-  void set_rt_cols(ValueId id) { set_rt_dim(&ValMeta::rt_cols, id); }
   void set_int_range(int64_t lo, int64_t hi) {
     ValMeta& m = meta.ensure();
     m.has_int_range = true;
@@ -672,8 +644,6 @@ Val val_of(const OuterValue& ov) {
 
 // The shape of a value as the caller sees it.
 OuterValue outer_of(const Val& v) {
-  if (v.is_bounded())
-    refuse("bounded container cannot cross static value boundary");
   OuterValue o;
   o.kind = v.kind;
   o.leaf = v.leaf;
@@ -703,8 +673,6 @@ Val known_scalar(double x, bool is_int) {
 // int, as Stan initializes it.
 Val filler(Val shape) {
   shape.v = ValueId{};
-  shape.set_rt_rows(ValueId{});
-  shape.set_rt_cols(ValueId{});
   shape.known = true;
   shape.kv.assign(shape.scalar() ? 1 : (size_t)shape.cap_len(),
                   shape.is_int ? (double)INT_MIN
@@ -799,14 +767,11 @@ bool same_shape(const Val& a, const Val& b) {
   if (a.is_dyn() != b.is_dyn()) return false;
   if (a.is_dyn())
     return a.kind == b.kind && a.leaf == b.leaf && a.dyn_rank() == b.dyn_rank();
-  if (a.rt_rows() != b.rt_rows() || a.rt_cols() != b.rt_cols()) return false;
   return merge_shape_compatible(a, b);
 }
 
 struct RegionPackSpec {
   Val shape;
-  bool carry_rt_rows = false;
-  bool carry_rt_cols = false;
   bool carry_dyn = false;
   uint8_t dyn_rank = 0;
   bool init_known_int = false;
@@ -821,8 +786,6 @@ RegionPackSpec make_region_pack(const Val& a, const Val& b) {
     s.shape.known = false;
     s.shape.kv.clear();
     s.shape.clear_int_range();
-    s.shape.set_rt_rows(ValueId{});
-    s.shape.set_rt_cols(ValueId{});
     s.shape.set_dyn_rank(s.dyn_rank);
     return s;
   }
@@ -831,8 +794,6 @@ RegionPackSpec make_region_pack(const Val& a, const Val& b) {
   s.shape.known = false;
   s.shape.kv.clear();
   s.shape.clear_int_range();
-  s.carry_rt_rows = a.rt_rows().valid() || b.rt_rows().valid();
-  s.carry_rt_cols = a.rt_cols().valid() || b.rt_cols().valid();
   return s;
 }
 
@@ -846,8 +807,6 @@ void append_region_pack_vals(LowererT& L, const RegionPackSpec& spec,
     return;
   }
   out->push_back(L.materialize(v));
-  if (spec.carry_rt_rows) out->push_back(L.active_rows(v));
-  if (spec.carry_rt_cols) out->push_back(L.active_cols(v));
 }
 
 Val unpack_region_pack_val(const RegionPackSpec& spec,
@@ -855,13 +814,9 @@ Val unpack_region_pack_val(const RegionPackSpec& spec,
   Val v = spec.shape;
   v.v = outs[(*cursor)++];
   if (spec.carry_dyn) {
-    v.set_rt_rows(ValueId{});
-    v.set_rt_cols(ValueId{});
     v.set_dyn_rank(spec.dyn_rank);
     return v;
   }
-  v.set_rt_rows(spec.carry_rt_rows ? outs[(*cursor)++] : ValueId{});
-  v.set_rt_cols(spec.carry_rt_cols ? outs[(*cursor)++] : ValueId{});
   return v;
 }
 
@@ -869,7 +824,6 @@ Val unpack_region_pack_val(const RegionPackSpec& spec,
 // known contents.
 bool same_value(const Val& a, const Val& b) {
   if (a.is_dyn() != b.is_dyn() || a.dyn_rank() != b.dyn_rank()) return false;
-  if (a.rt_rows() != b.rt_rows() || a.rt_cols() != b.rt_cols()) return false;
   if (a.known && b.known)
     return a.is_int == b.is_int && a.kv.size() == b.kv.size() &&
            std::equal(a.kv.begin(), a.kv.end(), b.kv.begin(),
@@ -887,11 +841,6 @@ FunctionArgumentShape shape_of(const Val& v, bool integer) {
       v.static_cols());
 }
 
-FunctionArgumentShape cap_shape_of(const Val& v, bool integer) {
-  return make_view_function_shape(
-      integer ? FunctionArgumentKind::Integer : FunctionArgumentKind::Real,
-      v.kind, v.leaf, v.cap_dims(), v.cap_len(), v.cap_rows(), v.cap_cols());
-}
 
 // The view of a result the registries describe.
 Val shaped(Val out, const FunctionArgumentShape& shape) {
@@ -1596,8 +1545,6 @@ Expr make_scalar_call_expr(const Expr& orig, vector<Expr> args,
 }
 
 void clear_runtime_bounds(Val& v) {
-  v.set_rt_rows(ValueId{});
-  v.set_rt_cols(ValueId{});
   v.known = false;
   v.kv.clear();
 }
@@ -2551,58 +2498,16 @@ class Lowerer {
     return int_bound_of(v, true);
   }
   void refine_int_bounds(const Expr& cond, bool negate);
-  ValueId check_bounded_dim(ValueId d, int64_t cap, const char* label);
   ValueId active_rows(const Val& v);
   ValueId active_cols(const Val& v);
   ValueId active_len(const Val& v);
-  Val bounded_zero_container(ViewKind kind, ViewKind leaf, int64_t max_r,
-                             int64_t max_c, int64_t max_len,
-                             vector<int64_t> dims, bool is_int, ValueId rt_r,
-                             ValueId rt_c);
-  Val make_bounded_1d(const Val& base, ValueId lo0, ValueId len, int64_t cap,
-                      ViewKind kind, bool is_int);
-  Val make_bounded_matrix(const Val& base, ValueId r0, ValueId c0, ValueId rt_r,
-                          ValueId rt_c, int64_t max_r, int64_t max_c);
-  Val bounded_fill_scalar(ViewKind kind, int64_t max_r, int64_t max_c,
-                          ValueId rt_r, ValueId rt_c, bool is_int,
-                          const Val& fill_val);
-#if defined(_MSC_VER)
-#define STANLI_LOWER_NOINLINE __declspec(noinline)
-#else
-#define STANLI_LOWER_NOINLINE __attribute__((noinline))
-#endif
-  optional<pair<int64_t, ValueId>> eval_bounded_ext(const Expr& d,
-                                                    const char* label,
-                                                    bool refuse_on_fail,
-                                                    const Val* pre = nullptr);
-  ValueId require_bounded_idx(const Expr& ix, ValueId ext, const char* label);
-  STANLI_LOWER_NOINLINE bool try_bounded_declare(const Stmt& s);
-  STANLI_LOWER_NOINLINE optional<Val> try_bounded_indexed(
-      const Val& base, const vector<Expr>& idx);
-  STANLI_LOWER_NOINLINE bool try_bounded_assign(const Stmt& s, Binding* target,
-                                                const Val& base,
-                                                const Val& rhs);
   struct Selection;
-  STANLI_LOWER_NOINLINE optional<Val> narrow_bounded_rhs(const string& lhs,
-                                                         const Selection& sel,
-                                                         const Val& rhs);
-  STANLI_LOWER_NOINLINE optional<Val> try_bounded_shape_query(
-      const Expr& e, const BuiltinSpec& q, const Val& v);
-  STANLI_LOWER_NOINLINE optional<Val> try_bounded_reduction(
-      const Expr& e, bool include_1d_slices = false);
-  STANLI_LOWER_NOINLINE optional<Val> try_bounded_elementwise(const Expr& e);
-  STANLI_LOWER_NOINLINE optional<Val> try_bounded_linalg(const Expr& e);
-#undef STANLI_LOWER_NOINLINE
   // One-shot memo for operands already evaluated by a conservative
-  // may_contain_bounded() peek so fallthrough lowering never re-evaluates them.
+  // any_arg_may_contain_dyn() peek so fallthrough lowering never re-evaluates them.
   std::map<const Expr*, Val> pre_eval_;
   const Expr* skip_bounded_expr_ = nullptr;
   Val fallthrough_with_pre_eval(const Expr& e, vector<Val> args);
   EvalExprOptions base_eval_opts(bool allow_rng, WaRng* rng) const;
-  bool any_arg_may_contain_bounded(const Expr& e,
-                                   bool include_1d_slices = false);
-  bool may_contain_bounded(const Expr& a, bool include_1d_slices = false,
-                           int depth = 0);
 
   // --- First-class kDyn container lowering (Option 2 Phase 3) ---
   ValueId dyn_dim(const Val& v, uint32_t axis);
@@ -2625,6 +2530,7 @@ class Lowerer {
   Val dyn_eval_axis_idx0(const Expr& ax, ValueId ext, const char* lbl_single,
                          const char* lbl_min, const char* lbl_max);
   bool any_arg_may_contain_dyn(const Expr& e, bool include_1d_slices = false);
+  bool is_pure_static_known_int(const Expr& ex, int depth = 0);
   bool may_contain_dyn(const Expr& a, bool include_1d_slices = false,
                        int depth = 0);
   vector<Val> eval_args_checked_dyn(const Expr& e, bool* any_dyn);
@@ -2679,11 +2585,6 @@ class Lowerer {
   // OP_SUM_VEC, OP_MEAN, OP_SD, OP_VARIANCE, OP_DOT), for at most two ranges.
   Val ranged_kernel(uint16_t opcode, const vector<RuntimeRange>& rs, Val out,
                     uint8_t variant, uint8_t adjoint_mask, const string& name);
-  // Generic rolled For(k = 0..N-1) lowering for reductions over composed
-  // elementwise expressions containing runtime 1D slices, and for
-  // scalar-vectorizable densities called on runtime 1D slice(s).
-  struct RuntimeSliceCtx;
-  optional<Val> runtime_slice_loop(const Expr& e);
   // dot_product with an argument that is a range with runtime bounds.
   optional<Val> dot_product_of_runtime_ranges(const Expr& e);
   // A paired reduction (dot_product, dot_self, squared_distance) of its
@@ -2875,8 +2776,7 @@ class Lowerer {
   // --- calls
   Val kernel(uint16_t opcode, const vector<Val>& args, Val out, uint8_t variant,
              uint8_t adjoint_mask, vector<int32_t> idata, const string& name,
-             std::shared_ptr<const void> udata = nullptr,
-             bool allow_bounded = false);
+             std::shared_ptr<const void> udata = nullptr);
   // A random number generator call in generated quantities (OP_RNG).
   Val rng(const Expr& e);
   // map_rect, with its callback inlined once per job.
@@ -2905,8 +2805,6 @@ class Lowerer {
   optional<Val> var_pow(const Val& a, const Val& b);
   Val compare(CmpOp op, const Val& a, const Val& b);
   Val density(const Expr& e, const DensitySpec& spec);
-  Val bounded_density(const Expr& e, const DensitySpec& spec,
-                      const vector<Val>& evaluated);
   // A call of a Stan function that runtime/stdlib defines (stdlib_mir.hpp):
   // the stdlib function `f`, inlined, through its pullback when it has
   // one. With `flat`, f is the vector form of an elementwise function, and
@@ -3172,36 +3070,17 @@ class Lowerer {
   bool at_top_region() const {
     return b_.current_region() == m_.functions[fn_].body;
   }
-  vector<Val> eval_args_checked_bounded(const Expr& e, bool* any_bounded) {
-    vector<Val> args;
-    args.reserve(e.args.size());
-    *any_bounded = false;
-    for (const Expr& a : e.args) {
-      Val v = expr(a);
-      if (v.is_bounded()) *any_bounded = true;
-      args.push_back(std::move(v));
-    }
-    return args;
-  }
-  void check_unbounded(const string& name, const Val& v) const {
-    if (v.is_bounded())
-      refuse_cat(name, ": bounded container is not supported");
-  }
   vector<Val> eval_real_args(const Expr& e) {
     vector<Val> out;
     out.reserve(e.args.size());
-    for (const Expr& a : e.args) {
-      Val v = to_real(expr(a));
-      check_unbounded(e.name, v);
-      out.push_back(std::move(v));
-    }
+    for (const Expr& a : e.args) out.push_back(to_real(expr(a)));
     return out;
   }
   void pack_ins_lens(const vector<Val>& args, vector<ValueId>& ins,
                      vector<int64_t>& lens, bool check_nonempty = false,
-                     const string& err_name = {}, bool allow_bounded = false) {
+                     const string& err_name = {}) {
     for (const Val& a : args) {
-      const int64_t n = allow_bounded ? a.cap_len() : a.static_len();
+      const int64_t n = a.static_len();
       if (check_nonempty && !a.scalar() && n == 0)
         refuse_cat("a bound of ", err_name, " evaluated to nothing");
       ins.push_back(materialize(a));
@@ -3224,31 +3103,6 @@ class Lowerer {
   static vector<int64_t> dims_of_val(const Val& v) {
     return dims_of_val_free(v);
   }
-  Val fill_bounded_mat_2d(int64_t max_r, int64_t max_c, ValueId rt_r,
-                          ValueId rt_c, bool is_int,
-                          FunctionRef<ValueId(ValueId, ValueId)> val_at) {
-    Val out =
-        bounded_zero_container(ViewKind::Matrix, ViewKind::Flat, max_r, max_c,
-                               max_r * max_c, {}, is_int, rt_r, rt_c);
-    if (max_r * max_c == 0) return out;
-    const ValueId ld = i32_k(b_, max_r);
-    out.v = bounded_mat_2d_loop(
-        b_, out.v, rt_r, rt_c, [&](ValueId i, ValueId j, ValueId inner_c) {
-          return b_.insert(inner_c, {mat_offset_2d(b_, i, j, ld)},
-                           val_at(i, j));
-        });
-    return out;
-  }
-  void reject_bounded_shape_mismatch(const Val& a, const Val& b, bool is_mat,
-                                     string msg) {
-    const ValueId ar = active_rows(a), br = active_rows(b);
-    const ValueId mismatch =
-        is_mat ? b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Ne, ar, br),
-                           b_.cmp(CmpOp::Ne, active_cols(a), active_cols(b)))
-               : b_.cmp(CmpOp::Ne, ar, br);
-    reject_if_args(b_, mismatch, MessageError::InvalidArgument,
-                   {std::move(msg)});
-  }
   uint8_t var_operand_pair_mask(const Expr& e) const {
     return (uint8_t)((var_operand(e.args[0]) ? 1 : 0) |
                      (var_operand(e.args[1]) ? 2 : 0));
@@ -3261,22 +3115,6 @@ class Lowerer {
       if (wrap) refuse(builtin_error_message(name, error));
       refuse_fn(name, error.what());
     }
-  }
-  Val assign_bounded_whole(const Val& base, const Val& rhs,
-                           const string& label) {
-    const bool is_mat = base.kind == ViewKind::Matrix;
-    reject_bounded_shape_mismatch(base, rhs, is_mat,
-                                  "assign: " + label + " size mismatch");
-    const ValueId dr = active_rows(base), dc = active_cols(base);
-    Val out = is_mat ? make_bounded_matrix(rhs, c0(), c0(), dr, dc,
-                                           base.cap_rows(), base.cap_cols())
-                     : make_bounded_1d(rhs, c0(), dr, base.cap_len(), base.kind,
-                                       base.is_int);
-    // Preserve static extents: the shape check above guarantees rhs matches
-    // base's fixed dimensions, so do not mark them dynamic on the target.
-    if (!base.rt_rows().valid()) out.set_rt_rows(ValueId{});
-    if (!base.rt_cols().valid()) out.set_rt_cols(ValueId{});
-    return out;
   }
 
   Module& m_;
@@ -3711,8 +3549,6 @@ void Lowerer::runtime_if(ValueId c, FunctionRef<void()> then_branch,
     size_t scope;
     string name;
     Val a, b;
-    bool merge_rt_r = false;
-    bool merge_rt_c = false;
   };
   vector<Merge> merges, known_merges;
   // The names either branch changed, by scope and then name: the order in
@@ -3743,9 +3579,7 @@ void Lowerer::runtime_if(ValueId c, FunctionRef<void()> then_branch,
         known_merges.push_back(Merge{si, next->second, v1, v2});
         continue;
       }
-      const bool mr = v1.rt_rows().valid() || v2.rt_rows().valid();
-      const bool mc = v1.rt_cols().valid() || v2.rt_cols().valid();
-      merges.push_back(Merge{si, next->second, v1, v2, mr, mc});
+      merges.push_back(Merge{si, next->second, v1, v2});
     }
     if (si < frame().scope_base) continue;
     const size_t n_results = std::max<size_t>(1, frame().result_views.size());
@@ -3756,9 +3590,7 @@ void Lowerer::runtime_if(ValueId c, FunctionRef<void()> then_branch,
       if (!scope0.count(key) && (r1 || r2)) {
         const Val v1 = r1 ? r1->val : filler(r2->val);
         const Val v2 = r2 ? r2->val : filler(r1->val);
-        const bool mr = v1.rt_rows().valid() || v2.rt_rows().valid();
-        const bool mc = v1.rt_cols().valid() || v2.rt_cols().valid();
-        merges.push_back(Merge{si, key, v1, v2, mr, mc});
+        merges.push_back(Merge{si, key, v1, v2});
       }
     }
   }
@@ -3823,12 +3655,8 @@ Val Lowerer::value_if(ValueId c, FunctionRef<Val()> then_value,
   const Val td_then = td_active ? read_td() : Val{};
   if (td_active && !same_value(td_then, td_pre))
     scopes_.front()[kTargetDelta].val = td_pre;
-  const bool a_has_r = a.rt_rows().valid();
-  const bool a_has_c = a.rt_cols().valid();
   vector<ValueId> y1;
   y1.push_back(materialize(a));
-  if (a_has_r) y1.push_back(active_rows(a));
-  if (a_has_c) y1.push_back(active_cols(a));
   b_.emit(OpKind::Yield, 0, y1, {});
   const bool then_rejects = rejects_ != rejects;
   // The arm's own region holds the error, so the arm always throws.
@@ -3864,8 +3692,7 @@ Val Lowerer::value_if(ValueId c, FunctionRef<Val()> then_value,
   const bool carry_td = td_active && (!same_value(td_then, td_pre) ||
                                       !same_value(td_else, td_pre));
   const RegionPackSpec spec = make_region_pack(a, e);
-  if (re_emit_rt || carry_td || spec.carry_dyn != a.is_dyn() ||
-      spec.carry_rt_rows != a_has_r || spec.carry_rt_cols != a_has_c) {
+  if (re_emit_rt || carry_td || spec.carry_dyn != a.is_dyn()) {
     b_.set_region(rt);
     m_.region(rt).ops.pop_back();  // the Yield
     y1.clear();
@@ -3882,8 +3709,7 @@ Val Lowerer::value_if(ValueId c, FunctionRef<Val()> then_value,
   // Both arms give the same known value and do nothing else (`c && 0`):
   // the value is known, and the If, which nothing reads, is left out.
   if (a.known && e.known && a.is_int == e.is_int && same_value(a, e) &&
-      !carry_td && !spec.carry_dyn && !spec.carry_rt_rows &&
-      !spec.carry_rt_cols) {
+      !carry_td && !spec.carry_dyn) {
     bool work = false;
     for (RegionId r : {rt, re})
       for (OpId oi : m_.region(r).ops)
@@ -4258,7 +4084,7 @@ void Lowerer::for_stmt(const Stmt& s) {
          e.name == "cols" || e.name == "num_elements")) {
       size_t level = 0;
       if (const Binding* b = find_local(e.args[0].name, &level, false))
-        if (!b->val.is_dyn() && !b->val.is_bounded() && !b->val.scalar() &&
+        if (!b->val.is_dyn() && !b->val.scalar() &&
             b->val.static_len() > 0 &&
             !zero_decls_.count({level, e.args[0].name}) &&
             !adopted_.count({level, e.args[0].name}))
@@ -4541,10 +4367,6 @@ vector<ValueId> yield_carried_vals(LowererT& L, const vector<string>& names,
     if (!merge_shape_compatible(cur, specs[k].shape) ||
         cur.is_int != specs[k].shape.is_int)
       L.refuse_cat("loop changes the type of ", names[k]);
-    if (!specs[k].carry_dyn &&
-        ((cur.rt_rows().valid() && !specs[k].carry_rt_rows) ||
-         (cur.rt_cols().valid() && !specs[k].carry_rt_cols)))
-      L.refuse_cat("loop changes boundedness of ", names[k]);
     append_region_pack_vals(L, specs[k], cur, &ys);
   }
   return ys;
@@ -5111,13 +4933,11 @@ void Lowerer::declare(const Stmt& s) {
   } else if (type.base == "SVector" || type.base == "SRowVector") {
     if (type.dims.size() != 1) refuse("vector declaration without a size");
     if (try_dyn_declare(s)) return;
-    if (try_bounded_declare(s)) return;
     v.kind = leaf_of_base(type.base);
     v.set_cap_len(int_of(type.dims[0]));
   } else if (type.base == "SMatrix") {
     if (type.dims.size() != 2) refuse("matrix declaration without a size");
     if (try_dyn_declare(s)) return;
-    if (try_bounded_declare(s)) return;
     v.kind = ViewKind::Matrix;
     v.set_cap_rows(int_of(type.dims[0]));
     v.set_cap_cols(int_of(type.dims[1]));
@@ -5128,7 +4948,6 @@ void Lowerer::declare(const Stmt& s) {
         leaf == ViewKind::Flat)
       refuse_cat("declaration of an array of ", type.elem_base);
     if (try_dyn_declare(s)) return;
-    if (try_bounded_declare(s)) return;
     v.kind = ViewKind::Array;
     v.leaf = leaf;
     v.is_int = type.elem_base == "SInt";
@@ -5255,12 +5074,6 @@ EvalExprOptions Lowerer::base_eval_opts(bool allow_rng, WaRng* rng) const {
   return ev_opts;
 }
 
-bool Lowerer::any_arg_may_contain_bounded(const Expr& e,
-                                          bool include_1d_slices) {
-  for (const Expr& a : e.args)
-    if (may_contain_bounded(a, include_1d_slices)) return true;
-  return false;
-}
 
 optional<Lowerer::CsrTriple> Lowerer::extract_csr_expr(const Expr& mat_expr,
                                                        const string& name) {
@@ -5402,7 +5215,6 @@ void Lowerer::assign_value(const Stmt& s, Val rhs) {
   if (rhs.is_int != base.is_int)
     refuse_cat("assignment of a real to the integer ", s.lhs);
   if (try_dyn_assign(s, target, base, rhs)) return;
-  if (try_bounded_assign(s, target, base, rhs)) return;
   if (whole) {
     // A vector replaces a vector and a row vector a row vector; the MIR is
     // malformed otherwise (stanc rejects the program).
@@ -5479,17 +5291,9 @@ void Lowerer::assign_value(const Stmt& s, Val rhs) {
     return;
   }
   require_assigned(s.lhs);
-  const bool narrow_rhs =
-      !base.is_bounded() && rhs.is_bounded() && !rhs.scalar();
-  const Selection sel =
-      select(base, s.lhs_idx, true, &s.lhs, narrow_rhs ? nullptr : &rhs);
+  const Selection sel = select(base, s.lhs_idx, true, &s.lhs, &rhs);
   if (sel.size_rejected) return;
   target = lookup(s.lhs);
-  if (narrow_rhs) {
-    optional<Val> narrowed = narrow_bounded_rhs(s.lhs, sel, rhs);
-    if (!narrowed) return;
-    rhs = std::move(*narrowed);
-  }
   const int64_t cells = (int64_t)sel.offsets.size();
   // Single indexes into an array's axes select one element, which
   // stan::model::assign then assigns whole, or with `:` for each of a
@@ -6942,7 +6746,7 @@ bool Lowerer::is_fixed_width_affine_slice_pure(const Expr& slice_e) {
       slice_e.args[1].args.size() != 2 || slice_e.args[0].kind != Expr::Var)
     return false;
   const Binding* b = lookup(slice_e.args[0].name);
-  if (!b || b->val.scalar() || b->val.is_bounded()) return false;
+  if (!b || b->val.scalar()) return false;
   const Val& v = b->val;
   const bool is_1d = v.kind == ViewKind::Vector ||
                      v.kind == ViewKind::RowVector ||
@@ -7145,7 +6949,6 @@ Val Lowerer::indexed(const Expr& e) {
   const Val& base = cached_base ? *cached_base : (owned_base = expr(base_e));
   const vector<Expr> idx(e.args.begin() + 1, e.args.end());
   if (optional<Val> dv = try_dyn_indexed(base, idx)) return *dv;
-  if (optional<Val> bv = try_bounded_indexed(base, idx)) return *bv;
   const Selection sel = select(base, idx, false);
   Val r = gather(base, sel);
   if (!r.known && r.is_int && r.scalar() && base.known && base.is_int &&
@@ -7797,11 +7600,10 @@ bool Lowerer::any_autodiff(const Expr& call) const {
 Val Lowerer::kernel(uint16_t opcode, const vector<Val>& args, Val out,
                     uint8_t variant, uint8_t adjoint_mask,
                     vector<int32_t> idata, const string& name,
-                    std::shared_ptr<const void> udata, bool allow_bounded) {
+                    std::shared_ptr<const void> udata) {
   if (args.size() > 6) refuse_cat(name, ": too many kernel arguments");
   const bool integer = out.is_int;
-  const int64_t out_len =
-      out.scalar() ? 1 : (allow_bounded ? out.cap_len() : out.static_len());
+  const int64_t out_len = out.scalar() ? 1 : out.static_len();
   if (!out.scalar() && out_len == 0) {
     out.known = true;
     out.kv.clear();
@@ -7809,7 +7611,7 @@ Val Lowerer::kernel(uint16_t opcode, const vector<Val>& args, Val out,
   }
   vector<ValueId> ins;
   vector<int64_t> lens;
-  pack_ins_lens(args, ins, lens, false, {}, allow_bounded);
+  pack_ins_lens(args, ins, lens);
   KernelSite site;
   if (!bind_kernel_site(opcode, variant, lens, out_len, std::move(idata),
                         std::move(udata), &site))
@@ -7870,10 +7672,8 @@ Val Lowerer::reduce_sum(const Expr& e) {
   vector<bool> vars{autodiff(e.args[1]), false, false};
   for (size_t k = 3; k < e.args.size(); ++k) {
     args.push_back(expr(e.args[k]));
-    check_unbounded(e.name, args.back());
     vars.push_back(!args.back().is_int && autodiff(e.args[k]));
   }
-  check_unbounded(e.name, slice);
   const string positive = "reduce_sum grainsize must be positive";
   if (grainsize.known) {
     if (grainsize.kv[0] < 1) defer_domain(positive);
@@ -8147,10 +7947,6 @@ Val Lowerer::map_rect(const Expr& e) {
   const Val jobs = expr(e.args[2]);
   const Val real_data = expr(e.args[3]);
   const Val ints = expr(e.args[4]);
-  check_unbounded("map_rect", shared);
-  check_unbounded("map_rect", jobs);
-  check_unbounded("map_rect", real_data);
-  check_unbounded("map_rect", ints);
   if (shared.kind != ViewKind::Vector)
     refuse("map_rect: shared parameters are not a vector");
   const vector<int64_t> job_dims = array_dims(jobs);
@@ -9222,11 +9018,10 @@ Val Lowerer::builtin_kernel(const Expr& e, const BuiltinSpec& spec,
 
 Val Lowerer::density(const Expr& e, const DensitySpec& spec) {
   if ((int)e.args.size() != spec.arity) refuse_cat(e.name, ": wrong arity");
-  // Fast zero-effect check: if any argument may contain a bounded container,
-  // evaluate all arguments left-to-right first so a bounded Val NEVER hits
-  // static density_call_plan (which would treat padding as observations).
+  // Fast zero-effect check: if any argument may contain a dynamic container,
+  // evaluate all arguments left-to-right first so a kDyn Val never hits
+  // static density_call_plan.
   const bool maybe_dyn = any_arg_may_contain_dyn(e, true);
-  const bool maybe_bounded = !maybe_dyn && any_arg_may_contain_bounded(e, true);
   vector<Val> args, evaluated;
   evaluated.reserve(e.args.size());
   if (maybe_dyn) {
@@ -9234,15 +9029,8 @@ Val Lowerer::density(const Expr& e, const DensitySpec& spec) {
     evaluated = eval_args_checked_dyn(e, &any_dyn);
     if (any_dyn) {
       if (optional<Val> dd = try_dyn_density(e, &spec, evaluated)) return *dd;
+      refuse_cat(e.name, ": unsupported dynamic density call");
     }
-    bool any_bounded = false;
-    for (const Val& v : evaluated)
-      if (v.is_bounded()) any_bounded = true;
-    if (any_bounded) return bounded_density(e, spec, evaluated);
-  } else if (maybe_bounded) {
-    bool any_bounded = false;
-    evaluated = eval_args_checked_bounded(e, &any_bounded);
-    if (any_bounded) return bounded_density(e, spec, evaluated);
   }
   vector<DensityCallArgument> plan_arguments;
   try {
@@ -9251,8 +9039,8 @@ Val Lowerer::density(const Expr& e, const DensitySpec& spec) {
       DensityCallArgument argument;
       if (is_density_int_arg(spec, k)) {
         const Val v =
-            (maybe_dyn || maybe_bounded) ? evaluated[k] : expr(source);
-        if (!maybe_dyn && !maybe_bounded) evaluated.push_back(v);
+            (maybe_dyn) ? evaluated[k] : expr(source);
+        if (!maybe_dyn) evaluated.push_back(v);
         if (!v.known && v.is_int && opts.in_write_array &&
             spec.shape != DensityShape::Categorical)
           return runtime_int_density(e, spec, evaluated);
@@ -9276,8 +9064,8 @@ Val Lowerer::density(const Expr& e, const DensitySpec& spec) {
         argument.active = autodiff(source);
         // An integer outcome (categorical) reaches the kernel as reals but
         // keeps its integer type for validation.
-        const Val raw = maybe_bounded ? evaluated[k] : expr(source);
-        if (!maybe_bounded) evaluated.push_back(raw);
+        const Val raw = maybe_dyn ? evaluated[k] : expr(source);
+        if (!maybe_dyn) evaluated.push_back(raw);
         args.push_back(to_real(raw));
         // The plan binds a data-only argument without an adjoint, so a
         // parameter's value marked data-only would lose its gradient.
@@ -9310,86 +9098,6 @@ Val Lowerer::density(const Expr& e, const DensitySpec& spec) {
 
 namespace {
 bool is_slice_loop_density(const DensitySpec& spec, const Expr& e);
-}
-
-Val Lowerer::bounded_density(const Expr& e, const DensitySpec& spec,
-                             const vector<Val>& evaluated) {
-  if (!is_slice_loop_density(spec, e))
-    refuse_cat(e.name,
-               ": bounded runtime-sized argument is not supported for this "
-               "density");
-  // Validate shapes and confirm all container arguments share one active
-  // length.
-  ValueId rt_len;
-  vector<bool> is_container(evaluated.size(), false);
-  vector<bool> orig_ad(evaluated.size(), false);
-  for (size_t j = 0; j < evaluated.size(); ++j) {
-    orig_ad[j] = autodiff(e.args[j]);
-    const Val& v = evaluated[j];
-    if (v.scalar()) continue;
-    if (!is_1d_container(v))
-      refuse_cat(e.name, ": bounded density only supports 1D containers");
-    is_container[j] = true;
-    const ValueId len = active_len(v);
-    if (!rt_len.valid()) {
-      rt_len = len;
-    } else {
-      reject_if_args(b_, b_.cmp(CmpOp::Ne, rt_len, len),
-                     MessageError::InvalidArgument,
-                     {e.name + ": bounded container sizes do not match"});
-    }
-  }
-  if (!rt_len.valid())
-    refuse_cat(e.name, ": bounded density missing container argument");
-
-  const auto run_with_temps = [&](const vector<Val>& lane_vals,
-                                  const vector<bool>& as_empty) -> ValueId {
-    TempBindingGuard guard(*this);
-    vector<Expr> call_args;
-    call_args.reserve(lane_vals.size());
-    for (size_t j = 0; j < lane_vals.size(); ++j) {
-      const string nm =
-          "\x01"
-          "bd_" +
-          to_string(j);
-      const bool ad = orig_ad[j];
-      guard.bind(nm, Binding{lane_vals[j], ad}, ad);
-      call_args.push_back(
-          make_temp_var_expr(nm, is_density_int_arg(spec, j), as_empty[j], ad));
-    }
-    return materialize(
-        to_real(density(make_scalar_call_expr(e, std::move(call_args)), spec)));
-  };
-
-  auto build_lane_call = [&](auto&& make_arg) {
-    vector<Val> lane_vals;
-    vector<bool> as_empty(evaluated.size(), false);
-    lane_vals.reserve(evaluated.size());
-    for (size_t j = 0; j < evaluated.size(); ++j)
-      lane_vals.push_back(is_container[j] ? make_arg(j, as_empty)
-                                          : evaluated[j]);
-    return run_with_temps(lane_vals, as_empty);
-  };
-  const ValueId zero_i = c0();
-  const ValueId is_nonempty = b_.cmp(CmpOp::Gt, rt_len, zero_i);
-  const ValueId nm1 = i32_sub1(b_, rt_len);
-  Val out;
-  out.v = emit_sum_loop_or_empty(
-      b_, is_nonempty, zero_i, nm1,
-      [&](ValueId k) {
-        return build_lane_call([&](size_t j, vector<bool>&) {
-          Val cv = evaluated[j];
-          cv.v = materialize(cv);
-          return extract_lane_val(b_, cv, k);
-        });
-      },
-      [&] {
-        return build_lane_call([&](size_t j, vector<bool>& as_empty) {
-          as_empty[j] = true;
-          return make_empty_density_arg(is_density_int_arg(spec, j));
-        });
-      });
-  return out;
 }
 
 void Lowerer::pack_runtime_density_args(
@@ -10894,7 +10602,6 @@ Val Lowerer::transform(const Expr& e, const CallableTransformSpec& tr) {
       idata = {(int32_t)out.static_rows()};
   } else {
     const Val raw = to_real(expr(e.args[0]));
-    check_unbounded(e.name, raw);
     args.push_back(raw);
     const StructuredLayout sl = structured_layout_of(raw);
     const ViewKind leaf = sl.leaf;
@@ -11218,32 +10925,6 @@ Val Lowerer::to_dyn(const Val& x, uint8_t target_rank,
     refuse("dynamic rank mismatch during conversion");
   }
   if (x.scalar()) refuse("internal: scalar passed to to_dyn");
-  if (x.is_bounded()) {
-    const uint8_t r = x.kind == ViewKind::Matrix ? 2 : 1;
-    if (target_rank != 0 && target_rank != r)
-      refuse("bounded->dyn rank mismatch");
-    const ValueId xv = materialize(x);
-    if (r == 1) {
-      const ValueId n = active_len(x);
-      Val out = dyn_alloc_val(x.kind, x.leaf, {n}, want_int, DynInitKind::Zero,
-                              ValueId{}, x.kind == ViewKind::Array ? 1 : 0);
-      out.v = bounded_1d_loop(b_, out.v, n, [&](ValueId i, ValueId acc) {
-        const ValueId e = b_.extract(xv, {i});
-        return b_.dyn_store(acc, {i}, want_int ? to_i32(b_, e) : e);
-      });
-      return out;
-    }
-    const ValueId rr = active_rows(x), cc = active_cols(x);
-    const ValueId ld = i32_k(b_, x.cap_rows());
-    Val out = dyn_alloc_val(ViewKind::Matrix, ViewKind::Flat, {rr, cc},
-                            want_int, DynInitKind::Zero);
-    out.v = bounded_mat_2d_loop(
-        b_, out.v, rr, cc, [&](ValueId i, ValueId j, ValueId acc) {
-          const ValueId e = b_.extract(xv, {mat_offset_2d(b_, i, j, ld)});
-          return b_.dyn_store(acc, {i, j}, want_int ? to_i32(b_, e) : e);
-        });
-    return out;
-  }
   // Static container -> kDyn container.
   const uint8_t r = target_rank ? target_rank : natural_dyn_rank(x);
   if (r == 1) {
@@ -11352,7 +11033,7 @@ void Lowerer::check_dyn_shape_eq(const Val& a, const Val& b,
       return ds;
     }
     if (v.kind == ViewKind::Matrix) return {active_rows(v), active_cols(v)};
-    if (v.kind == ViewKind::Array && !v.is_bounded() &&
+    if (v.kind == ViewKind::Array &&
         v.static_dims().size() >= 2) {
       vector<ValueId> ds;
       for (int64_t d : v.static_dims()) ds.push_back(i32_k(b_, d));
@@ -11551,34 +11232,63 @@ bool Lowerer::any_arg_may_contain_dyn(const Expr& e, bool include_1d_slices) {
   return false;
 }
 
-bool Lowerer::may_contain_dyn(const Expr& a, bool include_1d_slices,
-                              int depth) {
-  if (depth > 8 || mir::language_scalar(a)) return false;
-  const auto known_int_var = [&](const string& nm) {
-    const Binding* b = lookup(nm);
+bool Lowerer::is_pure_static_known_int(const Expr& ex, int depth) {
+  if (depth > 8) return false;
+  if (ex.kind == Expr::LitInt) return true;
+  if (ex.kind == Expr::Var) {
+    const Binding* b = lookup(ex.name);
     return b && b->val.scalar() && b->val.is_int && b->val.known;
-  };
-  auto is_known_int_rec = [&](auto&& self, const Expr& ex, int d) -> bool {
-    if (d > 4) return false;
-    if (is_known_int_expr_pure(ex, known_int_var)) return true;
-    if (ex.kind == Expr::Indexed && !ex.args.empty() &&
-        ex.args[0].kind == Expr::Var) {
+  }
+  if (ex.kind == Expr::Indexed && !ex.args.empty() &&
+      ex.args[0].kind == Expr::Var) {
+    Binding* b = find_local(ex.args[0].name);
+    const Val* ev = (b && b->val.known && b->val.is_int)
+                        ? &b->val
+                        : lookup_extern_int_array(ex.args[0], b);
+    if (!ev || !ev->known || !ev->is_int) return false;
+    for (size_t k = 1; k < ex.args.size(); ++k) {
+      if (ex.args[k].kind != Expr::IndexSingle ||
+          ex.args[k].args.size() != 1 ||
+          !is_pure_static_known_int(ex.args[k].args[0], depth + 1))
+        return false;
+    }
+    return true;
+  }
+  if (ex.kind == Expr::FunApp && ex.fn_lib == Expr::Lib::StanLib &&
+      !ex.args.empty()) {
+    if (ex.name == "Plus__" || ex.name == "Minus__" || ex.name == "Times__" ||
+        ex.name == "PMinus__" || ex.name == "PPlus__" ||
+        ex.name == "IntDivide__" || ex.name == "min" || ex.name == "max") {
+      for (const Expr& sub : ex.args)
+        if (!is_pure_static_known_int(sub, depth + 1)) return false;
+      return true;
+    }
+    if (ex.args.size() == 1 &&
+        (ex.name == "rows" || ex.name == "cols" || ex.name == "size" ||
+         ex.name == "num_elements")) {
+      const Expr& a0 = ex.args[0];
+      if (a0.kind == Expr::Var) {
+        if (const Binding* b = find_local(a0.name))
+          return !b->val.is_dyn() && !b->val.scalar();
+      }
+      return false;
+    }
+    if (ex.args.size() == 1 && ex.name == "sum" && ex.args[0].kind == Expr::Var) {
       Binding* b = find_local(ex.args[0].name);
       const Val* ev = (b && b->val.known && b->val.is_int)
                           ? &b->val
                           : lookup_extern_int_array(ex.args[0], b);
-      if (!ev || !ev->known || !ev->is_int) return false;
-      for (size_t k = 1; k < ex.args.size(); ++k)
-        if (ex.args[k].kind != Expr::IndexSingle ||
-            ex.args[k].args.size() != 1 ||
-            !self(self, ex.args[k].args[0], d + 1))
-          return false;
-      return true;
+      return ev && ev->known && ev->is_int;
     }
-    return false;
-  };
+  }
+  return false;
+}
+
+bool Lowerer::may_contain_dyn(const Expr& a, bool include_1d_slices,
+                              int depth) {
+  if (depth > 8 || mir::language_scalar(a)) return false;
   const auto is_known_int = [&](const Expr& ex) {
-    return is_known_int_rec(is_known_int_rec, ex, 0);
+    return is_pure_static_known_int(ex);
   };
   if (a.kind == Expr::Var)
     if (const Binding* b = lookup(a.name)) return b->val.is_dyn();
@@ -11708,31 +11418,8 @@ optional<Val> Lowerer::try_dyn_indexed(const Val& base,
                          ((base.is_dyn() && base.dyn_rank() >= 2) ||
                           (!base.is_dyn() && base.cap_dims().size() >= 2));
 
-  auto is_static_known_int = [&](auto&& self, const Expr& ex,
-                                 int depth) -> bool {
-    if (depth > 4) return false;
-    long v = 0;
-    if (try_int(ex, &v)) return true;
-    if (ex.kind == Expr::Var) {
-      const Binding* b = lookup(ex.name);
-      return b && b->val.scalar() && b->val.is_int && b->val.known;
-    }
-    if (ex.kind == Expr::Indexed && !ex.args.empty() &&
-        ex.args[0].kind == Expr::Var) {
-      Binding* b = find_local(ex.args[0].name);
-      const Val* ev = (b && b->val.known && b->val.is_int)
-                          ? &b->val
-                          : lookup_extern_int_array(ex.args[0], b);
-      if (!ev || !ev->known || !ev->is_int) return false;
-      for (size_t k = 1; k < ex.args.size(); ++k) {
-        if (ex.args[k].kind != Expr::IndexSingle ||
-            ex.args[k].args.size() != 1 ||
-            !self(self, ex.args[k].args[0], depth + 1))
-          return false;
-      }
-      return true;
-    }
-    return false;
+  auto is_static_known_int = [&](auto&&, const Expr& ex, int depth) -> bool {
+    return is_pure_static_known_int(ex, depth);
   };
   bool has_multi = false;
   bool has_rt_range = false;
@@ -11761,9 +11448,6 @@ optional<Val> Lowerer::try_dyn_indexed(const Val& base,
       if (ix.kind == Expr::IndexMulti && !ix.args.empty() &&
           may_contain_dyn(ix.args[0], true))
         idx_dyn = true;
-      if (ix.kind == Expr::IndexMulti && !ix.args.empty() &&
-          may_contain_bounded(ix.args[0], true))
-        idx_dyn = true;
     }
     if (!idx_dyn) return nullopt;
   }
@@ -11772,7 +11456,7 @@ optional<Val> Lowerer::try_dyn_indexed(const Val& base,
   // peel one outer dimension via a zero-padding DynView slice, then recurse.
   if (base.kind == ViewKind::Array && base.leaf != ViewKind::Flat &&
       idx.size() >= 2 && idx[0].kind == Expr::IndexSingle && !base.is_dyn() &&
-      !base.is_bounded()) {
+      true) {
     const vector<int64_t>& ds = base.static_dims();
     const size_t ad = base.array_depth();
     if (ad >= 1 && ds.size() > ad) {
@@ -11831,7 +11515,7 @@ optional<Val> Lowerer::try_dyn_indexed(const Val& base,
       return out;
     }
     if (idx[0].kind == Expr::IndexBetween && idx[0].args.size() == 2) {
-      if (!base.is_dyn() && !base.is_bounded() &&
+      if (!base.is_dyn() &&
           is_fixed_width_affine_bounds_pure(idx[0].args[0], idx[0].args[1],
                                             base.static_len()))
         return nullopt;
@@ -11876,8 +11560,7 @@ optional<Val> Lowerer::try_dyn_indexed(const Val& base,
     }
     if (idx[0].kind == Expr::IndexMulti && idx[0].args.size() == 1) {
       const Val iv = expr(idx[0].args[0]);
-      if (!base.is_dyn() && !base.is_bounded() && !iv.is_dyn() &&
-          !iv.is_bounded() && idx[0].args[0].data_only)
+      if (!base.is_dyn() && !iv.is_dyn() && idx[0].args[0].data_only)
         return nullopt;
       const Val idx0 = dyn_eval_idx_vec0(iv, ext, "vector[multi] indexing");
       ValueId bv = (base.is_int && !base.is_dyn())
@@ -12005,31 +11688,8 @@ bool Lowerer::try_dyn_assign(const Stmt& s, Binding* target, const Val& base,
   const bool whole =
       std::all_of(s.lhs_idx.begin(), s.lhs_idx.end(),
                   [](const Expr& i) { return i.kind == Expr::IndexAll; });
-  auto is_static_known_int = [&](auto&& self, const Expr& ex,
-                                 int depth) -> bool {
-    if (depth > 4) return false;
-    long v = 0;
-    if (try_int(ex, &v)) return true;
-    if (ex.kind == Expr::Var) {
-      const Binding* b = lookup(ex.name);
-      return b && b->val.scalar() && b->val.is_int && b->val.known;
-    }
-    if (ex.kind == Expr::Indexed && !ex.args.empty() &&
-        ex.args[0].kind == Expr::Var) {
-      Binding* b = find_local(ex.args[0].name);
-      const Val* ev = (b && b->val.known && b->val.is_int)
-                          ? &b->val
-                          : lookup_extern_int_array(ex.args[0], b);
-      if (!ev || !ev->known || !ev->is_int) return false;
-      for (size_t k = 1; k < ex.args.size(); ++k) {
-        if (ex.args[k].kind != Expr::IndexSingle ||
-            ex.args[k].args.size() != 1 ||
-            !self(self, ex.args[k].args[0], depth + 1))
-          return false;
-      }
-      return true;
-    }
-    return false;
+  auto is_static_known_int = [&](auto&&, const Expr& ex, int depth) -> bool {
+    return is_pure_static_known_int(ex, depth);
   };
   bool has_multi = false, has_rt_range = false;
   for (const Expr& ix : s.lhs_idx) {
@@ -12053,8 +11713,7 @@ bool Lowerer::try_dyn_assign(const Stmt& s, Binding* target, const Val& base,
     bool idx_dyn = false;
     for (const Expr& ix : s.lhs_idx)
       if (ix.kind == Expr::IndexMulti && !ix.args.empty() &&
-          (may_contain_dyn(ix.args[0], true) ||
-           may_contain_bounded(ix.args[0], true)))
+          may_contain_dyn(ix.args[0], true))
         idx_dyn = true;
     if (!idx_dyn) return false;
   }
@@ -12097,7 +11756,7 @@ bool Lowerer::try_dyn_assign(const Stmt& s, Binding* target, const Val& base,
   }
 
   require_assigned(s.lhs);
-  const bool was_static = !base.is_dyn() && !base.is_bounded();
+  const bool was_static = !base.is_dyn();
   const Elem elem = base.is_int ? Elem::I32 : Elem::F64;
   const uint8_t rank = natural_dyn_rank(base);
   Val db = to_dyn(base, rank, elem);
@@ -13217,8 +12876,10 @@ optional<Val> Lowerer::try_dyn_rep_append(const Expr& e,
         if (v.scalar()) return {c1(), c1()};
         return {active_len(v), c1()};
       };
-      const auto [ra, ca] = mat_rc(a);
-      const auto [rb, cb] = mat_rc(b);
+      const pair<ValueId, ValueId> rca = mat_rc(a);
+      const pair<ValueId, ValueId> rcb = mat_rc(b);
+      const ValueId ra = rca.first, ca = rca.second;
+      const ValueId rb = rcb.first, cb = rcb.second;
       if (by_row)
         reject_if_args(b_, b_.cmp(CmpOp::Ne, ca, cb),
                        MessageError::InvalidArgument,
@@ -13327,6 +12988,19 @@ optional<Val> Lowerer::try_dyn_rep_append(const Expr& e,
 optional<Val> Lowerer::try_dyn_matrix_fn(const Expr& e) {
   if (e.fn_lib != Expr::Lib::StanLib || e.args.empty()) return nullopt;
   if (!any_arg_may_contain_dyn(e, true)) return nullopt;
+  if (e.name == "diag_matrix" && e.args.size() == 1) {
+    bool any_dyn = false;
+    vector<Val> args = eval_args_checked_dyn(e, &any_dyn);
+    if (!any_dyn) return fallthrough_with_pre_eval(e, std::move(args));
+    const Val v = to_dyn(to_real(args[0]), 1, Elem::F64);
+    const ValueId n = b_.dyn_dim(v.v, 0);
+    Val out = dyn_alloc_val(ViewKind::Matrix, ViewKind::Flat, {n, n}, false,
+                            DynInitKind::Zero);
+    out.v = bounded_1d_loop(b_, out.v, n, [&](ValueId i, ValueId acc) {
+      return b_.dyn_store(acc, {i, i}, b_.dyn_load(v.v, {i}));
+    });
+    return out;
+  }
   if (e.name == "quad_form_diag" && e.args.size() == 2) {
     bool any_dyn = false;
     vector<Val> args = eval_args_checked_dyn(e, &any_dyn);
@@ -13356,18 +13030,8 @@ optional<Val> Lowerer::try_dyn_matrix_fn(const Expr& e) {
   return nullopt;
 }
 
-ValueId Lowerer::check_bounded_dim(ValueId d, int64_t cap, const char* label) {
-  const ValueId bad = b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Lt, d, c0()),
-                                b_.cmp(CmpOp::Gt, d, i32_k(b_, cap)));
-  return reject_if_args_pass(
-      b_, bad, d, MessageError::Domain,
-      {string(label) + " is ", ", but must be between 0 and " + to_string(cap)},
-      {d}, true);
-}
-
 ValueId Lowerer::active_rows(const Val& v) {
   if (v.is_dyn()) return dyn_dim(v, 0);
-  if (v.rt_rows().valid()) return v.rt_rows();
   return b_.constant_i32(
       (int32_t)(v.kind == ViewKind::Matrix ? v.cap_rows() : v.cap_len()));
 }
@@ -13376,493 +13040,14 @@ ValueId Lowerer::active_cols(const Val& v) {
   if (v.is_dyn())
     return v.kind == ViewKind::Matrix && v.dyn_rank() >= 2 ? dyn_dim(v, 1)
                                                            : c1();
-  if (v.rt_cols().valid()) return v.rt_cols();
   return b_.constant_i32(
       (int32_t)(v.kind == ViewKind::Matrix ? v.cap_cols() : 1));
 }
 
 ValueId Lowerer::active_len(const Val& v) {
   if (v.is_dyn()) return dyn_len(v);
-  if (v.kind == ViewKind::Matrix) {
-    if (!v.is_bounded()) return i32_k(b_, v.cap_len());
-    return b_.binary(BinaryOp::IMul, active_rows(v), active_cols(v));
-  }
+  if (v.kind == ViewKind::Matrix) return i32_k(b_, v.cap_len());
   return active_rows(v);
-}
-
-Val Lowerer::bounded_zero_container(ViewKind kind, ViewKind leaf, int64_t max_r,
-                                    int64_t max_c, int64_t max_len,
-                                    vector<int64_t> dims, bool is_int,
-                                    ValueId rt_r, ValueId rt_c) {
-  Val out;
-  out.kind = kind;
-  out.leaf = leaf;
-  out.set_cap_rows(max_r);
-  out.set_cap_cols(max_c);
-  out.set_cap_len(max_len);
-  out.set_cap_dims(std::move(dims));
-  out.is_int = is_int;
-  out.set_rt_rows(rt_r);
-  out.set_rt_cols(rt_c);
-  if (max_len == 0) {
-    out.known = true;
-    return out;
-  }
-  out.v = b_.broadcast(b_.constant(0.0), Type::vec((int32_t)max_len));
-  return out;
-}
-
-Val Lowerer::make_bounded_1d(const Val& base, ValueId lo0, ValueId len,
-                             int64_t cap, ViewKind kind, bool is_int) {
-  Val out = bounded_zero_container(
-      kind, ViewKind::Flat, 0, 0, cap,
-      kind == ViewKind::Array ? vector<int64_t>{cap} : vector<int64_t>{},
-      is_int, len, ValueId{});
-  if (cap == 0) return out;
-  const ValueId bv = materialize(base);
-  out.v = bounded_1d_loop(b_, out.v, len, [&](ValueId k, ValueId carried) {
-    const ValueId src_i = i32_add(b_, lo0, k);
-    return b_.insert(carried, {k}, b_.extract(bv, {src_i}));
-  });
-  return out;
-}
-
-Val Lowerer::make_bounded_matrix(const Val& base, ValueId r0, ValueId c0,
-                                 ValueId rt_r, ValueId rt_c, int64_t max_r,
-                                 int64_t max_c) {
-  if (max_r * max_c == 0)
-    return bounded_zero_container(ViewKind::Matrix, ViewKind::Flat, max_r,
-                                  max_c, 0, {}, false, rt_r, rt_c);
-  const ValueId bv = materialize(base);
-  const ValueId src_ld = i32_k(b_, base.cap_rows());
-  return fill_bounded_mat_2d(
-      max_r, max_c, rt_r, rt_c, false, [&](ValueId i, ValueId j) {
-        const ValueId sidx =
-            mat_offset_2d(b_, i32_add(b_, r0, i), i32_add(b_, c0, j), src_ld);
-        return b_.extract(bv, {sidx});
-      });
-}
-
-Val Lowerer::bounded_fill_scalar(ViewKind kind, int64_t max_r, int64_t max_c,
-                                 ValueId rt_r, ValueId rt_c, bool is_int,
-                                 const Val& fill_val) {
-  const bool is_mat = kind == ViewKind::Matrix;
-  const int64_t max_len = is_mat ? max_r * max_c : max_r;
-  const bool is_pos_zero =
-      fill_val.known && fill_val.kv[0] == 0.0 && !std::signbit(fill_val.kv[0]);
-  if (is_mat && max_len != 0 && !is_pos_zero) {
-    const ValueId fv = materialize(to_real(fill_val));
-    return fill_bounded_mat_2d(max_r, max_c, rt_r, rt_c, is_int,
-                               [&](ValueId, ValueId) { return fv; });
-  }
-  vector<int64_t> dims;
-  if (kind == ViewKind::Array) dims = {max_len};
-  Val out = bounded_zero_container(kind, ViewKind::Flat, is_mat ? max_r : 0,
-                                   is_mat ? max_c : 0, max_len, std::move(dims),
-                                   is_int, rt_r, is_mat ? rt_c : ValueId{});
-  if (max_len == 0 || is_pos_zero) return out;
-  const ValueId fv = materialize(to_real(fill_val));
-  out.v = bounded_1d_loop(b_, out.v, rt_r, [&](ValueId k, ValueId carried) {
-    return b_.insert(carried, {k}, fv);
-  });
-  return out;
-}
-
-optional<pair<int64_t, ValueId>> Lowerer::eval_bounded_ext(const Expr& d,
-                                                           const char* label,
-                                                           bool refuse_on_fail,
-                                                           const Val* pre) {
-  const auto fail = [&]() -> optional<pair<int64_t, ValueId>> {
-    if (refuse_on_fail)
-      refuse_unknown_int(
-          "an extent or index is not an integer known at compile time" +
-          brief(d));
-    return nullopt;
-  };
-  const Val dv = pre ? *pre : expr(d);
-  if (!is_int_scalar(dv)) return fail();
-  if (dv.known) {
-    const int64_t kv = (int64_t)dv.kv[0];
-    if (refuse_on_fail && (kv < 0 || kv > kMaxBoundedCap)) return fail();
-    return std::make_pair(std::max<int64_t>(0, kv), ValueId{});
-  }
-  const auto hi = int_hi_of(dv);
-  if (!hi || *hi < 0 || *hi > kMaxBoundedCap) return fail();
-  return std::make_pair(*hi, check_bounded_dim(materialize(dv), *hi, label));
-}
-
-ValueId Lowerer::require_bounded_idx(const Expr& ix, ValueId ext,
-                                     const char* label) {
-  const Val iv = expr(ix.args[0]);
-  if (!is_int_scalar(iv)) refuse("an index must be an int");
-  return check_idx_1_to(b_, materialize(iv), ext, label);
-}
-
-bool Lowerer::try_bounded_declare(const Stmt& s) {
-  // Transformed data (including user functions called from it) must keep
-  // exact sizes for DataMap export and static-offset reads; never widen
-  // declarations to a bounded capacity during prepare_data.
-  if (in_prepare_data_) return false;
-  const mir::SizedType& type = s.decl_type;
-  const bool is_vec = type.base == "SVector" || type.base == "SRowVector";
-  const bool is_mat = type.base == "SMatrix";
-  const bool is_arr = type.base == "SArray";
-  if ((!is_vec && !is_mat && !is_arr) || (is_arr && type.dims.size() != 1))
-    return false;
-  // Check whether every extent is statically known; if so, leave static path.
-  long sv = 0;
-  if (std::all_of(type.dims.begin(), type.dims.end(),
-                  [&](const Expr& d) { return try_int(d, &sv); }))
-    return false;
-  if (should_prefer_unroll(UnrollSite::BoundedDeclare)) return false;
-  // Evaluate dims and confirm every dynamic dim has a compile-time upper bound.
-  vector<int64_t> caps;
-  vector<ValueId> rts;
-  bool any_dyn = false;
-  for (const Expr& d : type.dims) {
-    if (try_int(d, &sv)) {
-      caps.push_back(std::max<int64_t>(0, sv));
-      rts.push_back(ValueId{});
-      continue;
-    }
-    const auto ext = eval_bounded_ext(d, "container size", false);
-    if (!ext) return false;
-    caps.push_back(ext->first);
-    rts.push_back(ext->second);
-    any_dyn = any_dyn || ext->second.valid();
-  }
-  if (!any_dyn) return false;
-  const int64_t max_r = is_mat ? caps[0] : 0;
-  const int64_t max_c = is_mat ? caps[1] : 0;
-  const int64_t max_len = is_mat ? max_r * max_c : caps[0];
-  if (max_len > kMaxBoundedCap) return false;
-  const ViewKind kind = is_mat   ? ViewKind::Matrix
-                        : is_arr ? ViewKind::Array
-                                 : leaf_of_base(type.base);
-  const bool is_int = is_arr && type.elem_base == "SInt";
-  vector<int64_t> dims = is_arr ? vector<int64_t>{max_len} : vector<int64_t>{};
-  Val v =
-      bounded_zero_container(kind, ViewKind::Flat, max_r, max_c, max_len, dims,
-                             is_int, rts[0], is_mat ? rts[1] : ValueId{});
-  const bool var_type =
-      !s.decl_data_only && frame().locals && !opts.in_write_array && !v.is_int;
-  if (s.has_init && s.init.kind != Expr::Unsupported) {
-    Val init = expr(s.init);
-    if (!is_int) init = to_real(init);
-    if (init.scalar() || init.is_int != is_int)
-      refuse_cat("initializer of ", s.decl_id, " does not match its type");
-    v = assign_bounded_whole(v, init, s.decl_id);
-  }
-  bind(s.decl_id, v, var_type);
-  return true;
-}
-
-optional<Val> Lowerer::try_bounded_indexed(const Val& base,
-                                           const vector<Expr>& idx) {
-  if (base.scalar() || idx.empty()) return nullopt;
-  if (in_prepare_data_ && !base.is_bounded()) return nullopt;
-  const bool is_1d = is_1d_container(base);
-  const bool is_mat = base.kind == ViewKind::Matrix;
-
-  const auto resolve_mat_slice =
-      [&](const Expr& ax, ValueId ext, const char* lbl_min,
-          const char* lbl_max) -> pair<ValueId, ValueId> {
-    if (ax.kind == Expr::IndexAll) return {c0(), ext};
-    const Val lo_v = expr(ax.args[0]);
-    const Val hi_v = expr(ax.args[1]);
-    if (!is_int_scalar(lo_v) || !is_int_scalar(hi_v))
-      refuse("matrix range bounds must be integers");
-    const auto [lo_c, hi_c] = check_range_1_to(
-        b_, materialize(lo_v), materialize(hi_v), ext, lbl_min, lbl_max);
-    const ValueId lo0 = i32_sub1(b_, lo_c);
-    return {lo0, i32_range_len(b_, lo_c, hi_c)};
-  };
-  // Bounded 1D single index v[i] checked against runtime active length.
-  if (is_1d && base.is_bounded() && idx.size() == 1 &&
-      idx[0].kind == Expr::IndexSingle) {
-    const ValueId checked =
-        require_bounded_idx(idx[0], active_len(base), "vector[uni] indexing");
-    Val r;
-    r.is_int = base.is_int;
-    ValueId elem = b_.extract(materialize(base),
-                              {b_.binary(BinaryOp::ISub, checked, c1())});
-    r.v = base.is_int ? to_i32(b_, elem) : elem;
-    return r;
-  }
-
-  // Bounded 1D runtime range slice v[lo:hi].
-  if (is_1d && idx.size() == 1 && idx[0].kind == Expr::IndexBetween &&
-      idx[0].args.size() == 2) {
-    if (!base.is_bounded()) {
-      if (should_prefer_unroll(UnrollSite::BoundedSlice)) return nullopt;
-      if (is_fixed_width_affine_bounds_pure(idx[0].args[0], idx[0].args[1],
-                                            base.cap_len()))
-        return nullopt;
-    }
-    long l = 0, h = 0;
-    const bool lit_bounds =
-        try_int(idx[0].args[0], &l) && try_int(idx[0].args[1], &h);
-    if (!base.is_bounded() && lit_bounds) return nullopt;
-    const auto [lo0, len] = resolve_mat_slice(idx[0], active_len(base),
-                                              "vector[min_max] min indexing",
-                                              "vector[min_max] max indexing");
-    return make_bounded_1d(base, lo0, len, base.cap_len(), base.kind,
-                           base.is_int);
-  }
-
-  // Bounded matrix single index M[i, j].
-  if (is_mat && base.is_bounded() && idx.size() == 2 &&
-      idx[0].kind == Expr::IndexSingle && idx[1].kind == Expr::IndexSingle) {
-    const Val rv = expr(idx[0].args[0]);
-    const Val cv = expr(idx[1].args[0]);
-    if (!is_int_scalar(rv) || !is_int_scalar(cv))
-      refuse("matrix indices must be integers");
-    const ValueId off =
-        bounded_mat_idx_off(base, rv, cv, "matrix[uni,uni] row indexing",
-                            "matrix[uni,uni] column indexing");
-    return make_val(b_.extract(materialize(base), {off}));
-  }
-
-  // Bounded matrix single-row / single-column slice:
-  //   A[i], A[i, :], A[i, c1:c2]  -> RowVector (cap base.cols)
-  //   A[:, j], A[r1:r2, j]        -> Vector (cap base.rows)
-  if (is_mat && base.is_bounded() &&
-      ((idx.size() == 1 && idx[0].kind == Expr::IndexSingle) ||
-       (idx.size() == 2 && ((idx[0].kind == Expr::IndexSingle &&
-                             (idx[1].kind == Expr::IndexAll ||
-                              idx[1].kind == Expr::IndexBetween)) ||
-                            (idx[1].kind == Expr::IndexSingle &&
-                             (idx[0].kind == Expr::IndexAll ||
-                              idx[0].kind == Expr::IndexBetween)))))) {
-    const bool single_row = idx[0].kind == Expr::IndexSingle;
-    const ValueId fixed_ext =
-        single_row ? active_rows(base) : active_cols(base);
-    const ValueId fixed1 =
-        require_bounded_idx(idx[single_row ? 0 : 1], fixed_ext,
-                            single_row ? "matrix[uni,...] row indexing"
-                                       : "matrix[...,uni] column indexing");
-    const ValueId fixed0 = i32_sub1(b_, fixed1);
-    const ValueId span_ext = single_row ? active_cols(base) : active_rows(base);
-    const auto span =
-        (single_row && idx.size() == 1)
-            ? pair<ValueId, ValueId>{c0(), span_ext}
-            : resolve_mat_slice(
-                  idx[single_row ? 1 : 0], span_ext,
-                  single_row ? "matrix[uni, min_max] min column indexing"
-                             : "matrix[min_max, uni] min row indexing",
-                  single_row ? "matrix[uni, min_max] max column indexing"
-                             : "matrix[min_max, uni] max row indexing");
-    const ValueId s0 = span.first, cnt = span.second;
-    const int64_t cap = single_row ? base.cap_cols() : base.cap_rows();
-    Val out = bounded_zero_container(
-        single_row ? ViewKind::RowVector : ViewKind::Vector, ViewKind::Flat, 0,
-        0, cap, {}, false, cnt, ValueId{});
-    if (cap == 0) return out;
-    const ValueId bv = materialize(base);
-    const ValueId ld = i32_k(b_, base.cap_rows());
-    out.v = bounded_1d_loop(b_, out.v, cnt, [&](ValueId k, ValueId carried) {
-      const ValueId pos = i32_add(b_, s0, k);
-      const ValueId off = single_row ? mat_offset_2d(b_, fixed0, pos, ld)
-                                     : mat_offset_2d(b_, pos, fixed0, ld);
-      return b_.insert(carried, {k}, b_.extract(bv, {off}));
-    });
-    return out;
-  }
-
-  // Bounded matrix submatrix slice M[r1:r2, c1:c2] (including `:` axes).
-  if (is_mat && idx.size() <= 2) {
-    bool has_rt_between = false;
-    for (const Expr& ax : idx) {
-      if (ax.kind == Expr::IndexBetween && ax.args.size() == 2) {
-        long l = 0, h = 0;
-        if (!try_int(ax.args[0], &l) || !try_int(ax.args[1], &h))
-          has_rt_between = true;
-      } else if (ax.kind != Expr::IndexAll) {
-        if (base.is_bounded()) refuse("unsupported indexing on bounded matrix");
-        return nullopt;
-      }
-    }
-    if (!has_rt_between && !base.is_bounded()) return nullopt;
-    if (!base.is_bounded() && should_prefer_unroll(UnrollSite::BoundedSlice))
-      return nullopt;
-    const auto resolve_axis = [&](size_t a, ValueId ext, const char* lbl_min,
-                                  const char* lbl_max) {
-      if (a >= idx.size()) return pair<ValueId, ValueId>{c0(), ext};
-      return resolve_mat_slice(idx[a], ext, lbl_min, lbl_max);
-    };
-    const auto [r0, rt_r] =
-        resolve_axis(0, active_rows(base), "matrix[min_max] min row indexing",
-                     "matrix[min_max] max row indexing");
-    const auto [c0, rt_c] = resolve_axis(
-        1, active_cols(base), "matrix[..., min_max] min column indexing",
-        "matrix[..., min_max] max column indexing");
-    return make_bounded_matrix(base, r0, c0, rt_r, rt_c, base.cap_rows(),
-                               base.cap_cols());
-  }
-  if (base.is_bounded()) refuse("unsupported indexing on bounded container");
-  return nullopt;
-}
-
-bool Lowerer::try_bounded_assign(const Stmt& s, Binding* target,
-                                 const Val& base, const Val& rhs) {
-  if (!base.is_bounded() && !rhs.is_bounded()) return false;
-  const bool whole =
-      std::all_of(s.lhs_idx.begin(), s.lhs_idx.end(),
-                  [](const Expr& i) { return i.kind == Expr::IndexAll; });
-  if (whole) {
-    if (base.scalar() || rhs.scalar() || base.kind != rhs.kind) return false;
-    target->val = assign_bounded_whole(base, rhs, s.lhs);
-    note_assigned(s.lhs);
-    return true;
-  }
-  if (!base.is_bounded()) return false;
-  const bool is_1d = is_1d_container(base);
-  if (is_1d && s.lhs_idx.size() == 1 &&
-      s.lhs_idx[0].kind == Expr::IndexSingle && rhs.scalar()) {
-    const ValueId c_i = require_bounded_idx(s.lhs_idx[0], active_len(base),
-                                            "vector[uni] assign");
-    const ValueId idx0 = i32_sub1(b_, c_i);
-    ValueId rv = materialize(rhs);
-    if (base.is_int) rv = to_f64(b_, rv);
-    target->val = with_value(base, b_.insert(materialize(base), {idx0}, rv));
-    return true;
-  }
-  if (base.kind == ViewKind::Matrix && s.lhs_idx.size() == 2 &&
-      s.lhs_idx[0].kind == Expr::IndexSingle &&
-      s.lhs_idx[1].kind == Expr::IndexSingle && rhs.scalar()) {
-    const Val rv_i = expr(s.lhs_idx[0].args[0]);
-    const Val cv_i = expr(s.lhs_idx[1].args[0]);
-    if (!is_int_scalar(rv_i) || !is_int_scalar(cv_i))
-      refuse("matrix indices must be integers");
-    const ValueId off =
-        bounded_mat_idx_off(base, rv_i, cv_i, "matrix[uni,uni] assign row",
-                            "matrix[uni,uni] assign column");
-    target->val =
-        with_value(base, b_.insert(materialize(base), {off}, materialize(rhs)));
-    return true;
-  }
-  if (base.is_bounded())
-    refuse_cat("unsupported indexed assignment on bounded container ", s.lhs);
-  return false;
-}
-
-optional<Val> Lowerer::narrow_bounded_rhs(const string& lhs,
-                                          const Selection& sel,
-                                          const Val& rhs) {
-  if (sel.collapsed) refuse("assignment of a container to one element");
-  const auto reject_mismatch = [&](ValueId cond) {
-    reject_if_args(b_, cond, MessageError::InvalidArgument,
-                   {"assign: " + lhs + " size mismatch"});
-  };
-  const int64_t cells = (int64_t)sel.offsets.size();
-  if (rhs.kind == ViewKind::Matrix) {
-    if (sel.shape.kind != ViewKind::Matrix ||
-        sel.shape.cap_rows() > rhs.cap_rows() ||
-        sel.shape.cap_cols() > rhs.cap_cols()) {
-      emit_reject(b_, MessageError::InvalidArgument,
-                  {"assign: " + lhs + " size mismatch"});
-      return nullopt;
-    }
-    const int64_t dst_r = sel.shape.cap_rows(), dst_c = sel.shape.cap_cols();
-    reject_mismatch(b_.binary(
-        BinaryOp::Or, b_.cmp(CmpOp::Ne, active_rows(rhs), i32_k(b_, dst_r)),
-        b_.cmp(CmpOp::Ne, active_cols(rhs), i32_k(b_, dst_c))));
-    if (cells == 0) return nullopt;
-    Val out = rhs;
-    out.set_cap_rows(dst_r);
-    out.set_cap_cols(dst_c);
-    out.set_cap_len(dst_r * dst_c);
-    clear_runtime_bounds(out);
-    if (dst_r != rhs.cap_rows() || dst_c != rhs.cap_cols()) {
-      vector<int32_t> idxs;
-      idxs.reserve((size_t)out.cap_len());
-      for (int64_t c = 0; c < dst_c; ++c)
-        for (int64_t r = 0; r < dst_r; ++r)
-          idxs.push_back((int32_t)(c * rhs.cap_rows() + r));
-      out.v = b_.gather(materialize(rhs), b_.constant_ivec(idxs));
-    }
-    return out;
-  }
-  if (!is_1d_container(rhs))
-    refuse_cat("unsupported assignment from bounded container to ", lhs);
-  if (cells == 0) {
-    reject_mismatch(b_.cmp(CmpOp::Ne, active_len(rhs), c0()));
-    return nullopt;
-  }
-  if (rhs.cap_len() < cells) {
-    defer_invalid("assign: " + lhs + " size mismatch");
-    return nullopt;
-  }
-  reject_mismatch(b_.cmp(CmpOp::Ne, active_len(rhs), i32_k(b_, cells)));
-  Val out = rhs;
-  out.set_cap_len(cells);
-  if (out.kind == ViewKind::Array) out.set_cap_dims({cells});
-  clear_runtime_bounds(out);
-  if (cells != rhs.cap_len())
-    out.v = b_.gather_run(materialize(rhs), c0(), (int32_t)cells);
-  return out;
-}
-
-optional<Val> Lowerer::try_bounded_shape_query(const Expr&,
-                                               const BuiltinSpec& q,
-                                               const Val& v) {
-  if (!v.is_bounded()) return nullopt;
-  const auto bounded_int = [](ValueId id, int64_t hi) {
-    Val r = make_val(id, true);
-    set_int_bounds(&r, 0, hi);
-    return r;
-  };
-  switch (q.shape_query) {
-    case BuiltinShapeQueryKind::Rows:
-      if (v.kind == ViewKind::RowVector) return known_scalar(1, true);
-      return bounded_int(active_rows(v), v.kind == ViewKind::Matrix
-                                             ? v.cap_rows()
-                                             : v.cap_len());
-    case BuiltinShapeQueryKind::Cols:
-      if (v.kind == ViewKind::Vector) return known_scalar(1, true);
-      return bounded_int(
-          v.kind == ViewKind::Matrix ? active_cols(v) : active_rows(v),
-          v.kind == ViewKind::Matrix ? v.cap_cols() : v.cap_len());
-    case BuiltinShapeQueryKind::Size:
-      if (v.kind == ViewKind::Array)
-        return bounded_int(active_rows(v), v.cap_dims().empty()
-                                               ? v.cap_len()
-                                               : v.cap_dims().front());
-      return bounded_int(active_len(v), v.cap_len());
-    case BuiltinShapeQueryKind::NumElements:
-      return bounded_int(active_len(v), v.cap_len());
-    case BuiltinShapeQueryKind::Dims: {
-      // Match Stan Math's dims(): vector -> {n, 1}, row_vector -> {1, n},
-      // matrix -> {r, c}, 1D array -> {n}.
-      vector<ValueId> ds;
-      if (v.kind == ViewKind::Matrix) {
-        ds = {active_rows(v), active_cols(v)};
-      } else if (v.kind == ViewKind::Vector) {
-        ds = {active_len(v), c1()};
-      } else if (v.kind == ViewKind::RowVector) {
-        ds = {c1(), active_len(v)};
-      } else if (v.kind == ViewKind::Array && v.array_depth() == 1 &&
-                 v.leaf == ViewKind::Flat) {
-        ds = {active_len(v)};
-      } else {
-        refuse("dims: unsupported bounded container shape");
-      }
-      Val out;
-      out.kind = ViewKind::Array;
-      out.leaf = ViewKind::Flat;
-      out.is_int = true;
-      out.set_cap_len((int64_t)ds.size());
-      out.set_cap_dims({out.cap_len()});
-      vector<ValueId> fds;
-      fds.reserve(ds.size());
-      for (ValueId d : ds) fds.push_back(to_f64(b_, d));
-      out.v =
-          fds.size() == 1 ? b_.broadcast(fds[0], Type::vec(1)) : b_.concat(fds);
-      return out;
-    }
-    default:
-      refuse("unsupported shape query on bounded container");
-  }
 }
 
 Val Lowerer::fallthrough_with_pre_eval(const Expr& e, vector<Val> args) {
@@ -13886,455 +13071,6 @@ Val Lowerer::fallthrough_with_pre_eval(const Expr& e, vector<Val> args) {
   return call(e);
 }
 
-bool Lowerer::may_contain_bounded(const Expr& a, bool include_1d_slices,
-                                  int depth) {
-  if (depth > 8 || mir::language_scalar(a)) return false;
-  const auto known_int_var = [&](const string& nm) {
-    const Binding* b = lookup(nm);
-    return b && b->val.scalar() && b->val.is_int && b->val.known;
-  };
-  auto is_known_int_rec = [&](auto&& self, const Expr& ex, int d) -> bool {
-    if (d > 4) return false;
-    if (is_known_int_expr_pure(ex, known_int_var)) return true;
-    if (ex.kind == Expr::Indexed && !ex.args.empty() &&
-        ex.args[0].kind == Expr::Var) {
-      Binding* b = find_local(ex.args[0].name);
-      const Val* ev = (b && b->val.known && b->val.is_int)
-                          ? &b->val
-                          : lookup_extern_int_array(ex.args[0], b);
-      if (!ev || !ev->known || !ev->is_int) return false;
-      for (size_t k = 1; k < ex.args.size(); ++k)
-        if (ex.args[k].kind != Expr::IndexSingle ||
-            ex.args[k].args.size() != 1 ||
-            !self(self, ex.args[k].args[0], d + 1))
-          return false;
-      return true;
-    }
-    return false;
-  };
-  const auto is_known_int = [&](const Expr& ex) {
-    return is_known_int_rec(is_known_int_rec, ex, 0);
-  };
-  if (a.kind == Expr::Var)
-    if (const Binding* b = lookup(a.name)) return b->val.is_bounded();
-  if (a.kind == Expr::Indexed && !a.args.empty()) {
-    if (a.args[0].kind == Expr::Var)
-      if (const Binding* b = lookup(a.args[0].name); b && b->val.is_bounded())
-        return true;
-    const bool check_rt_slice =
-        include_1d_slices ||
-        (a.args.size() == 3 && a.args[0].unsized.leaf == UnsizedLeaf::Matrix);
-    if (check_rt_slice) {
-      for (size_t k = 1; k < a.args.size(); ++k) {
-        const Expr& ix = a.args[k];
-        if (ix.kind == Expr::IndexBetween && ix.args.size() == 2) {
-          if (!is_known_int(ix.args[0]) || !is_known_int(ix.args[1]))
-            return true;
-        } else if (ix.kind == Expr::IndexUpfrom && ix.args.size() == 1 &&
-                   !is_known_int(ix.args[0])) {
-          return true;
-        }
-      }
-    }
-    return may_contain_bounded(a.args[0], include_1d_slices, depth + 1);
-  }
-  if (a.kind == Expr::FunApp || a.kind == Expr::TernaryIf) {
-    if (a.kind == Expr::FunApp && a.fn_lib == Expr::Lib::StanLib &&
-        !a.args.empty()) {
-      if (const BuiltinSpec* ctor = shaped_builtin_spec(
-              a.name, a.args.size(), BuiltinShapePolicy::Constructor)) {
-        if ((ctor->constructor == BuiltinConstructor::Zeros ||
-             ctor->constructor == BuiltinConstructor::Ones) &&
-            a.args.size() == 1 && !is_known_int(a.args[0]))
-          return true;
-      }
-      if (const BuiltinSpec* sl = shaped_builtin_spec(
-              a.name, a.args.size(), BuiltinShapePolicy::SliceView)) {
-        if (sl->slice == BuiltinSlice::RepVector ||
-            sl->slice == BuiltinSlice::RepRowVector ||
-            sl->slice == BuiltinSlice::RepMatrix ||
-            sl->slice == BuiltinSlice::RepArray) {
-          for (size_t k = 1; k < a.args.size(); ++k)
-            if (!is_known_int(a.args[k])) return true;
-        }
-      }
-    }
-    if (a.kind == Expr::FunApp && a.fn_lib == Expr::Lib::UserDefined &&
-        !mir::language_scalar(a))
-      return true;
-    for (const Expr& sub : a.args)
-      if (may_contain_bounded(sub, include_1d_slices, depth + 1)) return true;
-  }
-  return false;
-}
-
-optional<Val> Lowerer::try_bounded_reduction(const Expr& e,
-                                             bool include_1d_slices) {
-  if (e.fn_lib != Expr::Lib::StanLib || e.args.empty()) return nullopt;
-  const string& nm = e.name;
-  const ReductionKind kind = classify_reduction(nm);
-  const bool r1 = is_unary_reduction(kind);
-  const bool r2 = is_binary_reduction(kind);
-  if (!r1 && !r2) return nullopt;
-  if (e.args.size() != (r2 ? 2u : 1u)) return nullopt;
-  // Zero-effect check: only intercept if at least one arg may contain a bounded
-  // container (otherwise let static/U3/U3b paths run untouched).
-  if (!any_arg_may_contain_bounded(e, include_1d_slices)) return nullopt;
-
-  const Val a = expr(e.args[0]);
-  Val b;
-  if (r2) b = expr(e.args[1]);
-  if (!a.is_bounded() && !(r2 && b.is_bounded())) {
-    // Route conservatively flagged static operands back through normal lowering
-    // (preserving compensated reductions and exact kernel dispatch) without
-    // re-evaluating any argument.
-    vector<Val> pre;
-    pre.push_back(std::move(a));
-    if (r2) pre.push_back(std::move(b));
-    return fallthrough_with_pre_eval(e, std::move(pre));
-  }
-  const bool integer = mir::is_unsized(e, UnsizedLeaf::Int);
-  const ValueId zero_i = c0();
-  // Map flat active index k in [0..rt_len) to storage offset in v.
-  const auto load_at = [&](const Val& v, ValueId k) -> ValueId {
-    ValueId off = k;
-    if (v.kind == ViewKind::Matrix) {
-      const ValueId rr = active_rows(v);
-      off = mat_offset_2d(b_, b_.binary(BinaryOp::IMod, k, rr),
-                          b_.binary(BinaryOp::IDiv, k, rr),
-                          i32_k(b_, v.cap_rows()));
-    }
-    const ValueId elem = b_.extract(materialize(v), {off});
-    return (v.is_int && !integer)  ? to_f64(b_, elem)
-           : (v.is_int && integer) ? to_i32(b_, elem)
-                                   : elem;
-  };
-  ValueId n_val = active_len(a);
-  if (r2) {
-    const ValueId nb = active_len(b);
-    n_val = reject_if_args_pass(
-        b_, b_.cmp(CmpOp::Ne, n_val, nb), n_val, MessageError::InvalidArgument,
-        {nm + ": size ", " and ", " must match"}, {n_val, nb}, true);
-  }
-  const ValueId nm1 = i32_sub1(b_, n_val);
-  const ValueId is_nonempty = b_.cmp(CmpOp::Gt, n_val, zero_i);
-  Val out;
-  out.is_int = integer;
-  out.v = emit_reduction_loop(
-      b_, kind, integer, !integer && !autodiff(e.args[0]), nm, n_val, zero_i,
-      nm1, is_nonempty,
-      [&](size_t idx, ValueId k) { return load_at(idx ? b : a, k); });
-  return out;
-}
-
-optional<Val> Lowerer::try_bounded_linalg(const Expr& e) {
-  if (should_prefer_unroll(UnrollSite::BoundedLinalg)) return nullopt;
-  if (e.fn_lib != Expr::Lib::StanLib || e.args.empty()) return nullopt;
-  const string& nm = e.name;
-  const size_t arity = e.args.size();
-  enum class BL {
-    None,
-    Chol,
-    Tri,
-    Spd,
-    InvSpd,
-    LogDet,
-    Det,
-    MnChol,
-    Mn,
-    Qf,
-    QfDiag,
-    MatMul
-  };
-  static constexpr struct {
-    string_view name;
-    uint8_t arity;
-    BL kind;
-  } kBlOps[] = {
-      {"cholesky_decompose", 1, BL::Chol},
-      {"mdivide_left_tri_low", 2, BL::Tri},
-      {"mdivide_left_spd", 2, BL::Spd},
-      {"inverse_spd", 1, BL::InvSpd},
-      {"log_determinant_spd", 1, BL::LogDet},
-      {"determinant", 1, BL::Det},
-      {"multi_normal_cholesky_lpdf", 3, BL::MnChol},
-      {"multi_normal_cholesky_log", 3, BL::MnChol},
-      {"multi_normal_lpdf", 3, BL::Mn},
-      {"multi_normal_log", 3, BL::Mn},
-      {"quad_form", 2, BL::Qf},
-      {"quad_form_diag", 2, BL::QfDiag},
-      {"multiply", 2, BL::MatMul},
-      {"Times__", 2, BL::MatMul},
-  };
-  BL kind = BL::None;
-  for (const auto& entry : kBlOps)
-    if (nm == entry.name && arity == entry.arity) {
-      kind = entry.kind;
-      break;
-    }
-  if (kind == BL::None) return nullopt;
-  if (kind == BL::MatMul &&
-      (mir::language_scalar(e.args[0]) || mir::language_scalar(e.args[1])))
-    return nullopt;
-
-  // Zero-effect peek: only intercept if an operand is (or contains) a bounded
-  // Var or a runtime-bounded 1D/2D slice (keeps static calls 100% untouched).
-  if (!any_arg_may_contain_bounded(e, true)) return nullopt;
-
-  bool any_bounded = false;
-  vector<Val> args = eval_args_checked_bounded(e, &any_bounded);
-  if (!any_bounded) return fallthrough_with_pre_eval(e, std::move(args));
-  vector<bool> ad;
-  ad.reserve(e.args.size());
-  for (const Expr& a : e.args) ad.push_back(autodiff(a));
-  for (Val& v : args) v = to_real(v);
-
-  auto dim_val = [&](ValueId i32) { return make_val(to_f64(b_, i32)); };
-  auto check_dim_eq = [&](ValueId a, ValueId b, const char* msg) -> ValueId {
-    return reject_if_args_pass(b_, b_.cmp(CmpOp::Ne, a, b), a,
-                               MessageError::InvalidArgument,
-                               {nm + ": " + string(msg)});
-  };
-  auto repack_1d = [&](const Val& v, int64_t cap) -> Val {
-    if (v.kind != ViewKind::Matrix && v.cap_len() == cap) return v;
-    return make_bounded_1d(v, c0(), active_len(v), cap, v.kind, false);
-  };
-  auto repack_mat = [&](const Val& v, int64_t max_r, int64_t max_c) -> Val {
-    if (v.kind == ViewKind::Matrix && v.cap_rows() == max_r &&
-        v.cap_cols() == max_c)
-      return v;
-    return make_bounded_matrix(v, c0(), c0(), active_rows(v), active_cols(v),
-                               max_r, max_c);
-  };
-  auto out_mat = [&](int64_t max_r, int64_t max_c, ValueId rt_r,
-                     ValueId rt_c) -> Val {
-    Val o = make_matrix_val(max_r, max_c);
-    o.set_rt_rows(rt_r);
-    o.set_rt_cols(rt_c);
-    return o;
-  };
-  auto out_vec = [&](int64_t max_n, ViewKind kind, ValueId rt_n) -> Val {
-    Val o = make_vec_val(kind, max_n);
-    o.set_rt_rows(rt_n);
-    return o;
-  };
-
-  if (kind == BL::Chol || kind == BL::InvSpd || kind == BL::LogDet ||
-      kind == BL::Det) {
-    const Val& A = args[0];
-    if (A.kind != ViewKind::Matrix)
-      refuse_cat(nm, ": argument must be a matrix");
-    const ValueId k =
-        check_dim_eq(active_rows(A), active_cols(A), "matrix must be square");
-    const int64_t max_n = std::max(A.cap_rows(), A.cap_cols());
-    const Val Ap = repack_mat(A, max_n, max_n);
-    const uint16_t op = kind == BL::Chol     ? OP_BOUNDED_CHOLESKY
-                        : kind == BL::InvSpd ? OP_BOUNDED_INVERSE_SPD
-                        : kind == BL::LogDet ? OP_BOUNDED_LOG_DET_SPD
-                                             : OP_BOUNDED_DETERMINANT;
-    const Val out = (kind == BL::Chol || kind == BL::InvSpd)
-                        ? out_mat(max_n, max_n, k, k)
-                        : Val{};
-    return kernel(op, {Ap, dim_val(k)}, out, 0, ad[0] ? 0x1 : 0x0,
-                  {(int32_t)max_n}, nm, {}, /*allow_bounded=*/true);
-  }
-
-  if (kind == BL::Tri || kind == BL::Spd || kind == BL::Qf) {
-    const Val& A = args[0];
-    const Val& B = args[1];
-    if (A.kind != ViewKind::Matrix)
-      refuse_cat(nm, ": first argument must be a matrix");
-    const bool b_vec = B.kind == ViewKind::Vector;
-    if (!b_vec && B.kind != ViewKind::Matrix)
-      refuse_cat(nm, ": second argument must be a vector or matrix");
-    const ValueId k_sq = check_dim_eq(active_rows(A), active_cols(A),
-                                      "first matrix must be square");
-    const ValueId k =
-        check_dim_eq(k_sq, active_rows(B), "dimensions must match");
-    const int64_t max_n = std::max(
-        {A.cap_rows(), A.cap_cols(), b_vec ? B.cap_len() : B.cap_rows()});
-    const int64_t max_m = b_vec ? 1 : B.cap_cols();
-    const ValueId m = b_vec ? c1() : active_cols(B);
-    const Val Ap = repack_mat(A, max_n, max_n);
-    const Val Bp = b_vec ? repack_1d(B, max_n) : repack_mat(B, max_n, max_m);
-    const uint16_t op = kind == BL::Tri   ? OP_BOUNDED_MDIVIDE_LEFT_TRI_LOW
-                        : kind == BL::Spd ? OP_BOUNDED_MDIVIDE_LEFT_SPD
-                                          : OP_BOUNDED_QUAD_FORM;
-    const uint8_t mask = ad_mask_of(ad);
-    const Val out = kind == BL::Qf
-                        ? (b_vec ? Val{} : out_mat(max_m, max_m, m, m))
-                        : (b_vec ? out_vec(max_n, ViewKind::Vector, k)
-                                 : out_mat(max_n, max_m, k, m));
-    return kernel(op, {Ap, Bp, dim_val(k), dim_val(m)}, out, 0, mask,
-                  {(int32_t)max_n, (int32_t)max_m}, nm, {},
-                  /*allow_bounded=*/true);
-  }
-
-  if (kind == BL::QfDiag) {
-    const Val& M = args[0];
-    const Val& v = args[1];
-    if (M.kind != ViewKind::Matrix || !is_vec_or_row(v.kind))
-      refuse_cat(nm, ": expected (matrix, vector|row_vector)");
-    const ValueId k_sq =
-        check_dim_eq(active_rows(M), active_cols(M), "matrix must be square");
-    const ValueId k =
-        check_dim_eq(k_sq, active_len(v), "dimensions must match");
-    const int64_t max_n = std::max({M.cap_rows(), M.cap_cols(), v.cap_len()});
-    return kernel(
-        OP_BOUNDED_QUAD_FORM_DIAG,
-        {repack_mat(M, max_n, max_n), repack_1d(v, max_n), dim_val(k)},
-        out_mat(max_n, max_n, k, k), 0, ad_mask_of(ad), {(int32_t)max_n}, nm,
-        {}, /*allow_bounded=*/true);
-  }
-
-  if (kind == BL::MnChol || kind == BL::Mn) {
-    const Val& y = args[0];
-    const Val& mu = args[1];
-    const Val& S = args[2];
-    if (!is_vec_or_row(y.kind) || !is_vec_or_row(mu.kind) ||
-        S.kind != ViewKind::Matrix)
-      refuse_cat(nm, ": expected (vector, vector, matrix)");
-    const ValueId k0 =
-        check_dim_eq(active_len(y), active_len(mu), "y and mu size mismatch");
-    const ValueId k1 =
-        check_dim_eq(active_rows(S), active_cols(S), "matrix must be square");
-    const ValueId k =
-        check_dim_eq(k0, k1, "vector and matrix dimensions must match");
-    const int64_t max_n =
-        std::max({y.cap_len(), mu.cap_len(), S.cap_rows(), S.cap_cols()});
-    const uint8_t active = ad_mask_of(ad);
-    const uint8_t variant = DensityMode{active, false, propto_active(e)}.byte();
-    const uint16_t op = kind == BL::MnChol ? OP_BOUNDED_MULTI_NORMAL_CHOLESKY
-                                           : OP_BOUNDED_MULTI_NORMAL;
-    return kernel(op,
-                  {repack_1d(y, max_n), repack_1d(mu, max_n),
-                   repack_mat(S, max_n, max_n), dim_val(k)},
-                  Val{}, variant, active, {(int32_t)max_n}, nm, {},
-                  /*allow_bounded=*/true);
-  }
-
-  // OP_BOUNDED_MATMUL: Matrix*Matrix, Matrix*Vector, RowVector*Matrix,
-  // RowVector*Vector, Vector*RowVector.
-  const Val& A = args[0];
-  const Val& B = args[1];
-  const bool a_mat = A.kind == ViewKind::Matrix;
-  const bool b_mat = B.kind == ViewKind::Matrix;
-  const bool outer =
-      A.kind == ViewKind::Vector && B.kind == ViewKind::RowVector;
-  if (!outer && ((!a_mat && A.kind != ViewKind::RowVector) ||
-                 (!b_mat && B.kind != ViewKind::Vector)))
-    refuse_cat(nm, ": unsupported bounded multiplication shapes");
-  const ValueId r = a_mat ? active_rows(A) : outer ? active_len(A) : c1();
-  const ValueId k = outer ? c1()
-                          : check_dim_eq(a_mat ? active_cols(A) : active_len(A),
-                                         b_mat ? active_rows(B) : active_len(B),
-                                         "inner dimensions must match");
-  const ValueId c = b_mat ? active_cols(B) : outer ? active_len(B) : c1();
-  const int64_t max_r = a_mat ? A.cap_rows() : (outer ? A.cap_len() : 1);
-  const int64_t max_k = outer ? 1
-                              : std::max(a_mat ? A.cap_cols() : A.cap_len(),
-                                         b_mat ? B.cap_rows() : B.cap_len());
-  const int64_t max_c = b_mat ? B.cap_cols() : (outer ? B.cap_len() : 1);
-  const Val Ap =
-      a_mat ? repack_mat(A, max_r, max_k) : repack_1d(A, outer ? max_r : max_k);
-  const Val Bp =
-      b_mat ? repack_mat(B, max_k, max_c) : repack_1d(B, outer ? max_c : max_k);
-  const Val out = ((a_mat && b_mat) || outer) ? out_mat(max_r, max_c, r, c)
-                  : a_mat ? out_vec(max_r, ViewKind::Vector, r)
-                  : b_mat ? out_vec(max_c, ViewKind::RowVector, c)
-                          : Val{};
-  return kernel(OP_BOUNDED_MATMUL, {Ap, Bp, dim_val(r), dim_val(k), dim_val(c)},
-                out, 0, ad_mask_of(ad),
-                {(int32_t)max_r, (int32_t)max_k, (int32_t)max_c}, nm, {},
-                /*allow_bounded=*/true);
-}
-
-namespace {
-bool is_elementwise_slice_funapp(const Expr& e);
-}
-
-optional<Val> Lowerer::try_bounded_elementwise(const Expr& e) {
-  if (e.fn_lib != Expr::Lib::StanLib || e.args.empty() || e.args.size() > 3)
-    return nullopt;
-  if (!is_elementwise_slice_funapp(e)) return nullopt;
-  // Zero-effect peek: intercept when an operand may contain a bounded
-  // container or a runtime 1D/2D slice (elementwise ops have no ranged-kernel
-  // fallback below, so missing a runtime 1D slice drops its bounds).
-  if (!any_arg_may_contain_bounded(e, true)) return nullopt;
-
-  bool any_bounded = false;
-  vector<Val> args = eval_args_checked_bounded(e, &any_bounded);
-  if (!any_bounded) return fallthrough_with_pre_eval(e, std::move(args));
-  size_t shape_idx = 0;
-  for (size_t k = 0; k < args.size(); ++k)
-    if (args[k].is_bounded()) shape_idx = k;
-  for (Val& v : args)
-    if (!v.is_int) v = to_real(v);
-  const Val& shape = args[shape_idx];
-  const bool is_mat = shape.kind == ViewKind::Matrix;
-  const ValueId rt_r = active_rows(shape);
-  const ValueId rt_c = active_cols(shape);
-  if (args.size() >= 2 && !shape.scalar()) {
-    for (size_t k = 0; k < args.size(); ++k) {
-      if (k != shape_idx && !args[k].scalar())
-        reject_bounded_shape_mismatch(
-            args[k], shape, is_mat,
-            e.name + ": bounded operands differ in size");
-    }
-  }
-  Val out = bounded_zero_container(
-      shape.kind, shape.leaf, shape.cap_rows(), shape.cap_cols(),
-      shape.cap_len(), shape.cap_dims(), e.unsized.leaf == UnsizedLeaf::Int,
-      rt_r, is_mat ? rt_c : ValueId{});
-  const ValueId zero_i = c0();
-  const auto emit_scalar_op = [&](const vector<Val>& s_args) -> ValueId {
-    TempBindingGuard guard(*this);
-    vector<Expr> call_args;
-    call_args.reserve(s_args.size());
-    for (size_t k = 0; k < s_args.size(); ++k) {
-      const string tnm =
-          "__b_" + to_string(k) + "_" + to_string((uintptr_t)this & 0xFFFFu);
-      const bool ad = autodiff(e.args[k]);
-      guard.bind(tnm, Binding{s_args[k], ad}, ad);
-      call_args.push_back(make_temp_var_expr(tnm, s_args[k].is_int, false, ad));
-    }
-    Val r = call(make_scalar_call_expr(e, std::move(call_args), false));
-    ValueId rv = materialize(out.is_int ? r : to_real(r));
-    if (out.is_int) rv = to_f64(b_, rv);
-    return rv;
-  };
-  const auto load_arg = [&](const Val& v, ValueId off) -> Val {
-    if (v.scalar()) return v;
-    Val cv = v;
-    cv.v = materialize(v);
-    return extract_lane_val(b_, cv, off);
-  };
-  if (is_mat) {
-    const ValueId ld_v = i32_k(b_, shape.cap_rows());
-    out.v = bounded_mat_2d_loop(
-        b_, out.v, rt_r, rt_c, [&](ValueId i, ValueId j, ValueId inner_c) {
-          const ValueId out_off = mat_offset_2d(b_, i, j, ld_v);
-          vector<Val> sa;
-          sa.reserve(args.size());
-          for (const Val& a : args) {
-            const ValueId a_off =
-                a.scalar() ? zero_i
-                           : mat_offset_2d(b_, i, j, i32_k(b_, a.cap_rows()));
-            sa.push_back(load_arg(a, a_off));
-          }
-          return b_.insert(inner_c, {out_off}, emit_scalar_op(sa));
-        });
-    return out;
-  }
-  out.v = bounded_1d_loop(b_, out.v, rt_r, [&](ValueId k, ValueId carried) {
-    vector<Val> sa;
-    sa.reserve(args.size());
-    for (const Val& a : args) sa.push_back(load_arg(a, k));
-    return b_.insert(carried, {k}, emit_scalar_op(sa));
-  });
-  return out;
-}
-
 optional<Lowerer::RangeArgument> Lowerer::runtime_range(const Expr& arg) {
   // Matched on the syntax alone, so a call that is not ranged evaluates
   // nothing here.
@@ -14342,8 +13078,7 @@ optional<Lowerer::RangeArgument> Lowerer::runtime_range(const Expr& arg) {
   const Expr& lo_e = arg.args[1].args[0];
   const Expr& hi_e = arg.args[1].args[1];
   if (arg.args[0].kind == Expr::Var) {
-    if (const Binding* b = lookup(arg.args[0].name);
-        b && (b->val.is_bounded() || b->val.is_dyn()))
+    if (const Binding* b = lookup(arg.args[0].name); b && b->val.is_dyn())
       return nullopt;
   }
   // Stan evaluates v, then lo, then hi, each once, and then checks the
@@ -14615,311 +13350,6 @@ optional<Val> Lowerer::dot_product_of_runtime_ranges(const Expr& e) {
                        e.name);
 }
 
-struct Lowerer::RuntimeSliceCtx {
-  struct SliceLeaf {
-    bool is_scalar = false;
-    bool is_int = false;
-    bool is_ad = false;
-    Val scalar;
-    Val base;
-    ValueId lo0;
-    ValueId len;
-    string temp_name;
-    bool has_zero_base = false;
-  };
-
-  Lowerer& L;
-  const Expr& e;
-  const string& name;
-  ReductionKind kind = ReductionKind::None;
-  bool is_density = false;
-  const FunctionSpec* registered = nullptr;
-  const DensitySpec* dspec = nullptr;
-
-  vector<SliceLeaf> leaves;
-  vector<size_t> container_leaves;
-  vector<bool> arg_has_container;
-  vector<Expr> lane_args;
-  size_t next_leaf = 0;
-
-  RuntimeSliceCtx(Lowerer& lowerer, const Expr& expr_in)
-      : L(lowerer), e(expr_in), name(expr_in.name) {}
-
-  bool is_known_int_pure(const Expr& ex) const {
-    return is_known_int_expr_pure(ex, [&](const string& nm) {
-      const Binding* b = L.lookup(nm);
-      return b && b->val.scalar() && b->val.is_int && b->val.known;
-    });
-  }
-
-  bool has_unknown_slice(const Expr& n) const {
-    if (is_1d_slice_expr(n)) {
-      if (is_known_int_pure(n.args[1].args[0]) &&
-          is_known_int_pure(n.args[1].args[1]))
-        return false;
-      if (L.is_fixed_width_affine_slice_pure(n)) return false;
-      return true;
-    }
-    for (const Expr& sub : n.args)
-      if (has_unknown_slice(sub)) return true;
-    return false;
-  }
-
-  bool match_and_classify() {
-    if (e.fn_lib != Expr::Lib::StanLib || e.args.empty()) return false;
-    kind = classify_reduction(name);
-    const bool is_red1 = is_unary_reduction(kind);
-    const bool is_red2 = is_binary_reduction(kind);
-    if (is_red1 || is_red2) {
-      if (e.args.size() != (is_red2 ? 2u : 1u) ||
-          mir::is_unsized(e, UnsizedLeaf::Int))
-        return false;
-    } else {
-      registered = function_spec(e);
-      dspec = registered != nullptr ? registered->density() : nullptr;
-      if (dspec == nullptr || !is_slice_loop_density(*dspec, e)) return false;
-      is_density = true;
-    }
-
-    // Pure syntax check before evaluating anything.
-    bool has_rt_slice = false;
-    for (const Expr& a : e.args) {
-      if (!match_slice_expr(a, &has_rt_slice)) return false;
-    }
-    if (!has_rt_slice) return false;
-    if (L.should_prefer_unroll(UnrollSite::RuntimeSliceLoop)) return false;
-    // Verify at least one slice bound is genuinely unknown at lowering time
-    // (not merely a non-literal data variable like `y[1:N]`, which belongs on
-    // the vectorized static kernel path). Pure syntax/scope check only — NEVER
-    // call try_int()/expr() here, or effectful bounds like lo_lp(x) run twice!
-    bool any_unknown = false;
-    for (const Expr& a : e.args)
-      if (has_unknown_slice(a)) any_unknown = true;
-    return any_unknown;
-  }
-
-  size_t push_leaf(SliceLeaf lf) {
-    leaves.push_back(std::move(lf));
-    const size_t id = leaves.size() - 1;
-    container_leaves.push_back(id);
-    return id;
-  }
-  size_t eval_slice_node(const Expr& node, bool promote_to_real) {
-    if (node.kind == Expr::Promotion && node.args.size() == 1)
-      return eval_slice_node(node.args[0], true);
-    if (is_scalar_expr(node)) {
-      SliceLeaf lf;
-      lf.is_scalar = true;
-      const Val v = L.expr(node);
-      if (!v.scalar()) L.refuse_cat(name, ": expected a scalar leaf");
-      lf.is_ad = L.autodiff(node);
-      lf.scalar = (promote_to_real && !v.is_int) ? v
-                  : promote_to_real              ? L.to_real(v)
-                                                 : v;
-      lf.is_int = lf.scalar.is_int;
-      leaves.push_back(std::move(lf));
-      return leaves.size() - 1;
-    }
-    const auto make_leaf = [&](const Expr& src, const Val& base) {
-      SliceLeaf lf;
-      lf.is_ad = L.autodiff(src);
-      lf.is_int = !promote_to_real && base.is_int;
-      lf.base = promote_to_real ? L.to_real(base) : base;
-      lf.has_zero_base = lf.base.static_len() == 0;
-      return lf;
-    };
-    if (is_1d_slice_expr(node)) {
-      const bool is_arr = node.args[0].unsized.depth == 1;
-      const Val base = L.expr(node.args[0]);
-      const Val lo_v = L.expr(node.args[1].args[0]);
-      const Val hi_v = L.expr(node.args[1].args[1]);
-      if (!is_int_scalar(lo_v) || !is_int_scalar(hi_v))
-        L.refuse_cat(name, ": range bounds must be integers");
-      SliceLeaf lf = make_leaf(node.args[0], base);
-      const ValueId lo_raw = L.materialize(lo_v);
-      const ValueId hi_raw = L.materialize(hi_v);
-      const char* lo_lbl =
-          is_arr ? "array[..., ...] index" : "vector[min_max] min indexing";
-      const char* hi_lbl =
-          is_arr ? "array[..., ...] index" : "vector[min_max] max indexing";
-      const auto [lo_c, hi_c] = checked_range_bounds(
-          L.b_, lo_raw, hi_raw, lf.base.static_len(), lo_lbl, hi_lbl);
-      lf.lo0 = i32_sub1(L.b_, lo_c);
-      lf.len = i32_range_len(L.b_, lo_c, hi_c);
-      return push_leaf(std::move(lf));
-    }
-    if (is_elementwise_slice_funapp(node)) {
-      for (const Expr& a : node.args) (void)eval_slice_node(a, false);
-      return SIZE_MAX;
-    }
-    // Whole 1D container leaf.
-    const Val base = L.expr(node);
-    if (base.scalar()) L.refuse_cat(name, ": expected a 1D container leaf");
-    SliceLeaf lf = make_leaf(node, base);
-    lf.lo0 = L.c0();
-    lf.len = i32_k(L.b_, lf.base.static_len());
-    return push_leaf(std::move(lf));
-  }
-
-  Expr rewrite_lane_expr(const Expr& node, bool promote_to_real) {
-    if (node.kind == Expr::Promotion && node.args.size() == 1)
-      return rewrite_lane_expr(node.args[0], true);
-    if (!is_scalar_expr(node) && !is_1d_slice_expr(node) &&
-        is_elementwise_slice_funapp(node)) {
-      Expr c = node;
-      c.unsized.depth = 0;
-      c.args.clear();
-      bool all_data = true;
-      for (const Expr& a : node.args) {
-        Expr ra = rewrite_lane_expr(a, false);
-        all_data = all_data && ra.data_only;
-        c.args.push_back(std::move(ra));
-      }
-      c.data_only = all_data;
-      return c;
-    }
-    SliceLeaf& lf = leaves.at(next_leaf++);
-    lf.temp_name = "__sl_" + to_string(next_leaf - 1) + "_" +
-                   to_string((uintptr_t)&L & 0xFFFFu);
-    return make_temp_var_expr(lf.temp_name, !promote_to_real && lf.is_int,
-                              false, lf.is_ad);
-  }
-
-  void eval_and_rewrite() {
-    // Each leaf in the argument trees is evaluated ONCE in source order,
-    // tracking which top-level args contain a slice/container (for empty-slice
-    // density parameter validation).
-    arg_has_container.assign(e.args.size(), false);
-    for (size_t i = 0; i < e.args.size(); ++i) {
-      const size_t before = container_leaves.size();
-      (void)eval_slice_node(e.args[i], false);
-      arg_has_container[i] = container_leaves.size() > before;
-    }
-    if (container_leaves.empty())
-      L.refuse_cat(name, ": internal missing slice");
-    lane_args.reserve(e.args.size());
-    for (const Expr& a : e.args)
-      lane_args.push_back(rewrite_lane_expr(a, false));
-  }
-
-  pair<ValueId, bool> check_lengths() {
-    ValueId n_val = leaves[container_leaves[0]].len;
-    bool any_zero_base = leaves[container_leaves[0]].has_zero_base;
-    for (size_t m = 1; m < container_leaves.size(); ++m) {
-      const SliceLeaf& other = leaves[container_leaves[m]];
-      any_zero_base = any_zero_base || other.has_zero_base;
-      n_val = reject_if_args_pass(
-          L.b_, L.b_.cmp(CmpOp::Ne, n_val, other.len), n_val,
-          MessageError::InvalidArgument,
-          {name + ": slice length ", " does not match ", ""},
-          {n_val, other.len}, true);
-    }
-    return {n_val, any_zero_base};
-  }
-
-  Val emit_empty_error(const string& msg) {
-    L.defer_invalid(msg);
-    return known_scalar(0.0, false);
-  }
-
-  ValueId emit_empty_density() {
-    TempBindingGuard guard(L);
-    vector<Expr> call_args;
-    call_args.reserve(e.args.size());
-    for (const SliceLeaf& lf : leaves)
-      if (lf.is_scalar)
-        guard.bind(lf.temp_name, Binding{lf.scalar, lf.is_ad}, lf.is_ad);
-    for (size_t i = 0; i < e.args.size(); ++i) {
-      if (!arg_has_container[i]) {
-        call_args.push_back(lane_args[i]);
-        continue;
-      }
-      const bool is_int_arg = is_density_int_arg(*dspec, i);
-      const string enm = "__sl_empty_" + to_string(i) + "_" +
-                         to_string((uintptr_t)&L & 0xFFFFu);
-      guard.bind(enm, Binding{make_empty_density_arg(is_int_arg), false},
-                 false);
-      call_args.push_back(make_temp_var_expr(enm, is_int_arg, true, false));
-    }
-    return L.materialize(L.to_real(
-        L.density(make_scalar_call_expr(e, std::move(call_args)), *dspec)));
-  }
-
-  Val emit_empty_result() {
-    if (is_density) return with_value(Val{}, emit_empty_density());
-    if (kind == ReductionKind::Sum || kind == ReductionKind::Dot ||
-        kind == ReductionKind::SqDist || kind == ReductionKind::Dist ||
-        kind == ReductionKind::DotSelf)
-      return known_scalar(0.0, false);
-    if (kind == ReductionKind::Prod) return known_scalar(1.0, false);
-    if (kind == ReductionKind::LogSumExp || kind == ReductionKind::Max ||
-        kind == ReductionKind::Min)
-      return known_scalar(minmax_empty_val(kind != ReductionKind::Min), false);
-    return emit_empty_error(empty_moment_msg(kind));
-  }
-
-  template <typename Fn>
-  Val with_lane(ValueId k, const Fn& fn) {
-    ScopeRestore<bool> save_ro(L.rolled_outcomes_);
-    ScopeRestore<UnrollContext> save_unroll(L.unroll_);
-    TempBindingGuard guard(L);
-    for (const SliceLeaf& lf : leaves) {
-      Val lv;
-      if (lf.is_scalar) {
-        lv = lf.scalar;
-      } else {
-        Val cv = lf.base;
-        cv.v = L.materialize(lf.base);
-        lv = extract_lane_val(L.b_, cv, i32_add(L.b_, lf.lo0, k));
-      }
-      guard.bind(lf.temp_name, Binding{lv, lf.is_ad}, lf.is_ad);
-    }
-    if (is_density &&
-        (dspec->integer_args > 0 ||
-         dspec->evaluation == DensityEvaluationPolicy::AllInteger))
-      L.rolled_outcomes_ = true;
-    return fn();
-  }
-
-  ValueId eval_lane_arg(size_t idx, ValueId k, bool as_real) {
-    const Val v = with_lane(k, [&] { return L.expr(lane_args[idx]); });
-    return L.materialize(as_real ? L.to_real(v) : v);
-  }
-
-  ValueId emit_density_lane(ValueId k) {
-    const Expr call_e = make_scalar_call_expr(e, lane_args);
-    const Val r = with_lane(k, [&] { return L.density(call_e, *dspec); });
-    return L.materialize(L.to_real(r));
-  }
-
-  optional<Val> run() {
-    if (!match_and_classify()) return nullopt;
-    eval_and_rewrite();
-    const auto [n_val, any_zero_base] = check_lengths();
-    if (any_zero_base) return emit_empty_result();
-    const ValueId zero_i = L.c0();
-    const ValueId nm1 = L.b_.binary(BinaryOp::ISub, n_val, L.c1());
-    const ValueId is_nonempty = L.b_.cmp(CmpOp::Gt, n_val, zero_i);
-    Val out;
-    out.v = is_density ? emit_sum_loop_or_empty(
-                             L.b_, is_nonempty, zero_i, nm1,
-                             [&](ValueId k) { return emit_density_lane(k); },
-                             [&] { return emit_empty_density(); })
-                       : emit_reduction_loop(
-                             L.b_, kind, /*integer=*/false,
-                             !L.autodiff(e.args[0]), name, n_val, zero_i, nm1,
-                             is_nonempty, [&](size_t idx, ValueId k) {
-                               return eval_lane_arg(idx, k, true);
-                             });
-    return out;
-  }
-};
-
-optional<Val> Lowerer::runtime_slice_loop(const Expr& e) {
-  RuntimeSliceCtx ctx(*this, e);
-  return ctx.run();
-}
-
 Val Lowerer::paired_reduction(const Expr& e, const BuiltinSpec& paired,
                               const Val& a, const Val& b) {
   try {
@@ -15005,8 +13435,6 @@ optional<Val> Lowerer::matrix_function(const Expr& e) {
   };
   if (e.name == "tcrossprod" && e.args.size() == 1) {
     const Val a = to_real(expr(e.args[0]));
-    if (a.is_bounded())
-      refuse("tcrossprod: bounded container is not supported");
     if (a.kind != ViewKind::Matrix) refuse("tcrossprod: needs a matrix");
     const Val t = kernel(
         OP_TRANSPOSE, {a}, make_matrix_val(a.static_cols(), a.static_rows()), 0,
@@ -15225,7 +13653,6 @@ Val Lowerer::call(const Expr& e) {
   const auto eval_shape_query = [&](const BuiltinSpec& q, const Expr& arg) {
     const Val v = arg_shape(arg);
     if (optional<Val> dq = try_dyn_shape_query(e, q, v)) return *dq;
-    if (optional<Val> bq = try_bounded_shape_query(e, q, v)) return *bq;
     const vector<int64_t> extents = try_map_fn(e.name, false, [&] {
       return builtin_shape_query(
           q, shape_of(v, arg.unsized.leaf == UnsizedLeaf::Int));
@@ -15251,16 +13678,11 @@ Val Lowerer::call(const Expr& e) {
     if (optional<Val> dr = try_dyn_reduction(e)) return *dr;
     if (optional<Val> dl = try_dyn_linalg(e)) return *dl;
     if (optional<Val> de = try_dyn_elementwise(e)) return *de;
-    if (optional<Val> br = try_bounded_reduction(e)) return *br;
-    if (optional<Val> bl = try_bounded_linalg(e)) return *bl;
-    if (optional<Val> be = try_bounded_elementwise(e)) return *be;
     if (optional<Val> red = ranged_reduction(e)) return *red;
     if (optional<Val> dot = dot_product_of_runtime_ranges(e)) return *dot;
-    if (optional<Val> sl = runtime_slice_loop(e)) return *sl;
     // Catch reductions over mixed expressions containing runtime 1D slices
-    // (e.g. sum(mu[2:] + z[idx+1:idx+n])) that ranged/slice loops declined.
+    // (e.g. sum(mu[2:] + z[idx+1:idx+n])) that ranged loops declined.
     if (optional<Val> dr = try_dyn_reduction(e, true)) return *dr;
-    if (optional<Val> br = try_bounded_reduction(e, true)) return *br;
   }
   CallableTransformSpec transform_spec;
   if (callable_transform(e.name, &transform_spec))
@@ -15293,8 +13715,6 @@ Val Lowerer::call(const Expr& e) {
   if (const BuiltinSpec* spec = is_paired ? is_paired : is_grouped) {
     const Val a = to_real(expr(e.args[0]));
     const Val b = spec->arity == 2 ? to_real(expr(e.args[1])) : a;
-    check_unbounded(e.name, a);
-    check_unbounded(e.name, b);
     if (is_paired) return paired_reduction(e, *spec, a, b);
     const BuiltinGroupedDotMap map = try_map_fn(e.name, false, [&] {
       return builtin_grouped_dot_map(*spec, shape_of(a, false),
@@ -15320,8 +13740,7 @@ Val Lowerer::call(const Expr& e) {
     if (reduction->opcode != OP_SUM_VEC &&
         reduction->opcode != OP_LOG_SUM_EXP) {
       const Val a = to_real(expr(e.args[0]));
-      check_unbounded(e.name, a);
-      try_map_fn(e.name, true, [&] {
+        try_map_fn(e.name, true, [&] {
         (void)builtin_layout(*reduction, {shape_of(a, false)}, e.name,
                              any_autodiff(e));
       });
@@ -15438,7 +13857,6 @@ Val Lowerer::call(const Expr& e) {
     bool have_container = !a.scalar();
     for (size_t k = 0; k < 3; ++k) {
       const Val* x = args[k];
-      check_unbounded(e.name, *x);
       if (x->kind == ViewKind::Array)
         refuse_cat("array arithmetic in ", e.name);
       if (x->scalar()) continue;
@@ -15651,7 +14069,7 @@ Val Lowerer::call_constructor(const Expr& e, const BuiltinSpec& ctor) {
   const bool runtime_value_ctor =
       ctor.constructor == BuiltinConstructor::LinSpaced ||
       ctor.constructor == BuiltinConstructor::OneHot;
-  const bool bounded_fill_ctor =
+  const bool dyn_fill_ctor =
       (ctor.constructor == BuiltinConstructor::Zeros ||
        ctor.constructor == BuiltinConstructor::Ones) &&
       e.args.size() == 1 &&
@@ -15662,25 +14080,25 @@ Val Lowerer::call_constructor(const Expr& e, const BuiltinSpec& ctor) {
   vector<Val> arg_vals;
   bool all_known = true;
   for (size_t k = 0; k < e.args.size(); ++k) {
-    if (bounded_fill_ctor && !in_prepare_data_ &&
+    if (dyn_fill_ctor && !in_prepare_data_ &&
         !should_prefer_unroll(UnrollSite::BoundedDeclare)) {
       const Val nv = eval_extent_int(e.args[k]);
       if (!is_int_scalar(nv)) refuse_cat(e.name, ": extent must be an integer");
       if (!nv.known) {
-        const optional<int64_t> hi = int_hi_of(nv);
-        if (!hi || *hi < 0 || *hi > kMaxBoundedCap)
-          refuse_unknown_int(
-              "an extent or index is not an integer known at compile time" +
-              brief(e.args[k]));
         const ValueId n_checked =
-            check_bounded_dim(materialize(nv), *hi, (e.name + ": n").c_str());
+            dyn_check_nonneg_dim(materialize(nv), (e.name + ": n").c_str());
         const ViewKind kind =
             view_of_container_kind(ctor.constructor_container);
-        const double fv =
-            ctor.constructor == BuiltinConstructor::Ones ? 1.0 : 0.0;
-        return bounded_fill_scalar(kind, *hi, 0, n_checked, ValueId{},
-                                   integer_result,
-                                   known_scalar(fv, integer_result));
+        const bool is_arr = kind == ViewKind::Array;
+        const bool is_ones = ctor.constructor == BuiltinConstructor::Ones;
+        const ValueId fill =
+            !is_ones
+                ? ValueId{}
+                : (integer_result ? b_.constant_i32(1) : b_.constant(1.0));
+        return dyn_alloc_val(
+            kind, ViewKind::Flat, {n_checked}, integer_result,
+            is_ones ? DynInitKind::ScalarFill : DynInitKind::Zero, fill,
+            is_arr ? 1 : 0);
       }
       values.push_back(nv.kv[0]);
       arg_vals.push_back(nv);
@@ -15770,14 +14188,10 @@ Val Lowerer::call_slice_view(const Expr& e, const BuiltinSpec& slice) {
         "an extent or index is not an integer known at compile time" +
         brief(ex));
   };
-  const auto alias_val = [](Val dst, const Val& src, bool bounded) {
+  const auto alias_val = [](Val dst, const Val& src) {
     dst.v = src.v;
     dst.known = src.known;
     dst.kv = src.kv;
-    if (bounded) {
-      dst.set_rt_rows(src.rt_rows());
-      dst.set_rt_cols(ValueId{});
-    }
     return dst;
   };
   const bool integer = e.unsized.leaf == UnsizedLeaf::Int;
@@ -15793,219 +14207,28 @@ Val Lowerer::call_slice_view(const Expr& e, const BuiltinSpec& slice) {
   try {
     if (append) {
       b = expr(e.args[1]);
-      if (a.is_bounded() || b.is_bounded()) {
-        const bool is_arr_app = slice.slice == BuiltinSlice::AppendArray;
-        const bool by_row = slice.slice == BuiltinSlice::AppendRow;
-        const auto is_s_or = [](const Val& v, ViewKind k) {
-          return v.scalar() || v.kind == k;
-        };
-        const bool is_eigen_1d = !is_arr_app && !(a.scalar() && b.scalar()) &&
-                                 (by_row ? (is_s_or(a, ViewKind::Vector) &&
-                                            is_s_or(b, ViewKind::Vector))
-                                         : (is_s_or(a, ViewKind::RowVector) &&
-                                            is_s_or(b, ViewKind::RowVector)));
-        const bool is_mat_app =
-            !is_arr_app && !is_eigen_1d && !(a.scalar() && b.scalar()) &&
-            (a.scalar() || is_vec_or_row(a.kind) ||
-             a.kind == ViewKind::Matrix) &&
-            (b.scalar() || is_vec_or_row(b.kind) || b.kind == ViewKind::Matrix);
-        const auto elem_of = [&](const Val& v, ValueId off) {
-          if (v.scalar()) {
-            ValueId sv = materialize(integer ? v : to_real(v));
-            return (v.is_int && integer) ? to_f64(b_, sv) : sv;
-          }
-          ValueId cv = materialize(integer ? v : to_real(v));
-          return b_.extract(cv, {off});
-        };
-        if (is_eigen_1d || (is_arr_app && a.kind == ViewKind::Array &&
-                            b.kind == ViewKind::Array && a.array_depth() == 1 &&
-                            b.array_depth() == 1)) {
-          const int64_t cap_a = a.scalar() ? 1 : a.cap_len();
-          const int64_t cap_b = b.scalar() ? 1 : b.cap_len();
-          const ValueId rt_a = a.scalar() ? c1() : active_len(a);
-          const ValueId rt_b = b.scalar() ? c1() : active_len(b);
-          const ValueId rt_tot = i32_add(b_, rt_a, rt_b);
-          const ViewKind out_kind = is_arr_app ? ViewKind::Array
-                                    : slice.slice == BuiltinSlice::AppendRow
-                                        ? ViewKind::Vector
-                                        : ViewKind::RowVector;
-          const bool out_int = is_arr_app && integer;
-          Val res = bounded_zero_container(out_kind, ViewKind::Flat, 0, 0,
-                                           cap_a + cap_b, {}, out_int, rt_tot,
-                                           ValueId{});
-          res.v =
-              bounded_1d_loop(b_, res.v, rt_a, [&](ValueId k, ValueId carried) {
-                return b_.insert(carried, {k}, elem_of(a, k));
-              });
-          res.v =
-              bounded_1d_loop(b_, res.v, rt_b, [&](ValueId k, ValueId carried) {
-                return b_.insert(carried, {i32_add(b_, rt_a, k)},
-                                 elem_of(b, k));
-              });
-          return res;
-        }
-        if (is_mat_app) {
-          const auto mat_rc = [&](const Val& v) -> pair<ValueId, ValueId> {
-            if (v.kind == ViewKind::Matrix)
-              return {active_rows(v), active_cols(v)};
-            if (v.kind == ViewKind::RowVector) return {c1(), active_len(v)};
-            if (v.scalar()) return {c1(), c1()};
-            return {active_len(v), c1()};
-          };
-          const pair<ValueId, ValueId> rca = mat_rc(a);
-          const pair<ValueId, ValueId> rcb = mat_rc(b);
-          const ValueId ra = rca.first, ca = rca.second;
-          const ValueId rb = rcb.first, cb = rcb.second;
-          const ValueId match_ext =
-              by_row ? reject_if_args_pass(
-                           b_, b_.cmp(CmpOp::Ne, ca, cb), ca,
-                           MessageError::InvalidArgument,
-                           {e.name + ": columns of A (", ") and columns of B (",
-                            ") must match in size"},
-                           {ca, cb}, true)
-                     : reject_if_args_pass(
-                           b_, b_.cmp(CmpOp::Ne, ra, rb), ra,
-                           MessageError::InvalidArgument,
-                           {e.name + ": rows of A (", ") and rows of B (",
-                            ") must match in size"},
-                           {ra, rb}, true);
-          const int64_t a_r = a.kind == ViewKind::Matrix   ? a.cap_rows()
-                              : a.kind == ViewKind::Vector ? a.cap_len()
-                                                           : 1;
-          const int64_t a_c = a.kind == ViewKind::Matrix      ? a.cap_cols()
-                              : a.kind == ViewKind::RowVector ? a.cap_len()
-                                                              : 1;
-          const int64_t b_r = b.kind == ViewKind::Matrix   ? b.cap_rows()
-                              : b.kind == ViewKind::Vector ? b.cap_len()
-                                                           : 1;
-          const int64_t b_c = b.kind == ViewKind::Matrix      ? b.cap_cols()
-                              : b.kind == ViewKind::RowVector ? b.cap_len()
-                                                              : 1;
-          const int64_t max_r = by_row ? a_r + b_r : std::max(a_r, b_r);
-          const int64_t max_c = by_row ? std::max(a_c, b_c) : a_c + b_c;
-          const ValueId rt_r = by_row ? i32_add(b_, ra, rb) : match_ext;
-          const ValueId rt_c = by_row ? match_ext : i32_add(b_, ca, cb);
-          Val res = bounded_zero_container(ViewKind::Matrix, ViewKind::Flat,
-                                           max_r, max_c, max_r * max_c, {},
-                                           false, rt_r, rt_c);
-          const ValueId out_ld = i32_k(b_, max_r);
-          const ValueId a_ld = i32_k(b_, a_r);
-          const ValueId b_ld = i32_k(b_, b_r);
-          res.v = bounded_mat_2d_loop(
-              b_, res.v, ra, ca, [&](ValueId i, ValueId j, ValueId inner_c) {
-                return b_.insert(inner_c, {mat_offset_2d(b_, i, j, out_ld)},
-                                 elem_of(a, mat_offset_2d(b_, i, j, a_ld)));
-              });
-          res.v = bounded_mat_2d_loop(
-              b_, res.v, rb, cb, [&](ValueId i, ValueId j, ValueId inner_c) {
-                const ValueId oi = by_row ? i32_add(b_, ra, i) : i;
-                const ValueId oj = by_row ? j : i32_add(b_, ca, j);
-                return b_.insert(inner_c, {mat_offset_2d(b_, oi, oj, out_ld)},
-                                 elem_of(b, mat_offset_2d(b_, i, j, b_ld)));
-              });
-          return res;
-        }
-        refuse_cat(e.name, ": unsupported operation on bounded container");
-      }
       map =
           builtin_append_map(slice, shape_of(a, integer), shape_of(b, integer));
     } else {
-      const bool is_rep_ctor = slice.slice == BuiltinSlice::RepVector ||
-                               slice.slice == BuiltinSlice::RepRowVector ||
-                               slice.slice == BuiltinSlice::RepMatrix ||
-                               slice.slice == BuiltinSlice::RepArray;
-      const bool try_bounded_rep =
-          is_rep_ctor && !in_prepare_data_ &&
-          !should_prefer_unroll(UnrollSite::BoundedDeclare);
       vector<int64_t> indexes;
       vector<Val> runtime(e.args.size() - 1);
       bool all_known = true;
-      if (try_bounded_rep) {
-        vector<Val> ext_vals;
-        bool any_dyn =
-            slice.slice == BuiltinSlice::RepMatrix && e.args.size() == 2 &&
-            a.is_bounded() &&
-            (a.kind == ViewKind::Vector || a.kind == ViewKind::RowVector);
-        for (size_t k = 1; k < e.args.size(); ++k) {
-          const Val v = eval_extent_int(e.args[k]);
-          if (!is_int_scalar(v)) refuse_unknown_ext(e.args[k]);
-          ext_vals.push_back(v);
-          if (!v.known) any_dyn = true;
+      for (size_t k = 1; k < e.args.size(); ++k) {
+        if (!slice_position_axis(slice.slice, k - 1)) {
+          indexes.push_back(int_of(e.args[k]));
+          continue;
         }
-        if (!any_dyn) {
-          for (const Val& v : ext_vals) indexes.push_back((long)v.kv[0]);
-        } else {
-          const auto checked_ext =
-              [&](size_t arg_i, const char* lbl) -> pair<int64_t, ValueId> {
-            const auto ext = eval_bounded_ext(e.args[arg_i], lbl, true,
-                                              &ext_vals[arg_i - 1]);
-            return {ext->first,
-                    ext->second.valid() ? ext->second : i32_k(b_, ext->first)};
-          };
-          const auto check_mat_cap = [&](int64_t r, int64_t c) {
-            if (r > 0 && c > kMaxBoundedCap / r)
-              refuse_unknown_int("bounded matrix capacity exceeds limit");
-          };
-          if ((slice.slice == BuiltinSlice::RepVector ||
-               slice.slice == BuiltinSlice::RepRowVector ||
-               slice.slice == BuiltinSlice::RepArray) &&
-              e.args.size() == 2 && a.scalar()) {
-            const bool is_arr = slice.slice == BuiltinSlice::RepArray;
-            const ViewKind kind = slice.slice == BuiltinSlice::RepVector
-                                      ? ViewKind::Vector
-                                  : slice.slice == BuiltinSlice::RepRowVector
-                                      ? ViewKind::RowVector
-                                      : ViewKind::Array;
-            const auto [cap, n_c] =
-                checked_ext(1, is_arr ? "rep_array: n" : "rep_vector: n");
-            return bounded_fill_scalar(kind, cap, 0, n_c, ValueId{},
-                                       is_arr && integer, a);
-          }
-          if (slice.slice == BuiltinSlice::RepMatrix && e.args.size() == 3 &&
-              a.scalar()) {
-            const auto [cap_r, r_c] = checked_ext(1, "rep_matrix: rows");
-            const auto [cap_c, c_c] = checked_ext(2, "rep_matrix: cols");
-            check_mat_cap(cap_r, cap_c);
-            return bounded_fill_scalar(ViewKind::Matrix, cap_r, cap_c, r_c, c_c,
-                                       false, a);
-          }
-          if (slice.slice == BuiltinSlice::RepMatrix && e.args.size() == 2 &&
-              is_vec_or_row(a.kind)) {
-            const bool by_rows = a.kind == ViewKind::RowVector;
-            const auto [cap_cnt, cnt_c] = checked_ext(
-                1, by_rows ? "rep_matrix: rows" : "rep_matrix: cols");
-            const int64_t max_r = by_rows ? cap_cnt : a.cap_len();
-            const int64_t max_c = by_rows ? a.cap_len() : cap_cnt;
-            check_mat_cap(max_r, max_c);
-            const ValueId rt_r = by_rows ? cnt_c : active_len(a);
-            const ValueId rt_c = by_rows ? active_len(a) : cnt_c;
-            const ValueId av = materialize(to_real(a));
-            return fill_bounded_mat_2d(
-                max_r, max_c, rt_r, rt_c, false, [&](ValueId i, ValueId j) {
-                  return b_.extract(av, {by_rows ? j : i});
-                });
-          }
-          refuse_unknown_ext(e);
+        const Val v = expr(e.args[k]);
+        if (v.known && v.is_int && v.scalar()) {
+          indexes.push_back((long)v.kv[0]);
+          continue;
         }
-      } else {
-        for (size_t k = 1; k < e.args.size(); ++k) {
-          if (!slice_position_axis(slice.slice, k - 1)) {
-            indexes.push_back(int_of(e.args[k]));
-            continue;
-          }
-          const Val v = expr(e.args[k]);
-          if (v.known && v.is_int && v.scalar()) {
-            indexes.push_back((long)v.kv[0]);
-            continue;
-          }
-          if (!is_int_scalar(v)) refuse_unknown_ext(e.args[k]);
-          runtime[k - 1] = v;
-          indexes.push_back(1);
-          all_known = false;
-        }
+        if (!is_int_scalar(v)) refuse_unknown_ext(e.args[k]);
+        runtime[k - 1] = v;
+        indexes.push_back(1);
+        all_known = false;
       }
-      const FunctionArgumentShape in_shape =
-          a.is_bounded() ? cap_shape_of(a, integer) : shape_of(a, integer);
+      const FunctionArgumentShape in_shape = shape_of(a, integer);
       if (all_known) {
         map = builtin_slice_map(slice, in_shape, indexes);
       } else {
@@ -16045,38 +14268,10 @@ Val Lowerer::call_slice_view(const Expr& e, const BuiltinSpec& slice) {
   Val out = shaped(Val{}, map.result);
   out.is_int = integer;
   if (out.scalar()) out.set_cap_len(1);
-  if (a.is_bounded() || (append && b.is_bounded())) {
-    if (map.kind == BuiltinSliceMap::Kind::Transpose) {
-      if (is_vec_or_row(a.kind)) return alias_val(out, a, true);
-      if (a.kind == ViewKind::Matrix && out.kind == ViewKind::Matrix) {
-        const ValueId rt_r = active_rows(a), rt_c = active_cols(a);
-        Val t = bounded_zero_container(
-            ViewKind::Matrix, ViewKind::Flat, a.cap_cols(), a.cap_rows(),
-            a.cap_cols() * a.cap_rows(), {}, a.is_int, rt_c, rt_r);
-        if (a.cap_len() == 0) return t;
-        const ValueId av = materialize(a);
-        const ValueId src_ld = i32_k(b_, a.cap_rows());
-        const ValueId dst_ld = i32_k(b_, a.cap_cols());
-        t.v = bounded_mat_2d_loop(
-            b_, t.v, rt_r, rt_c, [&](ValueId i, ValueId j, ValueId inner_c) {
-              return b_.insert(
-                  inner_c, {mat_offset_2d(b_, j, i, dst_ld)},
-                  b_.extract(av, {mat_offset_2d(b_, i, j, src_ld)}));
-            });
-        return t;
-      }
-    }
-    if (builtin_slice_is_reshape(slice.slice) &&
-        map.kind == BuiltinSliceMap::Kind::Contiguous &&
-        map.count == a.cap_len() && a.kind != ViewKind::Matrix &&
-        out.kind != ViewKind::Matrix)
-      return alias_val(out, a, true);
-    refuse_cat(e.name, ": unsupported operation on bounded container");
-  }
   if (builtin_slice_is_reshape(slice.slice) &&
       map.kind == BuiltinSliceMap::Kind::Contiguous &&
       map.count == a.static_len())
-    return alias_val(out, a, false);
+    return alias_val(out, a);
   const auto source_cell = [&](int64_t k) -> int64_t {
     switch (map.kind) {
       case BuiltinSliceMap::Kind::Contiguous:
@@ -16334,8 +14529,6 @@ Val Lowerer::call_binary_op(const Expr& e) {
   if ((e.name == "Times__" || e.name == "multiply") &&
       !mir::language_scalar(e.args[0]) && !mir::language_scalar(e.args[1])) {
     const Val a = to_real(expr(e.args[0])), b = to_real(expr(e.args[1]));
-    check_unbounded(e.name, a);
-    check_unbounded(e.name, b);
     BuiltinProductMap map;
     try {
       map = builtin_product_map(shape_of(a, false), shape_of(b, false));

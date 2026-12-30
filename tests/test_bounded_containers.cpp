@@ -432,7 +432,7 @@ bool has_opcode(const ir::StanLirProgram& prog, uint16_t opcode) {
 }
 
 void test_bounded_linalg_and_mvn() {
-  // End-to-end Stan-source tests for ALL 11 OP_BOUNDED_* operations with
+  // End-to-end Stan-source tests for all 11 dynamic linear-algebra operations with
   // genuinely runtime parameter-driven (k, r, c) (never constant-folded),
   // NaN-poisoned unused padding lanes, k = 0, 1, 3, 4, exact opcode presence
   // assertions, and parity against static Stan reference models + central FD.
@@ -785,7 +785,7 @@ void test_bounded_r1_regressions() {
       },
       /*check_fd=*/false);
 
-  // 4. OP_BOUNDED_MULTI_NORMAL rejects runtime k = 0 (matching Stan Math).
+  // 4. Dynamic multi_normal rejects runtime k = 0 (matching Stan Math).
   const std::string mn0_src = R"(
     parameters { vector[3] y; vector[3] mu; matrix[3, 3] A; real fk; }
     model {
@@ -971,7 +971,7 @@ void test_bounded_r3_regressions() {
     check_throws("dyn_slice_assign_oob_k1", slice_assign_src, "{}", {-1.0});
   }
 
-  // 2. size() on bounded matrix returns active rt_rows * rt_cols (arrays keep
+  // 2. size() on dynamic matrix returns active rows * cols (arrays keep
   // outer length).
   const std::string size_dims_src = R"(
     parameters { real fk; }
@@ -2031,6 +2031,84 @@ void test_option2_acceptance() {
     )";
     check_throws("opt2__r1_mst_inf_mu", mst_inf_mu_src,
                  R"({"k": 2, "S": [[1, 0], [0, 1]]})", {0.0, 0.0});
+  });
+
+  // 14. diag_matrix(dyn_vec) works on kDyn IR for k=0 and k>0 with AD.
+  opt2_check_case("opt2__p4_diag_matrix_dyn", [] {
+    const std::string src = R"(
+      data { int k; }
+      parameters { vector[3] v; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        vector[kk] dv = v[1:kk];
+        matrix[kk, kk] D = diag_matrix(dv);
+        target += sum(D * D) + fk;
+      }
+    )";
+    const CompiledModel cm =
+        compile_source("opt2__p4_diag_matrix_dyn_ir", src, R"({"k": 3})");
+    expect_true("opt2__p4_diag_matrix_dyn emitted kDyn IR",
+                ir::has_dyn_ir(*cm.program.program->module));
+    check_eval("opt2__p4_diag_matrix_dyn k3", src, R"({"k": 3})",
+               {1.5, -2.0, 3.0, 0.0}, [](const Eval& e) {
+                 check_close("opt2__p4_diag_matrix_dyn k3 lp", e.lp,
+                             2.25 + 4.0 + 9.0, 1e-12);
+                 check_close("opt2__p4_diag_matrix_dyn k3 g0", e.grad[0], 3.0,
+                             1e-12);
+                 check_close("opt2__p4_diag_matrix_dyn k3 g1", e.grad[1], -4.0,
+                             1e-12);
+                 check_close("opt2__p4_diag_matrix_dyn k3 g2", e.grad[2], 6.0,
+                             1e-12);
+               });
+    check_eval("opt2__p4_diag_matrix_dyn k0", src, R"({"k": 0})",
+               {1.5, -2.0, 3.0, 0.0}, [](const Eval& e) {
+                 check_close("opt2__p4_diag_matrix_dyn k0 lp", e.lp, 0.0,
+                             1e-12);
+               });
+  });
+
+  // 15. Static dirichlet_lpdf rejects alpha[i] = +Inf instead of returning NaN.
+  opt2_check_case("opt2__p4_static_dirichlet_inf_alpha", [] {
+    const std::string src = R"(
+      data { int k; vector[k] th; vector[k] al; }
+      parameters { real x; }
+      model {
+        vector[k] a = al;
+        a[1] = positive_infinity();
+        target += dirichlet_lpdf(th | a) + x;
+      }
+    )";
+    check_throws("opt2__p4_static_dirichlet_inf_alpha", src,
+                 R"({"k": 2, "th": [0.5, 0.5], "al": [1.0, 1.0]})", {0.5});
+  });
+
+  // 16. Dynamic zeros_vector/ones_vector/zeros_array/ones_array use kDyn IR.
+  opt2_check_case("opt2__p4_dyn_zeros_ones_ctor", [] {
+    const std::string src = R"(
+      data { int k; }
+      parameters { real x; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        vector[kk] z = zeros_vector(kk);
+        vector[kk] o = ones_vector(kk);
+        array[kk] real za = zeros_array(kk);
+        array[kk] real oa = ones_array(kk);
+        target += (sum(z) + sum(o) + sum(za) + sum(oa)) * x;
+      }
+    )";
+    const CompiledModel cm =
+        compile_source("opt2__p4_dyn_zeros_ones_ctor_ir", src, R"({"k": 4})");
+    expect_true("opt2__p4_dyn_zeros_ones_ctor emitted kDyn IR",
+                ir::has_dyn_ir(*cm.program.program->module));
+    check_eval("opt2__p4_dyn_zeros_ones_ctor k4", src, R"({"k": 4})",
+               {1.5, 0.0}, [](const Eval& e) {
+                 check_close("opt2__p4_dyn_zeros_ones_ctor k4 lp", e.lp, 12.0,
+                             1e-12);
+                 check_close("opt2__p4_dyn_zeros_ones_ctor k4 g0", e.grad[0],
+                             8.0, 1e-12);
+               });
   });
 }
 

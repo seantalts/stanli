@@ -2277,11 +2277,6 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
       return small_linalg_emit::emit_mnc_fwd(
           b(), site, k, V_, vr, len > 0 ? scratch_ptr : b().ci64(0),
           len > 0 ? kTapeTag : mj::MemTag{}, len > 0, in_arr, with_fallback);
-    if (!backward && (site.opcode == OP_BOUNDED_CHOLESKY ||
-                      site.opcode == OP_BOUNDED_MDIVIDE_LEFT_TRI_LOW ||
-                      site.opcode == OP_BOUNDED_MDIVIDE_LEFT_SPD))
-      return small_linalg_emit::emit_bounded_fwd(b(), site, k, V_, vr, in_arr,
-                                                 with_fallback);
 #endif
     return false;
   };

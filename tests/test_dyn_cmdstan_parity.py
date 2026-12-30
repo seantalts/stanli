@@ -364,7 +364,14 @@ def check_issue1010_param_sweep(check_bin: pathlib.Path) -> bool:
     if mir_proc.returncode != 0:
         print(f"  FAIL issue1010_sweep emit-mir: {mir_proc.stderr.strip()[:120]}")
         return False
-    lib = ctypes.CDLL(str(lib_candidates[0]))
+    try:
+        lib = ctypes.CDLL(str(lib_candidates[0]))
+    except OSError as exc:
+        msg = str(exc)
+        if any(tok in msg for tok in ("__asan", "__ubsan", "__tsan", "__msan", "asan", "ubsan", "tsan")):
+            print("  SKIP issue1010_sweep (sanitizer-instrumented libstanli cannot be dlopened by Python)")
+            return True
+        raise
     lib.stanli_model_new_with_opts.argtypes = [
         ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p,
         ctypes.c_char_p, ctypes.c_size_t,
