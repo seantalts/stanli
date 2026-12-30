@@ -156,8 +156,25 @@ const std::set<std::string>& expected_refusals() {
       "suspect__rt_sort_asc",
       "suspect__softmax_bvec",
       "suspect__sort_asc",
-      "write_array__gq_bounded",
-      "write_array__tp_bounded",
+      "suspect__sort_desc",
+      "suspect__rt_sort_desc",
+      "suspect__sort_desc_pos_poison",
+      "suspect__rt_sort_desc_pos_poison",
+      "suspect__norm1",
+      "suspect__rt_norm1",
+      "suspect__norm2",
+      "suspect__rt_norm2",
+      "suspect__cumulative_sum_bvec",
+      "suspect__diagonal_diag",
+      "rt_between__cumulative_sum",
+      "rt_downfrom__cumulative_sum",
+      "bounded_local_vec__cumulative_sum",
+      "bounded_append_row__cumulative_sum",
+      "if_else_merge__cumulative_sum",
+      "bounded_local_mat__crossprod",
+      "linalg__diag_pre_mul",
+      "linalg__crossprod",
+      "unary__diag_matrix",
   };
   return kRefused;
 }
@@ -840,7 +857,7 @@ void sweep_row_2d_linalg() {
                "  matrix[k, k] B = M[r1:(r1 + k - 1), c1:(c1 + k - 1)];\n"
                "  target += sum(crossprod(B));\n}\n",
            R"({"k_in":3,"r1_in":2,"c1_in":2})", pm_lm.target, pm_lm.map_idx,
-           pm_lm.poison);
+           pm_lm.poison, expect_for("bounded_local_mat__crossprod"));
   const auto p_la =
       cat_params({pad_mat(6, 6, 1, 3, 1, 3, 0.2), pad_vec(6, 2, 3, 0.5)});
   const std::string t_la =
@@ -1337,26 +1354,57 @@ void sweep_bounded_refusals_and_rejections() {
           "  int flag = 1; if (A[1,1] > 1e9) flag = 0;\n"
           "  target += sum(flag > 0 ? A[1:k, 1:k] : B[1:k, 1:k]);\n}\n",
       R"({"k_in":2})");
-  run_refusal_only(
-      "write_array__tp_bounded",
-      "data { int lo_in; int hi_in; }\nparameters { vector[8] v; }\n"
-      "transformed parameters {\n"
-      "  vector[4] b;\n"
-      "  {\n" +
-          hide("lo", "lo_in") + hide("hi", "hi_in") +
-          "    b = v[lo:hi];\n  }\n}\n"
-          "model { target += sum(b); }\n",
-      R"({"lo_in":2,"hi_in":5})");
-  run_refusal_only(
-      "write_array__gq_bounded",
-      "data { int lo_in; int hi_in; }\nparameters { vector[8] v; }\n"
-      "model { target += sum(v); }\n"
-      "generated quantities {\n"
-      "  vector[4] b;\n"
-      "  {\n" +
-          hide("lo", "lo_in") + hide("hi", "hi_in") +
-          "    b = v[lo:hi];\n  }\n}\n",
-      R"({"lo_in":2,"hi_in":5})");
+  {
+    const auto pv = pad_vec(8, 1, 4, 0.25, kPoisonNeg);
+    run_pair("write_array__tp_bounded",
+             "parameters { vector[4] v; }\n"
+             "transformed parameters { vector[4] b = v; }\n"
+             "model { target += sum(square(b)); }\n",
+             "{}", pv.oracle,
+             "data { int lo_in; int hi_in; }\nparameters { vector[8] v; }\n"
+             "transformed parameters {\n"
+             "  vector[4] b;\n"
+             "  {\n" +
+                 hide("lo", "lo_in") + hide("hi", "hi_in") +
+                 "    b = v[lo:hi];\n  }\n}\n"
+                 "model { target += sum(square(b)); }\n",
+             R"({"lo_in":2,"hi_in":5})", pv.target, pv.map_idx, pv.poison);
+    run_pair("write_array__gq_bounded",
+             "parameters { vector[4] v; }\n"
+             "model { target += sum(square(v)); }\n"
+             "generated quantities { vector[4] b = v; }\n",
+             "{}", pv.oracle,
+             "data { int lo_in; int hi_in; }\nparameters { vector[8] v; }\n"
+             "model { target += sum(square(v[2:5])); }\n"
+             "generated quantities {\n"
+             "  vector[4] b;\n"
+             "  {\n" +
+                 hide("lo", "lo_in") + hide("hi", "hi_in") +
+                 "    b = v[lo:hi];\n  }\n}\n",
+             R"({"lo_in":2,"hi_in":5})", pv.target, pv.map_idx, pv.poison);
+  }
+  {
+    const auto pv = pad_vec(8, 0, 6, 0.15, kPoisonPos);
+    run_pair("rolled_loop__unroll_fallback_softmax",
+             "parameters { vector[6] v; }\n"
+             "model {\n"
+             "  int idx = 0;\n"
+             "  for (g in 1:3) {\n"
+             "    target += sum(square(softmax(v[idx + 1:idx + 2])));\n"
+             "    idx += 2;\n"
+             "  }\n"
+             "}\n",
+             "{}", pv.oracle,
+             "parameters { vector[8] v; }\n"
+             "model {\n"
+             "  int idx = 0;\n"
+             "  for (g in 1:3) {\n"
+             "    target += sum(square(softmax(v[idx + 1:idx + 2])));\n"
+             "    idx += 2;\n"
+             "  }\n"
+             "}\n",
+             "{}", pv.target, pv.map_idx, pv.poison);
+  }
   run_refusal_only("reduce_sum__bounded",
                    "functions {\n"
                    "  real ps(array[] real ys, int s, int e, vector b) { "

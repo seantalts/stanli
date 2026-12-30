@@ -258,7 +258,7 @@ jobs:
               benchmark_points corpus_inventory corpus_reports \
               gen_web_models numerical_gates testing_table corpus_sampling toolchain \
               benchmark_charts check_protocol check_jit_bits build_cran_tarball \
-              hillclimb fuzz_stan_mutations run_four_way_corpus stanc_provenance; do
+              hillclimb fuzz_stan_mutations ablate_soundness run_four_way_corpus stanc_provenance; do
             python3 "tests/test_$test.py"
           done
           for path in tests/test_hillclimb_*.py; do

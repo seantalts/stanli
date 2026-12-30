@@ -4218,6 +4218,10 @@ void Lowerer::for_stmt(const Stmt& s) {
         rolled_for(s, lo, hi);
     } catch (const Refuse& r) {
       caught.emplace(r);
+      if (!caught->refused_loop && unroll_.loop && unroll_.can_unroll) {
+        caught->refused_loop = unroll_.loop;
+        caught->refused_mark = unroll_.mark;
+      }
     }
     if (!caught) break;
     if (!open.at || caught->refused_loop != self) {
@@ -11520,6 +11524,9 @@ bool Lowerer::may_contain_bounded(const Expr& a, bool include_1d_slices,
         }
       }
     }
+    if (a.kind == Expr::FunApp && a.fn_lib == Expr::Lib::UserDefined &&
+        !mir::language_scalar(a))
+      return true;
     for (const Expr& sub : a.args)
       if (may_contain_bounded(sub, include_1d_slices, depth + 1)) return true;
   }
@@ -12032,7 +12039,7 @@ bool is_elementwise_slice_funapp(const Expr& e) {
     if (e.name == "Times__" || e.name == "multiply")
       return is_scalar_expr(e.args[0]) || is_scalar_expr(e.args[1]);
     if (e.name == "Divide__" || e.name == "divide")
-      return is_scalar_expr(e.args[1]);
+      return is_scalar_expr(e.args[0]) || is_scalar_expr(e.args[1]);
   }
   if (e.args.size() == 3 && e.name == "fma") return true;
   return shaped_builtin_spec(e.name, e.args.size(),
