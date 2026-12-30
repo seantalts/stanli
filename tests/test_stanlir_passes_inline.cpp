@@ -1,6 +1,7 @@
 // Stdlib density/value-returning inlining, custom VJP pullback activity, and
 // compiler perf tests.
 #include "stanlir_pass_test_helpers.hpp"
+#include <stan/math.hpp>
 
 namespace {
 

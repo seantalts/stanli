@@ -31,6 +31,8 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <memory>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -279,14 +281,58 @@ const std::string& fixture_mir(int family) {
   return overloads[(family - kFirstOverload) / kOverloadsPerFamily];
 }
 
+int fixture_id(int family) {
+  if (family < kCategorical) return 0;
+  if (family < kFirstOverload) return 1;
+  return 2 + (family - kFirstOverload) / kOverloadsPerFamily;
+}
+
+std::string executor_cache_key(int family, const std::vector<Arg>& args,
+                               int mask, bool propto) {
+  const bool has_int_first = !args.empty() && args[0].type == 'A';
+  auto is_active = [&](size_t k) {
+    if (has_int_first) return k > 0 && (((mask >> (k - 1)) & 1) != 0);
+    return ((mask >> k) & 1) != 0;
+  };
+  std::string s = std::to_string(fixture_id(family)) + "|" +
+                  std::to_string(family) + "|" + std::to_string(mask) + "|" +
+                  (propto ? "1" : "0");
+  const std::vector<int> a1 =
+      has_int_first ? args[0].a : std::vector<int>{};
+  s += "|A=" + int_array_json(a1);
+  for (int k = 0; k < kSlots; ++k) {
+    const bool has = k < (int)args.size();
+    const Arg a = has ? args[(size_t)k] : Arg{};
+    const char st = slot_type(a.type);
+    const MatD m = st == 'M' ? a.m : MatD(0, 0);
+    const VecD v = st == 'V' ? a.v : VecD(0);
+    s += "|" + std::to_string(m.rows()) + "x" + std::to_string(m.cols()) +
+         ":" + std::to_string(v.size());
+    if (has && !is_active((size_t)k)) {
+      if (st == 'M') s += ":M=" + matrix_json(m);
+      if (st == 'V') s += ":V=" + vector_json(v);
+      if (a.type == 'R') s += ":R=" + number(a.r);
+    }
+  }
+  return s;
+}
+
 Outcome run_stanli(int family, const std::vector<Arg>& args, int mask,
                    bool propto) {
+  static std::unordered_map<std::string, std::unique_ptr<stanli::Executor>>
+      exec_cache;
   Outcome out;
   try {
-    stanli::CompiledModel cm = stanli::compile_model(
-        fixture_mir(family),
-        stanli::DataMap::from_json(data_json(family, args, mask, propto)));
-    stanli::Executor ex(std::move(cm.program));
+    const std::string key = executor_cache_key(family, args, mask, propto);
+    auto it = exec_cache.find(key);
+    if (it == exec_cache.end()) {
+      stanli::CompiledModel cm = stanli::compile_model(
+          fixture_mir(family),
+          stanli::DataMap::from_json(data_json(family, args, mask, propto)));
+      auto ex_ptr = std::make_unique<stanli::Executor>(std::move(cm.program));
+      it = exec_cache.emplace(key, std::move(ex_ptr)).first;
+    }
+    stanli::Executor& ex = *it->second;
     const std::vector<double> q = point(args);
     if (ex.n_params() != (int64_t)q.size())
       throw std::logic_error(
