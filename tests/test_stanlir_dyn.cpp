@@ -3,6 +3,7 @@
 //   types | verify | ops_and_ad | tape | kernels | lifetime | selftests
 // Emits JSONL execution evidence when STANLI_DYN_EVIDENCE is set.
 #include "dyn_test_support.hpp"
+#include "../runtime/src/stanlir_passes_internal.hpp"
 
 #include <stanli/optable.hpp>
 #include <stanli/poison_scratch.hpp>
@@ -493,6 +494,245 @@ void suite_verify(EvidenceReporter& rep) {
     expect_rejected(m, IrStage::PostAD,
                     "tape DynVal push vs static vec(8) pop");
   }
+  // R2 #2: Copy cannot mix dynamic and static operands.
+  {
+    Module m;
+    Builder b(m);
+    (void)b.begin_function(FunctionRole::LogProb);
+    const ValueId s = b.param(Type::vec(2));
+    (void)b.emit1(OpKind::Copy, 0, {s}, Type::dyn_vec());
+    expect_rejected(m, IrStage::High, "Copy static->dyn rejected");
+  }
+  // R2 #2: dynamic Copy with mismatched rank rejected.
+  {
+    Module m;
+    Builder b(m);
+    (void)b.begin_function(FunctionRole::LogProb);
+    const ValueId d = b.dyn_materialize(b.param(Type::vec(2)));
+    (void)b.emit1(OpKind::Copy, 0, {d}, Type::dyn_mat());
+    expect_rejected(m, IrStage::High, "Copy dyn rank mismatch rejected");
+  }
+  // R2 #3: kDynStoreInPlace illegal in High stage (even without multi_sweep).
+  {
+    Module m;
+    Builder b(m);
+    (void)b.begin_function(FunctionRole::LogProb);
+    const ValueId d = b.dyn_materialize(b.param(Type::vec(2)));
+    (void)b.dyn_store(d, {b.constant_i32(0)}, b.constant(1.0));
+    m.or_op_law(m.regions[m.functions[0].body.v].ops.back(), kDynStoreInPlace);
+    expect_rejected(m, IrStage::High, "kDynStoreInPlace in High stage");
+  }
+  // R2 #3: kDynStoreSaveOld without kDynStoreInPlace rejected post-AD.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId d = b.dyn_materialize(b.param(Type::vec(2)));
+    b.target_add(b.dyn_load(d, {b.constant_i32(0)}));
+    const AdResult ad = build_reverse_ad(m, fn);
+    const RegionId prev_r = b.current_region();
+    b.set_region(m.functions[ad.fwd_fn].body);
+    const ValueId d2 = b.dyn_materialize(b.param(Type::vec(2)));
+    (void)b.dyn_store(d2, {b.constant_i32(0)}, b.constant(1.0));
+    m.or_op_law(m.regions[m.functions[ad.fwd_fn].body.v].ops.back(),
+                kDynStoreSaveOld);
+    b.set_region(prev_r);
+    expect_rejected(m, IrStage::PostAD,
+                    "kDynStoreSaveOld without kDynStoreInPlace");
+  }
+  // R2 #3: post-AD kDynStoreInPlace|SaveOld on base with later primal use
+  // rejected independently by verify_dyn_store_inplace.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId d = b.dyn_materialize(b.param(Type::vec(2)));
+    const ValueId d2 = b.dyn_store(d, {b.constant_i32(0)}, b.constant(1.0));
+    // Later primal read of d keeps d live after DynStore.
+    b.target_add(b.binary(BinaryOp::Add, b.dyn_load(d, {b.constant_i32(1)}),
+                          b.dyn_load(d2, {b.constant_i32(0)})));
+    (void)build_reverse_ad(m, fn);
+    for (OpId oi : m.regions[m.functions[0].body.v].ops) {
+      if (m.op(oi).kind == OpKind::DynStore)
+        m.or_op_law(oi, kDynStoreInPlace | kDynStoreSaveOld);
+    }
+    expect_rejected(m, IrStage::PostAD,
+                    "kDynStoreInPlace|SaveOld with later primal use");
+  }
+  // R2 #4: static vec(1) passed as saved primal for dynamic rank-1 cell in
+  // DynViewPull, DynGatherPull, and DynScatterAddPull MUST be rejected.
+  {
+    const AdjMode kPulls[3] = {AdjMode::DynViewPull, AdjMode::DynGatherPull,
+                               AdjMode::DynScatterAddPull};
+    const char* kNames[3] = {"DynViewPull", "DynGatherPull",
+                             "DynScatterAddPull"};
+    for (int pi = 0; pi < 3; ++pi) {
+      Module m;
+      Builder b(m);
+      const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+      const ValueId d = b.dyn_materialize(b.param(Type::vec(2)));
+      b.target_add(b.dyn_load(d, {b.constant_i32(0)}));
+      const AdResult ad = build_reverse_ad(m, fn);
+      const RegionId prev_r = b.current_region();
+      b.set_region(m.functions[ad.bwd_fn].body);
+      const uint32_t bad_at = static_cast<uint32_t>(m.pool.size());
+      m.pool.push_back(0.0);
+      const ValueId bad_p = b.emit1(OpKind::Const, 0, {}, Type::vec(1), bad_at);
+      const ValueId seed = b.dyn_materialize(b.constant_vec({1.0, 2.0}));
+      const ValueId idx = pi == 0 ? b.constant_i32(0) : b.constant_ivec({0});
+      b.emit(OpKind::AdjAccum, static_cast<uint16_t>(kPulls[pi]),
+             {d, bad_p, seed, idx}, {}, 0, 0, kEffect);
+      b.set_region(prev_r);
+      expect_rejected(m, IrStage::PostAD,
+                      std::string(kNames[pi]) + " static primal for dyn cell");
+    }
+  }
+  // R2 #4: DynScatterAssignPull mismatched vals/primal representation rejected.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId d = b.dyn_materialize(b.param(Type::vec(2)));
+    b.target_add(b.dyn_load(d, {b.constant_i32(0)}));
+    const AdResult ad = build_reverse_ad(m, fn);
+    const RegionId prev_r = b.current_region();
+    b.set_region(m.functions[ad.bwd_fn].body);
+    const uint32_t bad_at = static_cast<uint32_t>(m.pool.size());
+    m.pool.push_back(0.0);
+    const ValueId bad_vp = b.emit1(OpKind::Const, 0, {}, Type::vec(1), bad_at);
+    const ValueId idx = b.constant_ivec({0});
+    b.emit(OpKind::AdjAccum,
+           static_cast<uint16_t>(AdjMode::DynScatterAssignPull),
+           {d, d, d, bad_vp, d, idx}, {}, 0, 0, kEffect);
+    b.set_region(prev_r);
+    expect_rejected(m, IrStage::PostAD,
+                    "DynScatterAssignPull mismatched vals/primal");
+  }
+  // R2 #5: 0-output dynamic OP_SUM_VEC rejected.
+  {
+    Module m;
+    Builder b(m);
+    (void)b.begin_function(FunctionRole::LogProb);
+    const ValueId d = b.dyn_materialize(b.param(Type::vec(3)));
+    KernelSite s;
+    if (bind_kernel_site(stanli::OP_SUM_VEC, 0, {3}, 1, {}, nullptr, &s)) {
+      const uint32_t sid = b.add_site(s);
+      b.emit(OpKind::CallKernel, static_cast<uint16_t>(KernelCall::Forward),
+             {d}, {}, sid, 0, 0);
+      expect_rejected(m, IrStage::High, "0-output dynamic OP_SUM_VEC");
+    }
+  }
+  // R2 #5: I32-output dynamic OP_CHOLESKY rejected.
+  {
+    Module m;
+    Builder b(m);
+    (void)b.begin_function(FunctionRole::LogProb);
+    const ValueId dm = b.dyn_materialize(b.param(Type::mat(2, 2)));
+    KernelSite s;
+    if (bind_kernel_site(stanli::OP_CHOLESKY, 0, {4}, 4, {2}, nullptr, &s)) {
+      const uint32_t sid = b.add_site(s);
+      (void)b.call_kernel(sid, {dm}, {Type::dyn_mat(Elem::I32)});
+      expect_rejected(m, IrStage::High, "I32-output dynamic OP_CHOLESKY");
+    }
+  }
+  // R2 #5: I32-input dynamic OP_SUM_VEC rejected.
+  {
+    Module m;
+    Builder b(m);
+    (void)b.begin_function(FunctionRole::LogProb);
+    const ValueId iv = b.dyn_materialize(b.constant_ivec({1, 2, 3}), Elem::I32);
+    KernelSite s;
+    if (bind_kernel_site(stanli::OP_SUM_VEC, 0, {3}, 1, {}, nullptr, &s)) {
+      const uint32_t sid = b.add_site(s);
+      (void)b.call_kernel(sid, {iv}, {Type::scalar(Elem::F64)});
+      expect_rejected(m, IrStage::High, "I32-input dynamic OP_SUM_VEC");
+    }
+  }
+  // R2 #6: DynVal push omitted from Bwd MUST be rejected (not silently
+  // dropped).
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId d = b.dyn_materialize(b.param(Type::vec(2)));
+    b.target_add(b.dyn_load(d, {b.constant_i32(0)}));
+    const AdResult ad = build_reverse_ad(m, fn);
+    const RegionId prev_r = b.current_region();
+    b.set_region(m.functions[ad.fwd_fn].body);
+    b.emit(OpKind::TapePushF64, 0, {d}, {}, 0, 0, kEffect);
+    b.set_region(prev_r);
+    expect_rejected(m, IrStage::PostAD, "unpaired tape DynVal push");
+  }
+  // R2 #6: DynVal rank mismatch (push r=1, pop r=2) MUST be rejected.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId d = b.dyn_materialize(b.param(Type::vec(2)));
+    b.target_add(b.dyn_load(d, {b.constant_i32(0)}));
+    const AdResult ad = build_reverse_ad(m, fn);
+    const RegionId prev_r = b.current_region();
+    b.set_region(m.functions[ad.fwd_fn].body);
+    b.emit(OpKind::TapePushF64, 0, {d}, {}, 0, 0, kEffect);
+    b.set_region(m.functions[ad.bwd_fn].body);
+    (void)b.emit1(OpKind::TapePopF64, 0, {}, Type::dyn_mat(), 0, 0, kEffect);
+    b.set_region(prev_r);
+    expect_rejected(m, IrStage::PostAD,
+                    "tape DynVal rank mismatch (r=1 vs r=2)");
+  }
+  // R2 #6: DynScratch opcode mismatch (push LSE, pop SD) MUST be rejected.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId d = b.dyn_materialize(b.param(Type::vec(3)));
+    b.target_add(b.dyn_load(d, {b.constant_i32(0)}));
+    const AdResult ad = build_reverse_ad(m, fn);
+    KernelSite s_lse, s_sd;
+    if (bind_kernel_site(stanli::OP_LOG_SUM_EXP, 0, {3}, 1, {}, nullptr,
+                         &s_lse) &&
+        bind_kernel_site(stanli::OP_SD, 0, {3}, 1, {}, nullptr, &s_sd)) {
+      const uint32_t sid_lse = b.add_site(s_lse);
+      const uint32_t sid_sd = b.add_site(s_sd);
+      const RegionId prev_r = b.current_region();
+      b.set_region(m.functions[ad.fwd_fn].body);
+      const ValueId out_lse =
+          b.emit1(OpKind::CallKernel,
+                  static_cast<uint16_t>(KernelCall::ForwardSaveScratch), {d},
+                  Type::scalar(), sid_lse, 0, kEffect);
+      b.set_region(m.functions[ad.bwd_fn].body);
+      b.emit(OpKind::CallKernel, static_cast<uint16_t>(KernelCall::BackwardPop),
+             {d, d, out_lse, out_lse}, {}, sid_sd, 1, kEffect);
+      b.set_region(prev_r);
+      expect_rejected(m, IrStage::PostAD,
+                      "tape DynScratch opcode mismatch (LSE vs SD)");
+    }
+  }
+  // R2 #6: valid multi-result LIFO TapePushF64(dyn_vec, dyn_mat) paired with
+  // TapePopF64() -> (dyn_vec, dyn_mat) MUST pass verify_module.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId dv = b.dyn_materialize(b.param(Type::vec(2)));
+    const ValueId dm = b.dyn_materialize(b.param(Type::mat(2, 2)));
+    b.target_add(
+        b.binary(BinaryOp::Add, b.dyn_load(dv, {b.constant_i32(0)}),
+                 b.dyn_load(dm, {b.constant_i32(0), b.constant_i32(0)})));
+    const AdResult ad = build_reverse_ad(m, fn);
+    const RegionId prev_r = b.current_region();
+    b.set_region(m.functions[ad.fwd_fn].body);
+    b.emit(OpKind::TapePushF64, 0, {dv, dm}, {}, 0, 0, kEffect);
+    b.set_region(m.functions[ad.bwd_fn].body);
+    const ValueId pv{static_cast<uint32_t>(m.types.size())};
+    m.types.push_back(Type::dyn_vec());
+    const ValueId pm{static_cast<uint32_t>(m.types.size())};
+    m.types.push_back(Type::dyn_mat());
+    b.emit(OpKind::TapePopF64, 0, {}, {pv, pm}, 0, 0, kEffect);
+    b.set_region(prev_r);
+    expect_valid(rep, m, IrStage::PostAD,
+                 "valid multi-result LIFO DynVal tape pair");
+  }
   rep.end_case();
 }
 
@@ -884,6 +1124,119 @@ void suite_ops_and_ad(EvidenceReporter& rep) {
     rep.check_near(lp, 3.0 * 7.0 + 5.0 * 2.0, 1e-12, "R3 rank-2 swap lp");
     rep.check_near(gv[0], 5.0, 1e-12, "R3 rank-2 swap d/dx");
     rep.check_near(gv[1], 3.0, 1e-12, "R3 rank-2 swap d/dy");
+  }
+  // R2 #1a: Empty [0, 3] and [3, 0] matrix dimensions MUST survive If/For
+  // carried transfer through full prepare_ad + execution.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::WriteArray);
+    const ValueId cond =
+        b.cmp(CmpOp::Gt, b.param(Type::scalar()), b.constant(0.0));
+    const ValueId m03 =
+        b.dyn_alloc({b.constant_i32(0), b.constant_i32(3)}, Elem::F64);
+    const ValueId m30 =
+        b.dyn_alloc({b.constant_i32(3), b.constant_i32(0)}, Elem::F64);
+    const auto carried_if = b.if_else(
+        cond, [&]() { return std::vector<ValueId>{m03, m30}; },
+        [&]() { return std::vector<ValueId>{m03, m30}; });
+    const auto carried_for =
+        b.for_loop(b.constant_i32(0), b.constant_i32(2), carried_if,
+                   [&](ValueId, const std::vector<ValueId>& c) { return c; });
+    b.set_results({b.cast(CastOp::ToF64, b.dyn_dim(carried_for[0], 0)),
+                   b.cast(CastOp::ToF64, b.dyn_dim(carried_for[0], 1)),
+                   b.cast(CastOp::ToF64, b.dyn_dim(carried_for[1], 0)),
+                   b.cast(CastOp::ToF64, b.dyn_dim(carried_for[1], 1))});
+    const AdResult ad = prepare_ad(rep, m, fn);
+    InterpRunner r(m, ad, kNone, fn);
+    const double xv = 1.0;
+    double out[4] = {-1.0, -1.0, -1.0, -1.0};
+    r.write_array(&xv, out);
+    rep.check_near(out[0], 0.0, 0.0, "empty If/For [0,3] dim0 preserved");
+    rep.check_near(out[1], 3.0, 0.0, "empty If/For [0,3] dim1 preserved");
+    rep.check_near(out[2], 3.0, 0.0, "empty If/For [3,0] dim0 preserved");
+    rep.check_near(out[3], 0.0, 0.0, "empty If/For [3,0] dim1 preserved");
+  }
+  // R2 #1b: Empty [0, 3] and [3, 0] matrix dimensions MUST survive
+  // TapePushF64/TapePopF64 LIFO round-trip.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::WriteArray);
+    (void)b.param(Type::scalar());
+    const ValueId m03 =
+        b.dyn_alloc({b.constant_i32(0), b.constant_i32(3)}, Elem::F64);
+    const ValueId m30 =
+        b.dyn_alloc({b.constant_i32(3), b.constant_i32(0)}, Elem::F64);
+    b.emit(OpKind::TapePushF64, 0, {m03, m30}, {}, 0, 0, kEffect);
+    // TapePopF64 pops outputs in LIFO order: k=1 gets m30, k=0 gets m03.
+    const ValueId pm0 = b.new_value(Type::dyn_mat());
+    const ValueId pm1 = b.new_value(Type::dyn_mat());
+    b.emit(OpKind::TapePopF64, 0, {}, {pm0, pm1}, 0, 0, kEffect);
+    b.set_results({b.cast(CastOp::ToF64, b.dyn_dim(pm0, 0)),
+                   b.cast(CastOp::ToF64, b.dyn_dim(pm0, 1)),
+                   b.cast(CastOp::ToF64, b.dyn_dim(pm1, 0)),
+                   b.cast(CastOp::ToF64, b.dyn_dim(pm1, 1))});
+    lower_to_core(m);
+    layout_values(m);
+    expect_valid(rep, m, IrStage::Core, "empty [0,3]/[3,0] tape Core valid");
+    AdResult ad;
+    InterpRunner r(m, ad, kNone, fn);
+    const double xv = 1.0;
+    double out[4] = {-1.0, -1.0, -1.0, -1.0};
+    r.write_array(&xv, out);
+    rep.check_near(out[0], 0.0, 0.0, "empty tape [0,3] dim0 preserved");
+    rep.check_near(out[1], 3.0, 0.0, "empty tape [0,3] dim1 preserved");
+    rep.check_near(out[2], 3.0, 0.0, "empty tape [3,0] dim0 preserved");
+    rep.check_near(out[3], 0.0, 0.0, "empty tape [3,0] dim1 preserved");
+  }
+  // R2 #2: Dynamic Copy survives verify_module, stays OpKind::Copy through
+  // lower_to_core (never lowered to Reshape), preserves [0,3] dims, and makes
+  // an independent deep copy.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::WriteArray);
+    const ValueId x = b.param(Type::scalar());
+    const ValueId d =
+        b.dyn_alloc({b.constant_i32(2)}, Elem::F64, DynInitKind::ScalarFill, x);
+    const ValueId dc = b.emit1(OpKind::Copy, 0, {d}, Type::dyn_vec());
+    const ValueId d_mod = b.dyn_store(
+        d, {b.constant_i32(0)}, b.binary(BinaryOp::Add, x, b.constant(10.0)));
+    const ValueId e03 =
+        b.dyn_alloc({b.constant_i32(0), b.constant_i32(3)}, Elem::F64);
+    const ValueId e03_c = b.emit1(OpKind::Copy, 0, {e03}, Type::dyn_mat());
+    b.set_results({b.dyn_load(dc, {b.constant_i32(0)}),
+                   b.dyn_load(d_mod, {b.constant_i32(0)}),
+                   b.cast(CastOp::ToF64, b.dyn_dim(e03_c, 0)),
+                   b.cast(CastOp::ToF64, b.dyn_dim(e03_c, 1))});
+    expect_valid(rep, m, IrStage::High, "dynamic Copy High valid");
+    lower_to_core(m);
+    layout_values(m);
+    expect_valid(rep, m, IrStage::Core, "dynamic Copy Core valid");
+    bool saw_copy = false, saw_dyn_reshape = false;
+    for (const Region& reg : m.regions) {
+      for (OpId oi : reg.ops) {
+        const Op op = m.op(oi);
+        if (op.kind == OpKind::Copy) saw_copy = true;
+        if (op.kind == OpKind::Reshape &&
+            (m.type(m.in(op, 0)).is_dyn() || m.type(m.out(op, 0)).is_dyn()))
+          saw_dyn_reshape = true;
+      }
+    }
+    rep.record_check(saw_copy && !saw_dyn_reshape,
+                     "lower_to_core preserves dynamic Copy (no Reshape)",
+                     "saw_copy=" + std::to_string(saw_copy) +
+                         " saw_dyn_reshape=" + std::to_string(saw_dyn_reshape));
+    AdResult ad;
+    InterpRunner r(m, ad, kNone, fn);
+    const double xv = 5.0;
+    double out[4] = {};
+    r.write_array(&xv, out);
+    rep.check_near(out[0], 5.0, 1e-12, "dynamic Copy independent of store");
+    rep.check_near(out[1], 15.0, 1e-12, "dynamic Copy source mutated");
+    rep.check_near(out[2], 0.0, 0.0, "dynamic Copy [0,3] dim0");
+    rep.check_near(out[3], 3.0, 0.0, "dynamic Copy [0,3] dim1");
   }
   rep.end_case();
 }
@@ -1526,6 +1879,38 @@ void suite_pass_ablation(EvidenceReporter& rep) {
     r_on.write_array(x, &o_on);
     r_off.write_array(x, &o_off);
     rep.check_near(o_on, o_off, 1e-12, "pipeline ON==OFF forward_only");
+  }
+  // R2 #7: directly callable internal pass helpers must be no-ops on dynamic
+  // IR.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId cond =
+        b.cmp(CmpOp::Gt, b.param(Type::scalar()), b.constant(0.0));
+    const ValueId d1 = b.dyn_materialize(b.param(Type::vec(2)));
+    const ValueId d2 = b.dyn_materialize(b.param(Type::vec(2)));
+    const ValueId picked = b.if_else(
+        cond, [&]() { return std::vector<ValueId>{d1}; },
+        [&]() { return std::vector<ValueId>{d2}; })[0];
+    b.target_add(b.dyn_load(picked, {b.constant_i32(0)}));
+    pass_detail::AnalysisCache C(m, fn);
+    const PassOptions opt{};
+    rep.record_check(pass_detail_ifs_to_selects(m, fn) == 0,
+                     "pass_detail_ifs_to_selects skips dyn IR");
+    rep.record_check(pass_detail_mark_block_loops(m, fn) == 0,
+                     "pass_detail_mark_block_loops skips dyn IR");
+    rep.record_check(pass_detail::ifs_to_selects(m, fn) == 0,
+                     "pass_detail::ifs_to_selects skips dyn IR");
+    rep.record_check(pass_detail::const_fold_and_licm(m, fn, C, opt) == 0,
+                     "pass_detail::const_fold_and_licm skips dyn IR");
+    rep.record_check(
+        pass_detail::forward_stores_and_inplace(m, fn, C, opt) == 0,
+        "pass_detail::forward_stores_and_inplace skips dyn IR");
+    rep.record_check(pass_detail::dce_and_cleanup(m, fn, C) == 0,
+                     "pass_detail::dce_and_cleanup skips dyn IR");
+    expect_valid(rep, m, IrStage::High,
+                 "dyn IR intact after direct pass calls");
   }
   rep.end_case();
 }

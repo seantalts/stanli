@@ -2074,6 +2074,7 @@ bool rebind(const KernelSite& old, uint16_t opcode, uint8_t variant,
 namespace pass_detail {
 int const_fold_and_licm(Module& m, uint32_t fn_idx, AnalysisCache& C,
                         const PassOptions& opt, PassStats* stats) {
+  if (has_dyn_types(m, fn_idx)) return 0;
   int total = 0;
   for (int round = 0; round < 4; ++round) {
     int changed = 0;
@@ -2401,6 +2402,7 @@ STANLI_ALG_NOINLINE int scalarize_extracted_ops(Module& m, uint32_t fn_idx,
 namespace pass_detail {
 int forward_stores_and_inplace(Module& m, uint32_t fn_idx, AnalysisCache& C,
                                const PassOptions& opt, PassStats* stats) {
+  if (has_dyn_types(m, fn_idx)) return 0;
   int total = 0;
   if (opt.store_forward) {
     for (int round = 0; round < 4; ++round) {

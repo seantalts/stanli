@@ -4689,6 +4689,7 @@ namespace pass_detail {
 // log/sqrt/div/pow/erfc ops, and preserves 0 * inf != NaN adjoint safety by
 // allowing non-unit-partial FP ops only on finite constants or inactive data.
 int ifs_to_selects(Module& m, uint32_t fn_idx) {
+  if (has_dyn_types(m, fn_idx)) return 0;
   const FnInfo I = analyze(m, fn_idx);
   constexpr size_t kMaxBranchOps = 8;
   const auto is_safe_pure_op = [&](OpId roi) -> bool {
@@ -5279,10 +5280,12 @@ int collapse_idempotent_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
 }  // namespace pass_detail
 
 int pass_detail_ifs_to_selects(Module& m, uint32_t fn_idx) {
+  if (has_dyn_types(m, fn_idx)) return 0;
   return ifs_to_selects(m, fn_idx);
 }
 
 int pass_detail_mark_block_loops(Module& m, uint32_t fn_idx) {
+  if (has_dyn_types(m, fn_idx)) return 0;
   return mark_block_loops(m, fn_idx);
 }
 

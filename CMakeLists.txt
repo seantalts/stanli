@@ -184,6 +184,14 @@ endif()
 # configures ON. STANLI_NO_INTERPRETER is not a developer switch.
 option(STANLI_DYN_TELEMETRY "Enable dynamic-container op execution counters" OFF)
 if(STANLI_DYN_TELEMETRY)
+  string(TOUPPER "${CMAKE_BUILD_TYPE}" _stanli_build_type_upper)
+  if(_stanli_build_type_upper STREQUAL "RELEASE" OR
+     _stanli_build_type_upper STREQUAL "RELWITHDEBINFO" OR
+     _stanli_build_type_upper STREQUAL "MINSIZEREL")
+    message(FATAL_ERROR
+      "STANLI_DYN_TELEMETRY is excluded from Release builds "
+      "(CMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE})")
+  endif()
   add_compile_definitions(STANLI_DYN_TELEMETRY=1)
 endif()
 
@@ -2964,7 +2972,8 @@ foreach(_stanli_target
         test_wa_parallel test_wa_parallel_abi test_bridgestan
         test_stanlir_background_jit test_stanli_jit test_row_kernel
         test_parfor_loops test_reduce_sum
-        test_stanlir_fuse_glm test_jit_unload test_custom_vjp)
+        test_stanlir_fuse_glm test_jit_unload test_custom_vjp
+        test_dyn_threaded)
   if(TARGET ${_stanli_target})
     list(APPEND _stanli_tsan_targets ${_stanli_target})
   endif()

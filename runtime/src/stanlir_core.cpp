@@ -195,9 +195,14 @@ void lower_to_core(Module& m) {
       visited_op[oi.v] = 1;
       const Op op = m.op(oi);
       if (op.kind == OpKind::Copy) {
-        Op repl = op;
-        repl.kind = OpKind::Reshape;
-        m.replace_op(oi, repl);
+        const bool is_dyn_copy =
+            (op.n_in > 0 && m.type(m.in(op, 0)).is_dyn()) ||
+            (op.n_out > 0 && m.type(m.out(op, 0)).is_dyn());
+        if (!is_dyn_copy) {
+          Op repl = op;
+          repl.kind = OpKind::Reshape;
+          m.replace_op(oi, repl);
+        }
       } else if (op.kind == OpKind::Reduce) {
         if (op.n_in < 1 || op.n_out < 1)
           throw std::logic_error("StanLIR: Reduce needs 1 input and 1 output");

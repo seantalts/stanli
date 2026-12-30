@@ -98,7 +98,8 @@
         "interp"
       ],
       "min_oracle_checks": 20,
-      "min_dyn_ops_executed": 1
+      "min_dyn_ops_executed": 1,
+      "min_dyn_kernels_executed": 1
     },
     {
       "id": "p1.kernels.r2_r4_partial_propto_alias",
@@ -107,7 +108,8 @@
         "interp"
       ],
       "min_oracle_checks": 10,
-      "min_dyn_ops_executed": 1
+      "min_dyn_ops_executed": 1,
+      "min_dyn_kernels_executed": 1
     },
     {
       "id": "p1.lifetime.plateau_reject_executor_wa",
