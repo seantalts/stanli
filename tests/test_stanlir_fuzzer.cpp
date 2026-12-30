@@ -1692,6 +1692,178 @@ bool check_unopt_vs_opt(const EvalOutcome& unopt, const EvalOutcome& opt,
   return true;
 }
 
+bool has_contracted_fma(const Module& m) {
+  for (const Region& r : m.regions) {
+    for (OpId oi : r.ops) {
+      const Op op = m.op(oi);
+      if (op.kind == OpKind::Ternary && (TernaryOp)op.sub == TernaryOp::Fma &&
+          (op.aux & kFmaContracted) != 0)
+        return true;
+    }
+  }
+  return false;
+}
+
+// Rewrites every contracted TernaryOp::Fma back into separate Mul + Add/Sub
+// ops on a cloned Core module so we can verify that an extreme-input
+// unopt-vs-opt difference came strictly from IEEE-754 FMA contraction rather
+// than a semantic bug in any optimization pass.
+void expand_contracted_fmas(Module& m) {
+  auto alloc_val = [&](const Type& ty) -> ValueId {
+    const ValueId id{static_cast<uint32_t>(m.types.size())};
+    m.types.push_back(ty);
+    if (!m.storage_of.empty()) m.storage_of.push_back(id.v);
+    m.val_offset.push_back(m.n_vals);
+    m.n_vals += ty.size();
+    return id;
+  };
+  for (Region& r : m.regions) {
+    std::vector<OpId> new_ops;
+    new_ops.reserve(r.ops.size());
+    for (OpId oi : r.ops) {
+      const Op op = m.op(oi);
+      if (op.kind != OpKind::Ternary || (TernaryOp)op.sub != TernaryOp::Fma ||
+          (op.aux & kFmaContracted) == 0 || op.n_in != 3 || op.n_out != 1) {
+        new_ops.push_back(oi);
+        continue;
+      }
+      const ValueId a = m.in(op, 0);
+      const ValueId b = m.in(op, 1);
+      const ValueId c = m.in(op, 2);
+      const bool neg_p = (op.aux & kFmaNegProduct) != 0;
+      const bool neg_c = (op.aux & kFmaNegAddend) != 0;
+
+      // Allocate a fresh intermediate ValueId with the wider (a, b) shape.
+      const Type ta = m.type(a);
+      const Type tb = m.type(b);
+      Type tm = ta.size() >= tb.size() ? ta : tb;
+      tm.elem = Elem::F64;
+      tm.flags = static_cast<uint8_t>(((ta.flags | tb.flags) & kStaticVar) |
+                                      ((ta.flags & tb.flags) & kData));
+      const ValueId t = alloc_val(tm);
+
+      // t = a * b
+      Op mul{};
+      mul.kind = OpKind::Binary;
+      mul.sub = static_cast<uint16_t>(BinaryOp::Mul);
+      mul.flags = static_cast<uint8_t>(op.flags & kRequiresCompensatedAdjoint);
+      mul.n_in = 2;
+      mul.first_in = static_cast<uint32_t>(m.operands.size());
+      m.operands.push_back(a);
+      m.operands.push_back(b);
+      mul.n_out = 1;
+      mul.first_out = static_cast<uint32_t>(m.operands.size());
+      m.operands.push_back(t);
+      new_ops.push_back(m.add_op(mul));
+
+      // Combine t and c according to the exact negation flags from stanlir_ad.
+      Op add = op;
+      add.kind = OpKind::Binary;
+      add.aux = 0;
+      add.law = 0;
+      add.n_in = 2;
+      add.first_in = static_cast<uint32_t>(m.operands.size());
+      if (neg_p && neg_c) {
+        // -(a * b) - c = (-t) - c
+        const ValueId nt = alloc_val(tm);
+        Op neg{};
+        neg.kind = OpKind::Unary;
+        neg.sub = static_cast<uint16_t>(UnaryOp::Neg);
+        neg.n_in = 1;
+        neg.first_in = static_cast<uint32_t>(m.operands.size());
+        m.operands.push_back(t);
+        neg.n_out = 1;
+        neg.first_out = static_cast<uint32_t>(m.operands.size());
+        m.operands.push_back(nt);
+        new_ops.push_back(m.add_op(neg));
+        add.sub = static_cast<uint16_t>(BinaryOp::Sub);
+        add.first_in = static_cast<uint32_t>(m.operands.size());
+        m.operands.push_back(nt);
+        m.operands.push_back(c);
+      } else if (neg_p) {
+        add.sub = static_cast<uint16_t>(BinaryOp::Sub);
+        m.operands.push_back(c);
+        m.operands.push_back(t);
+      } else if (neg_c) {
+        add.sub = static_cast<uint16_t>(BinaryOp::Sub);
+        m.operands.push_back(t);
+        m.operands.push_back(c);
+      } else {
+        add.sub = static_cast<uint16_t>(BinaryOp::Add);
+        m.operands.push_back(t);
+        m.operands.push_back(c);
+      }
+      add.n_out = 1;
+      add.first_out = op.first_out;
+      new_ops.push_back(oi);
+      m.replace_op(oi, add);
+    }
+    r.ops = std::move(new_ops);
+  }
+}
+
+bool within_fma_cancel_bound(const EvalOutcome& unopt, const EvalOutcome& opt,
+                             const std::vector<double>& x) {
+  double max_abs_x = 0.0;
+  for (double xv : x)
+    if (std::isfinite(xv)) max_abs_x = std::max(max_abs_x, std::fabs(xv));
+  if (max_abs_x < 1e6) return false;
+  const double bound = 1e-12 * std::max(1.0, max_abs_x);
+  if (unopt.threw != opt.threw || unopt.throw_kind != opt.throw_kind)
+    return false;
+  if (unopt.has_double != opt.has_double) return false;
+  if (unopt.has_double && (unopt.threw_double != opt.threw_double ||
+                           unopt.throw_kind_double != opt.throw_kind_double))
+    return false;
+  auto ok_pair = [&](double u, double o) {
+    if (std::isnan(u) && std::isnan(o)) return true;
+    if (!std::isfinite(u) || !std::isfinite(o)) return u == o;
+    return std::fabs(o - u) <= bound;
+  };
+  if (unopt.has_double && !unopt.threw_double &&
+      !ok_pair(unopt.lp_double, opt.lp_double))
+    return false;
+  if (unopt.threw) return true;
+  if (!ok_pair(unopt.lp, opt.lp)) return false;
+  if (unopt.grad.size() != opt.grad.size()) return false;
+  for (size_t k = 0; k < unopt.grad.size(); ++k)
+    if (!ok_pair(unopt.grad[k], opt.grad[k])) return false;
+  return true;
+}
+
+bool verify_uncontracted_fma_match(
+    const EvalOutcome& unopt, const EvalOutcome& opt,
+    const CompiledProgram& opt_cp, uint32_t fn, const std::vector<double>& x,
+    double rtol, bool run_double, double seed, const std::string& label,
+    bool hoisted_unary_past_gather, std::string& err_out) {
+  if (!has_contracted_fma(*opt_cp.m) || !within_fma_cancel_bound(unopt, opt, x))
+    return false;
+  std::string unused_err;
+  // First require strict agreement between `opt` (possibly JIT) and the
+  // original contracted optimized interpreter so a genuine JIT codegen bug
+  // can never be masked by the FMA-contraction exception.
+  InterpRunner contracted_runner(*opt_cp.m, opt_cp.ad, fn);
+  const EvalOutcome contracted_opt =
+      run_eval(contracted_runner, opt_cp.joint, x, run_double, seed);
+  if (!check_unopt_vs_opt(contracted_opt, opt, rtol, label, unused_err, false,
+                          false, false)) {
+    return false;
+  }
+  Module uncontracted = *opt_cp.m;
+  expand_contracted_fmas(uncontracted);
+  std::string verify_err;
+  if (!verify_or_report(uncontracted, IrStage::Core, "opt:uncontracted_fma",
+                        verify_err)) {
+    err_out = label + " (" + verify_err + ")";
+    return false;
+  }
+  InterpRunner runner(uncontracted, opt_cp.ad, fn);
+  const EvalOutcome uncontracted_opt =
+      run_eval(runner, opt_cp.joint, x, run_double, seed);
+  return check_unopt_vs_opt(unopt, uncontracted_opt, rtol, label, unused_err,
+                            false, false, hoisted_unary_past_gather);
+}
+
 // Central finite-difference check on smooth interior points.
 // Computes independent finite differences (at h and h/2) BEFORE checking AD's
 // finiteness, so a non-finite AD gradient at a smooth finite derivative fails.
@@ -1910,7 +2082,10 @@ bool run_one_case(const FuzzConfig& cfg, int case_idx, FuzzStats& stats) {
       if (unopt_jit.threw) ++stats.unopt_throws;
       if (!check_unopt_vs_opt(unopt_jit, opt_jit, gc.opt_rtol,
                               pt.label + " (jit-only)", err, false, false,
-                              hoisted_unary)) {
+                              hoisted_unary) &&
+          !verify_uncontracted_fma_match(
+              unopt_jit, opt_jit, *opt_cp, gc.fn, pt.x, gc.opt_rtol, false, 1.0,
+              pt.label + " (jit-only)", hoisted_unary, err)) {
         return fail_case(err, &pt, &opt_mod);
       }
       if (pt.is_smooth) {
@@ -1939,7 +2114,10 @@ bool run_one_case(const FuzzConfig& cfg, int case_idx, FuzzStats& stats) {
             }
             if (!check_unopt_vs_opt(us, os, gc.opt_rtol,
                                     pt.label + " (edge-seed)", err, false,
-                                    false, hoisted_unary)) {
+                                    false, hoisted_unary) &&
+                !verify_uncontracted_fma_match(
+                    us, os, *opt_cp, gc.fn, pt.x, gc.opt_rtol, false, s,
+                    pt.label + " (edge-seed)", hoisted_unary, err)) {
               return fail_case(err, &pt, &opt_mod);
             }
           }
@@ -1958,7 +2136,10 @@ bool run_one_case(const FuzzConfig& cfg, int case_idx, FuzzStats& stats) {
     // 1. Unoptimized vs Optimized (Interpreter).
     if (!check_unopt_vs_opt(unopt_interp, opt_interp, gc.opt_rtol,
                             pt.label + " (interp)", err, false, false,
-                            hoisted_unary)) {
+                            hoisted_unary) &&
+        !verify_uncontracted_fma_match(
+            unopt_interp, opt_interp, *opt_cp, gc.fn, pt.x, gc.opt_rtol, true,
+            1.0, pt.label + " (interp)", hoisted_unary, err)) {
       return fail_case(err, &pt, &opt_mod);
     }
 
@@ -1988,7 +2169,10 @@ bool run_one_case(const FuzzConfig& cfg, int case_idx, FuzzStats& stats) {
     if (unopt_cp->jit_compiled && opt_cp->jit_compiled) {
       if (!check_unopt_vs_opt(unopt_jit, opt_jit, gc.opt_rtol,
                               pt.label + " (jit)", err, false, false,
-                              hoisted_unary)) {
+                              hoisted_unary) &&
+          !verify_uncontracted_fma_match(
+              unopt_jit, opt_jit, *opt_cp, gc.fn, pt.x, gc.opt_rtol, false, 1.0,
+              pt.label + " (jit)", hoisted_unary, err)) {
         return fail_case(err, &pt, &opt_mod);
       }
     }

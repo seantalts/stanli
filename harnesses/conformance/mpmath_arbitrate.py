@@ -206,10 +206,22 @@ def _is_vectorized_cdf(name: str, hp: _HpModules) -> bool:
                 and name[:-len("_cdf")] + "_lcdf" in hp.mpextra.CDFS))
 
 
+_VECTORIZED_EXTRA_DENS = frozenset({"beta_binomial", "von_mises", "wiener"})
+
+
+def _is_vectorized_density(name: str, hp: _HpModules) -> bool:
+    """Whether tools/hp evaluates `name` via a broadcasting density helper."""
+    for suffix in ("_lpdf", "_lpmf", "_lupdf", "_lupmf"):
+        if name.endswith(suffix):
+            base = name[:-len(suffix)]
+            return base in hp.mpdens.TERMS or base in _VECTORIZED_EXTRA_DENS
+    return False
+
+
 def evaluate_scalar_case_mpmath(case: GeneratedCase, point_index: int,
                                 dps: int = DEFAULT_MPMATH_DPS) \
         -> Optional[MpmathReference]:
-    """The true value and gradient of a generated scalar or 1D CDF case at a point.
+    """The true value and gradient of a generated scalar or 1D broadcast case at a point.
 
     None when mpmath is missing, the case is unsupported, or tools/hp
     has no evaluator for the function. A point where tools/hp has no real
@@ -225,9 +237,11 @@ def evaluate_scalar_case_mpmath(case: GeneratedCase, point_index: int,
     if hp is None:
         return None
     if is_vec:
+        name = spec.signature.name
         if not (isinstance(spec.signature.result, AtomicType)
                 and spec.signature.result.name == "real"
-                and _is_vectorized_cdf(spec.signature.name, hp)):
+                and (_is_vectorized_cdf(name, hp)
+                     or _is_vectorized_density(name, hp))):
             return None
         if len(spec.dimensions) != 1:
             return None
