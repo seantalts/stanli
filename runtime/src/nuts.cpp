@@ -142,6 +142,7 @@ struct NutsSamplerOps {
   void (*get_sampler_params)(void*, std::vector<double>&);
   void (*disengage_adaptation)(void*);
   double (*get_nominal_stepsize)(void*);
+  int (*get_max_depth)(void*);
   void (*copy_inv_metric)(void*, std::vector<double>&);
 };
 
@@ -206,6 +207,7 @@ const NutsSamplerOps& nuts_sampler_ops() {
       },
       [](void* p) { static_cast<Sampler*>(p)->disengage_adaptation(); },
       [](void* p) { return static_cast<Sampler*>(p)->get_nominal_stepsize(); },
+      [](void* p) { return static_cast<Sampler*>(p)->get_max_depth(); },
       [](void* p, std::vector<double>& out) {
         if constexpr (M != Metric::Unit) {
           const auto& inv = static_cast<Sampler*>(p)->z().inv_e_metric_;
@@ -432,6 +434,7 @@ std::vector<std::vector<double>> run_nuts_impl(
   // One transition, stored or not. Storing is what `keep` decides;
   // observing happens either way, because a progress consumer wants every
   // transition and a thinned run still passes through the ones it drops.
+  const int effective_max_depth = ops.get_max_depth(sampler);
   const auto step = [&](int64_t i, bool warmup, bool keep) {
     s = ops.transition(sampler, s, logger);
     logger.flush();
@@ -464,7 +467,7 @@ std::vector<std::vector<double>> run_nuts_impl(
     if (!warmup) {
       ++sample_transitions;
       if (sp.size() > 3 && sp[3] != 0.0) ++n_divergent;
-      if (sp.size() > 1 && (int)sp[1] >= cfg.max_depth) ++n_max_treedepth;
+      if (sp.size() > 1 && (int)sp[1] >= effective_max_depth) ++n_max_treedepth;
       if (report) {
         report->n_divergent = n_divergent;
         report->n_max_treedepth = n_max_treedepth;

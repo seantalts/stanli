@@ -36,6 +36,7 @@ struct ExecLogpGrad {
   std::atomic<bool>* stop = nullptr;
   detail::ThrottledPoll* throttle = nullptr;
   bool* stopped = nullptr;
+  std::exception_ptr* pending_error = nullptr;
   void operator()(const Eigen::VectorXd& x, double& logp,
                   Eigen::VectorXd& grad) const {
     const int64_t n = ex->n_params();
@@ -49,21 +50,46 @@ struct ExecLogpGrad {
       if (stopped != nullptr) *stopped = true;
       return reject();
     }
-    if (throttle != nullptr && throttle->stop_requested()) {
-      if (stopped != nullptr) *stopped = true;
-      if (stop != nullptr) stop->store(true, std::memory_order_relaxed);
-      return reject();
+    if (throttle != nullptr) {
+      bool requested = false;
+      try {
+        requested = throttle->stop_requested();
+      } catch (...) {
+        // Vendored walnutpie wraps this callable in `noexcept` catching only
+        // std::exception; stash non-standard exceptions (and poll failures) to
+        // rethrow cleanly outside the noexcept boundary instead of calling
+        // std::terminate().
+        if (pending_error != nullptr && !*pending_error)
+          *pending_error = std::current_exception();
+        if (stopped != nullptr) *stopped = true;
+        return reject();
+      }
+      if (requested) {
+        if (stopped != nullptr) *stopped = true;
+        if (stop != nullptr) stop->store(true, std::memory_order_relaxed);
+        return reject();
+      }
     }
     for (int64_t i = 0; i < n; ++i) ex->params_data()[i] = x(i);
     grad.resize(n);
     // The catch matters when this callable is used directly (the step
-    // search below); through walnutpie it is redundant with
-    // NoExceptLogpGrad, harmlessly.
+    // search below); through walnutpie it also intercepts non-standard
+    // exceptions before they can hit NoExceptLogpGrad's `noexcept`.
     try {
       logp = ex->gradient(grad.data());
     } catch (const std::exception& e) {
-      if (ends_run(e)) throw;
+      if (ends_run(e)) {
+        if (pending_error != nullptr && !*pending_error)
+          *pending_error = std::current_exception();
+        if (stopped != nullptr) *stopped = true;
+        return reject();
+      }
       logp = -std::numeric_limits<double>::infinity();
+    } catch (...) {
+      if (pending_error != nullptr && !*pending_error)
+        *pending_error = std::current_exception();
+      if (stopped != nullptr) *stopped = true;
+      return reject();
     }
     // walnutpie assumes the density throws or is finite: its acceptance
     // statistic is exp(-|logp - logp_next|), and a NaN there -- which
@@ -193,7 +219,7 @@ std::vector<std::vector<double>> run_walnuts(Executor& ex,
   CollectHandler handler{&draws,    cfg.retain_draws, stats,   &observe,
                          &progress, &cfg.on_stored,   &stopped};
   ExecLogpGrad logp_grad{&ex, cfg.stop, cfg.poll ? &throttle : nullptr,
-                         &stopped};
+                         &stopped, &handler.fatal};
 
   // Stan's find_reasonable_epsilon, on the unit metric: one leapfrog step
   // from the init, double or halve until the Hamiltonian error crosses
@@ -212,6 +238,7 @@ std::vector<std::vector<double>> run_walnuts(Executor& ex,
     double lp_q;
     Eigen::VectorXd g(n);
     logp_grad(q, lp_q, g);
+    handler.rethrow_fatal();
     if (check_stop()) return finish_interrupted();
     const double h0 = lp_q - 0.5 * rho.squaredNorm();
     const auto h_err = [&](double step) {
@@ -225,12 +252,14 @@ std::vector<std::vector<double>> run_walnuts(Executor& ex,
     };
     const double thresh = std::log(2.0);
     const bool shrink = !(std::fabs(h_err(step0)) < thresh);
+    handler.rethrow_fatal();
     if (check_stop()) return finish_interrupted();
     constexpr double kMaxStep = 1e7;
     constexpr double kMinStep = 1e-16;
     for (int it = 0; it < 60; ++it) {
       if (check_stop()) return finish_interrupted();
       const double err = std::fabs(h_err(step0));
+      handler.rethrow_fatal();
       if (check_stop()) return finish_interrupted();
       if (shrink ? (err < thresh) : (!(err <= thresh))) break;
       const double next = step0 * (shrink ? 0.5 : 2.0);

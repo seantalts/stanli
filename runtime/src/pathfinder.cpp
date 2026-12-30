@@ -169,13 +169,19 @@ double pareto_khat(std::vector<double> log_ratios) {
   for (double v : log_ratios)
     if (std::isnan(v)) return kNaN;
   std::sort(log_ratios.begin(), log_ratios.end());
+  const double max_lr = log_ratios.back();
+  if (!std::isfinite(max_lr)) return kNaN;
   const size_t start = log_ratios.size() - M;
   const double cutoff = log_ratios[start - 1];
   if (!std::isfinite(cutoff)) return kNaN;
+  // Match stan::services::pathfinder::psis_weights / psis_smooth_tail:
+  // shift by max log ratio and fit generalized Pareto to weight excesses
+  // exp(l_i - m) - exp(cutoff - m), not log-weight excesses.
+  const double exp_cutoff = std::exp(cutoff - max_lr);
   std::vector<double> x(M);
   double sum_x = 0.0;
   for (size_t i = 0; i < M; ++i) {
-    x[i] = log_ratios[start + i] - cutoff;
+    x[i] = std::exp(log_ratios[start + i] - max_lr) - exp_cutoff;
     if (!std::isfinite(x[i])) return kNaN;
     sum_x += x[i];
   }

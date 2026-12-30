@@ -1797,7 +1797,7 @@ set(STANLI_TESTS
   test_matvec test_eigen
   test_mnc test_stan240
   test_eight_schools test_glm test_normal_glm test_nuts test_walnuts
-  test_model_adapter test_sampler_parity
+  test_model_adapter test_sampler_parity test_sampler_extreme_parity
   test_stanlir_eval test_mir_decode test_transforms test_eltwise test_sort test_scalar_binary
   test_kernel_dynamic_length
   test_novar_p2
