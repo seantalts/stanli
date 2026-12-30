@@ -2151,7 +2151,7 @@ static void test_chol2inv_scales() {
   using namespace stanli;
   int checked = 0;
   int skipped_nonfinite_ref = 0;
-  int finiteness_parity_checked = 0;
+  int inf_ref_checked = 0;
   for (int n : {2, 3})
     for (double diag : {1e-150, 1.0, 1e140})
       for (double off : {0.0, 1e-130, 1.0, 1e120})
@@ -2181,10 +2181,18 @@ static void test_chol2inv_scales() {
                 const double g = r.adj[0][c * n + i];
                 if (!std::isfinite(w)) {
                   ++skipped_nonfinite_ref;
-                  // Nonfinite ref adjoint must never produce NaN when ref is
-                  // +/-inf unless kernel also produces nonfinite.
                   if (std::isinf(w)) {
-                    ++finiteness_parity_checked;
+                    const bool ok_inf =
+                        std::isfinite(g) ||
+                        (std::isinf(g) && std::signbit(g) == std::signbit(w));
+                    if (!ok_inf) {
+                      std::fprintf(stderr,
+                                   "FAIL %s inf-ref got=%.17g ref=%.17g\n", tag,
+                                   g, w);
+                      ++failures;
+                    } else {
+                      ++inf_ref_checked;
+                    }
                   }
                   continue;
                 }
@@ -2199,10 +2207,11 @@ static void test_chol2inv_scales() {
             lib_close(tag, got, want, 1e-12);
           }
   expect_true("chol2inv scales checked > 100 finite adjoints", checked > 100);
+  expect_true("chol2inv scales inf-ref asserted > 0", inf_ref_checked > 0);
   std::printf(
       "chol2inv scales: %d finite Stan adjoints compared, %d nonfinite ref "
-      "skipped (%d inf parity)\n",
-      checked, skipped_nonfinite_ref, finiteness_parity_checked);
+      "skipped (%d inf-ref asserted)\n",
+      checked, skipped_nonfinite_ref, inf_ref_checked);
 }
 
 static void test_gemm_tri_variants_and_nonfinite() {

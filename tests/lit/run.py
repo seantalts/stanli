@@ -88,10 +88,14 @@ def result_from_status(
     if completed.returncode < 0:
         return f"CRASH signal={-completed.returncode}"
     if compile_rec is None or not points:
+        if completed.returncode == 0:
+            return "MISSING_STATUS"
         for line in reversed(completed.stdout.splitlines()):
             if line.startswith(("OK ", "COMPILE_FAIL ", "EVAL_FAIL ")):
                 return line
         return f"NO_RESULT returncode={completed.returncode}"
+    if compile_rec.get("ok") is not True:
+        return f"MISSING_STATUS compile_ok={compile_rec.get('ok')!r}"
     for pt in points:
         if pt.get("ok") is not True:
             msg = str(pt.get("message", "")).splitlines()

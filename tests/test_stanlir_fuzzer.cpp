@@ -284,7 +284,7 @@ int64_t count_ops_kind(const Module& m, uint32_t fn, OpKind kind) {
   return total;
 }
 
-void run_full_optimization_pipeline(Module& m, uint32_t fn, FuzzStats& stats,
+bool run_full_optimization_pipeline(Module& m, uint32_t fn, FuzzStats& stats,
                                     bool verbose) {
   int64_t prev_for = 0;
   int64_t prev_call = 0;
@@ -331,6 +331,7 @@ void run_full_optimization_pipeline(Module& m, uint32_t fn, FuzzStats& stats,
         "gather=%d\n",
         n_inlined, n_part, n_fused, n_fold, n_hoist, n_pow, n_gather);
   }
+  return n_hoist > 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1600,7 +1601,8 @@ bool check_interp_vs_jit(const EvalOutcome& interp, const EvalOutcome& jit,
 bool check_unopt_vs_opt(const EvalOutcome& unopt, const EvalOutcome& opt,
                         double rtol, const std::string& label,
                         std::string& reason, bool allow_invalid_arg = false,
-                        bool allow_eval_error = false) {
+                        bool allow_eval_error = false,
+                        bool hoisted_unary_past_gather = false) {
   auto is_unexpected = [&](ThrowKind k, const std::string& err) {
     if (k == ThrowKind::InvalidArg || k == ThrowKind::Internal)
       return !is_allowed_exception(k, err, allow_invalid_arg, allow_eval_error);
@@ -1673,13 +1675,10 @@ bool check_unopt_vs_opt(const EvalOutcome& unopt, const EvalOutcome& opt,
     // pattern, unhoisted scatter_sum(seed_i * f'(x)) can produce IEEE
     // 0 * inf = NaN while hoisted (sum_i seed_i) * f'(x) produces the true
     // one-sided limit +-inf. Scope the NaN-vs-+-inf exemption strictly to
-    // cases where the hoist_unary_past_gather pass fired and the program
-    // contains a gather + singular unary op, instead of allowing it globally.
+    // runs where hoist_unary_past_gather actually fired.
     const bool scoped_nan_vs_inf =
-        (unopt.threw || !std::isfinite(unopt.lp) ||
-         label.find("gather") != std::string::npos) &&
-        ((std::isnan(ug) && std::isinf(og)) ||
-         (std::isinf(ug) && std::isnan(og)));
+        hoisted_unary_past_gather && ((std::isnan(ug) && std::isinf(og)) ||
+                                      (std::isinf(ug) && std::isnan(og)));
     if (!scoped_nan_vs_inf && !approx_equal(ug, og, rtol, atol)) {
       char buf[256];
       std::snprintf(
@@ -1847,7 +1846,8 @@ bool run_one_case(const FuzzConfig& cfg, int case_idx, FuzzStats& stats) {
   }
   mark_unread_ops(gc.m, gc.fn, false);
   Module opt_mod = gc.m;
-  run_full_optimization_pipeline(opt_mod, gc.fn, stats, cfg.verbose);
+  const bool hoisted_unary =
+      run_full_optimization_pipeline(opt_mod, gc.fn, stats, cfg.verbose);
   // A stdlib density has no kernel, so the reference inlines its calls too,
   // with every optimization off.
   {
@@ -1909,7 +1909,8 @@ bool run_one_case(const FuzzConfig& cfg, int case_idx, FuzzStats& stats) {
       }
       if (unopt_jit.threw) ++stats.unopt_throws;
       if (!check_unopt_vs_opt(unopt_jit, opt_jit, gc.opt_rtol,
-                              pt.label + " (jit-only)", err)) {
+                              pt.label + " (jit-only)", err, false, false,
+                              hoisted_unary)) {
         return fail_case(err, &pt, &opt_mod);
       }
       if (pt.is_smooth) {
@@ -1937,7 +1938,8 @@ bool run_one_case(const FuzzConfig& cfg, int case_idx, FuzzStats& stats) {
               return fail_case(err, &pt, &opt_mod);
             }
             if (!check_unopt_vs_opt(us, os, gc.opt_rtol,
-                                    pt.label + " (edge-seed)", err)) {
+                                    pt.label + " (edge-seed)", err, false,
+                                    false, hoisted_unary)) {
               return fail_case(err, &pt, &opt_mod);
             }
           }
@@ -1955,7 +1957,8 @@ bool run_one_case(const FuzzConfig& cfg, int case_idx, FuzzStats& stats) {
 
     // 1. Unoptimized vs Optimized (Interpreter).
     if (!check_unopt_vs_opt(unopt_interp, opt_interp, gc.opt_rtol,
-                            pt.label + " (interp)", err)) {
+                            pt.label + " (interp)", err, false, false,
+                            hoisted_unary)) {
       return fail_case(err, &pt, &opt_mod);
     }
 
@@ -1984,7 +1987,8 @@ bool run_one_case(const FuzzConfig& cfg, int case_idx, FuzzStats& stats) {
     // 4. Direct Unoptimized-JIT vs Optimized-JIT differential check.
     if (unopt_cp->jit_compiled && opt_cp->jit_compiled) {
       if (!check_unopt_vs_opt(unopt_jit, opt_jit, gc.opt_rtol,
-                              pt.label + " (jit)", err)) {
+                              pt.label + " (jit)", err, false, false,
+                              hoisted_unary)) {
         return fail_case(err, &pt, &opt_mod);
       }
     }
@@ -2619,6 +2623,23 @@ int run_corpus_fuzz(const FuzzConfig& cfg, FuzzStats& stats) {
     std::printf("FAIL corpus=%s executed 0 models (skipped=%d)\n",
                 corpus_label.c_str(), models_skipped);
   }
+  // Negative self-check: unrelated nonfinite lp / "gather" label MUST NOT
+  // bypass NaN-vs-Inf mismatch when hoist_unary_past_gather did not fire.
+  {
+    EvalOutcome u, o;
+    u.lp = kInf;
+    o.lp = kInf;
+    u.grad = {kNaN};
+    o.grad = {kInf};
+    std::string neg_err;
+    if (check_unopt_vs_opt(u, o, 1e-9, "gather_negative_check", neg_err, false,
+                           false, /*hoisted_unary_past_gather=*/false)) {
+      ++failures;
+      std::fprintf(stderr,
+                   "FAIL fuzzer self-check: NaN-vs-Inf bypassed without "
+                   "hoist_unary_past_gather\n");
+    }
+  }
   return finish("test_stanlir_fuzzer");
 }
 
@@ -2793,5 +2814,22 @@ int main(int argc, char** argv) {
               stats.target_terms_folded, stats.unary_hoisted,
               stats.pow_int_lowered, stats.gather_kernels, elapsed);
 
+  // Negative self-check: unrelated nonfinite lp / "gather" label MUST NOT
+  // bypass NaN-vs-Inf mismatch when hoist_unary_past_gather did not fire.
+  {
+    EvalOutcome u, o;
+    u.lp = kInf;
+    o.lp = kInf;
+    u.grad = {kNaN};
+    o.grad = {kInf};
+    std::string neg_err;
+    if (check_unopt_vs_opt(u, o, 1e-9, "gather_negative_check", neg_err, false,
+                           false, /*hoisted_unary_past_gather=*/false)) {
+      ++failures;
+      std::fprintf(stderr,
+                   "FAIL fuzzer self-check: NaN-vs-Inf bypassed without "
+                   "hoist_unary_past_gather\n");
+    }
+  }
   return finish("test_stanlir_fuzzer");
 }
