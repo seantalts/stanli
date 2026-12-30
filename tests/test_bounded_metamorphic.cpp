@@ -1103,8 +1103,8 @@ void sweep_densities_and_suspects() {
   for (const auto& [nm, ex] : std::vector<std::pair<std::string, std::string>>{
            {"softmax_bvec", "sum(square(softmax(S)))"},
            {"log_softmax_bvec", "sum(square(log_softmax(S)))"},
-           {"sort_asc", "sum(square(sort_asc(S)))"},
-           {"sort_desc", "sum(square(sort_desc(S)))"},
+           {"sort_asc", "dot_product([1.0, 2.0, 3.0, 4.0]', sort_asc(S))"},
+           {"sort_desc", "dot_product([1.0, 2.0, 3.0, 4.0]', sort_desc(S))"},
            {"cumulative_sum_bvec", "sum(square(cumulative_sum(S)))"},
            {"norm1", "norm1(S)"},
            {"norm2", "norm2(S)"},
@@ -1128,8 +1128,8 @@ void sweep_densities_and_suspects() {
              expect_for(id));
   }
   for (const auto& [nm, ex] : std::vector<std::pair<std::string, std::string>>{
-           {"rt_sort_asc", "sum(square(sort_asc(S)))"},
-           {"rt_sort_desc", "sum(square(sort_desc(S)))"},
+           {"rt_sort_asc", "dot_product([1.0, 2.0, 3.0, 4.0]', sort_asc(S))"},
+           {"rt_sort_desc", "dot_product([1.0, 2.0, 3.0, 4.0]', sort_desc(S))"},
            {"rt_norm1", "norm1(S)"},
            {"rt_norm2", "norm2(S)"},
            {"rt_distance_self", "distance(S, S)"},

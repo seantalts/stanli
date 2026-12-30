@@ -2421,6 +2421,184 @@ void test_option2_acceptance() {
       }
     )",
                  R"({"k": 2})", {0.1, 0.2, 0.3, 0.4, -0.5, 0.0});
+
+    // R1 P1 #1: ordered_logistic interior tail stability at eta=1000, c=[0,1].
+    check_eval("r1_ol_extreme_eta", R"(
+      data { int k; int y; }
+      parameters { real eta; vector[4] c; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        target += ordered_logistic_lpmf(y | eta, c[1:kk]);
+      }
+    )",
+               R"({"k": 2, "y": 2})", {1000.0, 0.0, 1.0, 2.0, 3.0, 0.0},
+               [](const Eval& e) {
+                 const double want =
+                     std::log(-std::expm1(-1.0)) - 999.0;
+                 check_close("r1_ol_extreme_eta lp", e.lp, want, 1e-9);
+                 check_close("r1_ol_extreme_eta deta", e.grad[0], -1.0, 1e-9);
+               });
+    // R1 P2 #6: ordered_logistic K==1 (0 cutpoints) -> 0.0; empty cat_logit -> 0.0.
+    check_eval("r1_ol_k1_zero_cuts", R"(
+      data { int k; }
+      parameters { real eta; vector[2] c; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        target += ordered_logistic_lpmf(1 | eta, c[1:kk]);
+      }
+    )",
+               R"({"k": 0})", {0.5, 0.0, 1.0, 0.0}, [](const Eval& e) {
+                 check_close("r1_ol_k1 lp", e.lp, 0.0, 1e-12);
+                 check_close("r1_ol_k1 deta", e.grad[0], 0.0, 1e-12);
+               });
+    check_eval("r1_cat_logit_empty_y", R"(
+      data { int k; }
+      parameters { vector[2] beta; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        array[kk] int y = rep_array(1, kk);
+        target += categorical_logit_lpmf(y | beta[1:kk]);
+      }
+    )",
+               R"({"k": 0})", {0.2, 0.3, 0.0}, [](const Eval& e) {
+                 check_close("r1_cat_logit_empty lp", e.lp, 0.0, 1e-12);
+               });
+    // R1 P2 #5: ordered_logistic rejects nonfinite cutpoint/eta.
+    check_throws("r1_ol_inf_cut", R"(
+      data { int k; }
+      parameters { real eta; vector[4] c; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        vector[kk] cc = c[1:kk];
+        cc[1] = negative_infinity();
+        cc[kk] = positive_infinity();
+        target += ordered_logistic_lpmf(2 | eta, cc);
+      }
+    )",
+                 R"({"k": 3})", {0.0, 0.0, 0.0, 1.0, 2.0, 0.0});
+    // R1 P1 #2: gp_exp_quad_cov diagonal == sigma^2 for tiny length_scale=1e-200.
+    check_eval("r1_gp_tiny_ls", R"(
+      data { int k; }
+      parameters { vector[3] x; real sigma; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        target += sum(gp_exp_quad_cov(to_array_1d(x[1:kk]), sigma, 1e-200));
+      }
+    )",
+               R"({"k": 3})", {0.0, 1.0, 2.0, 1.5, 0.0}, [](const Eval& e) {
+                 check_close("r1_gp_tiny_ls lp", e.lp, 3.0 * 2.25, 1e-12);
+                 check_close("r1_gp_tiny_ls dsigma", e.grad[3], 9.0, 1e-12);
+               });
+    // R1 P2 #3: rectangular and empty trace.
+    check_eval("r1_trace_rect", R"(
+      data { int r; int c; }
+      parameters { matrix[4, 4] M; real fk; }
+      model {
+        int rr = 0;
+        int cc = 0;
+        while (rr < r && fk > -1e9) rr += 1;
+        while (cc < c && fk > -1e9) cc += 1;
+        target += trace(M[1:rr, 1:cc]);
+      }
+    )",
+               R"({"r": 2, "c": 4})", std::vector<double>(17, 1.5),
+               [](const Eval& e) {
+                 check_close("r1_trace_rect lp", e.lp, 3.0, 1e-12);
+               });
+    check_eval("r1_trace_empty", R"(
+      data { int r; int c; }
+      parameters { matrix[4, 4] M; real fk; }
+      model {
+        int rr = 0;
+        int cc = 0;
+        while (rr < r && fk > -1e9) rr += 1;
+        while (cc < c && fk > -1e9) cc += 1;
+        target += trace(M[1:rr, 1:cc]);
+      }
+    )",
+               R"({"r": 0, "c": 3})", std::vector<double>(17, 1.5),
+               [](const Eval& e) {
+                 check_close("r1_trace_empty lp", e.lp, 0.0, 1e-12);
+               });
+    // R1 P2 #10: empty student_t_cdf validates parameters (nu = -1 must throw).
+    check_throws("r1_st_cdf_empty_bad_nu", R"(
+      data { int k; }
+      parameters { vector[2] v; real nu; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        target += log(student_t_cdf(v[1:kk] | nu, 0.0, 1.0));
+      }
+    )",
+                 R"({"k": 0})", {0.1, 0.2, -1.0, 0.0});
+    // R1 P2 #11: block zero-extent lower endpoint i=1, nrows=0 -> i+nrows-1=0 rejected.
+    check_throws("r1_block_zero_ext_i1", R"(
+      data { int k; }
+      parameters { matrix[4, 4] M; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        matrix[kk, kk] S = M[1:kk, 1:kk];
+        target += sum(block(S, 1, 1, 0, kk));
+      }
+    )",
+                 R"({"k": 2})", std::vector<double>(17, 0.5));
+    // R1 P2 #7: sort_asc rejects NaN (even singleton).
+    check_throws("r1_sort_nan", R"(
+      data { int k; }
+      parameters { real x; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        vector[kk] v = rep_vector(x, kk);
+        v[1] = not_a_number();
+        target += sum(sort_asc(v));
+      }
+    )",
+                 R"({"k": 1})", {1.0, 0.0});
+    // R1 P2 #12: norm2([0, 0]) gives primal 0.0 and NaN grad (matches Stan Math).
+    {
+      const std::string n2_src = R"(
+        data { int k; }
+        parameters { vector[2] v; real fk; }
+        model {
+          int kk = 0;
+          while (kk < k && fk > -1e9) kk += 1;
+          target += norm2(v[1:kk]);
+        }
+      )";
+      const CompiledModel cm =
+          compile_source("r1_norm2_zero", n2_src, R"({"k": 2})");
+      const Eval e = eval_interp(*cm.program.program, {0.0, 0.0, 0.0});
+      check_close("r1_norm2_zero lp", e.lp, 0.0, 1e-12);
+      expect_true("r1_norm2_zero g0 NaN", std::isnan(e.grad[0]));
+      expect_true("r1_norm2_zero g1 NaN", std::isnan(e.grad[1]));
+    }
+    // R1 P2 #13: log_softmax([+Inf, 0]) -> [NaN, -Inf].
+    {
+      const std::string ls_src = R"(
+        data { int k; }
+        parameters { real fk; }
+        model {
+          int kk = 0;
+          while (kk < k && fk > -1e9) kk += 1;
+          vector[kk] v = rep_vector(0.0, kk);
+          v[1] = positive_infinity();
+          vector[kk] r = log_softmax(v);
+          target += r[2];
+        }
+      )";
+      const CompiledModel cm =
+          compile_source("r1_log_softmax_pinf", ls_src, R"({"k": 2})");
+      const Eval e = eval_interp(*cm.program.program, {0.0});
+      expect_true("r1_log_softmax_pinf r[2] == -Inf",
+                  std::isinf(e.lp) && e.lp < 0.0);
+    }
   });
 }
 
