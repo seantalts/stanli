@@ -1478,6 +1478,10 @@ def _has_ternary(stmt: str) -> bool:
     return "?" in stmt
 
 
+def _has_unsafe_materialize_ctx(stmt: str) -> bool:
+    return stmt.lstrip().startswith("{") or "||" in stmt or "&&" in stmt
+
+
 def _leading_indent(body: str, pos: int) -> str:
     line_start = body.rfind("\n", 0, pos) + 1
     # Take whitespace from the first non-blank line of the span.
@@ -1509,7 +1513,11 @@ def meta_materialize_subexpr(
     # 1. Static slice v[1:D] inside a standalone non-control, non-ternary stmt.
     for s, e in spans:
         stmt = model[s:e]
-        if _is_control_stmt(stmt) or _has_ternary(stmt):
+        if (
+            _is_control_stmt(stmt)
+            or _has_ternary(stmt)
+            or _has_unsafe_materialize_ctx(stmt)
+        ):
             continue
         for kind, vname, dim_expr, _vlen in tvecs:
             static_re = re.compile(
@@ -1530,7 +1538,11 @@ def meta_materialize_subexpr(
     )
     for s, e in spans:
         stmt = model[s:e]
-        if _is_control_stmt(stmt) or _has_ternary(stmt):
+        if (
+            _is_control_stmt(stmt)
+            or _has_ternary(stmt)
+            or _has_unsafe_materialize_ctx(stmt)
+        ):
             continue
         for m in rt_slice_re.finditer(stmt):
             vname, lo_e, hi_e = m.group(1), m.group(2), m.group(3)
@@ -1552,7 +1564,7 @@ def meta_materialize_subexpr(
     cands: list[tuple[int, int, str, str]] = []
     for s, e in spans:
         stmt = model[s:e]
-        if _is_control_stmt(stmt):
+        if _is_control_stmt(stmt) or _has_unsafe_materialize_ctx(stmt):
             continue
         tm = tgt_re.match(stmt)
         if tm:
@@ -2226,6 +2238,7 @@ class DomainRejectionCase:
     active_theta: tuple[float, ...]
     inactive_theta: tuple[float, ...]
     inactive_data: Optional[dict] = None
+    expected_msg: str = ""
 
     def code_for(self, propto: bool, active: bool) -> str:
         if active:
@@ -2252,6 +2265,7 @@ DEFAULT_DOMAIN_REJECTION_CASES: tuple[DomainRejectionCase, ...] = (
         inactive_data={"d": float("nan")},
         active_theta=(float("nan"),),
         inactive_theta=(0.1,),
+        expected_msg="is nan",
     ),
     DomainRejectionCase(
         name="non_pd_cov",
@@ -2274,6 +2288,7 @@ DEFAULT_DOMAIN_REJECTION_CASES: tuple[DomainRejectionCase, ...] = (
         data={"S": [[-1.0]]},
         active_theta=(0.1,),
         inactive_theta=(0.1,),
+        expected_msg="not positive definite",
     ),
     DomainRejectionCase(
         name="asymmetric_cov",
@@ -2296,6 +2311,7 @@ DEFAULT_DOMAIN_REJECTION_CASES: tuple[DomainRejectionCase, ...] = (
         data={"S": [[1.0, 2.0], [0.0, 1.0]]},
         active_theta=(0.1, -0.1),
         inactive_theta=(0.1,),
+        expected_msg="not symmetric",
     ),
     DomainRejectionCase(
         name="slice_lo_zero",
@@ -2318,6 +2334,7 @@ DEFAULT_DOMAIN_REJECTION_CASES: tuple[DomainRejectionCase, ...] = (
         data={"N": 4, "y": [0.1, 0.2, 0.3, 0.4], "lo": 0},
         active_theta=(0.1,),
         inactive_theta=(0.1,),
+        expected_msg="out of range",
     ),
     DomainRejectionCase(
         name="slice_hi_oob",
@@ -2340,6 +2357,7 @@ DEFAULT_DOMAIN_REJECTION_CASES: tuple[DomainRejectionCase, ...] = (
         data={"N": 4, "y": [0.1, 0.2, 0.3, 0.4], "hi": 5},
         active_theta=(0.1,),
         inactive_theta=(0.1,),
+        expected_msg="out of range",
     ),
     DomainRejectionCase(
         name="shape_mismatch",
@@ -2366,7 +2384,14 @@ DEFAULT_DOMAIN_REJECTION_CASES: tuple[DomainRejectionCase, ...] = (
         data={"N": 3, "a": [0.1, 0.2, 0.3], "M": 4, "b": [0.1, 0.2, 0.3, 0.4]},
         active_theta=(0.1,),
         inactive_theta=(0.1,),
+        expected_msg="must match in size",
     ),
+)
+
+
+_INTERNAL_REJECTION_RE = re.compile(
+    r"(?i)(?:internal|ssa dominance|cannot be compiled|syntax error|"
+    r"semantic error|sigsegv|sigbus|sigabrt|\babort\b)"
 )
 
 
@@ -2374,12 +2399,13 @@ def check_domain_rejection_matrix(
     cases: list[DomainRejectionCase] | tuple[DomainRejectionCase, ...],
     eval_fn: Callable[[DomainRejectionCase, bool, int, str], tuple[str, int, str]],
 ) -> tuple[bool, list[str]]:
-    """Verify invalid cases reject consistently across propto x active x backend.
+    """Verify invalid cases reject semantically across propto x active x backend.
 
     `eval_fn(case, propto, active, backend)` returns `(stage, rc, message)` where
     `stage` is `'stanc_crash'`, `'compile'`, `'eval'`, or `'internal'`.
-    Valid rejections are non-zero `rc` from `'compile'` or `'eval'` (never
-    `STANLI_EVAL_INTERNAL_ERROR` and never `'stanc_crash'`/`'internal'`).
+    Valid rejections are non-zero `rc` from `'compile'` or `'eval'` carrying
+    the expected semantic message (never `STANLI_EVAL_INTERNAL_ERROR`, never
+    `'stanc_crash'`/`'internal'`, and never compiler/internal failure markers).
     """
     failures: list[str] = []
     for case in cases:
@@ -2405,6 +2431,18 @@ def check_domain_rejection_matrix(
                         failures.append(
                             f"FAIL_DOMAIN_INTERNAL [{case.name}] "
                             f"propto={propto} active={active} backend={backend}: {msg}"
+                        )
+                    elif _INTERNAL_REJECTION_RE.search(msg):
+                        failures.append(
+                            f"FAIL_DOMAIN_INTERNAL [{case.name}] "
+                            f"propto={propto} active={active} backend={backend}: "
+                            f"non-semantic error: {msg}"
+                        )
+                    elif case.expected_msg and case.expected_msg.lower() not in msg.lower():
+                        failures.append(
+                            f"FAIL_DOMAIN_INTERNAL [{case.name}] "
+                            f"propto={propto} active={active} backend={backend}: "
+                            f"expected {case.expected_msg!r}, got: {msg}"
                         )
         # Verify stage parity across propto={False,True} and backend={interp,jit}
         # for each active mode independently (data-only vs param-dependent).

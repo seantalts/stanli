@@ -125,7 +125,15 @@ def parse_stanli_check_output(
                     returncode=returncode,
                 )
             if vals:
-                points[cur_point if cur_point is not None else 0] = (vals[0], vals[1:])
+                pid = cur_point if cur_point is not None else 0
+                if pid in points:
+                    return ModelResult(
+                        status="eval_error",
+                        points=points,
+                        detail=f"duplicate POINT {pid} record",
+                        returncode=returncode,
+                    )
+                points[pid] = (vals[0], vals[1:])
             cur_point = None
     if points and returncode == 0:
         return ModelResult(status="ok", points=points, returncode=0)
@@ -414,13 +422,17 @@ def main(argv=None) -> int:
     expected_points = parse_points_spec(args.points)
     allow_fail = {k.strip() for k in args.allow_fail.split(",") if k.strip()}
 
-    if args.passes:
-        passes = [p.strip() for p in args.passes.split(",") if p.strip()]
+    if args.passes != "":
+        passes = list(dict.fromkeys(p.strip() for p in args.passes.split(",") if p.strip()))
+        if not passes:
+            sys.exit("empty --passes specification")
     else:
         try:
             passes = discover_ablate_passes(stanli_check)
         except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
             sys.exit(f"failed to discover passes: {exc}")
+        if not passes:
+            sys.exit("no ablation passes discovered")
 
     env = clean_subprocess_env()
     with tempfile.TemporaryDirectory(prefix="stanli-ablate-data-") as tmp:
@@ -557,6 +569,8 @@ def main(argv=None) -> int:
         f"checks={checks_run} fails={len(failures)} elapsed={elapsed:.2f}s",
         flush=True,
     )
+    if checks_run == 0 and not failures:
+        sys.exit("no ablation checks were executed")
     return 0 if not failures else 1
 
 

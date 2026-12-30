@@ -905,11 +905,25 @@ class TestFuzzStanMutations(unittest.TestCase):
         cases = fsm.DEFAULT_DOMAIN_REJECTION_CASES
         self.assertEqual(len(cases), 6)
 
+        # Simulate valid semantic rejection across all cells.
         ok_all, fails_all = fsm.check_domain_rejection_matrix(
-            cases, lambda c, p, a, b: ("eval", 2, "domain error")
+            cases, lambda c, p, a, b: ("eval", 2, c.expected_msg)
         )
         self.assertTrue(ok_all)
         self.assertEqual(fails_all, [])
+
+        # Identical internal compiler error across all 8 cells of every case MUST fail.
+        ok_ssa, fails_ssa = fsm.check_domain_rejection_matrix(
+            cases,
+            lambda c, p, a, b: (
+                "compile",
+                1,
+                "internal compiler error: SSA dominance violation",
+            ),
+        )
+        self.assertFalse(ok_ssa)
+        self.assertEqual(len(fails_ssa), len(cases) * 8)
+        self.assertTrue(all("FAIL_DOMAIN_INTERNAL" in f for f in fails_ssa))
 
         # Verify every case has genuinely distinct active vs inactive Stan code.
         for c in cases:
@@ -922,7 +936,7 @@ class TestFuzzStanMutations(unittest.TestCase):
         def accept_one(c, p, a, b):
             if c.name == "non_pd_cov" and p and a == 0 and b == "jit":
                 return ("eval", 0, "")
-            return ("eval", 2, "domain error")
+            return ("eval", 2, c.expected_msg)
 
         ok_acc, fails_acc = fsm.check_domain_rejection_matrix(cases, accept_one)
         self.assertFalse(ok_acc)
@@ -932,7 +946,7 @@ class TestFuzzStanMutations(unittest.TestCase):
         def internal_one(c, p, a, b):
             if c.name == "nan_input" and b == "interp":
                 return ("eval", fsm.STANLI_EVAL_INTERNAL_ERROR, "boom")
-            return ("eval", 2, "domain error")
+            return ("eval", 2, c.expected_msg)
 
         ok_int, fails_int = fsm.check_domain_rejection_matrix(cases, internal_one)
         self.assertFalse(ok_int)
@@ -941,12 +955,46 @@ class TestFuzzStanMutations(unittest.TestCase):
         # Simulate stage mismatch (compile vs eval) between interp and jit.
         def parity_drift(c, p, a, b):
             if c.name == "slice_lo_zero" and b == "jit":
-                return ("compile", 1, "rejected")
-            return ("eval", 2, "domain error")
+                return ("compile", 1, c.expected_msg)
+            return ("eval", 2, c.expected_msg)
 
         ok_par, fails_par = fsm.check_domain_rejection_matrix(cases, parity_drift)
         self.assertFalse(ok_par)
         self.assertTrue(any("FAIL_DOMAIN_PARITY" in f and "slice_lo_zero" in f for f in fails_par))
+
+    def test_materialize_rejects_standalone_block_and_short_circuit(self):
+        s_block = fsm.SeedModel(
+            name="neg_block",
+            code=(
+                "data { int<lower=2> N; vector[N] v; }\n"
+                "parameters { real x; }\n"
+                "model { { int lo = 1; int hi = 2; target += sum(v[lo:hi]) + x; } }"
+            ),
+            data={"N": 4, "v": [1.0, 2.0, 3.0, 4.0]},
+        )
+        self.assertIsNone(fsm.meta_materialize_subexpr(s_block, random.Random(1), 21))
+
+        s_or = fsm.SeedModel(
+            name="neg_or",
+            code=(
+                "data { int<lower=2> N; vector[N] v; int lo; int hi; }\n"
+                "parameters { real x; }\n"
+                "model { target += (x > 0 || sum(v[lo:hi]) > 0); }"
+            ),
+            data={"N": 4, "v": [1.0, 2.0, 3.0, 4.0], "lo": 0, "hi": 2},
+        )
+        self.assertIsNone(fsm.meta_materialize_subexpr(s_or, random.Random(1), 22))
+
+        s_and = fsm.SeedModel(
+            name="neg_and",
+            code=(
+                "data { int<lower=2> N; vector[N] v; int lo; int hi; }\n"
+                "parameters { real x; }\n"
+                "model { target += (x > 0 && sum(v[lo:hi]) > 0); }"
+            ),
+            data={"N": 4, "v": [1.0, 2.0, 3.0, 4.0], "lo": 0, "hi": 2},
+        )
+        self.assertIsNone(fsm.meta_materialize_subexpr(s_and, random.Random(1), 23))
 
 
 if __name__ == "__main__":

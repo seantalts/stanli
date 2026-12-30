@@ -69,6 +69,27 @@ class TestAblateSoundness(unittest.TestCase):
         self.assertEqual(cr.status, "crash")
         self.assertIn("signal", cr.detail)
 
+        dup = ab.parse_stanli_check_output(
+            "POINT 0\nOK -1.0 0.5\nPOINT 0\nOK -2.0 0.5\n", "", 0
+        )
+        self.assertEqual(dup.status, "eval_error")
+        self.assertIn("duplicate POINT 0", dup.detail)
+
+    def test_cli_rejects_empty_passes_spec(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_check = root / "stanli_check"
+            fake_check.write_text("", encoding="utf-8")
+            (root / "m1.stan").write_text("model {}", encoding="utf-8")
+            (root / "m1.json").write_text("{}", encoding="utf-8")
+            with self.assertRaises(SystemExit) as ctx:
+                ab.main([
+                    "--stanli-check", str(fake_check),
+                    "--models-dir", str(root),
+                    "--passes", ",",
+                ])
+            self.assertIn("empty --passes", str(ctx.exception))
+
     def test_compare_results_strict_on_equal_eval_error_and_nonfinite_kinds(self):
         base = ab.ModelResult("ok", {0: (-2.5, [1.0, -0.5])})
         good = ab.ModelResult("ok", {0: (-2.5 + 1e-11, [1.0, -0.5 + 1e-11])})
