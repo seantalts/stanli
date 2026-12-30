@@ -1999,7 +1999,6 @@ class MpmathArbitrationWithoutMpmathTests(unittest.TestCase):
 # evaluator to tools/hp removes a name here; a new gap fails the test.
 HP_UNCOVERED_STDLIB = frozenset({
     "beta_neg_binomial_lpmf",
-    "beta_proportion_lccdf", "beta_proportion_lcdf",
     "double_exponential_cdf", "double_exponential_lccdf",
     "double_exponential_lcdf", "exp_mod_normal_cdf", "exp_mod_normal_lccdf",
     "exp_mod_normal_lcdf", "frechet_cdf", "frechet_lccdf", "frechet_lcdf",
@@ -2206,6 +2205,33 @@ class LiveMpmathTests(unittest.TestCase):
                         for x in (got.value,) + got.gradient),
                     (name, point_index))
         self.assertEqual(uncovered, HP_UNCOVERED_STDLIB)
+
+    def test_vectorized_density_and_beta_proportion_arbitration(self):
+        from conformance.generate import make_scalar_shards, vectorized_case_for
+        from conformance.mpmath_arbitrate import evaluate_scalar_case_mpmath
+        from conformance.signatures import parse_signature
+
+        for vec_sig_text, scalar_sig_text in (
+            ("beta_binomial_lpmf(int, array[] int, real, real) => real",
+             "beta_binomial_lpmf(int, int, real, real) => real"),
+            ("beta_proportion_lccdf(real, row_vector, real) => real",
+             "beta_proportion_lccdf(real, real, real) => real"),
+            ("beta_proportion_lccdf(real, vector, real) => real",
+             "beta_proportion_lccdf(real, real, real) => real"),
+            ("beta_proportion_lcdf(real, vector, real) => real",
+             "beta_proportion_lcdf(real, real, real) => real"),
+        ):
+            scalar_sig = parse_signature(scalar_sig_text)
+            vec_sig = parse_signature(vec_sig_text)
+            spec = vectorized_case_for(
+                vec_sig, {scalar_sig.canonical_id: scalar_sig})
+            self.assertIsNotNone(spec, vec_sig_text)
+            case = make_scalar_shards((spec,), shard_size=8)[0].cases[0]
+            for pt_idx in range(len(case.points)):
+                got = evaluate_scalar_case_mpmath(case, pt_idx, dps=80)
+                self.assertIsNotNone(got, (vec_sig_text, pt_idx))
+                self.assertIsNone(got.error, (vec_sig_text, pt_idx, got.error))
+                self.assertTrue(math.isfinite(got.value), (vec_sig_text, pt_idx))
 
     def test_live_arbitration_end_to_end(self):
         from conformance.mpmath_arbitrate import (default_mpmath_evaluator,

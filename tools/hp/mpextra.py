@@ -355,6 +355,8 @@ CDFS.update({
     "poisson_lccdf": summed(lambda n, l: mp.log(reg_lower(n + 1, l))),
     "beta_lcdf": summed(lambda y, a, b: mp.log(mp.betainc(a, b, 0, y, regularized=True))),
     "beta_lccdf": summed(lambda y, a, b: mp.log(mp.betainc(b, a, 0, 1 - y, regularized=True))),
+    "beta_proportion_lcdf": summed(lambda y, mu, kappa: mp.log(mp.betainc(mu * kappa, (1 - mu) * kappa, 0, y, regularized=True))),
+    "beta_proportion_lccdf": summed(lambda y, mu, kappa: mp.log(mp.betainc((1 - mu) * kappa, mu * kappa, 0, 1 - y, regularized=True))),
     "binomial_lcdf": summed(lambda n, N, t: mp.log(mp.betainc(N - n, n + 1, 0, 1 - t, regularized=True)) if n < N else mpf(0)),
     "binomial_lccdf": summed(lambda n, N, t: mp.log(mp.betainc(n + 1, N - n, 0, t, regularized=True)) if n < N else mpf("-inf")),
     "neg_binomial_lcdf": summed(lambda n, a, b: mp.log(mp.betainc(a, n + 1, 0, b / (b + 1), regularized=True)) if n >= 0 else mpf("-inf")),
