@@ -283,6 +283,11 @@ def replay_refs(fixtures_dir: pathlib.Path, refs_path: pathlib.Path,
                 print(f"  FAIL {name:30s} CmdStan reference outcome={ref['outcome']}")
                 failed += 1
                 continue
+            ref_keys = {int(k) for k in ref["points"].keys()}
+            if ref_keys != set(points):
+                print(f"  FAIL {name:30s} point set mismatch: ref={sorted(ref_keys)} want={sorted(points)}")
+                failed += 1
+                continue
 
             status_path = work / f"{name}.jsonl"
             try:

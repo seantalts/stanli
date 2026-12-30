@@ -140,7 +140,7 @@ void check_eval(const std::string& label, const std::string& src,
 bool is_expected_domain_error(const std::string& msg) {
   static const char* const kAllowed[] = {
       "bound",    "index",      "size",   "shape",    "mismatch",  "dimension",
-      "must be",  "out of",     "range",  "positive", "symmetric", "cholesky",
+      "must be",  "must not be", "out of", "range", "positive", "symmetric", "cholesky",
       "definite", "singular",   "square", "empty",    "invalid",   "domain",
       "reject",   "non-finite", "finite", "upper",    "lower",     "exceed",
       "capacity", "length",     "row",    "col",      "order",     "argument",
@@ -1847,15 +1847,21 @@ void test_option2_acceptance() {
   opt2_check_case("opt2__r1_nd_shape_mismatch", [] {
     const std::string src = R"(
       data { int n; }
-      parameters { real x; }
+      parameters { real x; real fk; }
       model {
+        int nn = 0;
+        while (nn < n && fk > -1e9) nn += 1;
         array[3, 2] real src = {{1, 2}, {3, 4}, {5, 6}};
-        array[n, 3] real dst;
+        array[nn, 3] real dst;
         dst = src;
         target += x;
       }
     )";
-    check_throws("opt2__r1_nd_shape_mismatch", src, R"({"n": 2})", {0.5});
+    const CompiledModel cm =
+        compile_source("opt2__r1_nd_shape_mismatch_ir", src, R"({"n": 2})");
+    expect_true("opt2__r1_nd_shape_mismatch emitted kDyn IR",
+                ir::has_dyn_ir(*cm.program.program->module));
+    check_throws("opt2__r1_nd_shape_mismatch", src, R"({"n": 2})", {0.5, 0.0});
   });
 
   // 11. Dynamic multi_student_t_lupdf drops constant quad term when all args are data.
@@ -1987,6 +1993,34 @@ void test_option2_acceptance() {
       }
     )";
     check_throws("opt2__r1_mst_inf_nu_empty_y", mst_inf_nu_src, R"({"k": 0})", {0.0, 0.0});
+    const std::string mst_nan_y_src = R"(
+      data { int k; matrix[k, k] S; }
+      parameters { real x; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        vector[kk] y = rep_vector(0.0, kk);
+        y[1] = not_a_number();
+        vector[kk] mu = rep_vector(0.0, kk);
+        target += multi_student_t_lpdf(y | 4.0, mu, S[1:kk, 1:kk]) + x;
+      }
+    )";
+    check_throws("opt2__r1_mst_nan_y", mst_nan_y_src,
+                 R"({"k": 2, "S": [[1, 0], [0, 1]]})", {0.0, 0.0});
+    const std::string mst_inf_mu_src = R"(
+      data { int k; matrix[k, k] S; }
+      parameters { real x; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        vector[kk] y = rep_vector(0.0, kk);
+        vector[kk] mu = rep_vector(0.0, kk);
+        mu[1] = positive_infinity();
+        target += multi_student_t_lpdf(y | 4.0, mu, S[1:kk, 1:kk]) + x;
+      }
+    )";
+    check_throws("opt2__r1_mst_inf_mu", mst_inf_mu_src,
+                 R"({"k": 2, "S": [[1, 0], [0, 1]]})", {0.0, 0.0});
   });
 }
 

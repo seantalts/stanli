@@ -12849,14 +12849,27 @@ optional<Val> Lowerer::try_dyn_density(const Expr& e, const DensitySpec* spec,
     const ValueId lp = if_one(
         b_, b_.cmp(CmpOp::Eq, n, c0()), [&]() { return b_.constant(0.0); },
         [&]() {
-          // diff = y - mu
+          // diff = y - mu (with finite mu and non-NaN y checks per Stan Math)
           Val diff = dyn_alloc_val(ViewKind::Vector, ViewKind::Flat, {n}, false,
                                    DynInitKind::Zero);
           diff.v = bounded_1d_loop(b_, diff.v, n, [&](ValueId k, ValueId acc) {
-            return b_.dyn_store(
-                acc, {k},
-                b_.binary(BinaryOp::Sub, b_.dyn_load(y.v, {k}),
-                          b_.dyn_load(mu.v, {k})));
+            const ValueId yk = b_.dyn_load(y.v, {k});
+            const ValueId mk = b_.dyn_load(mu.v, {k});
+            const ValueId mu_bad = b_.unary(
+                UnaryOp::Not,
+                b_.cmp(CmpOp::Lt, b_.unary(UnaryOp::Fabs, mk),
+                       b_.constant(INFINITY)));
+            reject_if_args(
+                b_, mu_bad, MessageError::Domain,
+                {dnm + ": Location parameter is ", ", but must be finite"},
+                {mk});
+            const ValueId y_bad =
+                b_.unary(UnaryOp::Not, b_.cmp(CmpOp::Eq, yk, yk));
+            reject_if_args(
+                b_, y_bad, MessageError::Domain,
+                {dnm + ": Random variable is ", ", but must not be nan"},
+                {yk});
+            return b_.dyn_store(acc, {k}, b_.binary(BinaryOp::Sub, yk, mk));
           });
           // L = cholesky_decompose(S)
           KernelSite chol_site;
