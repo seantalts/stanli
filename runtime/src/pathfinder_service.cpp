@@ -208,7 +208,8 @@ AlgorithmResult run_pathfinder_paths(Executor& ex, const AlgorithmHost& host,
     out.message = message;
     return true;
   };
-  if (refuse(ex.n_params() < 1, "pathfinder requires at least 1 parameter"))
+  if (refuse(cfg.num_paths > 1 && ex.n_params() < 1,
+             "multi-path pathfinder requires at least 1 parameter"))
     return out;
   if (refuse(cfg.num_paths < 1, "num_paths must be at least 1")) return out;
   if (refuse(cfg.num_draws < 1, "num_draws must be at least 1")) return out;
