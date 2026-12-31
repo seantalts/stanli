@@ -6666,6 +6666,38 @@ void test_audit_regressions_source() {
         close("p1_2 active_x d/dx2", r.grad[1], -want_g, want_g * 1e-12);
         close("p1_2 active_x d/drho", r.grad[2], want_g, want_g * 1e-12);
       }
+      // Sub-underflow d2_s with non-zero difference: x={0, 1e-322}, rho=1e-160.
+      const SourceRun r_tiny =
+          run_source("p1_2_gp_tiny_diff", active_x_code, "{}",
+                     {0.0, 1e-322, 1e-160}, native != 0);
+      const double want_tiny_g = (1e-322 / 1e-160) / 1e-160;
+      if (r_tiny.grad.size() == 3) {
+        close("p1_2 tiny_diff d/dx1", r_tiny.grad[0], want_tiny_g, 1e-6);
+        close("p1_2 tiny_diff d/dx2", r_tiny.grad[1], -want_tiny_g, 1e-6);
+      }
+      // Multiply u*u before dividing by rho: x={0, 1e-311}, rho=1e-310.
+      const std::string rho_only_code = R"(
+        data { array[2] real xa; }
+        parameters { real rho; }
+        model {
+          matrix[2, 2] K = gp_exp_quad_cov(xa, 1.0, rho);
+          target += K[1, 2];
+        }
+      )";
+      const SourceRun r_311 =
+          run_source("p1_2_gp_rho_310", rho_only_code, R"({"xa":[0.0,1e-311]})",
+                     {1e-310}, native != 0);
+      const double want_311 = (std::exp(-0.005) * 0.01) / 1e-310;
+      if (r_311.grad.size() == 1)
+        close("p1_2 rho_310 d/drho", r_311.grad[0], want_311, want_311 * 1e-12);
+      // Tiny-rho forward early return still validates finiteness of x.
+      const SourceRun r_inf = run_source(
+          "p1_2_gp_inf_x", active_x_code, "{}",
+          {0.0, std::numeric_limits<double>::infinity(), 1e-160}, native != 0);
+      if (r_inf.error.empty()) {
+        ++failures;
+        std::printf("FAIL p1_2 inf_x did not reject native=%d\n", native);
+      }
     }
   }
   // P1.3: dynamic log_softmax shifts before subtracting log_sum_exp.

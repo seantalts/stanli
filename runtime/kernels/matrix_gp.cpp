@@ -564,6 +564,8 @@ void gp_cov_fwd(KernelCtx& ctx) {
     const double diag_val = has_jitter ? sigma_sq + jitter : sigma_sq;
     if (mode.family == kGpExpQuad && !std::isfinite(-0.5 / (rho * rho))) {
       const double* x_raw = ctx.in[0].data;
+      const Eigen::Map<const VecD> x_flat(x_raw, N * D);
+      stanli::checks::check_finite(fn, "x", x_flat);
       double* out = ctx.out.data;
       for (int64_t j = 0; j < N; ++j) {
         out[j * N + j] = diag_val;
@@ -720,19 +722,18 @@ void gp_cov_replay_bwd(KernelCtx& ctx) {
       const double e = std::exp(-0.5 * d2_s);
       const double k_adj = (0.0 + adj[j * N + i]) + adj[i * N + j];
       if (sigma_active) s_adj += e * k_adj;
-      if (!std::isfinite(d2_s) || d2_s == 0.0 || e == 0.0 || k_adj == 0.0)
-        return;
+      if (!std::isfinite(d2_s) || e == 0.0 || k_adj == 0.0) return;
       const double e_adj = sigma_sq * k_adj;
       const double factor = e_adj * e;
       for (int64_t k = 0; k < D; ++k) {
         const double u = (x_raw[i * D + k] - x_raw[j * D + k]) / rho;
-        const double u_adj = -factor * u;
+        if (u == 0.0) continue;
         if (x_active) {
-          const double dx = u_adj / rho;
+          const double dx = (-factor * u) / rho;
           ctx.in_adj[0].data[i * D + k] += dx;
           ctx.in_adj[0].data[j * D + k] -= dx;
         }
-        if (rho_active) ctx.in_adj[2].data[0] -= (u_adj / rho) * u;
+        if (rho_active) ctx.in_adj[2].data[0] += (factor * (u * u)) / rho;
       }
     });
     if (sigma_active) ctx.in_adj[1].data[0] += s_adj * 2.0 * sigma;
