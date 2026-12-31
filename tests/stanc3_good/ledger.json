@@ -76,6 +76,12 @@
   "cause": "generate_laplace_options, which returns a tuple, is not supported yet | in: (UTuple (UVector UReal UInt UInt UInt UInt))",
   "status": "unsupported"
  },
+ "function-signatures/math/matrix/complex_schur_decompose.stan": {
+  "cause": "Agrees 5/5 on arm64 against the macOS arm64 CmdStan 2.41 reference. On x86-64 (Linux/Windows), point 1 (periodic rank-5 singular matrix with repeated eigenvalues) selects a different non-unique Schur basis.",
+  "x86_64_points": {
+   "1": "mismatch"
+  }
+ },
  "function-signatures/math/matrix/csr_extract_v.stan": {
   "cause": "csr_extract_v: the number of nonzero entries depends on the values, so the matrix must be data",
   "status": "unsupported"
@@ -85,9 +91,12 @@
   "status": "unsupported"
  },
  "function-signatures/math/matrix/eigendecompose.stan": {
-  "cause": "At point 2 (all-zero input matrix, repeated zero eigenvalues), CmdStan produces 42 NaN gradients on unused transformed parameters while stanli produces finite 0; points 0, 1, 3, and 4 agree.",
+  "cause": "At point 2 (all-zero input matrix, repeated zero eigenvalues), CmdStan produces 42 NaN gradients on unused transformed parameters while stanli produces finite 0; points 0, 1, 3, and 4 agree on arm64. On x86-64 (Linux/Windows), point 1 (periodic rank-5 singular matrix) selects a different non-unique eigenvector basis.",
   "points": {
    "2": "mismatch"
+  },
+  "x86_64_points": {
+   "1": "mismatch"
   }
  },
  "function-signatures/math/matrix/eigendecompose_sym.stan": {
@@ -109,9 +118,12 @@
   }
  },
  "function-signatures/math/matrix/eigenvectors.stan": {
-  "cause": "At point 2 (all-zero input matrix, repeated zero eigenvalues), CmdStan produces 42 NaN gradients on unused transformed parameters while stanli produces finite 0; points 0, 1, 3, and 4 agree.",
+  "cause": "At point 2 (all-zero input matrix, repeated zero eigenvalues), CmdStan produces 42 NaN gradients on unused transformed parameters while stanli produces finite 0; points 0, 1, 3, and 4 agree on arm64. On x86-64 (Linux/Windows), point 1 (periodic rank-5 singular matrix) selects a different non-unique eigenvector basis.",
   "points": {
    "2": "mismatch"
+  },
+  "x86_64_points": {
+   "1": "mismatch"
   }
  },
  "function-signatures/math/matrix/eigenvectors_sym.stan": {
@@ -148,24 +160,39 @@
   }
  },
  "function-signatures/math/matrix/svd.stan": {
-  "cause": "At points 1 and 4 (degenerate/rank-deficient inputs), CmdStan produces 72 NaN gradients on unused transformed parameters while stanli produces finite 0; points 0, 2, and 3 agree.",
+  "cause": "At points 1, 2, and 4 (degenerate/rank-deficient inputs), CmdStan produces 72 NaN gradients on unused transformed parameters while stanli produces finite 0; points 0 and 3 agree on arm64. On x86-64 (Linux/Windows), points 0 and 3 show <= 1.35e-7 Eigen JacobiSVD Givens drift vs the macOS arm64 CmdStan 2.41 reference.",
   "points": {
    "1": "mismatch",
+   "2": "mismatch",
    "4": "mismatch"
+  },
+  "x86_64_points": {
+   "0": "mismatch",
+   "3": "mismatch"
   }
  },
  "function-signatures/math/matrix/svd_U.stan": {
-  "cause": "At points 1 and 4 (degenerate/rank-deficient inputs), CmdStan produces 72 NaN gradients on unused transformed parameters while stanli produces finite 0; points 0, 2, and 3 agree.",
+  "cause": "At points 1, 2, and 4 (degenerate/rank-deficient inputs), CmdStan produces 72 NaN gradients on unused transformed parameters while stanli produces finite 0; points 0 and 3 agree on arm64. On x86-64 (Linux/Windows), points 0 and 3 show <= 1.35e-7 Eigen JacobiSVD Givens drift vs the macOS arm64 CmdStan 2.41 reference.",
   "points": {
    "1": "mismatch",
+   "2": "mismatch",
    "4": "mismatch"
+  },
+  "x86_64_points": {
+   "0": "mismatch",
+   "3": "mismatch"
   }
  },
  "function-signatures/math/matrix/svd_V.stan": {
-  "cause": "At points 1 and 4 (degenerate/rank-deficient inputs), CmdStan produces 72 NaN gradients on unused transformed parameters while stanli produces finite 0; points 0, 2, and 3 agree.",
+  "cause": "At points 1, 2, and 4 (degenerate/rank-deficient inputs), CmdStan produces 72 NaN gradients on unused transformed parameters while stanli produces finite 0; points 0 and 3 agree on arm64. On x86-64 (Linux/Windows), points 0 and 3 show <= 1.35e-7 Eigen JacobiSVD Givens drift vs the macOS arm64 CmdStan 2.41 reference.",
   "points": {
    "1": "mismatch",
+   "2": "mismatch",
    "4": "mismatch"
+  },
+  "x86_64_points": {
+   "0": "mismatch",
+   "3": "mismatch"
   }
  },
  "laplace_deriv_check.stan": {

@@ -426,11 +426,22 @@ def classify(ref, run, unstable=(), status=None, cmdstan_nan_grad=None,
     return "verified", {}, []
 
 
+def _is_x86_64():
+    return platform.machine().lower() in ("x86_64", "amd64")
+
+
 def ledger_verdict(status, points, entry, details=None):
     """None when the computed result matches the ledger, else a message."""
-    want = (("points", entry["points"]) if entry and "points" in entry
-            else (entry["status"], {}) if entry and "status" in entry
-            else None)
+    base_points = entry.get("points") if entry else None
+    extra_x86 = (entry.get("x86_64_points")
+                 if entry and _is_x86_64() else None)
+    if entry and (base_points is not None or extra_x86 is not None):
+        merged = dict(base_points or {})
+        merged.update(extra_x86 or {})
+        want = ("points", merged)
+    else:
+        want = ((entry["status"], {}) if entry and "status" in entry
+                else None)
     got = (status, points) if status in DIVERGES else None
     if want == got:
         if entry and entry.get("cause", "").startswith("UNTRIAGED"):

@@ -274,6 +274,14 @@ def render(stanc_path=None):
             "exercise front-door complex desugaring on interpreter and JIT "
             "against CmdStan and finite differences"
         )
+    for name in ("complex_schur_decompose", "complex_schur_decompose_t",
+                 "complex_schur_decompose_u", "eigendecompose", "eigenvalues",
+                 "eigenvectors", "fft", "fft2", "inv_fft", "inv_fft2"):
+        focused[name] = (
+            "tests/test_complex.cpp and tests/stanc3_good matrix fixtures "
+            "exercise pure-double complex linalg dispatch on interpreter and "
+            "JIT against CmdStan and finite differences"
+        )
     for name in ("modulus", "symmetrize_from_lower_tri"):
         focused[name] = (
             "tests/test_stanlir_lower.cpp (parity_builtins_source) exercises "
