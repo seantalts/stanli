@@ -117,11 +117,15 @@ class DirectAdjoint {
   // or fails on.
   void forward(const OdeAdjointSpec& spec, const AdjointControls& controls,
                const double* y0, int64_t S, double t0, const double* ts,
-               int64_t N, const double* theta, int64_t P) {
+               int64_t N, const double* raw_theta, int64_t raw_P) {
     valid_ = false;
     if (!spec.prog) missing_callback_program("adjoint ODE function");
     check_arguments(controls, y0, S, t0, ts, N);
+    if (!cb_) cb_.reset(spec.prog);
     const ir::CallbackLayout& L = spec.prog->callback;
+    int64_t P = raw_P;
+    const double* theta = cb_.bind_dyn_theta(raw_theta, raw_P, &P);
+    const int64_t hdr_len = raw_P - P;
     if (L.n_y != S || L.n_yp != 0 || L.n_theta > P ||
         L.n_xr != (int64_t)spec.x_r.size())
       throw std::logic_error(
@@ -133,22 +137,43 @@ class DirectAdjoint {
     y0_.assign(y0, y0 + S);
     t0_ = t0;
     ts_.assign(ts, ts + N);
-    theta_.assign(theta, theta + P);
-    if (!cb_) cb_.reset(spec.prog);
+    if (P > 0)
+      theta_.assign(theta, theta + P);
+    else
+      theta_.clear();
+    if (!L.dyn_args.empty()) {
+      if (hdr_len > 0)
+        dyn_hdr_.assign(raw_theta, raw_theta + hdr_len);
+      else
+        dyn_hdr_.clear();
+      // Point CallbackRunner's dynamic side-band at DirectAdjoint-owned
+      // buffers so pointers remain valid across forward/backward calls.
+      cb_.dyn_hdr = dyn_hdr_.empty() ? nullptr : dyn_hdr_.data();
+      cb_.dyn_theta = P > L.n_theta ? theta_.data() + L.n_theta : nullptr;
+      cb_.dyn_theta_len = P - L.n_theta;
+      cb_.dyn_grad_buf.assign(static_cast<size_t>(cb_.dyn_theta_len), 0.0);
+      cb_.dyn_theta_grad =
+          cb_.dyn_grad_buf.empty() ? nullptr : cb_.dyn_grad_buf.data();
+    } else {
+      dyn_hdr_.clear();
+      cb_.dyn_theta_grad = nullptr;
+    }
     fast_cb_ = cb_.fast();
     vjp_cache_valid_ = false;
     vjp_fwd_valid_ = false;
     n_in_ = 1 + L.n_y + L.n_theta + L.n_xr;
     cb_.in.assign((size_t)n_in_, 0.0);
-    std::copy_n(theta, L.n_theta, cb_.in.begin() + 1 + S);
-    std::copy_n(spec.x_r.data(), L.n_xr, cb_.in.begin() + 1 + S + L.n_theta);
+    if (L.n_theta > 0) std::copy_n(theta, L.n_theta, cb_.in.begin() + 1 + S);
+    if (L.n_xr > 0)
+      std::copy_n(spec.x_r.data(), L.n_xr, cb_.in.begin() + 1 + S + L.n_theta);
     cb_.out.resize((size_t)S);
     cb_.seed.resize((size_t)S);
     cb_.grad.resize((size_t)n_in_);
     seed_.resize((size_t)S);
     vjp_y_.resize((size_t)S);
     vjp_yB_.resize((size_t)S);
-    use_jac_cache_ = !spec.prog->has_effect && S <= kMaxCachedJacStates;
+    use_jac_cache_ = L.dyn_args.empty() && !spec.prog->has_effect &&
+                     S <= kMaxCachedJacStates;
     jac_cache_valid_ = false;
     if (use_jac_cache_) {
       jac_y_.resize((size_t)S);
@@ -160,9 +185,10 @@ class DirectAdjoint {
     // Stan Math checks the parameters and data once its solver exists, and
     // the right-hand side's length at its first call; neither can fail in
     // between.
-    stanli::checks::check_finite(
-        kAdjointFunction, "ode parameters and data",
-        Eigen::Map<const Eigen::VectorXd>(theta, (Eigen::Index)P));
+    if (P > 0)
+      stanli::checks::check_finite(
+          kAdjointFunction, "ode parameters and data",
+          Eigen::Map<const Eigen::VectorXd>(theta, (Eigen::Index)P));
     stanli::checks::check_finite(kAdjointFunction, "ode parameters and data",
                                  spec.x_r);
     stanli::checks::check_size_match(kAdjointFunction, "dy_dt",
@@ -199,11 +225,15 @@ class DirectAdjoint {
   }
 
   bool holds(const AdjointControls& controls, const double* y0, int64_t S,
-             double t0, const double* ts, int64_t N, const double* theta,
-             int64_t P) const {
-    return valid_ && S == S_ && N == N_ && P == P_ && t0 == t0_ &&
+             double t0, const double* ts, int64_t N, const double* raw_theta,
+             int64_t raw_P) const {
+    if (!valid_) return false;
+    const int64_t hdr_len = static_cast<int64_t>(dyn_hdr_.size());
+    if (raw_P < hdr_len) return false;
+    const int64_t P = raw_P - hdr_len;
+    return S == S_ && N == N_ && P == P_ && t0 == t0_ &&
            controls == created_with_ && same(y0_, y0) && same(ts_, ts) &&
-           same(theta_, theta);
+           same(dyn_hdr_, raw_theta) && same(theta_, raw_theta + hdr_len);
   }
   const double* solution() const { return y_.data(); }
   std::vector<double>& adjoint_buffer(int64_t n) {
@@ -694,8 +724,14 @@ class DirectAdjoint {
         return;
       }
       a.sweep_cached(t, NV_DATA_S(y), NV_DATA_S(yB));
-      for (int64_t s = 0; s < a.P_; ++s)
-        out[s] = s < n_theta ? 0.0 + a.cb_.grad[(size_t)(1 + a.S_ + s)] : 0.0;
+      for (int64_t s = 0; s < a.P_; ++s) {
+        if (s < n_theta)
+          out[s] = 0.0 + a.cb_.grad[(size_t)(1 + a.S_ + s)];
+        else if (a.cb_.dyn_theta_grad && (s - n_theta) < a.cb_.dyn_theta_len)
+          out[s] = 0.0 + a.cb_.dyn_theta_grad[s - n_theta];
+        else
+          out[s] = 0.0;
+      }
     });
   }
   // The Jacobian of the adjoint problem: -(d f / d y)^T.
@@ -731,8 +767,8 @@ class DirectAdjoint {
   bool vjp_fwd_valid_ = false;
   bool use_jac_cache_ = false;
   bool jac_cache_valid_ = false;
-  std::vector<double> y0_, ts_, theta_, y_, f_, adjoint_, seed_, vjp_y_,
-      vjp_yB_, jac_y_, jac_Jy_, jac_Jth_, jac_f_;
+  std::vector<double> y0_, ts_, theta_, dyn_hdr_, y_, f_, adjoint_, seed_,
+      vjp_y_, vjp_yB_, jac_y_, jac_Jy_, jac_Jth_, jac_f_;
   std::vector<double> state_forward_, state_backward_, quad_, atol_forward_,
       atol_backward_;
   SUNContext context_ = nullptr;
@@ -806,29 +842,39 @@ void ode_adjoint_bwd(KernelCtx& ctx) {
   const SolverActivity active = solver_activity(ctx);
   if (!active.any()) return;
   const OdeAdjointSpec& spec = *static_cast<const OdeAdjointSpec*>(ctx.udata);
-  const int64_t S = ctx.in[0].len, N = ctx.in[2].len, P = ctx.in[3].len;
+  const int64_t S = ctx.in[0].len, N = ctx.in[2].len;
+  const double* raw_th = ctx.in[3].data;
+  const int64_t raw_P = ctx.in[3].len;
+  int64_t hdr_len = 0, P = raw_P;
+  if (spec.prog && !spec.prog->callback.dyn_args.empty()) {
+    for (const ir::CallbackArgLayout& a : spec.prog->callback.dyn_args)
+      hdr_len += a.rank;
+    if (raw_P < hdr_len + spec.prog->callback.n_theta)
+      throw std::invalid_argument(
+          "dynamic callback packed theta buffer is too short");
+    P = raw_P - hdr_len;
+  }
   const AdjointControls controls = adjoint_controls(ctx, spec);
   std::unique_ptr<DirectAdjoint> local;
   DirectAdjoint& direct = acquire_solver(ctx, true, local);
-  const double *y0v = ctx.in[0].data, *tsv = ctx.in[2].data,
-               *thv = ctx.in[3].data;
+  const double *y0v = ctx.in[0].data, *tsv = ctx.in[2].data;
   const double t0v = ctx.in[1].data[0];
   // The forward solve of these inputs, unless the state still holds it
   // (another call of the site may have run since).
-  if (!direct.holds(controls, y0v, S, t0v, tsv, N, thv, P))
-    direct.forward(spec, controls, y0v, S, t0v, tsv, N, thv, P);
+  if (!direct.holds(controls, y0v, S, t0v, tsv, N, raw_th, raw_P))
+    direct.forward(spec, controls, y0v, S, t0v, tsv, N, raw_th, raw_P);
   std::vector<double>& a = direct.adjoint_buffer(S + 1 + N + P);
   direct.backward(controls, ctx.out_adj_vec.data, a.data(), a.data() + S,
                   a.data() + S + 1, a.data() + S + 1 + N);
-  auto accum = [&](int slot, int64_t off, int64_t n) {
-    if (active.is_active(slot) && ctx.in_adj[slot].data)
+  auto accum = [&](int slot, int64_t off, int64_t n, int64_t dst_off = 0) {
+    if (active.is_active(slot) && ctx.in_adj[slot].data && n > 0)
       for (int64_t i = 0; i < n; ++i)
-        ctx.in_adj[slot].data[i] += a[(size_t)(off + i)];
+        ctx.in_adj[slot].data[dst_off + i] += a[(size_t)(off + i)];
   };
   accum(0, 0, S);
   accum(1, S, 1);
   accum(2, S + 1, N);
-  accum(3, S + 1 + N, P);
+  accum(3, S + 1 + N, P, hdr_len);
 }
 
 }  // namespace

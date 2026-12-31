@@ -5240,6 +5240,263 @@ model {
 )",
            "{}", {0.5, 0.2, -0.4});
 
+  // 6b. Adjoint ODE with active dynamic vector, kMatrixLeaf matrix, and static
+  // scalar callback args (interp + forced JIT + FD + static equivalent).
+  const std::string dyn_adj_src = R"(
+functions {
+  vector rhs(real t, vector y, real s, vector v, matrix M) {
+    real rate = s + sum(v) + M[1, 1] + M[rows(M), cols(M)];
+    return -rate * y;
+  }
+}
+parameters {
+  real s;
+  vector[3] u;
+  matrix[3, 2] A;
+  real y0_val;
+}
+model {
+  int k = u[1] > 0 ? 2 : 1;
+  vector[k] vk = u[1:k];
+  matrix[k, 2] Mk = A[1:k, :];
+  array[2] vector[1] sol = ode_adjoint_tol_ctl(
+      rhs, [y0_val]', 0.0, {0.25, 0.6},
+      1e-8, [1e-8]', 1e-8, [1e-8]', 1e-8, 1e-8,
+      10000, 100, 1, 2, 2,
+      s, vk, Mk);
+  target += sol[1, 1] + 0.5 * sol[2, 1];
+}
+)";
+  const std::vector<double> dyn_adj_q{0.2,  0.3, -0.2, 0.5, 0.1, 0.4,
+                                      -0.1, 0.2, -0.3, 0.6, 1.2};
+  check_fd("dyn_ode_adjoint_vec_mat", dyn_adj_src, "{}", dyn_adj_q, 1e-6, 1e-4);
+  // Compare dynamic k=2 against the exact static equivalent.
+  const std::string static_adj_src = R"(
+functions {
+  vector rhs(real t, vector y, real s, vector v, matrix M) {
+    real rate = s + sum(v) + M[1, 1] + M[rows(M), cols(M)];
+    return -rate * y;
+  }
+}
+parameters {
+  real s;
+  vector[3] u;
+  matrix[3, 2] A;
+  real y0_val;
+}
+model {
+  vector[2] vk = u[1:2];
+  matrix[2, 2] Mk = A[1:2, :];
+  array[2] vector[1] sol = ode_adjoint_tol_ctl(
+      rhs, [y0_val]', 0.0, {0.25, 0.6},
+      1e-8, [1e-8]', 1e-8, [1e-8]', 1e-8, 1e-8,
+      10000, 100, 1, 2, 2,
+      s, vk, Mk);
+  target += sol[1, 1] + 0.5 * sol[2, 1];
+}
+)";
+  {
+    const SourceRun rd = run_source("dyn_ode_adjoint_cmp_dyn", dyn_adj_src,
+                                    "{}", dyn_adj_q, jit_available());
+    const SourceRun rs = run_source("dyn_ode_adjoint_cmp_static",
+                                    static_adj_src, "{}", dyn_adj_q, false);
+    expect_true("dyn_ode_adjoint static cmp ok: " + rd.error + rs.error,
+                rd.error.empty() && rs.error.empty());
+    if (rd.error.empty() && rs.error.empty()) {
+      expect_true("dyn_ode_adjoint lp == static",
+                  std::fabs(rd.lp - rs.lp) <= 1e-9);
+      for (size_t j = 0; j < dyn_adj_q.size(); ++j)
+        expect_true(
+            "dyn_ode_adjoint grad == static [" + std::to_string(j) + "]",
+            std::fabs(rd.grad[j] - rs.grad[j]) <= 1e-8);
+    }
+  }
+
+  // 6c. Adjoint ODE with data-only / integer-only dynamic array args.
+  check_fd("dyn_ode_adjoint_int_data",
+           R"(
+functions {
+  vector rhs(real t, vector y, real theta, array[] int idx, array[] real w) {
+    real rate = theta;
+    for (i in 1:size(idx)) rate += w[idx[i]];
+    return -rate * y;
+  }
+}
+data {
+  int k;
+  array[k] int idx;
+  array[3] real w;
+}
+parameters {
+  real theta;
+  real y0_val;
+}
+model {
+  array[1] vector[1] sol = ode_adjoint_tol_ctl(
+      rhs, [y0_val]', 0.0, {0.5},
+      1e-8, [1e-8]', 1e-8, [1e-8]', 1e-8, 1e-8,
+      10000, 100, 1, 2, 2,
+      theta, idx, w);
+  target += sol[1, 1];
+}
+)",
+           R"({"k": 2, "idx": [1, 3], "w": [0.2, 0.5, 0.3]})", {0.4, 1.5}, 1e-6,
+           1e-4);
+
+  // 6d. Adjoint ODE with empty dynamic vector (0 elements at u[1] > 0).
+  const std::string dyn_adj_empty_src = R"(
+functions {
+  vector rhs(real t, vector y, vector v) {
+    real rate = num_elements(v) == 0 ? 0.5 : sum(v);
+    return -rate * y;
+  }
+}
+parameters {
+  vector[3] u;
+  real y0_val;
+}
+model {
+  int k = u[1] > 0 ? 0 : 2;
+  vector[k] vk = u[1:k];
+  array[1] vector[1] sol = ode_adjoint_tol_ctl(
+      rhs, [y0_val]', 0.0, {0.4},
+      1e-8, [1e-8]', 1e-8, [1e-8]', 1e-8, 1e-8,
+      10000, 100, 1, 2, 2,
+      vk);
+  target += sol[1, 1];
+}
+)";
+  check_fd("dyn_ode_adjoint_empty_0", dyn_adj_empty_src, "{}",
+           {0.5, 0.2, -0.4, 1.1}, 1e-6, 1e-4);
+  check_fd("dyn_ode_adjoint_empty_2", dyn_adj_empty_src, "{}",
+           {-0.5, 0.6, -0.1, 1.1}, 1e-6, 1e-4);
+
+  // 6e. Adjoint ODE reused in a loop with changing dynamic matrix shape
+  // (1x2 vs 2x1, identical flat elements — tests dyn_hdr_ check in holds()).
+  check_fd("dyn_ode_adjoint_shape_reuse",
+           R"(
+functions {
+  vector rhs(real t, vector y, matrix M) {
+    real rate = 0.2 * M[1, 1] + 0.7 * M[rows(M), cols(M)];
+    return -rate * y;
+  }
+}
+parameters {
+  vector[2] p;
+}
+model {
+  for (it in 1:2) {
+    int nr = it;
+    int nc = 3 - it;
+    matrix[nr, nc] M = to_matrix(p, nr, nc);
+    array[1] vector[1] sol = ode_adjoint_tol_ctl(
+        rhs, [1.0]', 0.0, {0.4},
+        1e-8, [1e-8]', 1e-8, [1e-8]', 1e-8, 1e-8,
+        10000, 100, 1, 2, 2,
+        M);
+    target += sol[1, 1];
+  }
+}
+)",
+           "{}", {0.4, 0.8}, 1e-6, 1e-4);
+
+  // 6f. Exception unwinding & recovery on the same Executor / KernelState
+  // (callback reject inside CVodeF -> release(), post-forward reject ->
+  // discard_pending(), then clean recovery with matching lp/grad).
+  {
+    const std::string throw_src = R"(
+functions {
+  vector rhs(real t, vector y, vector v) {
+    if (v[1] < 0.0) reject("bad v[1]");
+    return -sum(v) * y;
+  }
+}
+parameters {
+  vector[2] u;
+}
+model {
+  int k = u[2] > 0 ? 2 : 1;
+  vector[k] vk = u[1:k];
+  array[1] vector[1] sol = ode_adjoint_tol_ctl(
+      rhs, [1.0]', 0.0, {0.3},
+      1e-8, [1e-8]', 1e-8, [1e-8]', 1e-8, 1e-8,
+      10000, 100, 1, 2, 2,
+      vk);
+  if (u[1] > 10.0) reject("after forward");
+  target += sol[1, 1];
+}
+)";
+    const SourceRun ref = run_source("dyn_ode_adjoint_throw_ref", throw_src,
+                                     "{}", {0.3, 0.5}, false);
+    expect_true("dyn_ode_adjoint ref ok: " + ref.error,
+                ref.error.empty() && std::isfinite(ref.lp));
+    auto check_same_exec = [&](bool native, const std::string& tag) {
+      const char* keys[] = {"STANLI_DISABLE_JIT", "STANLI_JIT_FORCE",
+                            "STANLI_JIT_SYNC"};
+      std::optional<std::string> saved[3];
+      for (int k = 0; k < 3; ++k)
+        if (const char* v = std::getenv(keys[k])) saved[k] = v;
+      if (native) {
+        test_unsetenv("STANLI_DISABLE_JIT");
+        test_setenv("STANLI_JIT_FORCE", "1");
+        test_setenv("STANLI_JIT_SYNC", "1");
+      } else {
+        test_setenv("STANLI_DISABLE_JIT", "1");
+      }
+      auto restore_env = [&] {
+        for (int k = 0; k < 3; ++k)
+          if (saved[k])
+            test_setenv(keys[k], saved[k]->c_str());
+          else
+            test_unsetenv(keys[k]);
+      };
+      try {
+        const StancResult sr = embedded_stanc_compile(
+            throw_src.c_str(), (tag + ".stan").c_str(), nullptr, 0, 0);
+        if (!sr.mir) throw std::runtime_error(tag + ": stanc3: " + sr.error);
+        CompiledModel cm = compile_model(*sr.mir, DataMap::from_json("{}"), 1);
+        Executor ex(std::move(cm.program));
+        std::vector<double> g(2, 0.0);
+        // 1) Throw inside rhs during forward CVodeF (tests release()).
+        ex.params_data()[0] = -0.5;
+        ex.params_data()[1] = 0.5;
+        bool threw_rhs = false;
+        try {
+          (void)ex.gradient(g.data());
+        } catch (const std::domain_error&) {
+          threw_rhs = true;
+        }
+        expect_true(tag + " rhs reject threw", threw_rhs);
+        // 2) Throw after forward succeeded (tests discard_pending()).
+        ex.params_data()[0] = 11.0;
+        ex.params_data()[1] = -0.5;
+        bool threw_after = false;
+        try {
+          (void)ex.gradient(g.data());
+        } catch (const std::domain_error&) {
+          threw_after = true;
+        }
+        expect_true(tag + " post-forward reject threw", threw_after);
+        // 3) Clean recovery on the exact same Executor/KernelState.
+        ex.params_data()[0] = 0.3;
+        ex.params_data()[1] = 0.5;
+        std::fill(g.begin(), g.end(), 0.0);
+        const double lp = ex.gradient(g.data());
+        expect_true(tag + " recovery lp matches ref",
+                    std::fabs(lp - ref.lp) <= 1e-9);
+        for (size_t j = 0; j < 2; ++j)
+          expect_true(tag + " recovery grad[" + std::to_string(j) + "] matches",
+                      std::fabs(g[j] - ref.grad[j]) <= 1e-8);
+        restore_env();
+      } catch (...) {
+        restore_env();
+        throw;
+      }
+    };
+    check_same_exec(false, "dyn_ode_adjoint_throw_interp");
+    if (jit_available()) check_same_exec(true, "dyn_ode_adjoint_throw_jit");
+  }
+
   // 7. Laplace marginal with integer-only dynamic argument buffer preserved.
   check_fd("dyn_laplace_int_only_arg",
            R"(
