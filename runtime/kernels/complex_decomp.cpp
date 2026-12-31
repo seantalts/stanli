@@ -198,7 +198,7 @@ void complex_eigen_bwd(KernelCtx& ctx) {
   // W = V^{-H}
   MatXcd W = Eigen::PartialPivLU<MatXcd>(V).inverse().adjoint();
   MatXcd core = MatXcd(G_D.asDiagonal());
-  if (mode != kDecompFirstOnly && !G_V.isZero(0.0)) {
+  if (mode != kDecompFirstOnly && !all_zero_adj(gp, 2 * nn)) {
     // Unit-norm column projection (Eigen normalizes every eigenvector column).
     MatXcd J = V.adjoint() * G_V;
     VecXd diag_re = J.diagonal().real();
@@ -296,7 +296,7 @@ void complex_eigen_sym_bwd(KernelCtx& ctx) {
   }
 
   MatXcd core = MatXcd(g_d.cast<Cplx>().asDiagonal());
-  if (mode != kDecompFirstOnly && !G_V.isZero(0.0)) {
+  if (mode != kDecompFirstOnly && !all_zero_adj(gp, 2 * nn)) {
     MatXcd J = V.adjoint() * G_V;
     MatXcd skew = 0.5 * (J - J.adjoint());
     for (Eigen::Index j = 0; j < n; ++j) {
