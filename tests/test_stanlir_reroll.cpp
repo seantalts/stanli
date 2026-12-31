@@ -1015,6 +1015,32 @@ void test_sequential_chains_rewritten_value() {
   }
 }
 
+void test_mixed_static_and_dyn() {
+  constexpr int N = 40;
+  Prog p = build([&](Builder& b) {
+    const ValueId th = b.param(Type::vec(N));
+    // Unrelated dynamic local allocation + write so has_dyn_types is true.
+    const ValueId n_dyn = b.constant_i32(4);
+    const ValueId buf = b.dyn_alloc({n_dyn}, Elem::F64, DynInitKind::Zero);
+    const ValueId zero = b.constant(0.0);
+    (void)b.dyn_store(buf, {b.constant_i32(0)}, zero);
+    // Rerollable static insert chain unrelated to `buf`.
+    ValueId acc = b.broadcast(zero, Type::vec(N));
+    for (int i = 0; i < N; ++i) {
+      acc = b.insert(acc, {i32(b, i)},
+                     b.unary(UnaryOp::Exp, b.extract(th, {i32(b, i)})));
+    }
+    b.target_add(b.reduce(ReduceOp::Sum, acc));
+  });
+  expect_true("mixed static+dyn fixture has dyn types",
+              has_dyn_types(p.m, p.fn));
+  const int before_ins = count(p, OpKind::Insert);
+  expect_count("mixed static+dyn: rerolled static chain",
+               pass_reroll_densities(p.m, p.fn), 1);
+  expect_true("mixed static+dyn: static Inserts eliminated",
+              count(p, OpKind::Insert) < before_ins);
+}
+
 }  // namespace
 
 int main() {
@@ -1038,6 +1064,7 @@ int main() {
       {"insert_chain_density_reroll", test_insert_chain_density_reroll},
       {"sequential_chains_rewritten_value",
        test_sequential_chains_rewritten_value},
+      {"mixed_static_and_dyn", test_mixed_static_and_dyn},
   };
   for (const auto& c : cases) {
     const int before = failures;

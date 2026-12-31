@@ -458,7 +458,7 @@ class Reroller {
   }
 
   static bool indexable(const Type& t) {
-    return t.elem == Elem::F64 && (t.rank == 1 || t.rank == 2);
+    return !t.is_dyn() && t.elem == Elem::F64 && (t.rank == 1 || t.rank == 2);
   }
 
   vector<Chain> find_chains() const {
@@ -466,7 +466,8 @@ class Reroller {
     const auto insert_at = [&](size_t p) {
       const Op op = m_.op(body_ops_[p]);
       return op.kind == OpKind::Insert && !(op.law & kInsertRun) &&
-             op.n_out == 1 && indexable(m_.type(m_.in(op, 0))) &&
+             !op_tree_has_dyn(m_, op, reg_dyn_) && op.n_out == 1 &&
+             indexable(m_.type(m_.in(op, 0))) &&
              op.n_in == 2 + m_.type(m_.in(op, 0)).rank;
     };
     for (size_t p = 0; p < body_ops_.size(); ++p) {
@@ -509,6 +510,7 @@ class Reroller {
 
   void index() {
     body_ops_ = m_.region(body_).ops;
+    reg_dyn_ = compute_region_has_dyn(m_, body_);
     const size_t n = m_.types.size();
     def_op_.assign(n, OpId{});
     def_pos_.assign(n, -1);
@@ -545,7 +547,7 @@ class Reroller {
 
   bool scalar_f64(ValueId v) const {
     const Type& t = m_.type(v);
-    return t.size() == 1 && t.elem == Elem::F64;
+    return !t.is_dyn() && t.size() == 1 && t.elem == Elem::F64;
   }
 
   // Validates a Forward CallKernel with 1 output against mergeable density
@@ -572,7 +574,9 @@ class Reroller {
       return false;
     const Op call = *call_opt;
     if (call.kind != OpKind::CallKernel ||
-        call.sub != (uint16_t)KernelCall::Forward || call.n_out != 1)
+        call.sub != (uint16_t)KernelCall::Forward || call.n_out != 1 ||
+        op_tree_has_dyn(m_, ta, reg_dyn_) ||
+        op_tree_has_dyn(m_, call, reg_dyn_))
       return false;
     const KernelSite& s = m_.sites[call.aux];
     *site = call.aux;
@@ -1198,7 +1202,8 @@ class Reroller {
     if (!scalar_f64(x) || uses_of(x) != 1 || def_pos_of(x) < 0) return false;
     const std::optional<Op> op = def(x);
     int64_t w;
-    return op && (elementwise_node(m_, *op) || density_node(*op, &w));
+    return op && !op_tree_has_dyn(m_, *op, reg_dyn_) &&
+           (elementwise_node(m_, *op) || density_node(*op, &w));
   }
 
   // Appends the shape of node `x` to `key`, and its body position and its
@@ -1255,7 +1260,7 @@ class Reroller {
     for (size_t p = 0; p < body_ops_.size(); ++p) {
       const Op op = m_.op(body_ops_[p]);
       if (op.kind == OpKind::TargetAdd && op.n_in == 1 &&
-          is_node(m_.in(op, 0))) {
+          !op_tree_has_dyn(m_, op, reg_dyn_) && is_node(m_.in(op, 0))) {
         const ValueId x = m_.in(op, 0);
         shape_of(x, sh);
         // A lone scalar density call is find_runs' term.
@@ -1776,6 +1781,7 @@ class Reroller {
   Builder b_;
   bool trace_ = false;
   vector<OpId> body_ops_;
+  vector<uint8_t> reg_dyn_;
   vector<OpId> def_op_;
   vector<int32_t> def_pos_;
   vector<uint32_t> uses_;
@@ -1792,7 +1798,7 @@ class Reroller {
 }  // namespace
 
 int pass_reroll_densities(Module& m, uint32_t fn_idx) {
-  if (!m.functions[fn_idx].body.valid() || has_dyn_types(m, fn_idx)) return 0;
+  if (!m.functions[fn_idx].body.valid()) return 0;
   Reroller r(m, fn_idx);
   const int runs = r.run();
   if (runs) pass_dce_and_cleanup(m, fn_idx);

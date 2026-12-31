@@ -1157,6 +1157,7 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
     for (OpId li : I.ops) {
       if (budget.eval_exhausted()) break;
       const Op loop = m.op(li);
+      if (op_tree_has_dyn(m, loop, I.region_has_dyn)) continue;
       int64_t lo = 0, hi = -1, N = 0;
       if (loop.n_out != 0 || !match_countable_for(m, I, loop, &lo, &hi, &N) ||
           N > kMaxFoldTrips)
@@ -1894,6 +1895,7 @@ int fold_carried_add_invariant_loops(Module& m, uint32_t fn_idx,
 
   for (OpId li : I.ops) {
     const Op loop = m.op(li);
+    if (op_tree_has_dyn(m, loop, I.region_has_dyn)) continue;
     int64_t lo = 0, hi = -1, N = 0;
     if ((loop.n_out != 1 && loop.n_out != 2) ||
         !match_countable_for(m, I, loop, &lo, &hi, &N) || N < 2)
@@ -2015,6 +2017,7 @@ int fold_bool_or_reduction_loops(Module& m, const PassOptions& /*opt*/,
     for (OpId li : I.ops) {
       if (budget.eval_exhausted()) break;
       const Op loop = m.op(li);
+      if (op_tree_has_dyn(m, loop, I.region_has_dyn)) continue;
       int64_t lo = 0, hi = -1, N = 0;
       if (loop.n_out != 1 || loop.n_in != 3 ||
           !match_countable_for(m, I, loop, &lo, &hi, &N) || N > kMaxFoldTrips)
@@ -2241,6 +2244,7 @@ int pass_guard_inv_target_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
 
   for (OpId li : I.ops) {
     const Op loop = m.op(li);
+    if (op_tree_has_dyn(m, loop, I.region_has_dyn)) continue;
     int64_t lo = 0, hi = -1, N = 0;
     if (loop.n_out != 0 || loop.n_in != 2 ||
         !match_countable_for(m, I, loop, &lo, &hi, &N) || N < 2 ||

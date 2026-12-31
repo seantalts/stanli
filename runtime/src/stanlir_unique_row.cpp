@@ -158,6 +158,7 @@ class UniqueRows {
     region_of_.assign(m_.num_ops(), RegionId{});
     in_loop_.assign(m_.regions.size(), 0);
     order_.clear();
+    reg_dyn_ = ir::compute_region_has_dyn(m_, m_.functions[fn_].body);
     walk(m_.functions[fn_].body, false);
     for (ValueId r : m_.functions[fn_].results) ++uses_[r.v];
   }
@@ -177,7 +178,7 @@ class UniqueRows {
 
   // The values of v when an Arg (the bound data) or a Const defines it.
   const double* values(ValueId v) const {
-    if (m_.type(v).elem != Elem::F64) return nullptr;
+    if (m_.type(v).is_dyn() || m_.type(v).elem != Elem::F64) return nullptr;
     return pass_detail::const_or_data_pool_ptr(m_, def(v), v);
   }
   static bool all_finite(const double* p, int64_t n) {
@@ -262,8 +263,8 @@ class UniqueRows {
     if (op.kind != OpKind::CallKernel ||
         (KernelCall)op.sub != KernelCall::Forward || op.n_out != 1 ||
         op.n_regions != 0 || (op.flags & kEffect) ||
-        in_loop_[region_of_[oi.v].v] || is_fallback(region_of_[oi.v].v) ||
-        len(m_.out(op, 0)) != 1)
+        ir::op_tree_has_dyn(m_, op, reg_dyn_) || in_loop_[region_of_[oi.v].v] ||
+        is_fallback(region_of_[oi.v].v) || len(m_.out(op, 0)) != 1)
       return false;
     const KernelSite& s = m_.site(op.site_id());
     if (s.stateful || s.make_state || s.udata) return false;
@@ -785,6 +786,7 @@ class UniqueRows {
   // The second rewrite: a data matrix product with repeated rows that no
   // collapsed term took.
   bool dedupe(OpId oi) {
+    if (ir::op_tree_has_dyn(m_, m_.op(oi), reg_dyn_)) return false;
     int64_t N, P;
     if (!matvec(oi, &N, &P) || N < kMinRows || in_loop_[region_of_[oi.v].v] ||
         is_fallback(region_of_[oi.v].v))
@@ -862,6 +864,7 @@ class UniqueRows {
   std::vector<uint32_t> uses_;
   std::vector<RegionId> region_of_;
   std::vector<uint8_t> in_loop_;
+  std::vector<uint8_t> reg_dyn_;
   std::vector<OpId> order_;
   bool is_fallback(uint32_t r) const {
     return std::find(fallback_.begin(), fallback_.end(), r) != fallback_.end();
@@ -873,9 +876,7 @@ class UniqueRows {
 }  // namespace
 
 int pass_unique_rows(Module& m, uint32_t fn_idx, UniqueRowStats* stats) {
-  if (m.functions.at(fn_idx).role != FunctionRole::LogProb ||
-      has_dyn_types(m, fn_idx))
-    return 0;
+  if (m.functions.at(fn_idx).role != FunctionRole::LogProb) return 0;
   UniqueRowStats local;
   return UniqueRows(m, fn_idx).run(stats ? stats : &local);
 }

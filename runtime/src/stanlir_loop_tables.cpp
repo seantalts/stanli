@@ -288,6 +288,7 @@ class Recorder {
                                           st_ ? &st_->record_visits : nullptr);
     bind_.assign(m_.types.size(), kUnbound);
     stamp_.assign(m_.types.size(), 0);
+    reg_dyn_ = compute_region_has_dyn(m_, body);
     for (ValueId p : m_.functions[fn_].params) bind_[p.v] = kSelf;
     classify(body);
     outside(body);
@@ -365,6 +366,7 @@ class Recorder {
     class_.assign(m_.num_ops(), kOther);
     walk_region(m_, body, [&](OpId oi, RegionId) {
       const Op o = m_.op(oi);
+      if (op_tree_has_dyn(m_, o, reg_dyn_)) return;
       if (o.kind == OpKind::Const) {
         if (budget_ > 0 && ev_->run_counted(oi, &budget_)) {
           class_[oi.v] = kConst;
@@ -391,6 +393,10 @@ class Recorder {
 
   void outside_op(OpId oi, RegionId r) {
     const Op o = m_.op(oi);
+    if (op_tree_has_dyn(m_, o, reg_dyn_)) {
+      set_outs_self(o);
+      return;
+    }
     double c = 0;
     switch (o.kind) {
       case OpKind::For:
@@ -1583,6 +1589,7 @@ class Recorder {
   int64_t budget_ = 0, cap_ = 0;
   std::unique_ptr<FoldEvaluator> ev_;
   std::unique_ptr<StageMap> stage_;
+  vector<uint8_t> reg_dyn_;
   vector<int32_t> bind_;
   vector<uint32_t> stamp_;  // the recording that bound each value
   uint32_t epoch_ = 0;
@@ -2421,7 +2428,7 @@ int fuse_const_gathers(Module& m, uint32_t fn_idx, int64_t* rem_doubles) {
   for (OpId oi : I.ops) {
     if (has_flag(claimed_ops, oi.v)) continue;
     const Op g2 = m.op(oi);
-    if (!is_gather2(g2)) continue;
+    if (!is_gather2(g2) || op_tree_has_dyn(m, g2, I.region_has_dyn)) continue;
     ValueId src2 = m.in(g2, 0);
     vector<int32_t> idx2;
     if (!const_gather_indices(g2, len(m, src2), &idx2)) continue;
@@ -2636,7 +2643,10 @@ int run_trip_slice_and_gather_rewrites(Module& m, uint32_t fn_idx,
     slice_changes += delta;
     return true;
   };
+  const vector<uint8_t> reg_dyn =
+      compute_region_has_dyn(m, m.functions[fn_idx].body);
   for (auto it = fors.rbegin(); it != fors.rend(); ++it) {
+    if (op_tree_has_dyn(m, m.op(*it), reg_dyn)) continue;
     const int h = hoist_trip_slices(m, fn_idx, *it, ensure_I(), cached_alias);
     if (record_change(h)) dead_code(m, fn_idx);
     const int g = gather_copy_loop(m, fn_idx, *it, ensure_I(), opt, &rem_evals,
@@ -2677,7 +2687,7 @@ int loop_data_tables_with_budget(Module& m, uint32_t fn_idx,
                                  const PassOptions& opt,
                                  const LoopTableOptions& topt, PassStats* stats,
                                  PrepEvalBudget* budget) {
-  if (fn_idx >= m.functions.size() || has_dyn_types(m, fn_idx)) return 0;
+  if (fn_idx >= m.functions.size()) return 0;
   LoopTableOptions eff_topt = topt;
   if (budget) {
     eff_topt.max_evals =
@@ -3061,6 +3071,7 @@ class LoopDataHoistAndSpec {
   int run() {
     if (budget_->eval_ops >= budget_->max_eval_ops) return 0;
     const RegionId body = m_.functions[fn_].body;
+    reg_dyn_ = compute_region_has_dyn(m_, body);
     {
       const vector<OpId> top_ops = m_.region(body).ops;
       ev_ = std::make_unique<FoldEvaluator>(m_, data_, top_ops,
@@ -3080,7 +3091,7 @@ class LoopDataHoistAndSpec {
       walk_region(m_, body, [&](OpId oi, RegionId) {
         if (budget_->eval_ops >= budget_->max_eval_ops) return;
         const Op op = m_.op(oi);
-        if (op.n_out != 1) return;
+        if (op.n_out != 1 || op_tree_has_dyn(m_, op, reg_dyn_)) return;
         const ValueId y = m_.out(op, 0);
         const bool is_const = op.kind == OpKind::Const;
         if ((is_const || is_data_arg(m_, op, data_, data_size_)) &&
@@ -3341,6 +3352,7 @@ class LoopDataHoistAndSpec {
         continue;
       if (can_drop_top_check && op.kind == OpKind::If && op.n_out == 0 &&
           !(op.law & kIfPushBit) && !(op.flags & kKeepUnread) &&
+          !op_tree_has_dyn(m_, op, reg_dyn_) &&
           data_check_only_subtree(m_, op)) {
         OpReads reads;
         bool ok_reads = lookup_op_reads(op, sc, &reads) && reads.all_uniform;
@@ -3363,6 +3375,7 @@ class LoopDataHoistAndSpec {
   }
 
   void walk_op(OpId oi, const Op& op, RegionId r, Scope& sc) {
+    if (op_tree_has_dyn(m_, op, reg_dyn_)) return;
     if (op.kind == OpKind::CheckIndex) {
       const ValueId in_v = m_.in(op, 0);
       const ValEntry* idx_v = lookup(in_v, sc);
@@ -4014,6 +4027,7 @@ class LoopDataHoistAndSpec {
   uint32_t fn_;
   PassStats* stats_;
   const StageMap& stage_;
+  vector<uint8_t> reg_dyn_;
   const double* data_ = nullptr;
   int64_t data_size_ = 0;
   PrepEvalBudget* budget_ = nullptr;
@@ -4259,6 +4273,7 @@ int partition_data_select_loops_once(Module& m, uint32_t fn_idx,
     for (OpId li : I.ops) {
       if (budget.eval_exhausted()) break;
       const Op loop = m.op(li);
+      if (op_tree_has_dyn(m, loop, I.region_has_dyn)) continue;
       int64_t lo = 0, hi = -1;
       if (!const_fwd_for(m, I, li, &lo, &hi) || !fits_i32(lo) ||
           !fits_i32(hi) ||
@@ -4577,7 +4592,7 @@ StagedLoopEvalResult run_staged_loop_partial_eval(
     const StagedLoopEvalOptions& sopt, PrepEvalBudget* budget,
     PassStats* stats) {
   StagedLoopEvalResult res;
-  if (fn_idx >= m.functions.size() || has_dyn_types(m, fn_idx)) return res;
+  if (fn_idx >= m.functions.size()) return res;
   if (is_post_ad_role(m.functions[fn_idx].role)) return res;
 
   PrepEvalBudget local_budget;

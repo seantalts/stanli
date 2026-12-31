@@ -536,7 +536,7 @@ struct BodyCheck {
   }
 };
 
-constexpr int64_t kSegMaxCarried = 64;
+constexpr int64_t kSegMaxCarried = 256;
 
 bool match_for_bounds(const Module& m, const std::vector<OpId>& def,
                       const Op& op, int64_t* lo, int64_t* hi, int64_t* trips,
