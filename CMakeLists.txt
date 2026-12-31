@@ -2774,6 +2774,10 @@ if(Python3_Interpreter_FOUND)
            COMMAND ${Python3_EXECUTABLE} tests/test_dyn_p3_e2e.py
                    --stanli-check $<TARGET_FILE:stanli_check>
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  add_test(NAME test_p4_recursion_e2e
+           COMMAND ${Python3_EXECUTABLE} tests/test_p4_recursion_e2e.py
+                   --stanli-check $<TARGET_FILE:stanli_check>
+           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME test_dyn_retirement
            COMMAND ${Python3_EXECUTABLE} tests/test_dyn_retirement.py
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
