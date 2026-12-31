@@ -7,6 +7,7 @@
 #include <stanli/kernel_types.hpp>
 #include <stanli/laplace_marginal.hpp>
 #include <stanli/rng_draw.hpp>
+#include <stanli/stanlir_runner.hpp>
 
 #include <stan/math/prim/fun/digamma.hpp>
 
@@ -872,13 +873,193 @@ class BuiltinLikelihood final : public LikelihoodPrimal,
   std::vector<size_t> grp_;
 };
 
+// ---- General user-defined likelihood (High -> Tangent -> Reverse) ---------
+
+class GeneralLikelihood final : public LikelihoodPrimal,
+                                public LikelihoodContractions {
+ public:
+  GeneralLikelihood(const LaplaceGeneralPrograms& progs, const double* eta_ptr,
+                    ir::StanLirRunner* primal_r, ir::StanLirRunner* jvp_r,
+                    ir::StanLirRunner* h2_r)
+      : p_(progs),
+        eta_ptr_(eta_ptr),
+        primal_owned_(primal_r ? nullptr
+                               : std::make_unique<ir::StanLirRunner>(
+                                     progs.primal, /*allow_native=*/false)),
+        jvp_owned_(jvp_r ? nullptr
+                         : std::make_unique<ir::StanLirRunner>(
+                               progs.jvp, /*allow_native=*/false)),
+        h2_owned_((h2_r || !progs.h2) ? nullptr
+                                      : std::make_unique<ir::StanLirRunner>(
+                                            progs.h2, /*allow_native=*/false)),
+        primal_(primal_r ? primal_r : primal_owned_.get()),
+        jvp_(jvp_r ? jvp_r : jvp_owned_.get()),
+        h2_(h2_r ? h2_r : h2_owned_.get()) {}
+
+  double value_and_grad(const Eigen::VectorXd& theta,
+                        Eigen::VectorXd& g_theta) override {
+    std::vector<double> in((size_t)p_.primal_in_len, 0.0);
+    fill_base(in, theta);
+    double out = 0.0;
+    primal_->callback_forward(in.data(), &out);
+    std::vector<double> grad((size_t)p_.primal_in_len, 0.0);
+    const double seed = 1.0;
+    primal_->callback_backward(&seed, grad.data());
+    g_theta = Eigen::Map<const Eigen::VectorXd>(grad.data() + p_.theta_off,
+                                                (Eigen::Index)p_.n_theta);
+    return out;
+  }
+
+  void neg_hessian_diag(const Eigen::VectorXd& theta,
+                        Eigen::VectorXd& W_diag) override {
+    std::vector<double> in((size_t)p_.jvp_in_len, 0.0);
+    fill_base(in, theta);
+    std::fill_n(in.data() + p_.jvp_v1_off, (size_t)p_.n_theta, 1.0);
+    double out = 0.0;
+    jvp_->callback_forward(in.data(), &out);
+    std::vector<double> grad((size_t)p_.jvp_in_len, 0.0);
+    const double seed = 1.0;
+    jvp_->callback_backward(&seed, grad.data());
+    W_diag = -Eigen::Map<const Eigen::VectorXd>(grad.data() + p_.theta_off,
+                                                (Eigen::Index)p_.n_theta);
+  }
+
+  void neg_hessian_blocks(const Eigen::VectorXd& theta, int block_size,
+                          Eigen::SparseMatrix<double>& W_block) override {
+    const Eigen::Index n = (Eigen::Index)p_.n_theta;
+    const int n_blocks = static_cast<int>(n) / block_size;
+    W_block.resize(n, n);
+    std::vector<Eigen::Triplet<double>> trips;
+    trips.reserve((size_t)n * (size_t)block_size);
+    std::vector<double> in((size_t)p_.jvp_in_len, 0.0);
+    std::vector<double> grad((size_t)p_.jvp_in_len, 0.0);
+    const double seed = 1.0;
+    for (int r = 0; r < block_size; ++r) {
+      fill_base(in, theta);
+      std::fill_n(in.data() + p_.jvp_v1_off, (size_t)p_.n_theta, 0.0);
+      for (int k = 0; k < n_blocks; ++k)
+        in[(size_t)p_.jvp_v1_off + (size_t)(k * block_size + r)] = 1.0;
+      double out = 0.0;
+      jvp_->callback_forward(in.data(), &out);
+      std::fill(grad.begin(), grad.end(), 0.0);
+      jvp_->callback_backward(&seed, grad.data());
+      for (int k = 0; k < n_blocks; ++k) {
+        const int base = k * block_size;
+        for (int i = 0; i < block_size; ++i) {
+          trips.emplace_back(base + i, base + r,
+                             -grad[(size_t)p_.theta_off + (size_t)(base + i)]);
+        }
+      }
+    }
+    W_block.setFromTriplets(trips.begin(), trips.end());
+  }
+
+  void contract_s2_and_arg_hess(const Eigen::VectorXd& theta,
+                                const Eigen::MatrixXd& A, int block_size,
+                                double out_adj, Eigen::VectorXd& s2,
+                                double* arg_adj_out) override {
+    if (!h2_)
+      throw std::logic_error(
+          "GeneralLikelihood: missing second-order tangent program");
+    const Eigen::Index n = (Eigen::Index)p_.n_theta;
+    const int n_blocks = static_cast<int>(n) / block_size;
+    Eigen::VectorXd sum_theta = Eigen::VectorXd::Zero(n);
+    std::vector<double> sum_eta((size_t)std::max<int64_t>(0, p_.n_eta), 0.0);
+    std::vector<double> in((size_t)p_.h2_in_len, 0.0);
+    std::vector<double> grad((size_t)p_.h2_in_len, 0.0);
+    const double seed = 1.0;
+    for (int r = 0; r < block_size; ++r) {
+      fill_base(in, theta);
+      std::fill_n(in.data() + p_.h2_v1_off, (size_t)p_.n_theta, 0.0);
+      std::fill_n(in.data() + p_.h2_v2_off, (size_t)p_.n_theta, 0.0);
+      for (int k = 0; k < n_blocks; ++k) {
+        const int base = k * block_size;
+        in[(size_t)p_.h2_v1_off + (size_t)(base + r)] = 1.0;
+        for (int i = 0; i < block_size; ++i)
+          in[(size_t)p_.h2_v2_off + (size_t)(base + i)] = A(base + i, base + r);
+      }
+      double out = 0.0;
+      h2_->callback_forward(in.data(), &out);
+      std::fill(grad.begin(), grad.end(), 0.0);
+      h2_->callback_backward(&seed, grad.data());
+      sum_theta +=
+          Eigen::Map<const Eigen::VectorXd>(grad.data() + p_.theta_off, n);
+      if (p_.n_eta > 0 && p_.eta_off >= 0) {
+        for (int64_t j = 0; j < p_.n_eta; ++j)
+          sum_eta[(size_t)j] += grad[(size_t)p_.eta_off + (size_t)j];
+      }
+    }
+    // Corrected RoFoF factor-of-2:
+    //   grad_theta(sum_r v_r^T H w_r) = 2 * s2  => s2 = 0.5 * grad_theta
+    //   grad_eta(sum_r v_r^T H w_r)   = -tr(A W_eta) => -0.5*tr = 0.5*grad_eta
+    s2 = 0.5 * sum_theta;
+    if (arg_adj_out != nullptr && p_.n_eta > 0) {
+      for (int64_t j = 0; j < p_.n_eta; ++j)
+        arg_adj_out[j] += out_adj * (0.5 * sum_eta[(size_t)j]);
+    }
+  }
+
+  void contract_arg_direct_and_implicit(const Eigen::VectorXd& theta,
+                                        const Eigen::VectorXd& v,
+                                        double out_adj,
+                                        double* arg_adj_out) override {
+    if (arg_adj_out == nullptr || p_.n_eta <= 0 || p_.eta_off < 0) return;
+    const double seed = 1.0;
+    {
+      std::vector<double> in((size_t)p_.primal_in_len, 0.0);
+      fill_base(in, theta);
+      double out = 0.0;
+      primal_->callback_forward(in.data(), &out);
+      std::vector<double> grad((size_t)p_.primal_in_len, 0.0);
+      primal_->callback_backward(&seed, grad.data());
+      for (int64_t j = 0; j < p_.n_eta; ++j)
+        arg_adj_out[j] += out_adj * grad[(size_t)p_.eta_off + (size_t)j];
+    }
+    {
+      std::vector<double> in((size_t)p_.jvp_in_len, 0.0);
+      fill_base(in, theta);
+      std::copy_n(v.data(), (size_t)p_.n_theta, in.data() + p_.jvp_v1_off);
+      double out = 0.0;
+      jvp_->callback_forward(in.data(), &out);
+      std::vector<double> grad((size_t)p_.jvp_in_len, 0.0);
+      jvp_->callback_backward(&seed, grad.data());
+      for (int64_t j = 0; j < p_.n_eta; ++j)
+        arg_adj_out[j] += out_adj * grad[(size_t)p_.eta_off + (size_t)j];
+    }
+  }
+
+ private:
+  void fill_base(std::vector<double>& in, const Eigen::VectorXd& theta) const {
+    std::copy_n(theta.data(), (size_t)p_.n_theta, in.data() + p_.theta_off);
+    if (p_.n_eta > 0 && p_.eta_off >= 0 && eta_ptr_ != nullptr) {
+      std::copy_n(eta_ptr_, (size_t)p_.n_eta, in.data() + p_.eta_off);
+    }
+    if (p_.n_xr > 0 && p_.xr_off >= 0 && !p_.x_r.empty()) {
+      std::copy_n(p_.x_r.data(), (size_t)p_.n_xr, in.data() + p_.xr_off);
+    }
+  }
+
+  const LaplaceGeneralPrograms& p_;
+  const double* eta_ptr_;
+  std::unique_ptr<ir::StanLirRunner> primal_owned_;
+  std::unique_ptr<ir::StanLirRunner> jvp_owned_;
+  std::unique_ptr<ir::StanLirRunner> h2_owned_;
+  ir::StanLirRunner* primal_;
+  ir::StanLirRunner* jvp_;
+  ir::StanLirRunner* h2_;
+};
+
 // ---- Kernel state and covariance CallbackRunner wrapper -------------------
 
 struct LaplaceState final : KernelState {
   CallbackRunner cb;
+  std::unique_ptr<ir::StanLirRunner> ll_primal;
+  std::unique_ptr<ir::StanLirRunner> ll_jvp;
+  std::unique_ptr<ir::StanLirRunner> ll_h2;
   // Stashed from forward for backward:
   double mean_adj_cached = 0.0;
-  std::vector<double> arg_adj;  // [mean_adj..., (optional phi_adj)]
+  std::vector<double>
+      arg_adj;  // [mean_adj..., (optional phi_adj)] or [eta_adj...]
   std::vector<double> cov_theta_adj;
 };
 
@@ -969,22 +1150,80 @@ void unpack_inputs(const KernelCtx& ctx, const LaplaceMarginalSpec& spec,
       (spec.cov_theta_len > 0 && k < ctx.n_in) ? ctx.in[k].data : nullptr;
 }
 
+void unpack_general_inputs(const KernelCtx& ctx,
+                           const LaplaceMarginalSpec& spec,
+                           const double*& eta_ptr, const double*& cov_th_ptr,
+                           Options& opts) {
+  int k = 0;
+  const auto& ctrl = ctx.in[k++];
+  opts.hessian_block_size = static_cast<int>(ctrl.data[0]);
+  if (spec.with_tol) {
+    opts.tolerance = ctrl.data[1];
+    opts.max_num_steps = static_cast<int>(ctrl.data[2]);
+    opts.solver = static_cast<int>(ctrl.data[3]);
+    opts.max_steps_line_search = static_cast<int>(ctrl.data[4]);
+    opts.allow_fallthrough = ctrl.data[5] > 0.0;
+    const auto& t0 = ctx.in[k++];
+    opts.has_init_theta = true;
+    opts.theta_0 =
+        Eigen::Map<const Eigen::VectorXd>(t0.data, (Eigen::Index)t0.len);
+  }
+  eta_ptr = (spec.ll_eta_len > 0 && k < ctx.n_in) ? ctx.in[k++].data : nullptr;
+  cov_th_ptr =
+      (spec.cov_theta_len > 0 && k < ctx.n_in) ? ctx.in[k].data : nullptr;
+}
+
 KernelState* make_laplace_state(const KernelShape& /*shape*/) {
   return new LaplaceState();
+}
+
+void ensure_ll_runners(LaplaceState* state,
+                       const LaplaceGeneralPrograms& progs) {
+  if (!state) return;
+  if (!state->ll_primal && progs.primal)
+    state->ll_primal = std::make_unique<ir::StanLirRunner>(progs.primal, false);
+  if (!state->ll_jvp && progs.jvp)
+    state->ll_jvp = std::make_unique<ir::StanLirRunner>(progs.jvp, false);
+  if (!state->ll_h2 && progs.h2)
+    state->ll_h2 = std::make_unique<ir::StanLirRunner>(progs.h2, false);
 }
 
 void laplace_marginal_fwd(KernelCtx& ctx) {
   const auto& spec = *static_cast<const LaplaceMarginalSpec*>(ctx.udata);
   if (!spec.prog) missing_callback_program("laplace_marginal");
-  const double *y_ptr = nullptr, *idx_ptr = nullptr, *mean_ptr = nullptr,
-               *phi_ptr = nullptr, *cov_th_ptr = nullptr;
-  Options opts;
-  unpack_inputs(ctx, spec, y_ptr, idx_ptr, mean_ptr, phi_ptr, cov_th_ptr, opts);
-
   auto* state = static_cast<LaplaceState*>(ctx.state);
   CallbackRunner local_cb;
   CallbackRunner& cb = state ? state->cb : local_cb;
   const bool need_grad = (ctx.variant != 0) && (state != nullptr);
+
+  if (spec.ll_progs) {
+    const double *eta_ptr = nullptr, *cov_th_ptr = nullptr;
+    Options opts;
+    unpack_general_inputs(ctx, spec, eta_ptr, cov_th_ptr, opts);
+    ensure_ll_runners(state, *spec.ll_progs);
+    std::vector<double> arg_adj((size_t)std::max<int64_t>(0, spec.ll_eta_len),
+                                0.0);
+    std::vector<double> cov_adj;
+    CovarianceCallbackProvider cov(cb, spec, cov_th_ptr, need_grad, cov_adj);
+    GeneralLikelihood lik(*spec.ll_progs, eta_ptr,
+                          state ? state->ll_primal.get() : nullptr,
+                          state ? state->ll_jvp.get() : nullptr,
+                          state ? state->ll_h2.get() : nullptr);
+    const double lmd = laplace_marginal_value_and_grad(
+        cov, lik, need_grad ? &lik : nullptr, opts, need_grad ? 1.0 : 0.0,
+        (need_grad && !arg_adj.empty()) ? arg_adj.data() : nullptr, nullptr);
+    ctx.out.data[0] = lmd;
+    if (state != nullptr) {
+      state->arg_adj = std::move(arg_adj);
+      state->cov_theta_adj = std::move(cov_adj);
+    }
+    return;
+  }
+
+  const double *y_ptr = nullptr, *idx_ptr = nullptr, *mean_ptr = nullptr,
+               *phi_ptr = nullptr, *cov_th_ptr = nullptr;
+  Options opts;
+  unpack_inputs(ctx, spec, y_ptr, idx_ptr, mean_ptr, phi_ptr, cov_th_ptr, opts);
 
   std::vector<double> arg_adj((size_t)spec.n_theta + (spec.has_phi ? 1 : 0),
                               0.0);
@@ -1008,6 +1247,25 @@ void laplace_marginal_bwd(KernelCtx& ctx) {
   const auto* state = static_cast<const LaplaceState*>(ctx.state);
   if (!state) return;
   const double out_adj = ctx.out_adj;
+  if (spec.ll_progs) {
+    int k = 1;               // skip controls
+    if (spec.with_tol) k++;  // skip theta_0
+    const int eta_idx = spec.ll_eta_len > 0 ? k++ : -1;
+    const int cov_idx = spec.cov_theta_len > 0 ? k : -1;
+    if (eta_idx >= 0 && (ctx.variant & LaplaceMarginalSpec::kEtaActive) &&
+        ctx.in_adj[eta_idx].data != nullptr) {
+      for (int64_t i = 0; i < spec.ll_eta_len; ++i)
+        ctx.in_adj[eta_idx].data[i] += out_adj * state->arg_adj[(size_t)i];
+    }
+    if (cov_idx >= 0 && (ctx.variant & LaplaceMarginalSpec::kCovActive) &&
+        ctx.in_adj[cov_idx].data != nullptr) {
+      for (int64_t i = 0; i < spec.cov_theta_len; ++i)
+        ctx.in_adj[cov_idx].data[i] +=
+            out_adj * state->cov_theta_adj[(size_t)i];
+    }
+    return;
+  }
+
   int k = 1;  // skip y_and_idx
   const int mean_idx = k++;
   const int phi_idx = spec.has_phi ? k++ : -1;
@@ -1039,6 +1297,26 @@ void laplace_latent_rng_fwd(KernelCtx& ctx) {
   if (!spec.prog) missing_callback_program("laplace_latent_rng");
   if (!ctx.eval_state || !ctx.eval_state->wa_rng)
     throw std::logic_error("laplace_latent_rng: missing RNG stream");
+  if (spec.ll_progs) {
+    const double *eta_ptr = nullptr, *cov_th_ptr = nullptr;
+    Options opts;
+    unpack_general_inputs(ctx, spec, eta_ptr, cov_th_ptr, opts);
+    CallbackRunner cb;
+    std::vector<double> unused_adj;
+    CovarianceCallbackProvider cov(cb, spec, cov_th_ptr, false, unused_adj);
+    Eigen::MatrixXd K;
+    cov.eval(K);
+    GeneralLikelihood lik(*spec.ll_progs, eta_ptr, nullptr, nullptr, nullptr);
+    const ModeEstimate est = find_mode(K, lik, opts);
+    const Eigen::VectorXd mean_train = K * est.theta_grad;
+    const Eigen::MatrixXd A = posterior_covariance(K, est);
+    multi_normal_rng_draw(mean_train.data(), (size_t)mean_train.size(),
+                          A.data(), (size_t)A.size(), (size_t)A.rows(),
+                          (size_t)A.cols(), ctx.out.data, (size_t)ctx.out.len,
+                          *ctx.eval_state->wa_rng, /*cholesky=*/false);
+    return;
+  }
+
   const double *y_ptr = nullptr, *idx_ptr = nullptr, *mean_ptr = nullptr,
                *phi_ptr = nullptr, *cov_th_ptr = nullptr;
   Options opts;
@@ -1061,6 +1339,34 @@ void laplace_latent_rng_fwd(KernelCtx& ctx) {
                         *ctx.eval_state->wa_rng, /*cholesky=*/false);
 }
 
+void laplace_latent_solve_fwd(KernelCtx& ctx) {
+  const auto& spec = *static_cast<const LaplaceMarginalSpec*>(ctx.udata);
+  if (!spec.prog) missing_callback_program("laplace_latent_solve");
+  if (!spec.ll_progs)
+    throw std::logic_error("laplace_latent_solve: missing likelihood program");
+  const double *eta_ptr = nullptr, *cov_th_ptr = nullptr;
+  Options opts;
+  unpack_general_inputs(ctx, spec, eta_ptr, cov_th_ptr, opts);
+
+  CallbackRunner cb;
+  std::vector<double> unused_adj;
+  CovarianceCallbackProvider cov(cb, spec, cov_th_ptr, false, unused_adj);
+  Eigen::MatrixXd K;
+  cov.eval(K);
+  GeneralLikelihood lik(*spec.ll_progs, eta_ptr, nullptr, nullptr, nullptr);
+  const ModeEstimate est = find_mode(K, lik, opts);
+  const Eigen::VectorXd mean_train = K * est.theta_grad;
+  const Eigen::MatrixXd A = posterior_covariance(K, est);
+  Eigen::LLT<Eigen::MatrixXd> llt(A);
+  if (llt.info() != Eigen::Success)
+    throw std::domain_error(
+        "laplace_latent_solve: posterior covariance is not positive definite");
+  const Eigen::MatrixXd L_A = llt.matrixL();
+  const Eigen::Index n = mean_train.size();
+  std::copy_n(mean_train.data(), (size_t)n, ctx.out.data);
+  std::copy_n(L_A.data(), (size_t)(n * n), ctx.out.data + n);
+}
+
 }  // namespace laplace_marginal
 
 void register_laplace_marginal_kernels() {
@@ -1071,6 +1377,9 @@ void register_laplace_marginal_kernels() {
                          laplace_marginal::make_laplace_state});
   register_kernel(OP_LAPLACE_LATENT_RNG,
                   Kernel{laplace_marginal::laplace_latent_rng_fwd, nullptr,
+                         laplace_marginal::laplace_marginal_scratch, nullptr});
+  register_kernel(OP_LAPLACE_LATENT_SOLVE,
+                  Kernel{laplace_marginal::laplace_latent_solve_fwd, nullptr,
                          laplace_marginal::laplace_marginal_scratch, nullptr});
 }
 

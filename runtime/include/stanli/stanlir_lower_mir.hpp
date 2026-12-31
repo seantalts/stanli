@@ -364,6 +364,35 @@ LowerResult compile_covariance_callback(const mir::FunDef& f,
                                         bool values_only = false,
                                         const HigherOrderFn& higher_order = {});
 
+// Compiles a general user-defined Laplace likelihood ll_fun(theta, args...) ->
+// real into preserved High-stage primal, JVP (RoF), and 2nd-order tangent
+// (RoFoF) StanLIR programs without stan/math/rev.
+struct LaplaceLlResult {
+  bool ok = false;
+  std::shared_ptr<const StanLirProgram> primal;
+  std::shared_ptr<const StanLirProgram> jvp;
+  std::shared_ptr<const StanLirProgram> h2;
+  int64_t n_theta = 0;
+  int64_t n_eta = 0;
+  int64_t n_xr = 0;
+  std::vector<double> x_r;
+  int64_t theta_off = 0;
+  int64_t eta_off = -1;
+  int64_t xr_off = -1;
+  int64_t jvp_v1_off = -1;
+  int64_t h2_v1_off = -1;
+  int64_t h2_v2_off = -1;
+  int64_t primal_in_len = 0;
+  int64_t jvp_in_len = 0;
+  int64_t h2_in_len = 0;
+  std::string why;
+};
+
+LaplaceLlResult compile_laplace_ll_programs(
+    const mir::FunDef& f, const FunMap& funs, int n_theta,
+    const std::vector<CallbackArg>& args, const std::vector<double>& x_r_in,
+    bool need_h2, const HigherOrderFn& higher_order = {});
+
 // Wraps function `fn` of `m` as a program: runs reverse AD on it when
 // `gradient` is set, and otherwise only lays out its values. The caller
 // fills in kind, ins and outs.

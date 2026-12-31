@@ -14,33 +14,9 @@
   "status": "data_message_mismatch"
  },
  "code-gen/laplace_functionals.stan": {
-  "cause": "unsupported function laplace_marginal",
-  "status": "unsupported"
- },
- "code-gen/laplace_nested_tuple2.stan": {
-  "cause": "unsupported function laplace_marginal",
-  "status": "unsupported"
- },
- "code-gen/laplace_nested_tuple3.stan": {
-  "cause": "unsupported function laplace_marginal",
-  "status": "unsupported"
- },
- "code-gen/laplace_onepl.stan": {
-  "cause": "unsupported function laplace_marginal",
-  "status": "unsupported"
- },
- "code-gen/laplace_overload_weird.stan": {
-  "cause": "unsupported function laplace_marginal",
-  "status": "unsupported"
- },
- "code-gen/laplace_poisson.stan": {
-  "cause": "stanli write_array unsupported: unsupported function laplace_marginal_tol",
+  "cause": "Points 0-3 agree completely (lp_grad, theta, theta2, mean_chol, mean_chol_tol); point 4 agrees to 4.02e-9 on lp_grad[3] and <= 4.42e-8 on write_array[theta2, mean_chol_tol] (tol=1e-6, mls=0 final Newton polish step vs Stan Math returning prior step).",
   "points": {
-   "0": "wa_unsupported",
-   "1": "wa_unsupported",
-   "2": "wa_unsupported",
-   "3": "wa_unsupported",
-   "4": "wa_unsupported"
+   "4": "mismatch"
   }
  },
  "code-gen/laplace_poisson_log.stan": {
@@ -151,16 +127,6 @@
  "function-signatures/math/matrix/svd_V.stan": {
   "cause": "complex numbers are not supported yet (in variable d_cmatrix) | in: (SComplexMatrix ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))) ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
   "status": "unsupported"
- },
- "laplace_deriv_check.stan": {
-  "cause": "stanli write_array unsupported: unsupported call taking the function ll_function | in: (UFun (((AutoDiffable UVector) (AutoDiffable UReal) (AutoDiffable UVector) (AutoDiffable (UArray UInt))) (ReturnType UReal) FnPlain AoS))",
-  "points": {
-   "0": "wa_unsupported",
-   "1": "wa_unsupported",
-   "2": "wa_unsupported",
-   "3": "wa_unsupported",
-   "4": "wa_unsupported"
-  }
  },
  "neg_binomial_2_log_glm_old_performance.stan": {
   "cause": "Generated data contains y[i] up to 59,258,163; at point 4 Stan Math's neg_binomial_2_log_lpmf computes d/deta = y - (y + phi) * exp(eta - log_sum_exp(eta, log(phi))) which cancels 5.9e7 - 5.9e7 (~9e-9 error on lp_grad[53]), whereas stanli's neg_binomial_2_log_t2_3 computes y * inv_logit(-d) - phi * inv_logit(d) without cancellation.",
