@@ -444,6 +444,41 @@ std::string op_message(const Module& m, uint32_t aux, size_t n,
                        const double* const* values, const int64_t* lens) {
   if (aux < m.message_specs.size() && !m.message_specs[aux].chunks.empty()) {
     const MessageSpec& spec = m.message_specs[aux];
+    std::vector<MessageShape> dyn_shapes;
+    std::vector<const double*> resolved_vals(n, nullptr);
+    bool any_dyn = false;
+    for (size_t k = 0; k < n; ++k) {
+      if ((k < spec.shapes.size() && spec.shapes[k].is_dyn) || lens[k] < 0) {
+        any_dyn = true;
+        break;
+      }
+      resolved_vals[k] = values[k];
+    }
+    if (any_dyn) {
+      dyn_shapes = spec.shapes;
+      for (size_t k = 0; k < n; ++k) {
+        if ((k < spec.shapes.size() && spec.shapes[k].is_dyn) || lens[k] < 0) {
+          const DynBuf b = load_dyn_buf(values[k]);
+          if (b.rank() < 1 || b.rank() > 4)
+            throw std::logic_error("StanLIR: dynamic message rank out of range");
+          const int64_t n_el = checked_dyn_product(b.rank(), b.dims_ptr());
+          if (n_el != b.len())
+            throw std::logic_error("StanLIR: dynamic message length mismatch");
+          if (k < dyn_shapes.size()) {
+            dyn_shapes[k].dims.resize(b.rank());
+            for (uint32_t d = 0; d < b.rank(); ++d)
+              dyn_shapes[k].dims[d] = static_cast<int64_t>(b.dim(d));
+          }
+          resolved_vals[k] = b.cdata();
+        } else {
+          resolved_vals[k] = values[k];
+        }
+      }
+      return render_message(
+          spec, n,
+          [&](size_t k) -> const MessageShape& { return dyn_shapes.at(k); },
+          [&](size_t k, int64_t i) { return resolved_vals[k][i]; });
+    }
     return render_message(
         spec, n,
         [&](size_t k) -> const MessageShape& { return spec.shapes.at(k); },
@@ -454,7 +489,14 @@ std::string op_message(const Module& m, uint32_t aux, size_t n,
                            " does not exist");
   std::ostringstream s;
   s << m.messages[aux];
-  for (size_t k = 0; k < n; ++k) append_value(s, values[k], lens[k]);
+  for (size_t k = 0; k < n; ++k) {
+    if (lens[k] < 0) {
+      const DynBuf b = load_dyn_buf(values[k]);
+      append_value(s, b.cdata(), b.len());
+    } else {
+      append_value(s, values[k], lens[k]);
+    }
+  }
   return s.str();
 }
 
@@ -1606,8 +1648,9 @@ struct ColdCtx {
     std::vector<const double*> values((size_t)op.n_in);
     std::vector<int64_t> lens((size_t)op.n_in);
     for (int k = 0; k < op.n_in; ++k) {
-      values[(size_t)k] = V(in(op, k));
-      lens[(size_t)k] = L(in(op, k));
+      const ValueId iv = in(op, k);
+      values[(size_t)k] = V(iv);
+      lens[(size_t)k] = m_.type(iv).is_dyn() ? -1 : L(iv);
     }
     return op_message(m_, op.aux, (size_t)op.n_in, values.data(), lens.data());
   }
@@ -1728,6 +1771,12 @@ struct ColdCtx {
     double* slot = adj_ptr(cell);
     DynBuf b = load_dyn_buf(slot);
     const int64_t need = checked_dyn_product(rank, dims);
+    if (need == 0) {
+      if (!b.is_empty() && b.len() != 0)
+        throw std::invalid_argument(
+            "StanLIR: dynamic adjoint shape mismatch (need=0)");
+      return nullptr;
+    }
     if (b.is_empty() && !b.home().valid()) {
       const HomeId h = adj_home(cell);
       double* p = dyn_pool().resize_zero(h.id, need);
@@ -1751,30 +1800,13 @@ struct ColdCtx {
     return static_cast<int64_t>(raw);
   }
   int64_t dyn_linear_index0(const DynBuf& b, const Op& op, int first_idx,
-                            int n_idx) const {
+                            int n_idx, bool matrix_leaf) const {
     if (n_idx != static_cast<int>(b.rank()))
       throw std::invalid_argument("StanLIR: dynamic index rank mismatch");
-    int64_t off = 0;
-    if (b.rank() == 1) {
-      const int64_t i0 = checked_i32_scalar(V(in(op, first_idx))[0]);
-      if (i0 < 0 || i0 >= b.dim(0))
-        throw std::out_of_range("StanLIR: dynamic index out of bounds");
-      off = i0;
-    } else if (b.rank() == 2) {
-      const int64_t i0 = checked_i32_scalar(V(in(op, first_idx))[0]);
-      const int64_t i1 = checked_i32_scalar(V(in(op, first_idx + 1))[0]);
-      if (i0 < 0 || i0 >= b.dim(0) || i1 < 0 || i1 >= b.dim(1))
-        throw std::out_of_range("StanLIR: dynamic matrix index out of bounds");
-      off = i0 + i1 * static_cast<int64_t>(b.dim(0));
-    } else {
-      for (int k = 0; k < n_idx; ++k) {
-        const int64_t ik = checked_i32_scalar(V(in(op, first_idx + k))[0]);
-        if (ik < 0 || ik >= b.dim((uint32_t)k))
-          throw std::out_of_range("StanLIR: dynamic array index out of bounds");
-        off = off * static_cast<int64_t>(b.dim((uint32_t)k)) + ik;
-      }
-    }
-    return off;
+    int64_t idxs[4] = {0, 0, 0, 0};
+    for (int k = 0; k < n_idx; ++k)
+      idxs[k] = checked_i32_scalar(V(in(op, first_idx + k))[0]);
+    return dyn_storage_offset(b.rank(), b.dims_ptr(), idxs, matrix_leaf);
   }
   void exec_dyn_adj_accum(const Op& op) const {
     const AdjMode mode = static_cast<AdjMode>(op.sub);
@@ -1881,21 +1913,24 @@ struct ColdCtx {
       const DynBuf pb = load_dyn_buf(K(base_p));
       double* dp = ensure_dyn_adj(base_v, pb.rank(), pb.dims_ptr());
       if (!dp) return;
-      const int64_t idx0 = dyn_linear_index0(pb, op, 3, op.n_in - 3);
+      const int64_t idx0 = dyn_linear_index0(pb, op, 3, op.n_in - 3,
+                                             m_.type(base_p).has(kMatrixLeaf));
       dp[idx0] += dy;
       return;
     }
     if (mode == AdjMode::DynStorePull) {
       const DynBuf sb = load_dyn_buf(K(in(op, 1)));
       if (sb.is_empty() || sb.len() == 0) return;
-      const int64_t idx0 = dyn_linear_index0(sb, op, 2, op.n_in - 2);
+      const int64_t idx0 = dyn_linear_index0(
+          sb, op, 2, op.n_in - 2, m_.type(in(op, 1)).has(kMatrixLeaf));
       C(in(op, 0))[0] += sb.cdata()[idx0];
       return;
     }
     if (mode == AdjMode::DynZeroSlot) {
       const DynBuf db = load_dyn_buf(C(in(op, 0)));
       if (!db.data()) return;
-      const int64_t idx0 = dyn_linear_index0(db, op, 1, op.n_in - 1);
+      const int64_t idx0 = dyn_linear_index0(
+          db, op, 1, op.n_in - 1, m_.type(in(op, 0)).has(kMatrixLeaf));
       db.data()[idx0] = 0.0;
       return;
     }
@@ -1904,7 +1939,8 @@ struct ColdCtx {
       if (sb.is_empty()) return;
       double* dp = ensure_dyn_adj(in(op, 0), sb.rank(), sb.dims_ptr());
       if (!dp) return;
-      const int64_t skip0 = dyn_linear_index0(sb, op, 2, op.n_in - 2);
+      const int64_t skip0 = dyn_linear_index0(
+          sb, op, 2, op.n_in - 2, m_.type(in(op, 1)).has(kMatrixLeaf));
       const double* sp = sb.cdata();
       for (int64_t k = 0; k < sb.len(); ++k) {
         if (ow)
@@ -2027,18 +2063,32 @@ struct ColdCtx {
   }
   int32_t exec_dyn_kernel(const Op& op, const KernelSite& site, KernelCall call,
                           bool backward) const {
-    if (site.stateful || site.make_state)
-      throw std::logic_error(
-          "StanLIR: stateful kernels are refused on dynamic operands");
     const DynKernelSpec* spec = dyn_kernel_spec(site.opcode);
     if (!spec)
       throw std::logic_error(
           std::string("StanLIR: kernel opcode not in dynamic whitelist: ") +
           opcode_name(site.opcode));
+    if ((site.stateful || site.make_state) && !spec->allow_stateful)
+      throw std::logic_error(
+          "StanLIR: stateful kernels are refused on dynamic operands");
+    auto dyn_in_elem_ok = [&](int k, Elem e) -> bool {
+      if (e == Elem::F64) return true;
+      return e == Elem::I32 && k >= 0 && k < 8 &&
+             ((spec->allow_i32_in_mask >> k) & 1u) != 0 &&
+             ((site.adjoint_mask >> k) & 1u) == 0;
+    };
+    auto dyn_out_elem_ok = [&](Elem e) -> bool {
+      if (e == Elem::F64) return true;
+      return e == Elem::I32 && spec->allow_i32_out && site.adjoint_mask == 0;
+    };
     count_dyn_kernel_exec();
+    bool pushed_state = false;
+    KernelState* const state =
+        spec->allow_stateful
+            ? acquire_kernel_state(f_, op.aux, site, call, pushed_state)
+            : nullptr;
     KernelCtx& ctx = f_.ctxs[op.aux];
-    init_kernel_ctx_meta(ctx, site, unit_seed(op, site), f_.eval_state,
-                         nullptr);
+    init_kernel_ctx_meta(ctx, site, unit_seed(op, site), f_.eval_state, state);
     DynKernelShape in_shapes[6]{};
     int32_t idata_buf[16]{};
     TapeArena& tape = f_.tape;
@@ -2047,10 +2097,15 @@ struct ColdCtx {
       if (n > 6) throw std::logic_error("StanLIR: a kernel takes at most 6");
       for (int k = 0; k < n; ++k) {
         const ValueId v = in(op, k);
-        if (m_.type(v).elem != Elem::F64)
+        const Type& vt = m_.type(v);
+        if (!dyn_in_elem_ok(k, vt.elem))
           throw std::invalid_argument(
-              "StanLIR: dynamic CallKernel requires F64 inputs");
-        if (m_.type(v).is_dyn()) {
+              "StanLIR: dynamic CallKernel input element type disallowed");
+        if (k < 8 && ((spec->req_matrix_leaf_mask >> k) & 1u) != 0 &&
+            vt.is_dyn() && vt.rank >= 2 && !vt.has(kMatrixLeaf))
+          throw std::invalid_argument(
+              "StanLIR: dynamic CallKernel matrix input requires kMatrixLeaf");
+        if (vt.is_dyn()) {
           const DynBuf b = load_dyn_buf(K(v));
           ctx.in[k] = Desc{b.data(), b.len()};
           in_shapes[k].rank = b.rank();
@@ -2058,12 +2113,11 @@ struct ColdCtx {
             in_shapes[k].dims[d] = b.dims_ptr()[d];
           in_shapes[k].len = b.len();
         } else {
-          const Type& t = m_.type(v);
           ctx.in[k] = Desc{K(v), L(v)};
-          in_shapes[k].rank = t.rank;
+          in_shapes[k].rank = vt.rank;
           for (uint32_t d = 0; d < 4; ++d)
-            in_shapes[k].dims[d] = t.dims[(size_t)d];
-          in_shapes[k].len = t.size();
+            in_shapes[k].dims[d] = vt.dims[(size_t)d];
+          in_shapes[k].len = vt.size();
         }
       }
       ctx.n_in = n;
@@ -2078,9 +2132,13 @@ struct ColdCtx {
       {
         const ValueId o0 = out(op, 0);
         const Type& ot = m_.type(o0);
-        if (ot.elem != Elem::F64)
+        if (!dyn_out_elem_ok(ot.elem))
           throw std::invalid_argument(
-              "StanLIR: dynamic CallKernel requires F64 output");
+              "StanLIR: dynamic CallKernel output element type disallowed");
+        if (spec->out_matrix_leaf && ot.is_dyn() && ot.rank >= 2 &&
+            !ot.has(kMatrixLeaf))
+          throw std::invalid_argument(
+              "StanLIR: dynamic CallKernel matrix output requires kMatrixLeaf");
         if (ot.is_dyn()) {
           if (out_shape.rank != ot.rank)
             throw std::invalid_argument(
@@ -2132,6 +2190,7 @@ struct ColdCtx {
         tape.f64_top = saved_top;
         return status;
       }
+      if (spec->allow_stateful) commit_kernel_state(f_, op.aux, pushed_state);
       if (spec->may_use_scratch && call == KernelCall::ForwardSaveScratch) {
         tape.f64[saved_top + pad + live_scratch] =
             static_cast<double>(live_scratch);
@@ -2150,9 +2209,15 @@ struct ColdCtx {
     for (int k = 0; k < n; ++k) {
       const ValueId orig = in(op, k), val = in(op, n + k);
       if (m_.type(orig).is_dyn() != m_.type(val).is_dyn() ||
-          m_.type(orig).elem != Elem::F64 || m_.type(val).elem != Elem::F64)
+          !dyn_in_elem_ok(k, m_.type(orig).elem) ||
+          !dyn_in_elem_ok(k, m_.type(val).elem))
         throw std::invalid_argument(
             "StanLIR: dynamic backward CallKernel input type mismatch");
+      if (k < 8 && ((spec->req_matrix_leaf_mask >> k) & 1u) != 0 &&
+          m_.type(val).is_dyn() && m_.type(val).rank >= 2 &&
+          (!m_.type(val).has(kMatrixLeaf) || !m_.type(orig).has(kMatrixLeaf)))
+        throw std::invalid_argument(
+            "StanLIR: dynamic backward CallKernel matrix input requires kMatrixLeaf");
       if (m_.type(val).is_dyn()) {
         const DynBuf vb = load_dyn_buf(K(val));
         ctx.in[k] = Desc{vb.data(), vb.len()};
@@ -2178,9 +2243,15 @@ struct ColdCtx {
     ctx.n_in = n;
     const ValueId out0 = in(op, 2 * n), val0 = in(op, 2 * n + k_out);
     if (m_.type(out0).is_dyn() != m_.type(val0).is_dyn() ||
-        m_.type(out0).elem != Elem::F64 || m_.type(val0).elem != Elem::F64)
+        !dyn_out_elem_ok(m_.type(out0).elem) ||
+        !dyn_out_elem_ok(m_.type(val0).elem))
       throw std::invalid_argument(
           "StanLIR: dynamic backward CallKernel output type mismatch");
+    if (spec->out_matrix_leaf && m_.type(val0).is_dyn() &&
+        m_.type(val0).rank >= 2 &&
+        (!m_.type(val0).has(kMatrixLeaf) || !m_.type(out0).has(kMatrixLeaf)))
+      throw std::invalid_argument(
+          "StanLIR: dynamic backward CallKernel matrix output requires kMatrixLeaf");
     if (m_.type(out0).is_dyn()) {
       const DynBuf vb0 = load_dyn_buf(K(val0));
       const int64_t vlen = vb0.is_empty() ? 0 : vb0.len();
@@ -4812,20 +4883,28 @@ struct DirectEval : ColdCtx {
           throw std::out_of_range("StanLIR: DynView range out of bounds");
         int32_t dims[4] = {1, 1, 1, 1};
         uint32_t rank = 1;
-        if (op.n_in == 5) {
-          const int64_t d0 = checked_i32_scalar(V(in(op, 3))[0]);
-          const int64_t d1 = checked_i32_scalar(V(in(op, 4))[0]);
-          if (d0 < 0 || d1 < 0 || d0 * d1 != len0)
-            throw std::invalid_argument("StanLIR: DynView 2D dims mismatch");
-          rank = 2;
-          dims[0] = static_cast<int32_t>(d0);
-          dims[1] = static_cast<int32_t>(d1);
+        if (op.n_in >= 5) {
+          rank = static_cast<uint32_t>(op.n_in - 3);
+          if (rank > 4)
+            throw std::invalid_argument("StanLIR: DynView rank out of range");
+          for (uint32_t k = 0; k < rank; ++k) {
+            const int64_t dk = checked_i32_scalar(V(in(op, 3 + (int)k))[0]);
+            if (dk < 0)
+              throw std::invalid_argument("StanLIR: DynView negative dim");
+            dims[k] = static_cast<int32_t>(dk);
+          }
+          if (checked_dyn_product(rank, dims) != len0)
+            throw std::invalid_argument("StanLIR: DynView dims mismatch");
         } else {
           dims[0] = static_cast<int32_t>(len0);
         }
+        if (len0 == 0) {
+          store_dyn_buf(V(y), DynBuf::empty(rank, dims));
+          return 0;
+        }
         const HomeId h = primal_home(y);
         double* p = dyn_pool().resize(h.id, len0);
-        if (len0 > 0) std::memcpy(p, bv + lo0, (size_t)len0 * sizeof(double));
+        std::memcpy(p, bv + lo0, checked_dyn_bytes(len0));
         store_dyn_buf(V(y), DynBuf::owned(p, h, rank, dims));
         return 0;
       }
@@ -4840,13 +4919,15 @@ struct DirectEval : ColdCtx {
       }
       case OpKind::DynLoad: {
         const DynBuf b = load_dyn_buf(K(in(op, 0)));
-        const int64_t idx0 = dyn_linear_index0(b, op, 1, op.n_in - 1);
+        const int64_t idx0 = dyn_linear_index0(
+            b, op, 1, op.n_in - 1, m_.type(in(op, 0)).has(kMatrixLeaf));
         V(out(op, 0))[0] = b.cdata()[idx0];
         return 0;
       }
       case OpKind::DynStore: {
         const DynBuf src = load_dyn_buf(K(in(op, 0)));
-        const int64_t idx0 = dyn_linear_index0(src, op, 1, op.n_in - 2);
+        const int64_t idx0 = dyn_linear_index0(
+            src, op, 1, op.n_in - 2, m_.type(in(op, 0)).has(kMatrixLeaf));
         const double new_val = V(in(op, op.n_in - 1))[0];
         const ValueId y = out(op, 0);
         if (op.law & kDynStoreInPlace) {
@@ -5323,6 +5404,26 @@ bool dk_tri_low_shape(const DynKernelShape* ins, int n_in, uint8_t,
   }
   return false;
 }
+bool dk_ordering_shape(const DynKernelShape* ins, int n_in, uint8_t variant,
+                       DynKernelShape* out) {
+  const auto kind = static_cast<BuiltinOrdering>(variant);
+  switch (kind) {
+    case BuiltinOrdering::SortAsc:
+    case BuiltinOrdering::SortDesc:
+    case BuiltinOrdering::IndicesAsc:
+    case BuiltinOrdering::IndicesDesc:
+      if (n_in != 1 || ins[0].rank != 1 || ins[0].len < 0) return false;
+      *out = ins[0];
+      return true;
+    case BuiltinOrdering::Rank:
+      if (n_in != 2 || ins[0].rank != 1 || ins[0].len < 0 || ins[1].rank != 0)
+        return false;
+      *out = DynKernelShape{0, {1, 1, 1, 1}, 1};
+      return true;
+    default:
+      return false;
+  }
+}
 bool dk_qf_shape(const DynKernelShape* ins, int n_in, uint8_t variant,
                  DynKernelShape* out) {
   if (n_in != 2 || ins[0].rank != 2 || ins[0].dims[0] != ins[0].dims[1] ||
@@ -5393,15 +5494,21 @@ const DynKernelSpec* dyn_kernel_spec(uint16_t opcode) noexcept {
       {OP_MEAN, dk_red1_shape, dk_zero_scratch, dk_no_idata, false},
       {OP_SD, dk_red1_shape, dk_lse_scratch, dk_no_idata, true},
       {OP_VARIANCE, dk_red1_shape, dk_lse_scratch, dk_no_idata, true},
-      {OP_CHOLESKY, dk_chol_shape, dk_zero_scratch, dk_chol_idata, false},
-      {OP_DETERMINANT, dk_det_shape, dk_zero_scratch, dk_chol_idata, false},
+      {OP_CHOLESKY, dk_chol_shape, dk_zero_scratch, dk_chol_idata, false,
+       false, 0u, false, 1u, true},
+      {OP_DETERMINANT, dk_det_shape, dk_zero_scratch, dk_chol_idata, false,
+       false, 0u, false, 1u, false},
       {OP_NORM2, dk_red1_shape, dk_zero_scratch, dk_no_idata, false},
       {OP_MULTI_NORMAL_CHOL_LPDF, dk_mvn_chol_shape, dk_mvn_scratch,
-       dk_mvn_idata, true},
+       dk_mvn_idata, true, false, 0u, false, 4u, false},
       {OP_MDIVIDE_LEFT_TRI_LOW, dk_tri_low_shape, dk_zero_scratch,
-       dk_tri_low_idata, false},
-      {OP_QUAD_FORM, dk_qf_shape, dk_zero_scratch, dk_qf_idata, false},
-      {OP_QUAD_FORM_SYM, dk_qf_shape, dk_zero_scratch, dk_qf_idata, false},
+       dk_tri_low_idata, false, false, 0u, false, 3u, true},
+      {OP_QUAD_FORM, dk_qf_shape, dk_zero_scratch, dk_qf_idata, false,
+       false, 0u, false, 3u, true},
+      {OP_QUAD_FORM_SYM, dk_qf_shape, dk_zero_scratch, dk_qf_idata, false,
+       false, 0u, false, 3u, true},
+      {OP_ORDERING, dk_ordering_shape, dk_zero_scratch, dk_no_idata, false,
+       false, 3u, true, 0u, false},
   };
   for (const DynKernelSpec& s : kSpecs)
     if (s.opcode == opcode) return &s;

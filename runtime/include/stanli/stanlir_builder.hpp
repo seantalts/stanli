@@ -60,17 +60,21 @@ class Builder {
   // First-class dynamic container ops (non-multiplexed, explicit init kind).
   ValueId dyn_alloc(const std::vector<ValueId>& dims, Elem e = Elem::F64,
                     DynInitKind init = DynInitKind::Zero,
-                    ValueId fill_scalar = ValueId{});
+                    ValueId fill_scalar = ValueId{}, bool matrix_leaf = false);
   ValueId dyn_view(ValueId base, ValueId lo0, ValueId len0, Elem e = Elem::F64);
   ValueId dyn_view_2d(ValueId base, ValueId lo0, ValueId len0, ValueId d0,
                       ValueId d1, Elem e = Elem::F64);
+  ValueId dyn_view_nd(ValueId base, ValueId lo0, ValueId len0,
+                      const std::vector<ValueId>& dims, Elem e = Elem::F64,
+                      bool matrix_leaf = false);
   ValueId dyn_dim(ValueId buf, uint32_t axis);
   ValueId dyn_load(ValueId buf, const std::vector<ValueId>& idx0);
   ValueId dyn_store(ValueId buf, const std::vector<ValueId>& idx0, ValueId val);
   ValueId dyn_gather(ValueId base, ValueId idx0);
   ValueId dyn_scatter_add(ValueId base, ValueId idx0, ValueId vals);
   ValueId dyn_scatter_assign(ValueId base, ValueId idx0, ValueId vals);
-  ValueId dyn_materialize(ValueId static_src, Elem e = Elem::F64);
+  ValueId dyn_materialize(ValueId static_src, Elem e = Elem::F64,
+                          bool matrix_leaf = false);
   ValueId dyn_narrow_to_static(ValueId dyn_src, Type static_type);
   ValueId broadcast(ValueId x, Type t);
   ValueId reshape(ValueId x, Type t);

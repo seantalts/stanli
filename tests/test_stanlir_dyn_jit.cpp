@@ -241,10 +241,12 @@ void suite_parity(EvidenceReporter& rep) {
     const uint32_t fn = b.begin_function(FunctionRole::WriteArray);
     const ValueId cond =
         b.cmp(CmpOp::Gt, b.param(Type::scalar()), b.constant(0.0));
-    const ValueId m03 =
-        b.dyn_alloc({b.constant_i32(0), b.constant_i32(3)}, Elem::F64);
-    const ValueId m30 =
-        b.dyn_alloc({b.constant_i32(3), b.constant_i32(0)}, Elem::F64);
+    const ValueId m03 = b.dyn_alloc({b.constant_i32(0), b.constant_i32(3)},
+                                    Elem::F64, DynInitKind::Zero, ValueId{},
+                                    true);
+    const ValueId m30 = b.dyn_alloc({b.constant_i32(3), b.constant_i32(0)},
+                                    Elem::F64, DynInitKind::Zero, ValueId{},
+                                    true);
     const auto ci = b.if_else(
         cond, [&]() { return std::vector<ValueId>{m03, m30}; },
         [&]() { return std::vector<ValueId>{m03, m30}; });
@@ -295,6 +297,68 @@ void suite_parity(EvidenceReporter& rep) {
                    b.cast(CastOp::ToF64, b.dyn_dim(r4b, 3))});
     const AdResult ad = prepare_ad(rep, m, fn);
     check_wa_exact(rep, m, ad, fn, {3.5}, 5, "ranks_1_4_init_kinds");
+  }
+
+  // 3b. P3-A: kMatrixLeaf vs row-major array offset parity (interp == JIT)
+  //     across ranks 2, 3, 4 (distinct non-symmetric indices).
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::WriteArray);
+    const ValueId x = b.param(Type::scalar());
+    const ValueId v1 = b.binary(BinaryOp::Add, x, b.constant(11.0));
+    const ValueId v2 = b.binary(BinaryOp::Add, x, b.constant(22.0));
+    const ValueId v3 = b.binary(BinaryOp::Add, x, b.constant(33.0));
+    ValueId m2 = b.dyn_alloc({b.constant_i32(2), b.constant_i32(3)}, Elem::F64,
+                             DynInitKind::Zero, ValueId{}, true);
+    m2 = b.dyn_store(m2, {b.constant_i32(0), b.constant_i32(1)}, v1);
+    m2 = b.dyn_store(m2, {b.constant_i32(1), b.constant_i32(0)}, v2);
+    ValueId a2 = b.dyn_alloc({b.constant_i32(2), b.constant_i32(3)}, Elem::F64,
+                             DynInitKind::Zero, ValueId{}, false);
+    a2 = b.dyn_store(a2, {b.constant_i32(0), b.constant_i32(1)}, v1);
+    a2 = b.dyn_store(a2, {b.constant_i32(1), b.constant_i32(0)}, v3);
+    ValueId m3 = b.dyn_alloc(
+        {b.constant_i32(2), b.constant_i32(3), b.constant_i32(4)}, Elem::F64,
+        DynInitKind::Zero, ValueId{}, true);
+    m3 = b.dyn_store(m3,
+                     {b.constant_i32(1), b.constant_i32(1), b.constant_i32(2)},
+                     v2);
+    ValueId a3 = b.dyn_alloc(
+        {b.constant_i32(2), b.constant_i32(3), b.constant_i32(4)}, Elem::F64,
+        DynInitKind::Zero, ValueId{}, false);
+    a3 = b.dyn_store(a3,
+                     {b.constant_i32(1), b.constant_i32(1), b.constant_i32(2)},
+                     v3);
+    ValueId m4 = b.dyn_alloc({b.constant_i32(2), b.constant_i32(3),
+                              b.constant_i32(2), b.constant_i32(4)},
+                             Elem::F64, DynInitKind::Zero, ValueId{}, true);
+    m4 = b.dyn_store(m4,
+                     {b.constant_i32(1), b.constant_i32(2), b.constant_i32(0),
+                      b.constant_i32(3)},
+                     v1);
+    ValueId a4 = b.dyn_alloc({b.constant_i32(2), b.constant_i32(3),
+                              b.constant_i32(2), b.constant_i32(4)},
+                             Elem::F64, DynInitKind::Zero, ValueId{}, false);
+    a4 = b.dyn_store(a4,
+                     {b.constant_i32(1), b.constant_i32(2), b.constant_i32(0),
+                      b.constant_i32(3)},
+                     v2);
+    b.set_results({
+        b.dyn_load(m2, {b.constant_i32(0), b.constant_i32(1)}),
+        b.dyn_load(m2, {b.constant_i32(1), b.constant_i32(0)}),
+        b.dyn_load(a2, {b.constant_i32(0), b.constant_i32(1)}),
+        b.dyn_load(a2, {b.constant_i32(1), b.constant_i32(0)}),
+        b.dyn_load(m3,
+                   {b.constant_i32(1), b.constant_i32(1), b.constant_i32(2)}),
+        b.dyn_load(a3,
+                   {b.constant_i32(1), b.constant_i32(1), b.constant_i32(2)}),
+        b.dyn_load(m4, {b.constant_i32(1), b.constant_i32(2), b.constant_i32(0),
+                        b.constant_i32(3)}),
+        b.dyn_load(a4, {b.constant_i32(1), b.constant_i32(2), b.constant_i32(0),
+                        b.constant_i32(3)}),
+    });
+    const AdResult ad = prepare_ad(rep, m, fn);
+    check_wa_exact(rep, m, ad, fn, {1.25}, 8, "matrix_leaf_vs_array_rank2_4");
   }
 
   // 4. All 12 whitelisted dynamic CallKernels with alternating shapes.
@@ -355,7 +419,8 @@ void suite_parity(EvidenceReporter& rep) {
       const ValueId bb = b.param(Type::scalar());
       const ValueId c = b.param(Type::scalar());
       const ValueId d2 = b.constant_i32(2);
-      ValueId M = b.dyn_alloc({d2, d2}, Elem::F64, DynInitKind::Zero);
+      ValueId M = b.dyn_alloc({d2, d2}, Elem::F64, DynInitKind::Zero,
+                              ValueId{}, true);
       M = b.dyn_store(M, {b.constant_i32(0), b.constant_i32(0)}, a);
       M = b.dyn_store(M, {b.constant_i32(1), b.constant_i32(0)}, bb);
       M = b.dyn_store(M, {b.constant_i32(0), b.constant_i32(1)}, bb);

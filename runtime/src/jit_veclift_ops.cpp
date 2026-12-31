@@ -564,9 +564,11 @@ bool Emitter::lower_message(const Op& op, int32_t kind) {
   slot->lens.reserve((size_t)op.n_in);
   for (int k = 0; k < op.n_in; ++k) {
     const ValueId v = in(op, k);
-    flush_range(voff(v), voff(v) + L(v));
+    const auto& vt = m_.type(v);
+    const int64_t slen = vt.storage_doubles();
+    flush_range(voff(v), voff(v) + slen);
     slot->offs.push_back(voff(v));
-    slot->lens.push_back(L(v));
+    slot->lens.push_back(vt.is_dyn() ? -1 : slen);
   }
   Value rc;
   if (kind == 0) {
@@ -1953,12 +1955,18 @@ bool Emitter::lower_dyn_load(OpId oi, const Op& op) {
   b().br(done, {});
   b().set_block(fast);
   env_ = saved;
-  Value off = idxs[0];
-  if (rank_n == 2) {
-    off = b().add(idxs[0], b().mul(idxs[1], dims[0]));
-  } else if (rank_n > 2) {
-    for (int k = 1; k < rank_n; ++k)
-      off = b().add(b().mul(off, dims[k]), idxs[k]);
+  const bool mat_leaf = m_.type(base).has(kMatrixLeaf);
+  const int outer = mat_leaf ? (rank_n - 2) : rank_n;
+  Value off = ci(0);
+  for (int k = 0; k < outer; ++k)
+    off = (k == 0) ? idxs[k] : b().add(b().mul(off, dims[k]), idxs[k]);
+  if (mat_leaf) {
+    const Value r = dims[rank_n - 2];
+    const Value c = dims[rank_n - 1];
+    const Value mat_off =
+        b().add(idxs[rank_n - 2], b().mul(idxs[rank_n - 1], r));
+    off = (outer == 0) ? mat_off
+                       : b().add(b().mul(off, b().mul(r, c)), mat_off);
   }
   const Value bits = b().load_idx(Type::I64, data_ptr, off, 3, {});
   forget_value(y);
