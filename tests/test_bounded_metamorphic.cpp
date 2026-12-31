@@ -76,9 +76,7 @@ int g_pass = 0, g_exp_refused = 0, g_failures = 0;
 
 // Exact manifest of cells expected to fail closed with a bounded refusal.
 const std::set<std::string>& expected_refusals() {
-  static const std::set<std::string> kRefused = {
-      "reduce_sum__bounded",
-  };
+  static const std::set<std::string> kRefused = {};
   return kRefused;
 }
 
@@ -1558,15 +1556,26 @@ void sweep_bounded_refusals_and_rejections() {
                  "  target += trace(M[1:k, 1:k]);\n}\n",
              R"({"k_in":2})", pm.target, pm.map_idx, pm.poison);
   }
-  run_refusal_only("reduce_sum__bounded",
-                   "functions {\n"
-                   "  real ps(array[] real ys, int s, int e, vector b) { "
-                   "return sum(b); }\n}\n"
-                   "data { array[4] real ys; int lo_in; int hi_in; }\n"
-                   "parameters { vector[8] v; }\nmodel {\n" +
-                       hide("lo", "lo_in") + hide("hi", "hi_in") +
-                       "  target += reduce_sum(ps, ys, 1, v[lo:hi]);\n}\n",
-                   R"({"ys":[1,2,3,4],"lo_in":2,"hi_in":5})");
+  {
+    const auto pv = pad_vec(8, 1, 4, 0.25, kPoisonPos);
+    run_pair("reduce_sum__bounded",
+             "functions {\n"
+             "  real ps(array[] real ys, int s, int e, vector b) { "
+             "return sum(b); }\n}\n"
+             "data { array[4] real ys; }\n"
+             "parameters { vector[4] b; }\nmodel {\n"
+             "  target += reduce_sum(ps, ys, 1, b);\n}\n",
+             R"({"ys":[1,2,3,4]})", pv.oracle,
+             "functions {\n"
+             "  real ps(array[] real ys, int s, int e, vector b) { "
+             "return sum(b); }\n}\n"
+             "data { array[4] real ys; int lo_in; int hi_in; }\n"
+             "parameters { vector[8] v; }\nmodel {\n" +
+                 hide("lo", "lo_in") + hide("hi", "hi_in") +
+                 "  target += reduce_sum(ps, ys, 1, v[lo:hi]);\n}\n",
+             R"({"ys":[1,2,3,4],"lo_in":2,"hi_in":5})", pv.target, pv.map_idx,
+             pv.poison);
+  }
   {
     const auto pv = pad_vec(8, 1, 4, 0.25, kPoisonNeg);
     const auto pt = pad_vec(1, 0, 1, 0.7);

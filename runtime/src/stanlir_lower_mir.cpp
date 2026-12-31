@@ -6071,9 +6071,13 @@ void Lowerer::message(const Stmt& s, MessageAction action) {
         shape.fixed6 = fixed6;
         shape.integer = message_integer(argument);
         if (!v.scalar()) {
-          shape.dims = dims_of_val(v);
           shape.matrix_leaf =
               (v.kind == ViewKind::Array ? v.leaf : v.kind) == ViewKind::Matrix;
+          if (v.is_dyn()) {
+            shape.is_dyn = true;
+          } else {
+            shape.dims = dims_of_val(v);
+          }
         }
         shapes.push_back(std::move(shape));
       });
@@ -7480,7 +7484,8 @@ Val Lowerer::reduce_sum(const Expr& e) {
     refuse("reduce_sum: partial-sum arity does not match the call");
 
   const Val slice = expr(e.args[1]);
-  if (slice.kind != ViewKind::Array || slice.static_dims().empty())
+  if (slice.kind != ViewKind::Array ||
+      (!slice.is_dyn() && slice.static_dims().empty()))
     refuse("reduce_sum: the sliced argument is not an array");
   const Val grainsize = expr(e.args[2]);
   if (!is_int_scalar(grainsize))
@@ -7501,6 +7506,31 @@ Val Lowerer::reduce_sum(const Expr& e) {
         b_.cmp(CmpOp::Lt, materialize(grainsize), c1()),
         [&] { defer_domain(positive); }, [] {});
   }
+  // An _lupdf functor inherits the caller's normalization; an _lpdf one
+  // forces the normalized density.
+  const bool propto = frame().propto && e.args[0].fn_propto;
+  if (propto && opts.refuse_propto)
+    refuse_cat(e.name,
+               ": the terms propto drops depend on autodiff types that "
+               "compile-time evaluation does not know");
+  if (slice.is_dyn()) {
+    const ValueId n_v = b_.dyn_dim(slice.v, 0);
+    const ValueId total = if_one(
+        b_, b_.cmp(CmpOp::Eq, n_v, c0()), [&] { return b_.constant(0.0); },
+        [&] {
+          vector<Val> dargs = args;
+          dargs[1] = make_val(c1(), true);
+          dargs[2] = make_val(n_v, true);
+          check_inline_depth();
+          const optional<Val> out = callee_body(f, dargs, vars, propto);
+          if (!out || !out->scalar() || out->is_int)
+            refuse("reduce_sum: partial sum is not a real");
+          return as_real(*out);
+        });
+    if (opts.reduce_sum.enabled && opts.reduce_sum.thread_safe)
+      reduce_sum_note(e, "dynamic slice runs serially in order");
+    return make_val(total, false);
+  }
   const int64_t n = slice.static_dims().front();
   const ReduceSumPolicy& policy = opts.reduce_sum;
   if (n == 0) {
@@ -7510,13 +7540,6 @@ Val Lowerer::reduce_sum(const Expr& e) {
   }
   if (n > std::numeric_limits<int32_t>::max())
     refuse("reduce_sum: slice bound exceeds the Stan integer range");
-  // An _lupdf functor inherits the caller's normalization; an _lpdf one
-  // forces the normalized density.
-  const bool propto = frame().propto && e.args[0].fn_propto;
-  if (propto && opts.refuse_propto)
-    refuse_cat(e.name,
-               ": the terms propto drops depend on autodiff types that "
-               "compile-time evaluation does not know");
   if (optional<Val> chunked =
           parallel_reduce_sum(e, f, args, vars, n, grainsize, propto))
     return *chunked;
@@ -7549,7 +7572,7 @@ void Lowerer::reduce_sum_note(const Expr& e, const string& why) {
 }
 
 Val Lowerer::chunk_view(const Val& v) const {
-  if (v.known || v.static_len() == 0 || !v.v.valid()) return v;
+  if (v.is_dyn() || v.known || v.static_len() == 0 || !v.v.valid()) return v;
   const int64_t at = data_at_of(v.v.v);
   if (at < 0) return v;
   Val known = v;
@@ -7590,6 +7613,9 @@ optional<Val> Lowerer::parallel_reduce_sum(const Expr& e, const mir::FunDef& f,
   const int64_t grain = (int64_t)grainsize.kv[0];
   if (observable_effects(f, funs_))
     return decline("callback has observable effects");
+  if (std::any_of(args.begin(), args.end(),
+                  [](const Val& a) { return a.is_dyn(); }))
+    return decline("dynamic argument runs serially in order");
 
   // The chunk programs' arguments: known values (data included) become
   // constants of each chunk; the others are kernel operands, of which each
@@ -7768,17 +7794,68 @@ Val Lowerer::map_rect(const Expr& e) {
   const Val ints = expr(e.args[4]);
   if (shared.kind != ViewKind::Vector)
     refuse("map_rect: shared parameters are not a vector");
-  const vector<int64_t> job_dims = array_dims(jobs);
-  const vector<int64_t> real_dims = array_dims(real_data);
-  if (jobs.kind != ViewKind::Array || jobs.leaf != ViewKind::Vector ||
-      job_dims.size() != 2)
+  if (jobs.kind != ViewKind::Array || jobs.leaf != ViewKind::Vector)
     refuse("map_rect: job parameters are not an array of vectors");
-  if (real_data.kind != ViewKind::Array || real_data.leaf != ViewKind::Flat ||
-      real_dims.size() != 2)
+  if (real_data.kind != ViewKind::Array || real_data.leaf != ViewKind::Flat)
     refuse("map_rect: real data are not a two-dimensional array");
   if (!ints.is_int || ints.kind != ViewKind::Array ||
       e.args[4].unsized.depth != 2)
     refuse("map_rect: integer data are not a two-dimensional array");
+  if (jobs.is_dyn() || real_data.is_dyn() || ints.is_dyn()) {
+    const Val jd = to_dyn(jobs, 2, Elem::F64);
+    const Val rd = to_dyn(real_data, 2, Elem::F64);
+    const Val id = to_dyn(ints, 2, Elem::I32);
+    const ValueId n = b_.dyn_dim(jd.v, 0);
+    reject_if_args(b_, b_.cmp(CmpOp::Ne, n, b_.dyn_dim(rd.v, 0)),
+                   MessageError::InvalidArgument,
+                   {"map_rect: job parameters and real data sizes mismatch"});
+    reject_if_args(b_, b_.cmp(CmpOp::Ne, n, b_.dyn_dim(id.v, 0)),
+                   MessageError::InvalidArgument,
+                   {"map_rect: job parameters and int data sizes mismatch"});
+    const bool shared_var = autodiff(e.args[1]);
+    const bool jobs_var = autodiff(e.args[2]);
+    const ValueId acc0 =
+        b_.dyn_alloc({c0()}, Elem::F64, DynInitKind::Zero, ValueId{}, false);
+    const ValueId res = dyn_1d_loop(b_, acc0, n, [&](ValueId j, ValueId acc) {
+      const ValueId j1 = i32_add(b_, j, c1());
+      Expr j_idx;
+      j_idx.kind = Expr::IndexSingle;
+      j_idx.args.push_back(make_temp_var_expr("__mr_j", true, false, false));
+      TempBindingGuard guard(*this);
+      guard.bind("__mr_j", Binding{make_val(j1, true), false}, false);
+      const optional<Val> j_arg = try_dyn_indexed(jd, {j_idx});
+      const optional<Val> r_arg = try_dyn_indexed(rd, {j_idx});
+      const optional<Val> i_arg = try_dyn_indexed(id, {j_idx});
+      if (!j_arg || !r_arg || !i_arg)
+        refuse("map_rect: failed to slice dynamic shard");
+      check_inline_depth();
+      const optional<Val> out =
+          callee_body(f, {shared, *j_arg, *r_arg, *i_arg},
+                      {shared_var, jobs_var, false, false}, frame().propto);
+      if (!out || out->kind != ViewKind::Vector)
+        refuse("map_rect: callback result is not a vector");
+      const Val sv = to_dyn(to_real(*out), 1, Elem::F64);
+      const ValueId cur_n = b_.dyn_dim(acc, 0);
+      const ValueId add_n = b_.dyn_dim(sv.v, 0);
+      const ValueId new_n = i32_add(b_, cur_n, add_n);
+      ValueId next =
+          b_.dyn_alloc({new_n}, Elem::F64, DynInitKind::Zero, ValueId{}, false);
+      next = dyn_1d_loop(b_, next, cur_n, [&](ValueId k, ValueId a) {
+        return b_.dyn_store(a, {k}, b_.dyn_load(acc, {k}));
+      });
+      next = dyn_1d_loop(b_, next, add_n, [&](ValueId k, ValueId a) {
+        return b_.dyn_store(a, {i32_add(b_, cur_n, k)}, b_.dyn_load(sv.v, {k}));
+      });
+      return next;
+    });
+    return make_dyn_val(res, ViewKind::Vector, ViewKind::Flat, 1, false, 0);
+  }
+  const vector<int64_t> job_dims = array_dims(jobs);
+  const vector<int64_t> real_dims = array_dims(real_data);
+  if (job_dims.size() != 2)
+    refuse("map_rect: job parameters are not an array of vectors");
+  if (real_dims.size() != 2)
+    refuse("map_rect: real data are not a two-dimensional array");
   const vector<int64_t> int_dims = array_dims(ints);
   const int64_t n = job_dims[0];
   // A stored integer array may omit a trailing singleton dimension; the
@@ -7793,10 +7870,26 @@ Val Lowerer::map_rect(const Expr& e) {
   const int64_t job_width = job_dims[1];
   const int64_t real_width = real_dims[1];
 
+  const auto append_dyn_vec = [&](ValueId acc, const Val& chunk) {
+    const Val sv = to_dyn(to_real(chunk), 1, Elem::F64);
+    const ValueId cur_n = b_.dyn_dim(acc, 0);
+    const ValueId add_n = b_.dyn_dim(sv.v, 0);
+    const ValueId new_n = i32_add(b_, cur_n, add_n);
+    ValueId next =
+        b_.dyn_alloc({new_n}, Elem::F64, DynInitKind::Zero, ValueId{}, false);
+    next = dyn_1d_loop(b_, next, cur_n, [&](ValueId k, ValueId a) {
+      return b_.dyn_store(a, {k}, b_.dyn_load(acc, {k}));
+    });
+    next = dyn_1d_loop(b_, next, add_n, [&](ValueId k, ValueId a) {
+      return b_.dyn_store(a, {i32_add(b_, cur_n, k)}, b_.dyn_load(sv.v, {k}));
+    });
+    return next;
+  };
   const bool shared_var = autodiff(e.args[1]);
   const bool jobs_var = autodiff(e.args[2]);
-  vector<ValueId> parts;
-  int64_t total = 0;
+  vector<Val> outs;
+  outs.reserve((size_t)n);
+  bool any_dyn_out = false;
   for (int64_t job = 0; job < n; ++job) {
     Val job_shape;
     job_shape.kind = ViewKind::Vector;
@@ -7823,9 +7916,21 @@ Val Lowerer::map_rect(const Expr& e) {
         f, args, {shared_var, jobs_var, false, false}, frame().propto);
     if (!out || out->kind != ViewKind::Vector)
       refuse("map_rect: callback result is not a vector");
-    if (out->static_len() == 0) continue;
-    parts.push_back(as_real(*out));
-    total += out->static_len();
+    if (out->is_dyn()) any_dyn_out = true;
+    outs.push_back(*out);
+  }
+  if (any_dyn_out) {
+    ValueId acc =
+        b_.dyn_alloc({c0()}, Elem::F64, DynInitKind::Zero, ValueId{}, false);
+    for (const Val& out : outs) acc = append_dyn_vec(acc, out);
+    return make_dyn_val(acc, ViewKind::Vector, ViewKind::Flat, 1, false, 0);
+  }
+  vector<ValueId> parts;
+  int64_t total = 0;
+  for (const Val& out : outs) {
+    if (out.static_len() == 0) continue;
+    parts.push_back(as_real(out));
+    total += out.static_len();
   }
   Val r = make_vec_val(ViewKind::Vector, total);
   if (total == 0) {
@@ -12745,6 +12850,10 @@ Val make_known_callback_int(const CallbackArg& a, const mir::UnsizedView& view,
 
 void append_live_out(Lowerer& L, const Val& v, const string& name,
                      vector<ValueId>* results, vector<LiveOut>* outs) {
+  if (v.is_dyn())
+    refuse(
+        "standalone function cannot return a dynamic container without "
+        "concrete specialization");
   if (!v.scalar() && v.static_len() == 0) return;
   results->push_back(L.as_real(v));
   outs->push_back(LiveOut{name, v.scalar() ? 1 : v.static_len(), v.is_int});
@@ -12793,7 +12902,10 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
         // Data with known, finite values binds as constants
         // (binds_as_constant), so that what the callback computes from data
         // alone folds when it is lowered.
+        std::vector<CallbackArgLayout> dyn_args;
         for (const CallbackArg& a : args) {
+          if (a.is_dyn)
+            refuse("dynamic callback arguments are not supported yet");
           if ((a.is_int && !a.is_param) || binds_as_constant(a)) continue;
           (a.is_param ? n_th : n_xr) += a.len;
         }
@@ -12837,6 +12949,8 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
         for (size_t k = 0; k < args.size(); ++k) {
           const CallbackArg& a = args[k];
           const mir::UnsizedView& view = f.arg_views[k + lead];
+          if (a.is_dyn)
+            refuse("dynamic callback arguments are not supported yet");
           if (a.is_int && !a.is_param) {
             push_arg(make_known_callback_int(a, view, false), false);
             continue;
@@ -12916,6 +13030,7 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
         p->callback.n_theta = n_th;
         p->callback.n_xr = n_xr;
         p->callback.dae = dae;
+        p->callback.dyn_args = std::move(dyn_args);
         return make_lower_ok(std::move(p), retry.restarts);
       });
 }

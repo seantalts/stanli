@@ -3,6 +3,8 @@
 //   types | verify | ops_and_ad | tape | kernels | lifetime | selftests
 // Emits JSONL execution evidence when STANLI_DYN_EVIDENCE is set.
 #include "dyn_test_support.hpp"
+#include <stanli/builtin_registry.hpp>
+#include <stanli/stanlir_runner.hpp>
 #include "../runtime/src/stanlir_passes_internal.hpp"
 
 #include <stanli/optable.hpp>
@@ -637,7 +639,8 @@ void suite_verify(EvidenceReporter& rep) {
     Module m;
     Builder b(m);
     (void)b.begin_function(FunctionRole::LogProb);
-    const ValueId dm = b.dyn_materialize(b.param(Type::mat(2, 2)));
+    const ValueId dm =
+        b.dyn_materialize(b.param(Type::mat(2, 2)), Elem::F64, true);
     KernelSite s;
     if (bind_kernel_site(stanli::OP_CHOLESKY, 0, {4}, 4, {2}, nullptr, &s)) {
       const uint32_t sid = b.add_site(s);
@@ -802,6 +805,156 @@ void suite_verify(EvidenceReporter& rep) {
                         std::string::npos,
         "out-of-scope static AdjAccum::SelectRoute cond rejected by FwdBwd "
         "dominance");
+  }
+  // P3-A: kMatrixLeaf requires rank >= 2
+  {
+    Module m;
+    Builder b(m);
+    (void)b.begin_function(FunctionRole::LogProb);
+    Type bad_t = Type::dyn_vec();
+    bad_t.flags = kMatrixLeaf;
+    const ValueId x = b.param(bad_t);
+    b.set_results(std::vector<ValueId>{x});
+    expect_rejected(m, IrStage::High, "kMatrixLeaf with rank 1");
+  }
+  // P3-A: OP_CHOLESKY rejects rank-2 dynamic input lacking kMatrixLeaf
+  {
+    Module m;
+    Builder b(m);
+    (void)b.begin_function(FunctionRole::LogProb);
+    const ValueId a = b.dyn_alloc({b.constant_i32(2), b.constant_i32(2)},
+                                  Elem::F64, DynInitKind::Zero);
+    KernelSite cs;
+    if (bind_kernel_site(stanli::OP_CHOLESKY, 0, {4}, 4, {2}, nullptr, &cs)) {
+      const uint32_t sid = b.add_site(cs);
+      (void)b.call_kernel(sid, {a}, {Type::dyn_mat()});
+      expect_rejected(m, IrStage::High, "OP_CHOLESKY missing kMatrixLeaf in");
+    }
+  }
+  // P3-A: OP_CHOLESKY rejects rank-2 dynamic output lacking kMatrixLeaf
+  {
+    Module m;
+    Builder b(m);
+    (void)b.begin_function(FunctionRole::LogProb);
+    const ValueId a =
+        b.dyn_alloc({b.constant_i32(2), b.constant_i32(2)}, Elem::F64,
+                    DynInitKind::Zero, ValueId{}, true);
+    KernelSite cs;
+    if (bind_kernel_site(stanli::OP_CHOLESKY, 0, {4}, 4, {2}, nullptr, &cs)) {
+      const uint32_t sid = b.add_site(cs);
+      (void)b.call_kernel(sid, {a}, {Type::dyn(2)});
+      expect_rejected(m, IrStage::High, "OP_CHOLESKY missing kMatrixLeaf out");
+    }
+  }
+  // P3-A: OP_ORDERING rejects Elem::I32 output when adjoint_mask != 0
+  {
+    Module m;
+    Builder b(m);
+    (void)b.begin_function(FunctionRole::LogProb);
+    const ValueId d = b.dyn_materialize(b.param(Type::vec(3)));
+    KernelSite os;
+    if (bind_kernel_site(
+            stanli::OP_ORDERING,
+            static_cast<uint8_t>(stanli::BuiltinOrdering::IndicesAsc), {3}, 3,
+            {}, nullptr, &os)) {
+      os.adjoint_mask = 1u;
+      const uint32_t sid = b.add_site(os);
+      (void)b.call_kernel(sid, {d}, {Type::dyn_vec(Elem::I32)});
+      expect_rejected(m, IrStage::High, "OP_ORDERING I32 out with adj_mask!=0");
+    }
+  }
+  // P3-A R2: DynStore and DynScatter reject kMatrixLeaf mismatch
+  {
+    Module m;
+    Builder b(m);
+    (void)b.begin_function(FunctionRole::LogProb);
+    const ValueId mat =
+        b.dyn_alloc({b.constant_i32(2), b.constant_i32(2)}, Elem::F64,
+                    DynInitKind::Zero, ValueId{}, true);
+    (void)b.emit1(OpKind::DynStore, 0,
+                  {mat, b.constant_i32(0), b.constant_i32(0), b.constant(1.0)},
+                  Type::dyn(2, Elem::F64));
+    expect_rejected(m, IrStage::High, "DynStore kMatrixLeaf mismatch");
+  }
+  {
+    Module m;
+    Builder b(m);
+    (void)b.begin_function(FunctionRole::LogProb);
+    const ValueId mat =
+        b.dyn_alloc({b.constant_i32(2), b.constant_i32(2)}, Elem::F64,
+                    DynInitKind::Zero, ValueId{}, true);
+    const ValueId idx = b.constant_ivec({0});
+    const ValueId vals = b.constant_vec({1.0});
+    (void)b.emit1(OpKind::DynScatterAssign, 0, {mat, idx, vals},
+                  Type::dyn(2, Elem::F64));
+    expect_rejected(m, IrStage::High, "DynScatter kMatrixLeaf mismatch");
+  }
+  // P3-A: DynBuf frozen ABI offsets & checked_dyn_bytes
+  rep.record_check(DynBuf::check_frozen_layout() && sizeof(DynBuf) == 64,
+                   "DynBuf frozen layout");
+  rep.record_check(checked_dyn_bytes(0) == 0 && checked_dyn_bytes(4) == 32,
+                   "checked_dyn_bytes valid");
+  {
+    bool neg_threw = false;
+    try {
+      (void)checked_dyn_bytes(-1);
+    } catch (const std::domain_error&) {
+      neg_threw = true;
+    }
+    rep.record_check(neg_threw, "checked_dyn_bytes negative throws");
+  }
+  // P3-A: dyn_storage_offset parity for matrix_leaf vs array across rank 1..4
+  {
+    const int32_t d1[4] = {4, 1, 1, 1};
+    const int64_t i1[4] = {3, 0, 0, 0};
+    rep.record_check(dyn_storage_offset(1, d1, i1, false) == 3, "offset rank1");
+    const int32_t d2[4] = {2, 3, 1, 1};
+    const int64_t i2b[4] = {0, 1, 0, 0};
+    rep.record_check(dyn_storage_offset(2, d2, i2b, true) == 2 &&
+                         dyn_storage_offset(2, d2, i2b, false) == 1,
+                     "offset rank2 mat!=array");
+    const int32_t d3[4] = {2, 3, 4, 1};
+    const int64_t i3[4] = {1, 1, 2, 0};
+    rep.record_check(dyn_storage_offset(3, d3, i3, true) == 19 &&
+                         dyn_storage_offset(3, d3, i3, false) == 18,
+                     "offset rank3 mat!=array");
+    const int32_t d4[4] = {2, 3, 2, 4};
+    const int64_t i4[4] = {1, 2, 0, 3};
+    rep.record_check(dyn_storage_offset(4, d4, i4, true) == 46 &&
+                         dyn_storage_offset(4, d4, i4, false) == 43,
+                     "offset rank4 mat!=array");
+  }
+  // P3-A: kMatrixLeaf preserved across Copy, DynStore, and outer DynView;
+  //       cleared on 1D DynView / DynGather.
+  {
+    Module m;
+    Builder b(m);
+    (void)b.begin_function(FunctionRole::LogProb);
+    ValueId mat = b.dyn_alloc({b.constant_i32(2), b.constant_i32(3)}, Elem::F64,
+                              DynInitKind::Zero, ValueId{}, true);
+    ValueId cp = b.emit1(OpKind::Copy, 0, {mat}, m.type(mat));
+    ValueId st = b.dyn_store(cp, {b.constant_i32(0), b.constant_i32(1)},
+                             b.constant(1.5));
+    ValueId arr_mat =
+        b.dyn_alloc({b.constant_i32(2), b.constant_i32(2), b.constant_i32(3)},
+                    Elem::F64, DynInitKind::Zero, ValueId{}, true);
+    ValueId outer_view =
+        b.dyn_view_nd(arr_mat, b.constant_i32(0), b.constant_i32(6),
+                      {b.constant_i32(2), b.constant_i32(3)}, Elem::F64, true);
+    ValueId col_view =
+        b.dyn_view(st, b.constant_i32(0), b.constant_i32(2), Elem::F64);
+    ValueId gth = b.dyn_gather(col_view, b.constant_ivec({0, 1}));
+    rep.record_check(m.type(cp).has(kMatrixLeaf), "Copy preserves kMatrixLeaf");
+    rep.record_check(m.type(st).has(kMatrixLeaf),
+                     "DynStore preserves kMatrixLeaf");
+    rep.record_check(m.type(outer_view).has(kMatrixLeaf),
+                     "outer DynView preserves kMatrixLeaf");
+    rep.record_check(!m.type(col_view).has(kMatrixLeaf),
+                     "1D DynView clears kMatrixLeaf");
+    rep.record_check(!m.type(gth).has(kMatrixLeaf),
+                     "DynGather clears kMatrixLeaf");
+    rep.record_check(verify_module(m, IrStage::High, nullptr, "kMatrixLeaf"),
+                     "kMatrixLeaf preservation verifies");
   }
   rep.end_case();
 }
@@ -1385,6 +1538,7 @@ void suite_kernels(EvidenceReporter& rep) {
       stanli::OP_MDIVIDE_LEFT_TRI_LOW,
       stanli::OP_QUAD_FORM,
       stanli::OP_QUAD_FORM_SYM,
+      stanli::OP_ORDERING,
   };
   for (uint16_t op = 0; op < static_cast<uint16_t>(stanli::OP_COUNT_); ++op) {
     const bool in_wl = expected_whitelist.count(op) != 0;
@@ -1484,7 +1638,7 @@ void suite_kernels(EvidenceReporter& rep) {
     const ValueId bv = b.param(Type::scalar());
     const ValueId c = b.param(Type::scalar());
     ValueId mat = b.dyn_alloc({b.constant_i32(2), b.constant_i32(2)}, Elem::F64,
-                              DynInitKind::Zero);
+                              DynInitKind::Zero, ValueId{}, true);
     mat = b.dyn_store(mat, {b.constant_i32(0), b.constant_i32(0)}, a);
     mat = b.dyn_store(mat, {b.constant_i32(1), b.constant_i32(0)}, bv);
     mat = b.dyn_store(mat, {b.constant_i32(0), b.constant_i32(1)}, bv);
@@ -1515,7 +1669,7 @@ void suite_kernels(EvidenceReporter& rep) {
       if (use_dyn) {
         y = b.dyn_materialize(y);
         mu = b.dyn_materialize(mu);
-        L = b.dyn_materialize(L);
+        L = b.dyn_materialize(L, Elem::F64, true);
       }
       KernelSite ms;
       rep.record_check(
@@ -1545,7 +1699,8 @@ void suite_kernels(EvidenceReporter& rep) {
     Module m;
     Builder b(m);
     const uint32_t fn = b.begin_function(FunctionRole::LogProb);
-    const ValueId L = b.dyn_materialize(b.param(Type::mat(2, 2)));
+    const ValueId L =
+        b.dyn_materialize(b.param(Type::mat(2, 2)), Elem::F64, true);
     const ValueId rhs = b.dyn_materialize(b.param(Type::vec(2)));
     KernelSite ts;
     rep.record_check(bind_kernel_site(stanli::OP_MDIVIDE_LEFT_TRI_LOW, 0,
@@ -1571,7 +1726,7 @@ void suite_kernels(EvidenceReporter& rep) {
     const ValueId bv = b.param(Type::scalar());
     const ValueId c = b.param(Type::scalar());
     ValueId A = b.dyn_alloc({b.constant_i32(2), b.constant_i32(2)}, Elem::F64,
-                            DynInitKind::Zero);
+                            DynInitKind::Zero, ValueId{}, true);
     A = b.dyn_store(A, {b.constant_i32(0), b.constant_i32(0)}, a);
     A = b.dyn_store(A, {b.constant_i32(1), b.constant_i32(0)}, bv);
     A = b.dyn_store(A, {b.constant_i32(0), b.constant_i32(1)}, bv);
@@ -1601,7 +1756,7 @@ void suite_kernels(EvidenceReporter& rep) {
     const ValueId c = b.param(Type::scalar());
     const ValueId flag = b.param(Type::scalar());
     ValueId mat = b.dyn_alloc({b.constant_i32(2), b.constant_i32(2)}, Elem::F64,
-                              DynInitKind::Zero);
+                              DynInitKind::Zero, ValueId{}, true);
     mat = b.dyn_store(mat, {b.constant_i32(0), b.constant_i32(0)}, a);
     mat = b.dyn_store(mat, {b.constant_i32(1), b.constant_i32(0)}, bv);
     mat = b.dyn_store(mat, {b.constant_i32(0), b.constant_i32(1)}, bv);
@@ -1728,6 +1883,204 @@ void suite_kernels(EvidenceReporter& rep) {
     const AdResult ad = prepare_ad(rep, m, fn);
     InterpRunner r(m, ad, fn);
     check_fd_grad(rep, r, {1.5, -2.0, 3.0}, "aliased OP_DOT(x, x)");
+  }
+  // P3-A: OP_ORDERING (sort_indices_asc/desc ties, 1-based, empty, NaN + rank)
+  {
+    auto run_ord = [&](stanli::BuiltinOrdering ord,
+                       const std::vector<double>& vals,
+                       int32_t pos = -1) -> std::vector<double> {
+      Module m;
+      Builder b(m);
+      const uint32_t fn = b.begin_function(FunctionRole::WriteArray);
+      ValueId xv =
+          b.dyn_alloc({b.constant_i32(static_cast<int32_t>(vals.size()))},
+                      Elem::F64, DynInitKind::Zero);
+      for (size_t i = 0; i < vals.size(); ++i)
+        xv = b.dyn_store(xv, {b.constant_i32(static_cast<int32_t>(i))},
+                         b.constant(vals[i]));
+      KernelSite os;
+      const bool is_rank = ord == stanli::BuiltinOrdering::Rank;
+      const std::vector<int64_t> il =
+          is_rank ? std::vector<int64_t>{static_cast<int64_t>(vals.size()), 1}
+                  : std::vector<int64_t>{static_cast<int64_t>(vals.size())};
+      rep.record_check(
+          bind_kernel_site(stanli::OP_ORDERING, static_cast<uint8_t>(ord), il,
+                           is_rank ? 1 : static_cast<int64_t>(vals.size()), {},
+                           nullptr, &os),
+          "bind OP_ORDERING");
+      os.adjoint_mask = 0;
+      const uint32_t sid = b.add_site(os);
+      if (is_rank) {
+        const ValueId rv = b.call_kernel(sid, {xv, b.constant_i32(pos)},
+                                         {Type::scalar(Elem::I32)})[0];
+        b.set_results(std::vector<ValueId>{rv});
+        lower_to_core(m);
+        layout_values(m);
+        AdResult ad;
+        InterpRunner r(m, ad, UINT32_MAX, fn);
+        std::vector<double> out(1, 0.0);
+        r.write_array(nullptr, out.data());
+        return out;
+      }
+      const ValueId rv =
+          b.call_kernel(sid, {xv}, {Type::dyn_vec(Elem::I32)})[0];
+      std::vector<ValueId> outs;
+      for (size_t i = 0; i < vals.size(); ++i)
+        outs.push_back(
+            b.dyn_load(rv, {b.constant_i32(static_cast<int32_t>(i))}));
+      if (outs.empty()) outs.push_back(b.dyn_dim(rv, 0));
+      b.set_results(outs);
+      lower_to_core(m);
+      layout_values(m);
+      AdResult ad;
+      InterpRunner r(m, ad, UINT32_MAX, fn);
+      std::vector<double> out(outs.size(), 0.0);
+      r.write_array(nullptr, out.data());
+      return out;
+    };
+    const auto asc =
+        run_ord(stanli::BuiltinOrdering::IndicesAsc, {3.0, 1.0, 2.0, 1.0});
+    rep.record_check(asc.size() == 4 && asc[0] == 2.0 && asc[1] == 4.0 &&
+                         asc[2] == 3.0 && asc[3] == 1.0,
+                     "OP_ORDERING IndicesAsc ties 1-based");
+    const auto desc =
+        run_ord(stanli::BuiltinOrdering::IndicesDesc, {3.0, 1.0, 2.0, 1.0});
+    rep.record_check(desc.size() == 4 && desc[0] == 1.0 && desc[1] == 3.0,
+                     "OP_ORDERING IndicesDesc ties 1-based");
+    const auto emp = run_ord(stanli::BuiltinOrdering::IndicesAsc, {});
+    rep.record_check(emp.size() == 1 && emp[0] == 0.0,
+                     "OP_ORDERING IndicesAsc empty");
+    const auto nan_idx =
+        run_ord(stanli::BuiltinOrdering::IndicesAsc, {1.0, NAN, 2.0});
+    rep.record_check(nan_idx.size() == 3 && nan_idx[0] >= 1.0 &&
+                         nan_idx[0] <= 3.0 && nan_idx[1] >= 1.0 &&
+                         nan_idx[1] <= 3.0 && nan_idx[2] >= 1.0 &&
+                         nan_idx[2] <= 3.0,
+                     "OP_ORDERING IndicesAsc NaN matches Stan Math (no throw)");
+    const auto rnk =
+        run_ord(stanli::BuiltinOrdering::Rank, {3.0, 1.0, 2.0, 1.0}, 3);
+    rep.record_check(rnk.size() == 1 && rnk[0] == 2.0, "OP_ORDERING Rank");
+  }
+  // P3-A: Print on empty & rank 1,3 kDyn (zero-deref safe)
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId emp =
+        b.dyn_alloc({b.constant_i32(0), b.constant_i32(3)}, Elem::F64);
+    ValueId r1 = b.dyn_alloc({b.constant_i32(2)}, Elem::F64, DynInitKind::Zero);
+    r1 = b.dyn_store(r1, {b.constant_i32(0)}, b.constant(1.5));
+    r1 = b.dyn_store(r1, {b.constant_i32(1)}, b.constant(2.5));
+    ValueId r3 =
+        b.dyn_alloc({b.constant_i32(2), b.constant_i32(1), b.constant_i32(2)},
+                    Elem::F64, DynInitKind::Zero);
+    r3 = b.dyn_store(r3,
+                     {b.constant_i32(1), b.constant_i32(0), b.constant_i32(1)},
+                     b.constant(7.0));
+    stanli::MessageSpec spec;
+    spec.chunks = {"e=", " v=", " a=", ""};
+    stanli::MessageShape se, sv, sa;
+    se.is_dyn = true;
+    sv.is_dyn = true;
+    sa.is_dyn = true;
+    spec.shapes = {se, sv, sa};
+    b.message(OpKind::Print, spec, {emp, r1, r3});
+    b.target_add(b.constant(0.0));
+    const AdResult ad = prepare_ad(rep, m, fn);
+    InterpRunner r(m, ad, fn);
+    std::string printed;
+    r.set_print_sink(&printed);
+    (void)r.forward(nullptr);
+    rep.record_check(printed.find("e=[]") != std::string::npos &&
+                         printed.find("v=[1.5,2.5]") != std::string::npos &&
+                         printed.find("7") != std::string::npos,
+                     "Print on empty & rank 1,3 kDyn: " + printed);
+  }
+  // P3-A: zero-extent rank-2/3 DynView UBSan safety (returns DynBuf::empty)
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::WriteArray);
+    const ValueId x =
+        b.dyn_alloc({b.constant_i32(0), b.constant_i32(2), b.constant_i32(3)},
+                    Elem::F64, DynInitKind::Zero, ValueId{}, true);
+    const ValueId v0 =
+        b.dyn_view_nd(x, b.constant_i32(0), b.constant_i32(0),
+                      {b.constant_i32(0), b.constant_i32(3)}, Elem::F64, true);
+    const ValueId v3 =
+        b.dyn_view_nd(x, b.constant_i32(0), b.constant_i32(0),
+                      {b.constant_i32(2), b.constant_i32(0), b.constant_i32(3)},
+                      Elem::F64, true);
+    b.set_results(std::vector<ValueId>{b.dyn_dim(v0, 0), b.dyn_dim(v0, 1),
+                                       b.dyn_dim(v3, 0), b.dyn_dim(v3, 1),
+                                       b.dyn_dim(v3, 2)});
+    lower_to_core(m);
+    layout_values(m);
+    AdResult ad;
+    InterpRunner r(m, ad, UINT32_MAX, fn);
+    std::vector<double> out(5, 0.0);
+    r.write_array(nullptr, out.data());
+    rep.record_check(out.size() == 5 && out[0] == 0.0 && out[1] == 3.0 &&
+                         out[2] == 2.0 && out[3] == 0.0 && out[4] == 3.0,
+                     "zero-extent rank 2/3 DynView dims preserved");
+  }
+  // P3-B: nested kDyn rank 3/4 matrix-leaf peel & outer range preserve
+  // kMatrixLeaf
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::WriteArray);
+    ValueId ms = b.dyn_alloc({b.constant_i32(2), b.constant_i32(3),
+                              b.constant_i32(2), b.constant_i32(2)},
+                             Elem::F64, DynInitKind::Zero, ValueId{}, true);
+    ms = b.dyn_store(ms,
+                     {b.constant_i32(1), b.constant_i32(2), b.constant_i32(0),
+                      b.constant_i32(1)},
+                     b.constant(9.5));
+    // Peel outer dim 1 -> rank 3 [3,2,2] with kMatrixLeaf
+    const ValueId slice3 =
+        b.dyn_view_nd(ms, b.constant_i32(12), b.constant_i32(12),
+                      {b.constant_i32(3), b.constant_i32(2), b.constant_i32(2)},
+                      Elem::F64, true);
+    // Peel outer dim 2 -> rank 2 [2,2] with kMatrixLeaf (col-major BLAS leaf)
+    const ValueId mat2 =
+        b.dyn_view_2d(slice3, b.constant_i32(8), b.constant_i32(4),
+                      b.constant_i32(2), b.constant_i32(2), Elem::F64);
+    rep.record_check(
+        m.type(slice3).has(kMatrixLeaf) && m.type(mat2).has(kMatrixLeaf),
+        "P3-B nested peel preserves kMatrixLeaf");
+    const ValueId got =
+        b.dyn_load(mat2, {b.constant_i32(0), b.constant_i32(1)});
+    // Zero-extent nested slice [0,2,2] -> empty, preserves dims & kMatrixLeaf
+    const ValueId emp3 =
+        b.dyn_view_nd(ms, b.constant_i32(0), b.constant_i32(0),
+                      {b.constant_i32(0), b.constant_i32(2), b.constant_i32(2)},
+                      Elem::F64, true);
+    b.set_results(std::vector<ValueId>{got, b.dyn_dim(emp3, 0),
+                                       b.dyn_dim(emp3, 1), b.dyn_dim(emp3, 2)});
+    lower_to_core(m);
+    layout_values(m);
+    AdResult ad;
+    InterpRunner r(m, ad, UINT32_MAX, fn);
+    std::vector<double> out(4, 0.0);
+    r.write_array(nullptr, out.data());
+    rep.record_check(
+        out[0] == 9.5 && out[1] == 0.0 && out[2] == 2.0 && out[3] == 2.0,
+        "P3-B nested rank-4->3->2 peel value & zero-extent dims");
+  }
+  // P3-B: CallbackArgLayout / CallbackLayout::dyn_args contract
+  {
+    CallbackLayout cl;
+    CallbackArgLayout da;
+    da.is_dyn = true;
+    da.rank = 3;
+    da.matrix_leaf = true;
+    da.active = true;
+    cl.dyn_args.push_back(da);
+    rep.record_check(cl.dyn_args.size() == 1 && cl.dyn_args[0].is_dyn &&
+                         cl.dyn_args[0].rank == 3 &&
+                         cl.dyn_args[0].matrix_leaf && cl.dyn_args[0].active,
+                     "P3-B CallbackArgLayout fields");
   }
   rep.end_case();
 }
@@ -1973,7 +2326,7 @@ void suite_pass_ablation(EvidenceReporter& rep) {
     const ValueId c = b.param(Type::scalar());
     const ValueId st = b.binary(BinaryOp::Mul, a, c);
     ValueId mat = b.dyn_alloc({b.constant_i32(2), b.constant_i32(2)}, Elem::F64,
-                              DynInitKind::Zero);
+                              DynInitKind::Zero, ValueId{}, true);
     mat = b.dyn_store(mat, {b.constant_i32(0), b.constant_i32(0)}, a);
     mat = b.dyn_store(mat, {b.constant_i32(1), b.constant_i32(0)}, bv);
     mat = b.dyn_store(mat, {b.constant_i32(0), b.constant_i32(1)}, bv);

@@ -75,7 +75,8 @@ inline bool same_shape(const Type& a, const Type& b) {
 }
 
 inline bool same_shape_flags(const Type& a, const Type& b) {
-  return same_shape(a, b) && (a.flags & kStaticVar) == (b.flags & kStaticVar);
+  constexpr uint8_t kMask = kStaticVar | kMatrixLeaf;
+  return same_shape(a, b) && (a.flags & kMask) == (b.flags & kMask);
 }
 
 inline bool is_const_or_arg(OpKind k) {

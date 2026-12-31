@@ -118,6 +118,11 @@ struct DynKernelSpec {
   int64_t (*fill_idata)(const DynKernelShape* ins, int n_in, uint8_t variant,
                         int32_t* dst, int64_t cap) = nullptr;
   bool may_use_scratch = false;
+  bool allow_stateful = false;
+  uint8_t allow_i32_in_mask = 0;
+  bool allow_i32_out = false;
+  uint8_t req_matrix_leaf_mask = 0;
+  bool out_matrix_leaf = false;
 };
 
 const DynKernelSpec* dyn_kernel_spec(uint16_t opcode) noexcept;
