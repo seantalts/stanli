@@ -152,6 +152,7 @@ class Builder {
     uint32_t fn = kNone;
     RegionId region;
     Function function;
+    bool has_observable_effect = false;
   };
   Mark mark() const;
   void rollback(const Mark& at);

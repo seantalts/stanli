@@ -220,6 +220,7 @@ Builder::Mark Builder::mark() const {
   at.region = region_;
   if (region_.valid()) at.region_ops = m_.region(region_).ops.size();
   if (fn_ != kNone) at.function = m_.functions[fn_];
+  at.has_observable_effect = m_.has_observable_effect;
   return at;
 }
 
@@ -240,6 +241,7 @@ void Builder::rollback(const Mark& at) {
   region_ = at.region;
   if (region_.valid()) m_.region(region_).ops.resize(at.region_ops);
   if (fn_ != kNone) m_.functions[fn_] = at.function;
+  m_.has_observable_effect = at.has_observable_effect;
   for (auto& entry : pooled_) {
     std::vector<uint32_t>& offsets = entry.second;
     offsets.erase(std::remove_if(offsets.begin(), offsets.end(),

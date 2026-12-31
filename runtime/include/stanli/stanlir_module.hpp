@@ -277,6 +277,10 @@ struct Module {
   std::vector<uint32_t> storage_of;
   std::vector<int64_t> val_offset;
   int64_t n_vals = 0;
+  // Set incrementally by add_op() / mutation helpers when an effectful
+  // Print/Reject/FatalError is recorded, and saved/restored by Builder::Mark /
+  // rollback().
+  bool has_observable_effect = false;
 
   // Ops are encapsulated and returned by value so callers can never hold a
   // dangling `const Op&` across `add_op(...)` reallocations.
@@ -284,15 +288,25 @@ struct Module {
   size_t num_ops() const { return ops_.size(); }
   OpId add_op(const Op& o) {
     const OpId id{static_cast<uint32_t>(ops_.size())};
+    note_observable_effect(o);
     ops_.push_back(o);
     return id;
   }
-  void replace_op(OpId id, const Op& o) { ops_[id.v] = o; }
+  void replace_op(OpId id, const Op& o) {
+    note_observable_effect(o);
+    ops_[id.v] = o;
+  }
   void truncate_ops(size_t n) { ops_.resize(n); }
   void reserve_ops(size_t n) { ops_.reserve(n); }
   void shrink_ops_to_fit() { ops_.shrink_to_fit(); }
-  void set_op_flags(OpId id, uint8_t flags) { ops_[id.v].flags = flags; }
-  void or_op_flags(OpId id, uint8_t flags) { ops_[id.v].flags |= flags; }
+  void set_op_flags(OpId id, uint8_t flags) {
+    ops_[id.v].flags = flags;
+    note_observable_effect(ops_[id.v]);
+  }
+  void or_op_flags(OpId id, uint8_t flags) {
+    ops_[id.v].flags |= flags;
+    note_observable_effect(ops_[id.v]);
+  }
   void clear_op_flags(OpId id, uint8_t mask) { ops_[id.v].flags &= ~mask; }
   void set_op_law(OpId id, uint8_t law) { ops_[id.v].law = law; }
   void or_op_law(OpId id, uint8_t law) { ops_[id.v].law |= law; }
@@ -329,6 +343,13 @@ struct Module {
   KernelSite& site(SiteId s) { return sites[s.v]; }
 
  private:
+  void note_observable_effect(const Op& o) {
+    if ((o.flags & kEffect) &&
+        (o.kind == OpKind::Print || o.kind == OpKind::Reject ||
+         o.kind == OpKind::FatalError)) {
+      has_observable_effect = true;
+    }
+  }
   std::vector<Op> ops_;
 };
 

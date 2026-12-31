@@ -1048,17 +1048,6 @@ bool expr_has_observable_effects(const Expr& root, const FunMap* funs) {
   return has_observable_effects(nullptr, &root, funs, true);
 }
 
-bool has_observable_ir_effect(const Module& m) {
-  for (uint32_t oi = 0; oi < (uint32_t)m.num_ops(); ++oi) {
-    const Op op = m.op(OpId{oi});
-    if ((op.kind == OpKind::Print || op.kind == OpKind::Reject ||
-         op.kind == OpKind::FatalError) &&
-        (op.flags & kEffect))
-      return true;
-  }
-  return false;
-}
-
 bool has_unsupported_check_op(const Module& m) {
   for (uint32_t oi = 0; oi < (uint32_t)m.num_ops(); ++oi) {
     const Op op = m.op(OpId{oi});
@@ -4963,9 +4952,8 @@ optional<Lowerer::CsrTriple> Lowerer::extract_csr_expr(const Expr& mat_expr,
     return extract_csr(evaluated, name);
   };
   if (!effectful && mat_expr.data_only) {
-    const bool defer_error_to_split =
-        in_prepare_data_ && !opts.fold_reals &&
-        (used_rng_ || has_observable_ir_effect(m_));
+    const bool defer_error_to_split = in_prepare_data_ && !opts.fold_reals &&
+                                      (used_rng_ || m_.has_observable_effect);
     try {
       if (optional<CsrTriple> csr = eval_csr(false, nullptr, nullptr))
         return csr;
@@ -4984,7 +4972,7 @@ optional<Lowerer::CsrTriple> Lowerer::extract_csr_expr(const Expr& mat_expr,
     // Outside prepare_data, never execute effects speculatively at compile
     // time.
     if (!opts.fold_reals || !mat_expr.data_only || !at_top_region() ||
-        used_rng_ || has_observable_ir_effect(m_))
+        used_rng_ || m_.has_observable_effect)
       return nullopt;
     if (csr_memo_ && csr_memo_cursor_ < csr_memo_->size())
       return (*csr_memo_)[csr_memo_cursor_++];
@@ -6708,7 +6696,7 @@ optional<long> Lowerer::eval_concrete_int(
 
 Val Lowerer::eval_extent_int(const Expr& e) {
   if (e.kind == Expr::LitInt) return known_scalar((double)e.lit_i, true);
-  const bool had_prior_effect = used_rng_ || has_observable_ir_effect(m_);
+  const bool had_prior_effect = used_rng_ || m_.has_observable_effect;
   const bool may_fallback =
       e.kind != Expr::Var && (opts.fold_reals || in_prepare_data_ ||
                               fallback_int_ != nullptr || e.data_only);
