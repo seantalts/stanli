@@ -172,6 +172,15 @@ struct Prog {
   std::vector<int32_t> if_conds;
   std::vector<MaskRef> target_masks;  // parallel to target_tiles
   std::vector<MaskRef> shadow_mask;   // parallel to shadow_writes
+  // 1D dynamic container descriptors read/pulled in this loop (empty on all
+  // static loops). Indexed by Instr::c when Instr::law != 0 on
+  // Extract/AccIndex.
+  struct DynBase {
+    uint32_t v = 0;
+    uint32_t primal_v = kNone;
+    uint8_t is_adj = 0;
+  };
+  std::vector<DynBase> dyn_bases;
   bool has_if_mask = false;
   // BlockLoopPlan::arm_guards, by tile.
   struct Guard {
@@ -191,6 +200,12 @@ struct Prog {
   bool ok = false;
 };
 
+// Ensures a 1D dynamic adjoint buffer matches its primal DynBuf shape for a
+// kForBlock loop prologue (shared by interpreter and JIT). Returns nullptr on
+// missing state, rank != 1, empty length, shape mismatch, or allocation error
+// (caller falls back to the scalar loop).
+double* ensure_block_dyn_adj(::stanli::ir::IrFrame* f, int64_t primal_byte_off,
+                             int64_t adj_byte_off, uint32_t home_id) noexcept;
 }  // namespace blk
 
 struct CachedBlockPlan {

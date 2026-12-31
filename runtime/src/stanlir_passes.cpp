@@ -1010,14 +1010,53 @@ bool extract_idx_in_bounds(const Module& m, const FnInfo& I, const Op& op) {
   return true;
 }
 
+struct ProveCtx {
+  static constexpr int kMaxVisits = 64;
+  static constexpr int kMaxCondVisits = 64;
+  int visits = 0;
+  int cond_visits = 0;
+  static uint64_t mix(uint64_t h) {
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+    return h;
+  }
+  // Direct-mapped memo of failed (x, goal) queries within one top-level
+  // prove_at call (all recursive calls share the same `at` and hoist site).
+  // Zero means empty; collisions simply recompute, so this is strictly sound.
+  uint64_t failed_proof[64] = {};
+  uint64_t failed_cond[64] = {};
+  bool has_failed_proof(uint64_t key) const {
+    return key != 0 && failed_proof[mix(key) & 63u] == key;
+  }
+  void record_failed_proof(uint64_t key) {
+    if (key != 0) failed_proof[mix(key) & 63u] = key;
+  }
+  bool has_failed_cond(uint64_t key) const {
+    return key != 0 && failed_cond[mix(key) & 63u] == key;
+  }
+  void record_failed_cond(uint64_t key) {
+    if (key != 0) failed_cond[mix(key) & 63u] = key;
+  }
+};
+
+// Forward declarations for ProveCtx-threaded mutual recursion.
+bool prove_bound_ctx(const Module& m, const FnInfo& I, OpId at_oi, ValueId x,
+                     bool is_lower, double bound, bool strict, int depth,
+                     OpId hoist_root, OpId hoist_to, ProveCtx& ctx);
+bool prove_prop_ctx(const Module& m, const FnInfo& I, OpId at_oi, ValueId x,
+                    ValProp prop, int depth, ProveCtx& ctx);
+
 bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
-                           ValueId v, bool is_lower, double bound,
-                           bool strict = false, int depth = 0,
-                           OpId hoist_root = {}, OpId hoist_to = {}) {
+                           ValueId v, bool is_lower, double bound, bool strict,
+                           int depth, OpId hoist_root, OpId hoist_to,
+                           ProveCtx& ctx) {
   if (depth > 8) return false;
   auto rec = [&](ValueId val, bool lo_flag, double bnd, bool str) {
-    return prove_bound_at(m, I, at_oi, val, lo_flag, bnd, str, depth + 1,
-                          hoist_root, hoist_to);
+    return prove_bound_ctx(m, I, at_oi, val, lo_flag, bnd, str, depth + 1,
+                           hoist_root, hoist_to, ctx);
   };
   {
     double lo = 0.0, hi = 0.0;
@@ -1370,10 +1409,42 @@ bool extract_var_cmp_const(const Module& m, const FnInfo& I, ValueId lhs,
   return true;
 }
 
-bool cond_implies_goal(const Module& m, const FnInfo& I, ValueId cond,
-                       bool want_true, ValueId x, const Goal& g,
-                       int depth = 0) {
-  if (depth > 8) return false;
+inline uint64_t cond_goal_hash(ValueId cond, bool want_true, ValueId x,
+                               const Goal& g) {
+  uint64_t bound_bits = 0;
+  std::memcpy(&bound_bits, &g.bound, sizeof(bound_bits));
+  uint64_t h = (uint64_t)cond.v * 0x9e3779b97f4a7c15ULL;
+  h ^= (uint64_t)x.v * 0x517cc1b727220a95ULL;
+  h ^= (uint64_t)(g.rhs_val.valid() ? g.rhs_val.v : kNone) *
+       0x2545f4914f6cdd1dULL;
+  h ^= ((uint64_t)want_true << 0) | ((uint64_t)g.kind << 1) |
+       ((uint64_t)g.is_lower << 5) | ((uint64_t)g.strict << 6);
+  h ^= ProveCtx::mix(bound_bits);
+  return h ? h : 1u;
+}
+
+inline uint64_t proof_goal_hash(ValueId x, const Goal& g, OpId hoist_root,
+                                OpId hoist_to) {
+  uint64_t bound_bits = 0;
+  std::memcpy(&bound_bits, &g.bound, sizeof(bound_bits));
+  uint64_t h = (uint64_t)x.v * 0x9e3779b97f4a7c15ULL;
+  h ^= (uint64_t)(g.rhs_val.valid() ? g.rhs_val.v : kNone) *
+       0x517cc1b727220a95ULL;
+  h ^= (uint64_t)(hoist_root.valid() ? hoist_root.v : kNone) *
+       0x2545f4914f6cdd1dULL;
+  h ^=
+      (uint64_t)(hoist_to.valid() ? hoist_to.v : kNone) * 0x94d049bb133111ebULL;
+  h ^= ((uint64_t)g.kind << 0) | ((uint64_t)g.is_lower << 4) |
+       ((uint64_t)g.strict << 5);
+  h ^= ProveCtx::mix(bound_bits);
+  return h ? h : 1u;
+}
+
+bool cond_implies_goal_impl(const Module& m, const FnInfo& I, ValueId cond,
+                            bool want_true, ValueId x, const Goal& g, int depth,
+                            ProveCtx& ctx) {
+  if (depth > 8 || ctx.cond_visits >= ProveCtx::kMaxCondVisits) return false;
+  ++ctx.cond_visits;
   if (value_is_dyn(m, cond) || value_is_dyn(m, x) || len(m, cond) != 1 ||
       len(m, x) != 1)
     return false;
@@ -1382,27 +1453,38 @@ bool cond_implies_goal(const Module& m, const FnInfo& I, ValueId cond,
        len(m, g.rhs_val) != 1))
     return false;
   if (g.kind == Goal::Neq && std::isnan(g.bound)) return false;
+  const uint64_t key = cond_goal_hash(cond, want_true, x, g);
+  if (ctx.has_failed_cond(key)) return false;
+  const auto fail_ret = [&]() {
+    ctx.record_failed_cond(key);
+    return false;
+  };
   const OpId d = I.def(cond);
-  if (!d.valid()) return false;
+  if (!d.valid()) return fail_ret();
   const Op op = m.op(d);
   if (op.kind == OpKind::Copy && op.n_in == 1)
-    return cond_implies_goal(m, I, m.in(op, 0), want_true, x, g, depth + 1);
+    return cond_implies_goal_impl(m, I, m.in(op, 0), want_true, x, g, depth + 1,
+                                  ctx) ||
+           fail_ret();
   if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Not &&
       op.n_in == 1)
-    return cond_implies_goal(m, I, m.in(op, 0), !want_true, x, g, depth + 1);
+    return cond_implies_goal_impl(m, I, m.in(op, 0), !want_true, x, g,
+                                  depth + 1, ctx) ||
+           fail_ret();
 
   auto check_conj = [&](ValueId c1, ValueId c2, bool c_want) -> bool {
     auto either = [&](const Goal& gg) {
-      return cond_implies_goal(m, I, c1, c_want, x, gg, depth + 1) ||
-             cond_implies_goal(m, I, c2, c_want, x, gg, depth + 1);
+      return cond_implies_goal_impl(m, I, c1, c_want, x, gg, depth + 1, ctx) ||
+             cond_implies_goal_impl(m, I, c2, c_want, x, gg, depth + 1, ctx);
     };
     if (either(g)) return true;
     if (g.splits()) {
       const Goal half = g.half(), other = g.other_half();
-      if ((cond_implies_goal(m, I, c1, c_want, x, half, depth + 1) &&
-           cond_implies_goal(m, I, c2, c_want, x, other, depth + 1)) ||
-          (cond_implies_goal(m, I, c2, c_want, x, half, depth + 1) &&
-           cond_implies_goal(m, I, c1, c_want, x, other, depth + 1)))
+      if ((cond_implies_goal_impl(m, I, c1, c_want, x, half, depth + 1, ctx) &&
+           cond_implies_goal_impl(m, I, c2, c_want, x, other, depth + 1,
+                                  ctx)) ||
+          (cond_implies_goal_impl(m, I, c2, c_want, x, half, depth + 1, ctx) &&
+           cond_implies_goal_impl(m, I, c1, c_want, x, other, depth + 1, ctx)))
         return true;
     }
     return g.kind == Goal::Finite && either(Goal::make_bound(true, -1e300)) &&
@@ -1412,9 +1494,9 @@ bool cond_implies_goal(const Module& m, const FnInfo& I, ValueId cond,
   if (op.kind == OpKind::Binary && op.n_in == 2) {
     const auto bop = (BinaryOp)op.sub;
     if (bop == BinaryOp::Or && !want_true)
-      return check_conj(m.in(op, 0), m.in(op, 1), false);
+      return check_conj(m.in(op, 0), m.in(op, 1), false) || fail_ret();
     if (bop == BinaryOp::And && want_true)
-      return check_conj(m.in(op, 0), m.in(op, 1), true);
+      return check_conj(m.in(op, 0), m.in(op, 1), true) || fail_ret();
   }
   if (op.kind == OpKind::Cmp && op.n_in == 2) {
     const ValueId lhs = m.in(op, 0), rhs = m.in(op, 1);
@@ -1449,7 +1531,7 @@ bool cond_implies_goal(const Module& m, const FnInfo& I, ValueId cond,
         if (!val.valid() || len(m, zero) != 1 || !const_all(m, I, zero, 0.0))
           continue;
         if (const ValueId b = unwrap_i1(val); b.valid()) {
-          if (cond_implies_goal(m, I, b, eff_true, x, g, depth + 1))
+          if (cond_implies_goal_impl(m, I, b, eff_true, x, g, depth + 1, ctx))
             return true;
           continue;
         }
@@ -1565,7 +1647,16 @@ bool cond_implies_goal(const Module& m, const FnInfo& I, ValueId cond,
       }
     }
   }
-  return false;
+  return fail_ret();
+}
+
+bool cond_implies_goal(const Module& m, const FnInfo& I, ValueId cond,
+                       bool want_true, ValueId x, const Goal& g, int depth = 0,
+                       ProveCtx* ctx = nullptr) {
+  if (ctx)
+    return cond_implies_goal_impl(m, I, cond, want_true, x, g, depth, *ctx);
+  ProveCtx local;
+  return cond_implies_goal_impl(m, I, cond, want_true, x, g, depth, local);
 }
 
 bool region_always_rejects(const Module& m, RegionId r) {
@@ -2002,7 +2093,7 @@ bool kernel_prop_reqs(uint16_t opcode, int n_in, ValProp prop,
 }
 
 bool value_satisfies_prop(const Module& m, const FnInfo& I, OpId at_oi,
-                          ValueId v, ValProp prop, int depth) {
+                          ValueId v, ValProp prop, int depth, ProveCtx& ctx) {
   if (depth > 8) return false;
   const Type& tv = m.type(v);
   if (tv.elem == Elem::I32 || tv.elem == Elem::I1) return true;
@@ -2021,22 +2112,24 @@ bool value_satisfies_prop(const Module& m, const FnInfo& I, OpId at_oi,
     if (src == Elem::I32 || src == Elem::I1) return true;
   }
   if (ps_is_passthrough_op(m, I, op, true))
-    return prove_prop_at(m, I, at_oi, m.in(op, 0), prop, depth + 1);
+    return prove_prop_ctx(m, I, at_oi, m.in(op, 0), prop, depth + 1, ctx);
   if (op.kind == OpKind::Insert && op.n_in >= 3)
-    return prove_prop_at(m, I, at_oi, m.in(op, 0), prop, depth + 1) &&
-           prove_prop_at(m, I, at_oi, m.in(op, op.n_in - 1), prop, depth + 1);
+    return prove_prop_ctx(m, I, at_oi, m.in(op, 0), prop, depth + 1, ctx) &&
+           prove_prop_ctx(m, I, at_oi, m.in(op, op.n_in - 1), prop, depth + 1,
+                          ctx);
   if (op.kind == OpKind::Select && op.n_in == 3)
-    return prove_prop_at(m, I, at_oi, m.in(op, 1), prop, depth + 1) &&
-           prove_prop_at(m, I, at_oi, m.in(op, 2), prop, depth + 1);
+    return prove_prop_ctx(m, I, at_oi, m.in(op, 1), prop, depth + 1, ctx) &&
+           prove_prop_ctx(m, I, at_oi, m.in(op, 2), prop, depth + 1, ctx);
   if (op.kind == OpKind::Unary && op.n_in == 1) {
     const ValueId a = m.in(op, 0);
     const UnaryOp u = (UnaryOp)op.sub;
     ValProp need = prop;
     if (unary_prop_req(u, prop, &need))
-      return prove_prop_at(m, I, at_oi, a, need, depth + 1);
+      return prove_prop_ctx(m, I, at_oi, a, need, depth + 1, ctx);
     if (u == UnaryOp::Sqrt)
-      return prove_prop_at(m, I, at_oi, a, prop, depth + 1) &&
-             prove_bound_at(m, I, at_oi, a, true, 0.0, false, depth + 1);
+      return prove_prop_ctx(m, I, at_oi, a, prop, depth + 1, ctx) &&
+             prove_bound_ctx(m, I, at_oi, a, true, 0.0, false, depth + 1, {},
+                             {}, ctx);
     return false;
   }
   if (op.kind == OpKind::Binary && op.n_in == 2) {
@@ -2045,16 +2138,22 @@ bool value_satisfies_prop(const Module& m, const FnInfo& I, OpId at_oi,
       case BinaryOp::Add:
       case BinaryOp::Sub:
         if (prop == ValProp::NotNan) {
-          return (prove_prop_at(m, I, at_oi, a, ValProp::Finite, depth + 1) &&
-                  prove_prop_at(m, I, at_oi, b, ValProp::NotNan, depth + 1)) ||
-                 (prove_prop_at(m, I, at_oi, a, ValProp::NotNan, depth + 1) &&
-                  prove_prop_at(m, I, at_oi, b, ValProp::Finite, depth + 1));
+          return (prove_prop_ctx(m, I, at_oi, a, ValProp::Finite, depth + 1,
+                                 ctx) &&
+                  prove_prop_ctx(m, I, at_oi, b, ValProp::NotNan, depth + 1,
+                                 ctx)) ||
+                 (prove_prop_ctx(m, I, at_oi, a, ValProp::NotNan, depth + 1,
+                                 ctx) &&
+                  prove_prop_ctx(m, I, at_oi, b, ValProp::Finite, depth + 1,
+                                 ctx));
         }
         break;
       case BinaryOp::Mul:
         if (prop == ValProp::NotNan) {
-          return prove_prop_at(m, I, at_oi, a, ValProp::Finite, depth + 1) &&
-                 prove_prop_at(m, I, at_oi, b, ValProp::Finite, depth + 1);
+          return prove_prop_ctx(m, I, at_oi, a, ValProp::Finite, depth + 1,
+                                ctx) &&
+                 prove_prop_ctx(m, I, at_oi, b, ValProp::Finite, depth + 1,
+                                ctx);
         }
         break;
       default:
@@ -2069,17 +2168,19 @@ bool value_satisfies_prop(const Module& m, const FnInfo& I, OpId at_oi,
     if (kernel_prop_reqs(m.sites[op.aux].opcode, op.n_in, prop, reqs,
                          &n_reqs)) {
       for (int i = 0; i < n_reqs; ++i)
-        if (!prove_prop_at(m, I, at_oi, m.in(op, reqs[i].first), reqs[i].second,
-                           depth + 1))
+        if (!prove_prop_ctx(m, I, at_oi, m.in(op, reqs[i].first),
+                            reqs[i].second, depth + 1, ctx))
           return false;
       return true;
     }
   }
   // A non-NaN value bounded both below and above by finite constants is finite.
   if (prop == ValProp::Finite &&
-      prove_bound_at(m, I, at_oi, v, true, -1e300, false, depth + 1) &&
-      prove_bound_at(m, I, at_oi, v, false, 1e300, false, depth + 1) &&
-      prove_prop_at(m, I, at_oi, v, ValProp::NotNan, depth + 1))
+      prove_bound_ctx(m, I, at_oi, v, true, -1e300, false, depth + 1, {}, {},
+                      ctx) &&
+      prove_bound_ctx(m, I, at_oi, v, false, 1e300, false, depth + 1, {}, {},
+                      ctx) &&
+      prove_prop_ctx(m, I, at_oi, v, ValProp::NotNan, depth + 1, ctx))
     return true;
   return false;
 }
@@ -2088,35 +2189,37 @@ bool value_satisfies_prop(const Module& m, const FnInfo& I, OpId at_oi,
 // Facts at a program point.
 //
 bool goal_by_value(const Module& m, const FnInfo& I, OpId at, ValueId x,
-                   const Goal& g, int depth, OpId hoist_root, OpId hoist_to) {
+                   const Goal& g, int depth, OpId hoist_root, OpId hoist_to,
+                   ProveCtx& ctx) {
   if (g.kind == Goal::Bound)
     return value_satisfies_bound(m, I, at, x, g.is_lower, g.bound, g.strict,
-                                 depth, hoist_root, hoist_to);
+                                 depth, hoist_root, hoist_to, ctx);
   if (g.kind == Goal::LeVal) {
     const ValueId ux = unwrap_lossless_f64(m, I, x);
     const ValueId un = unwrap_lossless_f64(m, I, g.rhs_val);
     if (!ux.valid() || !un.valid()) return false;
-    if (ux == un && prove_prop_at(m, I, at, ux, ValProp::NotNan, depth + 1))
+    if (ux == un &&
+        prove_prop_ctx(m, I, at, ux, ValProp::NotNan, depth + 1, ctx))
       return true;
     double lo = 0.0, hi = 0.0;
     bool all_fin = false, no_nan = false;
     if (const_min_max(m, I, ux, &lo, &hi, &all_fin, &no_nan) && no_nan &&
-        prove_bound_at(m, I, at, un, true, hi, false, depth + 1, hoist_root,
-                       hoist_to))
+        prove_bound_ctx(m, I, at, un, true, hi, false, depth + 1, hoist_root,
+                        hoist_to, ctx))
       return true;
     if (const_min_max(m, I, un, &lo, &hi, &all_fin, &no_nan) && no_nan &&
-        prove_bound_at(m, I, at, ux, false, lo, false, depth + 1, hoist_root,
-                       hoist_to))
+        prove_bound_ctx(m, I, at, ux, false, lo, false, depth + 1, hoist_root,
+                        hoist_to, ctx))
       return true;
     return false;
   }
-  return value_satisfies_prop(m, I, at, x, g.prop(), depth);
+  return value_satisfies_prop(m, I, at, x, g.prop(), depth, ctx);
 }
 
 // Whether `cond` having the value want_true proves g.
 bool goal_by_cond(const Module& m, const FnInfo& I, ValueId cond,
-                  bool want_true, ValueId x, const Goal& g) {
-  return cond_implies_goal(m, I, cond, want_true, x, g) ||
+                  bool want_true, ValueId x, const Goal& g, ProveCtx& ctx) {
+  return cond_implies_goal(m, I, cond, want_true, x, g, 0, &ctx) ||
          (!want_true && for_or_guard_implies_goal(m, I, cond, x, g));
 }
 
@@ -2173,21 +2276,27 @@ void guard_index(const Module& m, const FnInfo& I) {
 // With hoist_root and hoist_to, the walk up from `at` continues at hoist_to
 // when it leaves hoist_root, as it will once hoist_root moves there. A region
 // of more than 256 ops is searched only 64 ops back from `at`.
-bool prove_at(const Module& m, const FnInfo& I, OpId at, ValueId x,
-              const Goal& g, int depth, OpId hoist_root, OpId hoist_to) {
-  if (depth > 8) return false;
-  if (goal_by_value(m, I, at, x, g, depth, hoist_root, hoist_to)) return true;
+bool prove_at_ctx(const Module& m, const FnInfo& I, OpId at, ValueId x,
+                  const Goal& g, int depth, OpId hoist_root, OpId hoist_to,
+                  ProveCtx& ctx) {
+  if (depth > 8 || ctx.visits >= ProveCtx::kMaxVisits) return false;
+  ++ctx.visits;
+  const uint64_t key = proof_goal_hash(x, g, hoist_root, hoist_to);
+  if (ctx.has_failed_proof(key)) return false;
+  if (goal_by_value(m, I, at, x, g, depth, hoist_root, hoist_to, ctx))
+    return true;
   const bool splits = g.splits();
   const Goal half = g.half();
-  bool have_half =
-      splits && goal_by_value(m, I, at, x, half, depth, hoist_root, hoist_to);
+  bool have_half = splits && goal_by_value(m, I, at, x, half, depth, hoist_root,
+                                           hoist_to, ctx);
   bool have_other = false;
   const auto by_cond = [&](ValueId cond, bool want_true) {
-    if (goal_by_cond(m, I, cond, want_true, x, g)) return true;
+    if (goal_by_cond(m, I, cond, want_true, x, g, ctx)) return true;
     if (!splits) return false;
-    if (!have_half && goal_by_cond(m, I, cond, want_true, x, half))
+    if (!have_half && goal_by_cond(m, I, cond, want_true, x, half, ctx))
       have_half = true;
-    if (!have_other && goal_by_cond(m, I, cond, want_true, x, g.other_half()))
+    if (!have_other &&
+        goal_by_cond(m, I, cond, want_true, x, g.other_half(), ctx))
       have_other = true;
     return have_half && have_other;
   };
@@ -2264,7 +2373,30 @@ bool prove_at(const Module& m, const FnInfo& I, OpId at, ValueId x,
     cur_r = I.region_parent[cur_r.v];
     cur_pos = I.op_pos[owner.v];
   }
+  ctx.record_failed_proof(key);
   return false;
+}
+
+bool prove_bound_ctx(const Module& m, const FnInfo& I, OpId at_oi, ValueId x,
+                     bool is_lower, double bound, bool strict, int depth,
+                     OpId hoist_root, OpId hoist_to, ProveCtx& ctx) {
+  Goal g;
+  g.kind = Goal::Bound;
+  g.is_lower = is_lower;
+  g.bound = bound;
+  g.strict = strict;
+  return prove_at_ctx(m, I, at_oi, x, g, depth, hoist_root, hoist_to, ctx);
+}
+
+bool prove_prop_ctx(const Module& m, const FnInfo& I, OpId at_oi, ValueId x,
+                    ValProp prop, int depth, ProveCtx& ctx) {
+  return prove_at_ctx(m, I, at_oi, x, Goal::of(prop), depth, {}, {}, ctx);
+}
+
+bool prove_at(const Module& m, const FnInfo& I, OpId at, ValueId x,
+              const Goal& g, int depth, OpId hoist_root, OpId hoist_to) {
+  ProveCtx ctx;
+  return prove_at_ctx(m, I, at, x, g, depth, hoist_root, hoist_to, ctx);
 }
 }  // namespace
 namespace pass_detail {

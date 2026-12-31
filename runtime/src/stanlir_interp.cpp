@@ -760,6 +760,32 @@ void log_mix_pb_loop(const double* a, const double* b, const double* c,
 
 }  // namespace blk
 
+namespace blk {
+double* ensure_block_dyn_adj(IrFrame* f, int64_t primal_byte_off,
+                             int64_t adj_byte_off, uint32_t home_id) noexcept {
+  if (!f || !f->dyn_pool || !f->vals || !f->adj) return nullptr;
+  try {
+    const DynBuf pb = load_dyn_buf(f->vals + primal_byte_off / 8);
+    if (pb.rank() != 1) return nullptr;
+    const int64_t need = pb.len();
+    if (need <= 0) return nullptr;
+    double* slot = f->adj + adj_byte_off / 8;
+    DynBuf b = load_dyn_buf(slot);
+    if (b.is_empty() && !b.home().valid()) {
+      const HomeId h{home_id};
+      double* ptr = f->dyn_pool->resize_zero(h.id, need);
+      b = DynBuf::owned(ptr, h, 1, pb.dims_ptr());
+      store_dyn_buf(slot, b);
+      return ptr;
+    }
+    if (b.len() != need) return nullptr;
+    return b.data();
+  } catch (...) {
+    return nullptr;
+  }
+}
+}  // namespace blk
+
 // Plans block loop `oi` into its slot of `cache`, the first time it runs.
 [[gnu::noinline]] const CachedBlockPlan& plan_block_loop_into(
     const Module& m, const Function& fn, OpId oi, const Op& op,
@@ -893,6 +919,17 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
   };
   size_t sw = 0;
   bool ok = true;
+  const auto add_dyn_base = [&](uint32_t v, uint32_t pv,
+                                bool is_adj) -> int32_t {
+    for (size_t i = 0; i < p.dyn_bases.size(); ++i) {
+      const auto& d = p.dyn_bases[i];
+      if (d.v == v && d.primal_v == pv && d.is_adj == (uint8_t)is_adj)
+        return (int32_t)i;
+    }
+    const int32_t idx = (int32_t)p.dyn_bases.size();
+    p.dyn_bases.push_back({v, pv, (uint8_t)is_adj});
+    return idx;
+  };
   // A destination: the local cell's tile, or the next shadow write's.
   const auto dst = [&](ValueId v, bool partial) -> int32_t {
     const int32_t t = local_cell(v);
@@ -1022,6 +1059,16 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
         I.y = out(0);
         I.flag = is_affine_iv(in(1));
         break;
+      case OpKind::DynLoad:
+        if (pure) return (void)(ok = false);
+        I.k = K::Extract;
+        I.law = 1;
+        I.v = in(0).v;
+        I.a = operand(in(1));
+        I.c = add_dyn_base(in(0).v, kNone, false);
+        I.y = out(0);
+        I.flag = is_affine_iv(in(1));
+        break;
       case OpKind::CheckIndex:
         if (pure) return (void)(ok = false);
         I.k = K::CheckIndex;
@@ -1138,6 +1185,18 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
             I.b = operand(in(2));
             I.aux = (x.flags & kCompensated) ? 1u : 0u;
             I.flag = is_affine_iv(in(2));
+            p.has_index = true;
+            break;
+          case AdjMode::DynLoadPull:
+            if (pure) return (void)(ok = false);
+            I.k = K::AccIndex;
+            I.law = 1;
+            I.v = in(0).v;
+            I.a = operand(in(2));
+            I.b = operand(in(3));
+            I.c = add_dyn_base(in(0).v, in(1).v, true);
+            I.aux = 0u;
+            I.flag = is_affine_iv(in(3));
             p.has_index = true;
             break;
           case AdjMode::UnaryRule: {
@@ -2775,6 +2834,41 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
   double** const P = sc.ptr.data();
   for (int32_t t = 0; t < p.ntiles; ++t) P[t] = T + (size_t)t * kTile;
   const auto tile = [P](int32_t t) { return P[t]; };
+  std::vector<double*> dyn_ptr;
+  std::vector<int64_t> dyn_len;
+  if (!p.dyn_bases.empty()) {
+    dyn_ptr.assign(p.dyn_bases.size(), nullptr);
+    dyn_len.assign(p.dyn_bases.size(), 0);
+    for (size_t k = 0; k < p.dyn_bases.size(); ++k) {
+      const auto& db = p.dyn_bases[k];
+      if (!db.is_adj) {
+        const DynBuf b = load_dyn_buf(V(ValueId{db.v}));
+        if (b.rank() != 1 || (trip > 0 && b.cdata() == nullptr)) return -1;
+        dyn_ptr[k] = const_cast<double*>(b.cdata());
+        dyn_len[k] = b.len();
+      } else {
+        const DynBuf pb = load_dyn_buf(V(ValueId{db.primal_v}));
+        if (pb.rank() != 1) return -1;
+        const int64_t plen = pb.len();
+        if (plen == 0) {
+          if (trip > 0) return -1;
+          continue;
+        }
+        const ValueId dv{db.v};
+        if (dv.v >= fn_.val_to_adj_cell.size() ||
+            fn_.val_to_adj_cell[dv.v] == kNone)
+          return -1;
+        const uint32_t cell = fn_.val_to_adj_cell[dv.v];
+        const uint32_t hid = static_cast<uint32_t>(m_.types.size()) + 1u + cell;
+        double* ap = blk::ensure_block_dyn_adj(
+            &f_, (int64_t)m_.val_offset[db.primal_v] * 8,
+            (int64_t)fn_.adj_cell_offset[cell] * 8, hid);
+        if (!ap) return -1;
+        dyn_ptr[k] = ap;
+        dyn_len[k] = plen;
+      }
+    }
+  }
   const size_t n_sh = plan.shadow_writes.size();
   sc.smask.resize(n_sh * (size_t)kTile);
 
@@ -2961,8 +3055,8 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
       }
       case K::Extract: {
         const ValueId base{I.v};
-        const double* bp = V(base);
-        const int64_t blen = L(base);
+        const double* bp = I.law ? dyn_ptr[(size_t)I.c] : V(base);
+        const int64_t blen = I.law ? dyn_len[(size_t)I.c] : L(base);
         const double* ix = tile(I.a);
         double* y = tile(I.y);
         if (I.flag) {
@@ -3063,7 +3157,7 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
       }
       case K::AccIndex: {
         const ValueId dv{I.v};
-        const int64_t dlen = L(dv);
+        const int64_t dlen = I.law ? dyn_len[(size_t)I.c] : L(dv);
         const double* ix = tile(I.b);
         if (I.flag) {
           if (!(ix[0] >= 0.0 && ix[0] + (double)n <= (double)dlen))
@@ -3072,9 +3166,9 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
           for (int64_t l = 0; l < n; ++l)
             if (!index_in_bounds(ix[l], dlen)) return false;
         }
-        sc.deferred.push_back({real_cell(dv), I.aux ? comp_of(dv) : nullptr,
-                               dlen, I.flag ? (int64_t)ix[0] : -1, tile(I.a),
-                               ix});
+        double* dst_p = I.law ? dyn_ptr[(size_t)I.c] : real_cell(dv);
+        sc.deferred.push_back({dst_p, I.aux ? comp_of(dv) : nullptr, dlen,
+                               I.flag ? (int64_t)ix[0] : -1, tile(I.a), ix});
         break;
       }
       case K::AccUnary:
@@ -3431,7 +3525,17 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
   if (!cp.eligible) return -1;
   bool contig_ok = true;
   for (const auto& cc : cp.plan.contig_checks) {
-    const int64_t size = m.types[cc.base].size();
+    int64_t size = 0;
+    if (cc.is_dyn) {
+      const DynBuf db = load_dyn_buf(f.vals + m.val_offset[cc.base]);
+      if (db.rank() != 1) {
+        contig_ok = false;
+        break;
+      }
+      size = db.len();
+    } else {
+      size = m.types[cc.base].size();
+    }
     const int64_t first =
         cc.wrapped
             ? (int64_t)(int32_t)((uint32_t)(int32_t)lo + (uint32_t)cc.off)
@@ -3442,6 +3546,7 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
     }
   }
   if (!contig_ok) {
+    if (!cp.prog.dyn_bases.empty()) return -1;
     if ((op.law & kForChunkReduce) != 0 && trip >= 64 && cp.prog.has_if_mask)
       return vm_run_chunk_reduce_scalar(m, fn_idx, f, skips, sc, block_plans,
                                         op, cp, lo, trip);
@@ -5291,6 +5396,228 @@ int32_t run_direct_function(const Module& m, uint32_t fn_idx, IrFrame& frame,
 }  // namespace
 
 #include "stanlir_interp_udf.cpp"  // NOLINT(bugprone-suspicious-include)
+
+struct InterpRunner::VmCache {
+  std::vector<BlockPlanCache> block_plans;
+  VmScratch scratch;
+};
+
+// ---------------------------------------------------------------------------
+// InterpRunner
+
+SiteStorage::SiteStorage(const Module& m) {
+  ctxs_.resize(m.sites.size() + kernel_call_ops(m));
+  states_.resize(m.sites.size());
+  state_ptrs_.assign(m.sites.size(), nullptr);
+  bool any_state_stack = false;
+  for (size_t k = 0; k < m.sites.size(); ++k) {
+    const KernelSite& s = m.sites[k];
+    if (s.make_state) {
+      states_[k].reset(s.make_state(kernel_shape(s)));
+      state_ptrs_[k] = states_[k].get();
+      if (s.state_stack) any_state_stack = true;
+    }
+  }
+  if (any_state_stack) state_stacks_.resize(m.sites.size());
+}
+
+namespace {
+
+bool dk_dot_shape(const DynKernelShape* ins, int n_in, uint8_t variant,
+                  DynKernelShape* out) {
+  if (variant == 1) {
+    if (n_in != 1 || ins[0].len < 0) return false;
+  } else {
+    if (n_in != 2 || ins[0].len != ins[1].len || ins[0].len < 0) return false;
+  }
+  *out = DynKernelShape{0, {1, 1, 1, 1}, 1};
+  return true;
+}
+bool dk_red1_shape(const DynKernelShape* ins, int n_in, uint8_t,
+                   DynKernelShape* out) {
+  if (n_in != 1 || ins[0].len < 0) return false;
+  *out = DynKernelShape{0, {1, 1, 1, 1}, 1};
+  return true;
+}
+bool dk_chol_shape(const DynKernelShape* ins, int n_in, uint8_t,
+                   DynKernelShape* out) {
+  if (n_in != 1 || ins[0].rank != 2 || ins[0].dims[0] != ins[0].dims[1] ||
+      ins[0].dims[0] < 0)
+    return false;
+  *out = ins[0];
+  return true;
+}
+bool dk_det_shape(const DynKernelShape* ins, int n_in, uint8_t,
+                  DynKernelShape* out) {
+  if (n_in != 1 || ins[0].rank != 2 || ins[0].dims[0] != ins[0].dims[1] ||
+      ins[0].dims[0] < 0)
+    return false;
+  *out = DynKernelShape{0, {1, 1, 1, 1}, 1};
+  return true;
+}
+bool dk_mvn_chol_shape(const DynKernelShape* ins, int n_in, uint8_t,
+                       DynKernelShape* out) {
+  if (n_in != 3 || ins[0].rank != 1 || ins[1].rank != 1 || ins[2].rank != 2)
+    return false;
+  const int32_t n = ins[0].dims[0];
+  if (n < 0 || ins[1].dims[0] != n || ins[2].dims[0] != n ||
+      ins[2].dims[1] != n)
+    return false;
+  *out = DynKernelShape{0, {1, 1, 1, 1}, 1};
+  return true;
+}
+bool dk_tri_low_shape(const DynKernelShape* ins, int n_in, uint8_t,
+                      DynKernelShape* out) {
+  if (n_in != 2 || ins[0].rank != 2 || ins[0].dims[0] != ins[0].dims[1] ||
+      ins[0].dims[0] < 0)
+    return false;
+  const int32_t n = ins[0].dims[0];
+  if (ins[1].rank == 1) {
+    if (ins[1].dims[0] != n) return false;
+    *out = ins[1];
+    return true;
+  }
+  if (ins[1].rank == 2 && ins[1].dims[0] == n) {
+    *out = ins[1];
+    return true;
+  }
+  return false;
+}
+bool dk_ordering_shape(const DynKernelShape* ins, int n_in, uint8_t variant,
+                       DynKernelShape* out) {
+  const auto kind = static_cast<BuiltinOrdering>(variant);
+  switch (kind) {
+    case BuiltinOrdering::SortAsc:
+    case BuiltinOrdering::SortDesc:
+    case BuiltinOrdering::IndicesAsc:
+    case BuiltinOrdering::IndicesDesc:
+      if (n_in != 1 || ins[0].rank != 1 || ins[0].len < 0) return false;
+      *out = ins[0];
+      return true;
+    case BuiltinOrdering::Rank:
+      if (n_in != 2 || ins[0].rank != 1 || ins[0].len < 0 || ins[1].rank != 0)
+        return false;
+      *out = DynKernelShape{0, {1, 1, 1, 1}, 1};
+      return true;
+    default:
+      return false;
+  }
+}
+bool dk_qf_shape(const DynKernelShape* ins, int n_in, uint8_t variant,
+                 DynKernelShape* out) {
+  if (n_in != 2 || ins[0].rank != 2 || ins[0].dims[0] != ins[0].dims[1] ||
+      ins[0].dims[0] < 0)
+    return false;
+  const int32_t n = ins[0].dims[0];
+  if (variant & 1u) {
+    if (ins[1].len != n) return false;
+    *out = DynKernelShape{0, {1, 1, 1, 1}, 1};
+    return true;
+  }
+  if (ins[1].rank != 2 || ins[1].dims[0] != n) return false;
+  const int32_t m = ins[1].dims[1];
+  if (m < 0) return false;
+  *out = DynKernelShape{2, {m, m, 1, 1}, static_cast<int64_t>(m) * m};
+  return true;
+}
+int64_t dk_zero_scratch(const DynKernelShape*, int, uint8_t, bool) { return 0; }
+int64_t dk_lse_scratch(const DynKernelShape* ins, int, uint8_t, bool) {
+  return ins[0].len;
+}
+int64_t dk_mvn_scratch(const DynKernelShape* ins, int n_in, uint8_t, bool) {
+  int64_t total = 0;
+  for (int k = 0; k < n_in; ++k) total += ins[k].len;
+  return total;
+}
+int64_t dk_no_idata(const DynKernelShape*, int, uint8_t, int32_t*, int64_t) {
+  return 0;
+}
+int64_t dk_chol_idata(const DynKernelShape* ins, int, uint8_t, int32_t* dst,
+                      int64_t cap) {
+  if (cap < 1) throw std::logic_error("dyn_kernel_spec: idata overflow");
+  dst[0] = ins[0].dims[0];
+  return 1;
+}
+int64_t dk_mvn_idata(const DynKernelShape* ins, int, uint8_t, int32_t* dst,
+                     int64_t cap) {
+  if (cap < 4) throw std::logic_error("dyn_kernel_spec: idata overflow");
+  dst[0] = ins[0].dims[0];
+  dst[1] = 1;
+  dst[2] = 1;
+  dst[3] = 0;
+  return 4;
+}
+int64_t dk_tri_low_idata(const DynKernelShape* ins, int, uint8_t, int32_t* dst,
+                         int64_t cap) {
+  if (cap < 2) throw std::logic_error("dyn_kernel_spec: idata overflow");
+  dst[0] = ins[0].dims[0];
+  dst[1] = ins[1].rank == 2 ? ins[1].dims[1] : 1;
+  return 2;
+}
+int64_t dk_qf_idata(const DynKernelShape* ins, int, uint8_t variant,
+                    int32_t* dst, int64_t cap) {
+  if (cap < 2) throw std::logic_error("dyn_kernel_spec: idata overflow");
+  dst[0] = ins[0].dims[0];
+  dst[1] = (variant & 1u) ? 1 : ins[1].dims[1];
+  return 2;
+}
+
+}  // namespace
+
+const DynKernelSpec* dyn_kernel_spec(uint16_t opcode) noexcept {
+  static const DynKernelSpec kSpecs[] = {
+      {OP_DOT, dk_dot_shape, dk_zero_scratch, dk_no_idata, false},
+      {OP_SUM_VEC, dk_red1_shape, dk_zero_scratch, dk_no_idata, false},
+      {OP_PROD_VEC, dk_red1_shape, dk_zero_scratch, dk_no_idata, false},
+      {OP_LOG_SUM_EXP, dk_red1_shape, dk_lse_scratch, dk_no_idata, true},
+      {OP_MEAN, dk_red1_shape, dk_zero_scratch, dk_no_idata, false},
+      {OP_SD, dk_red1_shape, dk_lse_scratch, dk_no_idata, true},
+      {OP_VARIANCE, dk_red1_shape, dk_lse_scratch, dk_no_idata, true},
+      {OP_CHOLESKY, dk_chol_shape, dk_zero_scratch, dk_chol_idata, false, false,
+       0u, false, 1u, true},
+      {OP_DETERMINANT, dk_det_shape, dk_zero_scratch, dk_chol_idata, false,
+       false, 0u, false, 1u, false},
+      {OP_NORM2, dk_red1_shape, dk_zero_scratch, dk_no_idata, false},
+      {OP_MULTI_NORMAL_CHOL_LPDF, dk_mvn_chol_shape, dk_mvn_scratch,
+       dk_mvn_idata, true, false, 0u, false, 4u, false},
+      {OP_MDIVIDE_LEFT_TRI_LOW, dk_tri_low_shape, dk_zero_scratch,
+       dk_tri_low_idata, false, false, 0u, false, 3u, true},
+      {OP_QUAD_FORM, dk_qf_shape, dk_zero_scratch, dk_qf_idata, false, false,
+       0u, false, 3u, true},
+      {OP_QUAD_FORM_SYM, dk_qf_shape, dk_zero_scratch, dk_qf_idata, false,
+       false, 0u, false, 3u, true},
+      {OP_ORDERING, dk_ordering_shape, dk_zero_scratch, dk_no_idata, false,
+       false, 3u, true, 0u, false},
+  };
+  for (const DynKernelSpec& s : kSpecs)
+    if (s.opcode == opcode) return &s;
+  return nullptr;
+}
+
+void SiteStorage::bind(const Module& m, IrFrame& frame, EvalState& eval) {
+  eval.work = &scratch_;
+  frame.data = m.data_pool.empty() ? nullptr : m.data_pool.data();
+  eval.data_rebound = false;
+  frame.pool = m.pool.data();
+  frame.ctxs = ctxs_.data();
+  frame.n_ctxs = (int64_t)ctxs_.size();
+  frame.eval_state = &eval;
+  frame.states = state_ptrs_.data();
+  frame.state_stacks = state_stacks_.empty() ? nullptr : state_stacks_.data();
+  frame.module = &m;
+  frame.op_cache = &op_cache_;
+  frame.dyn_pool = &dyn_pool_;
+}
+
+void SiteStorage::reset_state_stacks() noexcept {
+  if (state_stacks_.empty()) return;
+  for (KernelStateStack& s : state_stacks_) s.reset();
+}
+
+void SiteStorage::rewind_state_stacks() noexcept {
+  if (state_stacks_.empty()) return;
+  for (KernelStateStack& s : state_stacks_) s.rewind_cursor();
+}
 
 namespace {
 // `m`, after checking (under STANLI_VERIFY_IR) that it is at IrStage::Core,

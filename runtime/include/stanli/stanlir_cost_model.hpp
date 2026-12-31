@@ -30,6 +30,12 @@ struct TargetCostModel {
   // function.
   int64_t unswitch_max_loop_bytes = 8 * 1024;
   int64_t unswitch_budget_bytes = 64 * 1024;
+  // Maximum nested unswitch splits per loop, maximum loop-body op count, and
+  // minimum savings required to unswitch a Select-only condition.
+  int unswitch_max_depth = 2;
+  int64_t unswitch_max_loop_ops = 256;
+  int64_t unswitch_min_saved_ops = 8;
+  int unswitch_min_saved_pct = 20;
   // Logical SIMD width in f64 lanes.
   int64_t simd_f64_lanes = 4;
   // Advisory register-file sizes.

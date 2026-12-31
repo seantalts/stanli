@@ -2095,7 +2095,7 @@ bool Emitter::lower_for(OpId oi, const Op& op, int depth) {
       !(op.law & kLoopPushTrip) && op.n_out == 0 && op.n_regions == 1;
   const bool block_ok =
       plain_shape && (op.law & kForBlock) &&
-      !region_touches_dyn(op.region_id(0)) &&
+      (!region_touches_dyn(op.region_id(0)) || for_only_1d_dyn_loads(m_, op)) &&
       find_or_plan_block_loop(m_, fn_, oi, op, block_plans_).eligible;
   if (block_ok && !no_block_ && lower_block_for(oi, op, depth)) return true;
   if (block_ok && (op.law & kForChunkReduce)) {

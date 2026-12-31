@@ -1048,17 +1048,6 @@ bool expr_has_observable_effects(const Expr& root, const FunMap* funs) {
   return has_observable_effects(nullptr, &root, funs, true);
 }
 
-bool has_observable_ir_effect(const Module& m) {
-  for (uint32_t oi = 0; oi < (uint32_t)m.num_ops(); ++oi) {
-    const Op op = m.op(OpId{oi});
-    if ((op.kind == OpKind::Print || op.kind == OpKind::Reject ||
-         op.kind == OpKind::FatalError) &&
-        (op.flags & kEffect))
-      return true;
-  }
-  return false;
-}
-
 bool has_unsupported_check_op(const Module& m) {
   for (uint32_t oi = 0; oi < (uint32_t)m.num_ops(); ++oi) {
     const Op op = m.op(OpId{oi});
@@ -2783,6 +2772,16 @@ class Lowerer {
   std::map<string, Expr> pending_formal_exprs_;
   std::shared_ptr<RecUdfState> rec_udfs_;
   bool rec_udfs_checked_ = false;
+  struct RecInlineBudget {
+    int depth = 0;
+    int max_depth = 32;
+    size_t start_ops = 0;
+    size_t max_ops = 512;
+    size_t calls = 0;
+    size_t max_calls = 512;
+  };
+  struct SpecInlineBail {};
+  optional<RecInlineBudget> spec_inline_;
   // The constrained parameters in read order (log_prob's results).
   vector<Val> param_vals_;
   // The sum of the Jacobian terms so far, in read order (CmdStan's lp__).
@@ -2996,8 +2995,9 @@ class Lowerer {
       scope_log_.seen.clear();
     }
   }
-  // Runtime Ifs being lowered.
+  // Runtime Ifs and rolled loops being lowered.
   int runtime_ifs_ = 0;
+  int runtime_loops_ = 0;
   // The user functions whose bodies are being inlined, outermost first.
   // function_body pushes and pops it (ActiveUdfGuard), so its size is the
   // inlining depth, and a refusal that a try_int catches cannot leave it
@@ -4283,6 +4283,7 @@ void Lowerer::rolled_for(const Stmt& s, const Val& lo, const Val& hi) {
   const ValueId lo_v = materialize(lo), hi_v = materialize(hi);
   const vector<ValueId> outs = b_.for_loop(
       lo_v, hi_v, init, [&](ValueId i, const vector<ValueId>& carried) {
+        DepthGuard in_loop(runtime_loops_);
         rebind_carried_vals(*this, names, shapes, carried);
         push_scope();
         bind(kBreak, known_scalar(0, true), false);
@@ -4341,6 +4342,7 @@ void Lowerer::while_loop(const Stmt* loop, const Stmt& body,
   const vector<ValueId> outs = b_.while_loop(
       init,
       [&](const vector<ValueId>& carried) {
+        DepthGuard in_loop(runtime_loops_);
         rebind_carried_vals(*this, names, shapes, carried);
         ValueId c;
         if (loop) {
@@ -4355,6 +4357,7 @@ void Lowerer::while_loop(const Stmt* loop, const Stmt& body,
         return std::make_pair(c, carried);
       },
       [&](const vector<ValueId>& forwarded) {
+        DepthGuard in_loop(runtime_loops_);
         rebind_carried_vals(*this, names, shapes, forwarded);
         push_scope();
         bind(kContinue, known_scalar(0, true), false);
@@ -4953,9 +4956,8 @@ optional<Lowerer::CsrTriple> Lowerer::extract_csr_expr(const Expr& mat_expr,
     return extract_csr(evaluated, name);
   };
   if (!effectful && mat_expr.data_only) {
-    const bool defer_error_to_split =
-        in_prepare_data_ && !opts.fold_reals &&
-        (used_rng_ || has_observable_ir_effect(m_));
+    const bool defer_error_to_split = in_prepare_data_ && !opts.fold_reals &&
+                                      (used_rng_ || m_.has_observable_effect);
     try {
       if (optional<CsrTriple> csr = eval_csr(false, nullptr, nullptr))
         return csr;
@@ -4974,7 +4976,7 @@ optional<Lowerer::CsrTriple> Lowerer::extract_csr_expr(const Expr& mat_expr,
     // Outside prepare_data, never execute effects speculatively at compile
     // time.
     if (!opts.fold_reals || !mat_expr.data_only || !at_top_region() ||
-        used_rng_ || has_observable_ir_effect(m_))
+        used_rng_ || m_.has_observable_effect)
       return nullopt;
     if (csr_memo_ && csr_memo_cursor_ < csr_memo_->size())
       return (*csr_memo_)[csr_memo_cursor_++];
@@ -6805,7 +6807,7 @@ optional<long> Lowerer::eval_concrete_int(
 
 Val Lowerer::eval_extent_int(const Expr& e) {
   if (e.kind == Expr::LitInt) return known_scalar((double)e.lit_i, true);
-  const bool had_prior_effect = used_rng_ || has_observable_ir_effect(m_);
+  const bool had_prior_effect = used_rng_ || m_.has_observable_effect;
   const bool may_fallback =
       e.kind != Expr::Var && (opts.fold_reals || in_prepare_data_ ||
                               fallback_int_ != nullptr || e.data_only);

@@ -227,6 +227,10 @@ struct BlockGen {
     return e.atag(byte_off / 8, byte_off / 8 + 1);
   }
 
+  // Runtime 1D dynamic buffer bases & lengths loaded in the loop prologue
+  // (empty on all static loops).
+  std::vector<Value> dyn_ptr_;
+  std::vector<Value> dyn_len_;
   // Loop invariants: the scalar that fills each invariant tile.
   DenseTileMap<Value> inv;
   Value lp_adj;
@@ -661,7 +665,8 @@ struct BlockGen {
     Value at;
     for (size_t k = first; k < last; ++k) {
       const Instr& I = p.code[k];
-      if (!I.flag || (I.k != K::Extract && I.k != K::AccIndex)) continue;
+      if (!I.flag || I.law || (I.k != K::Extract && I.k != K::AccIndex))
+        continue;
       const PtrKey key = ptr_key(e, I);
       if (m.count(key)) continue;
       if (!at.valid()) at = b().shl(b().add(lo_, s), ci(3));
@@ -880,6 +885,14 @@ struct BlockGen {
     fail_if(it, bad);
     return x;
   }
+  Value lane_index_v(Iter& it, Value raw_v, int j, Value size_v) {
+    const Value raw = b().extract(raw_v, j);
+    const Value x = b().f64_to_i64(raw);
+    const Value bad = b().bor(b().cmp(Cond::Ne, b().i64_to_f64(x), raw),
+                              b().cmp(Cond::Uge, x, size_v));
+    fail_if(it, bad);
+    return x;
+  }
 
   void lane_binary(Iter& it, const Instr& I) {
     // An invariant operand's tile holds its value in every lane.
@@ -1003,8 +1016,10 @@ struct BlockGen {
 
   void lane_extract(Iter& it, const Instr& I) {
     const ValueId base{I.v};
-    const int64_t blen = e.L(base);
-    const Value bp = b().add(e.V_, ci(e.voff(base) * 8));
+    const bool is_dyn = I.law != 0;
+    const Value bp =
+        is_dyn ? dyn_ptr_[(size_t)I.c] : b().add(e.V_, ci(e.voff(base) * 8));
+    const mj::MemTag tag = is_dyn ? mj::MemTag{} : vals_tag(base);
     const Value ix = get(it, I.a);
     const int sl = lanes_of(it);
     if (I.flag) {
@@ -1012,23 +1027,32 @@ struct BlockGen {
       // the contig check at entry proved every trip's index in bounds.
       Value pb;
       int32_t disp = 0;
-      contig_addr(it, I, e.V_, e.voff(base) * 8, ix, sl < W, &pb, &disp);
+      if (is_dyn) {
+        contig_addr(it, I, bp, 0, ix, sl < W, &pb, &disp);
+      } else {
+        contig_addr(it, I, e.V_, e.voff(base) * 8, ix, sl < W, &pb, &disp);
+      }
       if (sl < W) {
-        Value y = b().splat(b().load(Type::F64, pb, 0, vals_tag(base)));
+        Value y = b().splat(b().load(Type::F64, pb, 0, tag));
         for (int j = 1; j < sl; ++j)
-          y = b().insert(y, b().load(Type::F64, pb, j * 8, vals_tag(base)), j);
+          y = b().insert(y, b().load(Type::F64, pb, j * 8, tag), j);
         set(it, I.y, y);
       } else {
-        set(it, I.y, b().load(Type::F64V, pb, disp, vals_tag(base)));
+        set(it, I.y, b().load(Type::F64V, pb, disp, tag));
       }
       return;
     }
     std::vector<Value> idx;
-    for (int j = 0; j < sl; ++j) idx.push_back(lane_index(it, ix, j, blen));
-    Value y = b().splat(b().load_idx(Type::F64, bp, idx[0], 3, vals_tag(base)));
+    if (is_dyn) {
+      const Value dlen = dyn_len_[(size_t)I.c];
+      for (int j = 0; j < sl; ++j) idx.push_back(lane_index_v(it, ix, j, dlen));
+    } else {
+      const int64_t blen = e.L(base);
+      for (int j = 0; j < sl; ++j) idx.push_back(lane_index(it, ix, j, blen));
+    }
+    Value y = b().splat(b().load_idx(Type::F64, bp, idx[0], 3, tag));
     for (int j = 1; j < sl; ++j)
-      y = b().insert(
-          y, b().load_idx(Type::F64, bp, idx[(size_t)j], 3, vals_tag(base)), j);
+      y = b().insert(y, b().load_idx(Type::F64, bp, idx[(size_t)j], 3, tag), j);
     set(it, I.y, y);
   }
 
@@ -1361,14 +1385,20 @@ struct BlockGen {
         return;
       }
       case K::AccIndex: {
-        const ValueId dv{I.v};
-        const int64_t dlen = e.L(dv);
         const Value ix = get(it, I.b);
         get(it, I.a);
         // A consecutive index (the loop variable plus a constant) passed
         // the contig check at entry.
-        if (!I.flag)
-          for (int j = 0; j < lanes_of(it); ++j) lane_index(it, ix, j, dlen);
+        if (!I.flag) {
+          if (I.law) {
+            const Value dlen = dyn_len_[(size_t)I.c];
+            for (int j = 0; j < lanes_of(it); ++j)
+              lane_index_v(it, ix, j, dlen);
+          } else {
+            const int64_t dlen = e.L(ValueId{I.v});
+            for (int j = 0; j < lanes_of(it); ++j) lane_index(it, ix, j, dlen);
+          }
+        }
         return;
       }
       default:
@@ -2497,6 +2527,7 @@ struct BlockGen {
            y.first < x.second;
   }
   std::pair<Span, Span> acc_spans_of(const Instr& I) const {
+    if (I.law) return {{-1, -1}, {-1, -1}};
     const ValueId v{I.v};
     const int64_t a = e.coff(v), len = e.L(v);
     const int64_t ca = I.aux ? e.comp_off(v) / 8 : -1;
@@ -2523,7 +2554,8 @@ struct BlockGen {
       spans.push_back(acc_spans_of(p.code[i]));
     }
     for (size_t idx = 0; idx < acc_idxs.size(); ++idx) {
-      bool conflict = can_fail || !runs[(size_t)run_of[acc_idxs[idx]]].fused ||
+      bool conflict = p.code[acc_idxs[idx]].law != 0 || can_fail ||
+                      !runs[(size_t)run_of[acc_idxs[idx]]].fused ||
                       p.has_if_mask || !p.guards.empty();
       if (!conflict) {
         for (int64_t off : carried_offs)
@@ -2670,7 +2702,11 @@ struct BlockGen {
     }
     if (acc.empty()) return;
     const auto cell_base = [&](const Instr& I) {
-      return b().add(e.A_, ci(e.coff(ValueId{I.v}) * 8));
+      return I.law ? dyn_ptr_[(size_t)I.c]
+                   : b().add(e.A_, ci(e.coff(ValueId{I.v}) * 8));
+    };
+    const auto acc_tag = [&](const Instr& I) {
+      return I.law ? mj::MemTag{} : cell_tag(ValueId{I.v});
     };
     // Partition into connected components by overlapping cell spans:
     // disjoint consecutive scatters stay vectorized; only conflicting pairs
@@ -2687,7 +2723,9 @@ struct BlockGen {
         gidx.push_back(cur);
         const auto cs = acc_spans_of(*acc[cur]);
         for (size_t j = 0; j < acc.size(); ++j) {
-          if (!visited[j] && spans_hit(cs, acc_spans_of(*acc[j]))) {
+          const bool dyn_pair = acc[cur]->law != 0 && acc[j]->law != 0;
+          if (!visited[j] &&
+              (dyn_pair || spans_hit(cs, acc_spans_of(*acc[j])))) {
             visited[j] = 1;
             q.push_back(j);
           }
@@ -2697,12 +2735,18 @@ struct BlockGen {
       std::vector<const Instr*> group;
       group.reserve(gidx.size());
       for (size_t gi : gidx) group.push_back(acc[gi]);
-      if (consecutive_commit(group)) {
+      bool any_dyn_in_group = false;
+      for (const Instr* I : group)
+        if (I->law) any_dyn_in_group = true;
+      const bool consec =
+          (!any_dyn_in_group && consecutive_commit(group)) ||
+          (any_dyn_in_group && group.size() == 1 && group[0]->flag != 0);
+      if (consec) {
         for (const Instr* I : group) {
           const Value first_b = b().shl(scatter_index(*I, s, ci(0)), ci(3));
           const Value d = b().add(cell_base(*I), first_b);
           const Value v = tile_addr(I->a);
-          const mj::MemTag dt = cell_tag(ValueId{I->v});
+          const mj::MemTag dt = acc_tag(*I);
           const int64_t c_byte = I->aux ? e.comp_off(ValueId{I->v}) : -1;
           const Value c =
               I->aux ? b().add(b().add(e.A_, ci(c_byte)), first_b) : Value{};
@@ -2730,10 +2774,10 @@ struct BlockGen {
           const Value offb = b().shl(scatter_index(*I, s, l), ci(3));
           const Value pd = b().add(cell_base(*I), offb);
           const int64_t c_byte = I->aux ? e.comp_off(ValueId{I->v}) : -1;
-          emit_scatter_acc(
-              pd, I->aux ? b().add(e.A_, ci(c_byte)) : Value{}, offb,
-              lane_ld(Type::F64, I->a, l), cell_tag(ValueId{I->v}),
-              I->aux ? adj_word(c_byte) : mj::MemTag{}, I->aux != 0);
+          emit_scatter_acc(pd, I->aux ? b().add(e.A_, ci(c_byte)) : Value{},
+                           offb, lane_ld(Type::F64, I->a, l), acc_tag(*I),
+                           I->aux ? adj_word(c_byte) : mj::MemTag{},
+                           I->aux != 0);
         }
       });
     }
@@ -2755,7 +2799,7 @@ struct BlockGen {
     if (W != 2 && W != 4 && W != 8) return false;
     const int64_t bank_bytes = (int64_t)(p.ntiles + n_sh) * kTileBytes;
     for (const Instr& I : p.code) {
-      if ((I.k == K::Extract || I.k == K::AccIndex) &&
+      if ((I.k == K::Extract || I.k == K::AccIndex) && !I.law &&
           e.L(ValueId{I.v}) >= (1ll << 31))
         return false;
       if (I.k == K::AccIndex && !e.has_cell(ValueId{I.v})) return false;
@@ -2801,6 +2845,7 @@ struct BlockGen {
     // plain loop for the case that they fail, and one that fails them runs
     // only the plain loop.
     bool static_ok = false;
+    bool static_checks_ok = false;
     if (cp.const_bounds) {
       const auto clo = e.fn_consts_.vals.find(e.in(op, 0).v);
       const auto chi = e.fn_consts_.vals.find(e.in(op, 1).v);
@@ -2812,28 +2857,32 @@ struct BlockGen {
         if (strip < kMinBlockTrips || strip < B) B = 0;
         if (B > 0 && std::fabs(clo->second) < 1e15 &&
             std::fabs(chi->second) < 1e15) {
-          static_ok = strip >= kMinTileTrips && strip >= kMinBlockTrips &&
-                      slo >= INT32_MIN && slo <= INT32_MAX &&
-                      strip <= (int64_t)INT32_MAX - slo + 1;
-          for (const auto& cc : plan.contig_checks) {
-            const int64_t size = e.m_.types[cc.base].size();
-            const int64_t first =
-                cc.wrapped ? (int64_t)(int32_t)((uint32_t)(int32_t)slo +
-                                                (uint32_t)cc.off)
-                           : slo + cc.off;
-            static_ok = static_ok && strip <= size && first >= 0 &&
-                        first <= size - strip;
-          }
+          static_checks_ok = strip >= kMinTileTrips &&
+                             strip >= kMinBlockTrips && slo >= INT32_MIN &&
+                             slo <= INT32_MAX &&
+                             strip <= (int64_t)INT32_MAX - slo + 1;
+          if (static_checks_ok)
+            for (const auto& cc : plan.contig_checks) {
+              if (cc.is_dyn) continue;
+              const int64_t size = e.m_.types[cc.base].size();
+              const int64_t first =
+                  cc.wrapped ? (int64_t)(int32_t)((uint32_t)(int32_t)slo +
+                                                  (uint32_t)cc.off)
+                             : slo + cc.off;
+              static_checks_ok = static_checks_ok && strip <= size &&
+                                 first >= 0 && first <= size - strip;
+            }
+          static_ok = static_checks_ok && p.dyn_bases.empty();
           if (static_ok) {
             iv_lo_ = slo;
             iv_hi_ = slo + strip - 1;
-          } else {
+          } else if (!static_checks_ok) {
             B = 0;
           }
         }
       }
     }
-    if (static_trip && strip >= 64 && !static_ok && p.has_if_mask &&
+    if (static_trip && strip >= 64 && !static_checks_ok && p.has_if_mask &&
         (op.law & kForChunkReduce) != 0) {
       // Preserve 64-lane chunk-reduce semantics via the interpreter when
       // compile-time contig_checks fail on a >=64-trip loop (e.g., guarded
@@ -2902,8 +2951,54 @@ struct BlockGen {
         ok = b().band(ok, b().cmp(Cond::Le, lo, ci(INT32_MAX)));
         ok = b().band(ok, b().cmp(Cond::Le, trip,
                                   b().add(b().sub(ci(INT32_MAX), lo), ci(1))));
+        // Load 1D dynamic buffer bases & extents once in the prologue when the
+        // loop accesses any kDyn container (no-op on static loops).
+        dyn_ptr_.assign(p.dyn_bases.size(), Value{});
+        dyn_len_.assign(p.dyn_bases.size(), Value{});
+        for (size_t k = 0; k < p.dyn_bases.size(); ++k) {
+          const auto& db = p.dyn_bases[k];
+          const ValueId desc_v =
+              db.is_adj ? ValueId{db.primal_v} : ValueId{db.v};
+          const int64_t doff = e.voff(desc_v) * 8;
+          const Value r32 = b().load(Type::I32, e.V_, (int32_t)(doff + 24),
+                                     e.key_tag(e.voff(desc_v) + 3));
+          ok = b().band(ok, b().cmp(Cond::Eq, r32, e.ci32(1)));
+          const Value d32 = b().load(Type::I32, e.V_, (int32_t)(doff + 8),
+                                     e.key_tag(e.voff(desc_v) + 1));
+          dyn_len_[k] = b().sext(d32);
+          if (!db.is_adj) {
+            const Value p64 = b().load(Type::I64, e.V_, (int32_t)doff,
+                                       e.key_tag(e.voff(desc_v)));
+            dyn_ptr_[k] = p64;
+            ok = b().band(ok, b().cmp(Cond::Ne, p64, ci(0)));
+          }
+        }
         for (const auto& cc : plan.contig_checks) {
-          const int64_t size = e.m_.types[cc.base].size();
+          Value size_v;
+          if (cc.is_dyn) {
+            bool found = false;
+            for (size_t k = 0; k < p.dyn_bases.size(); ++k) {
+              const auto& db = p.dyn_bases[k];
+              if ((!db.is_adj && db.v == cc.base) ||
+                  (db.is_adj && db.primal_v == cc.base)) {
+                size_v = dyn_len_[k];
+                found = true;
+                break;
+              }
+            }
+            if (!found) {
+              const int64_t doff = e.voff(ValueId{cc.base}) * 8;
+              const Value r32 =
+                  b().load(Type::I32, e.V_, (int32_t)(doff + 24),
+                           e.key_tag(e.voff(ValueId{cc.base}) + 3));
+              ok = b().band(ok, b().cmp(Cond::Eq, r32, e.ci32(1)));
+              size_v =
+                  b().sext(b().load(Type::I32, e.V_, (int32_t)(doff + 8),
+                                    e.key_tag(e.voff(ValueId{cc.base}) + 1)));
+            }
+          } else {
+            size_v = ci(e.m_.types[cc.base].size());
+          }
           Value first;
           if (cc.wrapped) {
             const Value l32 = b().narrow(lo);
@@ -2911,14 +3006,44 @@ struct BlockGen {
           } else {
             first = b().add(lo, ci(cc.off));
           }
-          ok = b().band(ok, b().cmp(Cond::Le, trip, ci(size)));
+          ok = b().band(ok, b().cmp(Cond::Le, trip, size_v));
           ok = b().band(ok, b().cmp(Cond::Ge, first, ci(0)));
-          ok = b().band(ok, b().cmp(Cond::Le, first, b().sub(ci(size), trip)));
+          ok = b().band(ok, b().cmp(Cond::Le, first, b().sub(size_v, trip)));
         }
         // When a check fails, the whole loop runs as its own copy of the plain
         // loop, so that setup's values dominate every block state below.
         const mj::Block rep_pre = e.block();
-        b().br_cond(ok, setup, {}, rep_pre, {});
+        bool any_dyn_adj = false;
+        for (const auto& db : p.dyn_bases)
+          if (db.is_adj) any_dyn_adj = true;
+        if (!any_dyn_adj) {
+          b().br_cond(ok, setup, {}, rep_pre, {});
+        } else {
+          mj::Block cur_ok = e.block();
+          b().br_cond(ok, cur_ok, {}, rep_pre, {});
+          for (size_t k = 0; k < p.dyn_bases.size(); ++k) {
+            const auto& db = p.dyn_bases[k];
+            if (!db.is_adj) continue;
+            b().set_block(cur_ok);
+            const uint32_t cell = e.fn_.val_to_adj_cell[db.v];
+            const uint32_t hid =
+                static_cast<uint32_t>(e.m_.types.size()) + 1u + cell;
+            const Value ap =
+                b().call((const void*)&blk::ensure_block_dyn_adj,
+                         mj::sig_of(&blk::ensure_block_dyn_adj),
+                         {e.F_, ci(e.voff(ValueId{db.primal_v}) * 8),
+                          ci(e.coff(ValueId{db.v}) * 8), e.ci32((int32_t)hid)});
+            dyn_ptr_[k] = ap;
+            const mj::Block next_ok =
+                (k + 1 < p.dyn_bases.size()) ? e.block() : setup;
+            b().br_cond(b().cmp(Cond::Ne, ap, ci(0)), next_ok, {}, rep_pre, {});
+            cur_ok = next_ok;
+          }
+          if (cur_ok.id != setup.id) {
+            b().set_block(cur_ok);
+            b().br(setup, {});
+          }
+        }
         b().set_block(rep_pre);
         bump(1);
         rem_pre = e.remaining_;

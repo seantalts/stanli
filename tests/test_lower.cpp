@@ -10330,6 +10330,354 @@ int main() {
       check(std::abs(lp - want) < 1e-12,
             "bounded compile-time recursion rec(40, mu) matches 40x tanh");
     }
+
+    // 4. Speculative bounded inlining for data-known recursive UDFs.
+    auto count_call_udf = [](const CompiledModel& cm) -> int {
+      const ir::Module& m = *cm.program.program->module;
+      int n = 0;
+      for (const ir::Function& fn : m.functions) {
+        if (fn.body.v >= m.regions.size()) continue;
+        std::vector<ir::RegionId> stack{fn.body};
+        while (!stack.empty()) {
+          const ir::RegionId r = stack.back();
+          stack.pop_back();
+          for (ir::OpId oi : m.region(r).ops) {
+            const ir::Op op = m.op(oi);
+            if (op.kind == ir::OpKind::CallUdf) ++n;
+            for (int k = 0; k < op.n_regions; ++k)
+              stack.push_back(op.region_id(k));
+          }
+        }
+      }
+      return n;
+    };
+    auto eval_lp_grad = [](CompiledModel& cm, double q, double* grad_out) {
+      Executor ex(std::move(cm.program));
+      ex.params_data()[0] = q;
+      return ex.gradient(grad_out);
+    };
+
+    // 4a. Data-known rec_sum(10, x) and fact(6) * x inline to 0 CallUdf ops.
+    {
+      mir::Program prog = base_program("theta");
+      mir::FunDef fn;
+      fn.name = "rec_sum";
+      fn.arg_names = {"n", "x"};
+      fn.arg_views = {kInt, kReal};
+      fn.arg_data_only = {true, false};
+      fn.results = {kReal};
+      fn.body.push_back(
+          if_stmt(pw::call("Leq__", kInt, {pw::var("n", kInt), pw::lit_int(0)}),
+                  {return_stmt(pw::lit_real(0.0))}));
+      fn.body.push_back(return_stmt(pw::call(
+          "Plus__", kReal,
+          {param_var("x"),
+           user_fn_call(
+               "rec_sum",
+               {pw::call("Minus__", kInt, {pw::var("n", kInt), pw::lit_int(1)}),
+                param_var("x")})})));
+      prog.fun_defs.push_back(std::move(fn));
+      prog.log_prob.push_back(target_pe(
+          user_fn_call("rec_sum", {pw::lit_int(10), param_var("theta")})));
+      CompiledModel cm = compile_model(pw::write_portable(prog), DataMap());
+      check(count_call_udf(cm) == 0,
+            "speculative inline: rec_sum(10, theta) emits zero CallUdf ops");
+      double grad = 0.0;
+      const double lp = eval_lp_grad(cm, 2.5, &grad);
+      check(std::abs(lp - 25.0) < 1e-12 && std::abs(grad - 10.0) < 1e-12,
+            "speculative inline: rec_sum(10, 2.5) matches value and grad");
+    }
+    {
+      mir::Program prog = base_program("theta");
+      mir::FunDef fn;
+      fn.name = "fact";
+      fn.arg_names = {"n"};
+      fn.arg_views = {kInt};
+      fn.arg_data_only = {true};
+      fn.results = {kReal};
+      fn.body.push_back(
+          if_stmt(pw::call("Leq__", kInt, {pw::var("n", kInt), pw::lit_int(1)}),
+                  {return_stmt(pw::lit_real(1.0))}));
+      fn.body.push_back(return_stmt(pw::call(
+          "Times__", kReal,
+          {pw::var("n", kInt),
+           user_fn_call("fact",
+                        {pw::call("Minus__", kInt,
+                                  {pw::var("n", kInt), pw::lit_int(1)})})})));
+      prog.fun_defs.push_back(std::move(fn));
+      prog.log_prob.push_back(target_pe(pw::call(
+          "Times__", kReal,
+          {user_fn_call("fact", {pw::lit_int(6)}), param_var("theta")})));
+      CompiledModel cm = compile_model(pw::write_portable(prog), DataMap());
+      check(count_call_udf(cm) == 0,
+            "speculative inline: fact(6) emits zero CallUdf ops");
+      double grad = 0.0;
+      const double lp = eval_lp_grad(cm, 1.5, &grad);
+      check(std::abs(lp - 1080.0) < 1e-10 && std::abs(grad - 720.0) < 1e-10,
+            "speculative inline: fact(6) * 1.5 matches value and grad");
+    }
+
+    // 4b. Exponential fib(15) * theta hits max_ops=512 -> rolls back cleanly
+    //     and falls back to CallUdf with exact value and grad (610).
+    {
+      mir::Program prog = base_program("theta");
+      mir::FunDef fn;
+      fn.name = "fib";
+      fn.arg_names = {"n", "x"};
+      fn.arg_views = {kInt, kReal};
+      fn.arg_data_only = {true, false};
+      fn.results = {kReal};
+      fn.body.push_back(if_stmt(
+          pw::call("Leq__", kInt, {pw::var("n", kInt), pw::lit_int(1)}),
+          {return_stmt(pw::call("Times__", kReal,
+                                {pw::var("n", kInt), param_var("x")}))}));
+      fn.body.push_back(return_stmt(pw::call(
+          "Plus__", kReal,
+          {user_fn_call("fib", {pw::call("Minus__", kInt,
+                                         {pw::var("n", kInt), pw::lit_int(1)}),
+                                param_var("x")}),
+           user_fn_call("fib", {pw::call("Minus__", kInt,
+                                         {pw::var("n", kInt), pw::lit_int(2)}),
+                                param_var("x")})})));
+      prog.fun_defs.push_back(std::move(fn));
+      prog.log_prob.push_back(target_pe(
+          user_fn_call("fib", {pw::lit_int(15), param_var("theta")})));
+      CompiledModel cm = compile_model(pw::write_portable(prog), DataMap());
+      check(
+          count_call_udf(cm) > 0,
+          "speculative inline: fib(15) hits op cap and falls back to CallUdf");
+      double grad = 0.0;
+      const double lp = eval_lp_grad(cm, 2.0, &grad);
+      check(std::abs(lp - 1220.0) < 1e-10 && std::abs(grad - 610.0) < 1e-10,
+            "speculative inline: fib(15) * 2.0 matches value and grad");
+    }
+
+    // 4c. Runtime-branch-guarded recursive call bails on runtime_ifs_ > 0.
+    {
+      mir::Program prog = base_program("theta");
+      mir::FunDef fn;
+      fn.name = "rec_mixed";
+      fn.arg_names = {"n", "x"};
+      fn.arg_views = {kInt, kReal};
+      fn.arg_data_only = {true, false};
+      fn.results = {kReal};
+      fn.body.push_back(
+          if_stmt(pw::call("Leq__", kInt, {pw::var("n", kInt), pw::lit_int(0)}),
+                  {return_stmt(pw::lit_real(0.0))}));
+      fn.body.push_back(if_stmt(
+          pw::call("Greater__", kInt, {param_var("x"), pw::lit_real(0.0)}),
+          {return_stmt(pw::call(
+              "Plus__", kReal,
+              {param_var("x"),
+               user_fn_call("rec_mixed",
+                            {pw::call("Minus__", kInt,
+                                      {pw::var("n", kInt), pw::lit_int(1)}),
+                             param_var("x")})}))}));
+      fn.body.push_back(return_stmt(pw::lit_real(0.0)));
+      prog.fun_defs.push_back(std::move(fn));
+      prog.log_prob.push_back(target_pe(
+          user_fn_call("rec_mixed", {pw::lit_int(5), param_var("theta")})));
+      CompiledModel cm = compile_model(pw::write_portable(prog), DataMap());
+      check(count_call_udf(cm) > 0,
+            "speculative inline: runtime branch bails out to CallUdf");
+      double grad = 0.0;
+      const double lp = eval_lp_grad(cm, 3.0, &grad);
+      check(std::abs(lp - 15.0) < 1e-12 && std::abs(grad - 5.0) < 1e-12,
+            "speculative inline: rec_mixed(5, 3.0) matches value and grad");
+    }
+
+    // 4d. Mutual recursion shares depth budget: (8) inlines, (40) falls back.
+    auto make_mutual = [&](int n_val) {
+      mir::Program prog = base_program("theta");
+      mir::FunDef fa;
+      fa.name = "m_a";
+      fa.arg_names = {"n", "x"};
+      fa.arg_views = {kInt, kReal};
+      fa.arg_data_only = {true, false};
+      fa.results = {kReal};
+      fa.body.push_back(
+          if_stmt(pw::call("Leq__", kInt, {pw::var("n", kInt), pw::lit_int(0)}),
+                  {return_stmt(pw::lit_real(0.0))}));
+      fa.body.push_back(return_stmt(pw::call(
+          "Plus__", kReal,
+          {param_var("x"),
+           user_fn_call("m_b", {pw::call("Minus__", kInt,
+                                         {pw::var("n", kInt), pw::lit_int(1)}),
+                                param_var("x")})})));
+      mir::FunDef fb = fa;
+      fb.name = "m_b";
+      fb.body.clear();
+      fb.body.push_back(
+          if_stmt(pw::call("Leq__", kInt, {pw::var("n", kInt), pw::lit_int(0)}),
+                  {return_stmt(pw::lit_real(0.0))}));
+      fb.body.push_back(return_stmt(pw::call(
+          "Plus__", kReal,
+          {pw::call("Times__", kReal, {pw::lit_real(2.0), param_var("x")}),
+           user_fn_call("m_a", {pw::call("Minus__", kInt,
+                                         {pw::var("n", kInt), pw::lit_int(1)}),
+                                param_var("x")})})));
+      prog.fun_defs.push_back(std::move(fa));
+      prog.fun_defs.push_back(std::move(fb));
+      prog.log_prob.push_back(target_pe(
+          user_fn_call("m_a", {pw::lit_int(n_val), param_var("theta")})));
+      return prog;
+    };
+    {
+      CompiledModel cm =
+          compile_model(pw::write_portable(make_mutual(8)), DataMap());
+      check(count_call_udf(cm) == 0,
+            "speculative inline: mutual m_a(8, theta) emits zero CallUdf ops");
+      double grad = 0.0;
+      const double lp = eval_lp_grad(cm, 2.0, &grad);
+      // 4*(1+2)*theta = 12*theta
+      check(std::abs(lp - 24.0) < 1e-12 && std::abs(grad - 12.0) < 1e-12,
+            "speculative inline: mutual m_a(8, 2.0) matches value and grad");
+    }
+    {
+      CompiledModel cm =
+          compile_model(pw::write_portable(make_mutual(40)), DataMap());
+      check(count_call_udf(cm) > 0,
+            "speculative inline: mutual m_a(40, theta) hits depth cap -> "
+            "CallUdf");
+      double grad = 0.0;
+      const double lp = eval_lp_grad(cm, 2.0, &grad);
+      // 20*(1+2)*theta = 60*theta
+      check(std::abs(lp - 120.0) < 1e-12 && std::abs(grad - 60.0) < 1e-12,
+            "speculative inline: mutual m_a(40, 2.0) matches value and grad");
+    }
+
+    auto if_else_stmt = [&](mir::Expr cond, std::vector<mir::Stmt> then_body,
+                            std::vector<mir::Stmt> else_body) {
+      mir::Stmt st;
+      st.kind = mir::Stmt::IfElse;
+      st.cond = std::move(cond);
+      st.body.push_back(pw::block(std::move(then_body)));
+      st.body.push_back(pw::block(std::move(else_body)));
+      return st;
+    };
+
+    // 4e. Speculative bailout after setting integer value-set facts must roll
+    // back value_sets_ cleanly so subsequent reused ValueIds carry no stale
+    // singleton constants.
+    {
+      mir::Program prog = base_program("theta");
+      mir::FunDef fn;
+      fn.name = "rec_vset_bail";
+      fn.arg_names = {"n", "x"};
+      fn.arg_views = {kInt, kReal};
+      fn.arg_data_only = {true, false};
+      fn.results = {kReal};
+      // Create a runtime int local k with value_set {1, 2} before bailing out
+      // via a depth-exceeding recursive call (n = 35 > 32).
+      mir::Stmt dk;
+      dk.kind = mir::Stmt::Decl;
+      dk.decl_id = "k";
+      dk.decl_type.base = "SInt";
+      fn.body.push_back(dk);
+      mir::Stmt set1;
+      set1.kind = mir::Stmt::Assignment;
+      set1.lhs = "k";
+      set1.rhs = pw::lit_int(1);
+      mir::Stmt set2 = set1;
+      set2.rhs = pw::lit_int(2);
+      fn.body.push_back(if_else_stmt(
+          pw::call("Greater__", kInt, {param_var("x"), pw::lit_real(0.0)}),
+          {set1}, {set2}));
+      fn.body.push_back(if_stmt(
+          pw::call("Leq__", kInt, {pw::var("n", kInt), pw::lit_int(0)}),
+          {return_stmt(pw::call("Plus__", kReal,
+                                {param_var("x"), pw::var("k", kInt)}))}));
+      fn.body.push_back(return_stmt(pw::call(
+          "Plus__", kReal,
+          {pw::var("k", kInt),
+           user_fn_call(
+               "rec_vset_bail",
+               {pw::call("Minus__", kInt, {pw::var("n", kInt), pw::lit_int(1)}),
+                param_var("x")})})));
+      prog.fun_defs.push_back(std::move(fn));
+      prog.log_prob.push_back(target_pe(user_fn_call(
+          "rec_vset_bail", {pw::lit_int(35), param_var("theta")})));
+      // Follow with a fresh runtime integer branch that reuses rolled-back IDs.
+      mir::Stmt dj = dk;
+      dj.decl_id = "j";
+      prog.log_prob.push_back(dj);
+      mir::Stmt jset1 = set1;
+      jset1.lhs = "j";
+      jset1.rhs = pw::lit_int(10);
+      mir::Stmt jset2 = set1;
+      jset2.lhs = "j";
+      jset2.rhs = pw::lit_int(20);
+      prog.log_prob.push_back(if_else_stmt(
+          pw::call("Greater__", kInt, {param_var("theta"), pw::lit_real(0.0)}),
+          {jset1}, {jset2}));
+      prog.log_prob.push_back(target_pe(pw::var("j", kInt)));
+
+      CompiledModel cm = compile_model(pw::write_portable(prog), DataMap());
+      check(count_call_udf(cm) > 0,
+            "speculative inline: rec_vset_bail(35) bails out to CallUdf");
+      Executor ex(std::move(cm.program));
+      double g_pos = 0.0, g_neg = 0.0;
+      ex.params_data()[0] = 2.0;
+      const double lp_pos = ex.gradient(&g_pos);
+      ex.params_data()[0] = -2.0;
+      const double lp_neg = ex.gradient(&g_neg);
+      // theta=2 > 0: k=1 -> 35*1 + (2+1) = 38; j=10 -> total 48, grad=1.
+      // theta=-2 <= 0: k=2 -> 35*2 + (-2+2) = 70; j=20 -> total 90, grad=1.
+      check(std::abs(lp_pos - 48.0) < 1e-12 && std::abs(g_pos - 1.0) < 1e-12 &&
+                std::abs(lp_neg - 90.0) < 1e-12 &&
+                std::abs(g_neg - 1.0) < 1e-12,
+            "speculative inline: value_sets rollback leaves no stale "
+            "constants");
+    }
+
+    // 4f. Post-unwind op budget: a recursion that stays within depth <= 32
+    // while descending but emits > 512 ops on unwind must still bail out to
+    // CallUdf.
+    {
+      mir::Program prog = base_program("theta");
+      mir::FunDef fn;
+      fn.name = "rec_heavy_unwind";
+      fn.arg_names = {"n", "x"};
+      fn.arg_views = {kInt, kReal};
+      fn.arg_data_only = {true, false};
+      fn.results = {kReal};
+      fn.body.push_back(
+          if_stmt(pw::call("Leq__", kInt, {pw::var("n", kInt), pw::lit_int(0)}),
+                  {return_stmt(param_var("x"))}));
+      mir::Stmt dv;
+      dv.kind = mir::Stmt::Decl;
+      dv.decl_id = "v";
+      dv.decl_type.base = "SReal";
+      dv.has_init = true;
+      dv.init = user_fn_call(
+          "rec_heavy_unwind",
+          {pw::call("Minus__", kInt, {pw::var("n", kInt), pw::lit_int(1)}),
+           param_var("x")});
+      fn.body.push_back(dv);
+      // Emit ~30 ops per unwind frame * 25 frames = ~750 ops > 512 budget.
+      for (int k = 0; k < 30; ++k) {
+        mir::Stmt asg;
+        asg.kind = mir::Stmt::Assignment;
+        asg.lhs = "v";
+        asg.rhs = pw::call("Plus__", kReal,
+                           {pw::var("v", kReal),
+                            pw::call("sin", kReal, {pw::var("v", kReal)})});
+        fn.body.push_back(asg);
+      }
+      fn.body.push_back(return_stmt(pw::var("v", kReal)));
+      prog.fun_defs.push_back(std::move(fn));
+      prog.log_prob.push_back(target_pe(user_fn_call(
+          "rec_heavy_unwind", {pw::lit_int(25), param_var("theta")})));
+      CompiledModel cm = compile_model(pw::write_portable(prog), DataMap());
+      check(count_call_udf(cm) > 0,
+            "speculative inline: heavy post-unwind ops exceed 512 budget -> "
+            "CallUdf");
+      double grad = 0.0;
+      const double lp = eval_lp_grad(cm, 0.5, &grad);
+      check(std::isfinite(lp) && std::isfinite(grad),
+            "speculative inline: heavy unwind CallUdf fallback evaluates "
+            "finitely");
+    }
   }
 
   // Direct unit tests for ir::prune_additive_terms (P1 #5).

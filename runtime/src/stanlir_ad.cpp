@@ -2762,7 +2762,8 @@ void ReverseAd::plan_fused_loops() {
       const Op op = m_.op(oi);
       if (!in_non_fused && op.kind == OpKind::For && !(op.law & kForReverse) &&
           op.n_out == 0 && op.n_regions == 1 &&
-          !op_tree_has_dyn(m_, op, info_.region_has_dyn) &&
+          (!op_tree_has_dyn(m_, op, info_.region_has_dyn) ||
+           for_only_1d_dyn_loads(m_, op)) &&
           m_.region(op, 0).args.size() == 1 && has_reverse(oi)) {
         const RegionId body = op.region_id(0);
         bool ok = true;
