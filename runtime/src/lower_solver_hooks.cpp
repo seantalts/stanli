@@ -356,9 +356,184 @@ LSH_COLD bool Lowering::region_laplace(const mir::Expr& e, ir::RegionCalls& c,
   const auto call = mir::laplace_call(e.name);
   if (!call) return false;
   if (!call->is_builtin()) {
-    c.refuse(e.name +
-             ": general user-defined likelihoods in laplace_marginal/latent "
-             "are not supported yet");
+    // General user-defined likelihood:
+    //   laplace_marginal(ll_fun, ll_args..., b, K_fun, K_args... [,
+    //   options...]) laplace_latent_rng(ll_fun, ll_args..., b, K_fun, K_args...
+    //   [, options...]) laplace_latent_solve(ll_fun, ll_args..., b, K_fun,
+    //   K_args... [, options...])
+    const size_t tol_count = call->with_tol ? 6 : 0;
+    if (e.args.size() < 4 + tol_count) c.refuse(e.name + ": too few arguments");
+    if (e.args[0].kind != mir::Expr::Var)
+      c.refuse(e.name + ": likelihood function is not a function name");
+    const mir::FunDef* ll_fun = mir::find_function(fun_defs, e.args[0]);
+    if (ll_fun == nullptr)
+      c.refuse(e.name + ": unknown likelihood function " + e.args[0].name);
+    if (ll_fun->arg_names.empty())
+      c.refuse(e.name + ": likelihood function must take latent theta first");
+
+    const size_t n_ll_args = ll_fun->arg_names.size() - 1;
+    const size_t blk_idx = 1 + n_ll_args;
+    const size_t k_fun_idx = blk_idx + 1;
+    const size_t cov_begin = k_fun_idx + 1;
+    if (e.args.size() < cov_begin + tol_count)
+      c.refuse(e.name + ": argument count does not match likelihood signature");
+    const size_t cov_end = e.args.size() - tol_count;
+    if (e.args[k_fun_idx].kind != mir::Expr::Var)
+      c.refuse(e.name + ": covariance function is not a function name");
+    const mir::FunDef* k_fun = mir::find_function(fun_defs, e.args[k_fun_idx]);
+    if (k_fun == nullptr)
+      c.refuse(e.name + ": unknown covariance function " +
+               e.args[k_fun_idx].name);
+
+    auto as_f64 = [&](const ir::RegionValue& rv) {
+      ir::RegionValue r = rv;
+      if (r.view.is_int) {
+        r.v = c.builder().cast(ir::CastOp::ToF64, c.materialize(r));
+        r.view.is_int = false;
+      }
+      return r;
+    };
+
+    const ir::RegionValue blk = c.value(e.args[blk_idx]);
+    if (!region_scalar(blk))
+      c.refuse(e.name + ": hessian_block_size must be a scalar integer");
+
+    // Infer n_theta from theta_0 (for *_tol) or from covariance matrix shape.
+    int64_t n_theta = -1;
+    ir::RegionValue t0;
+    if (call->with_tol) {
+      t0 = c.value(e.args[cov_end]);
+      if (t0.view.kind != ViewKind::Vector)
+        c.refuse(e.name + ": theta_0 must be a vector");
+      n_theta = t0.view.len;
+    } else if (call->is_rng && e.unsized.leaf == mir::UnsizedLeaf::Vector) {
+      // Fall through to K_fun probing below if dynamic.
+    }
+
+    auto spec = std::make_shared<LaplaceMarginalSpec>();
+    spec->callback_name = mir::function_key(*k_fun);
+    spec->likelihood = mir::LaplaceLikelihood::General;
+    spec->with_tol = call->with_tol;
+    spec->is_rng = call->is_rng;
+    spec->is_solve = call->is_solve;
+
+    int cov_param_count = 0;
+    const ir::RegionValue cov_theta = region_callback_theta(
+        c, e, cov_begin, cov_end, *spec, &cov_param_count);
+    spec->cov_theta_len = cov_param_count;
+
+    // Compile K_fun once (probing output matrix dimension when n_theta == -1).
+    const bool values_only =
+        call->is_rng || call->is_solve || in_write_array || c.values_only();
+    const uint8_t cov_act = !values_only && cov_param_count > 0
+                                ? LaplaceMarginalSpec::kCovActive
+                                : 0u;
+    compile_callback_program(*spec, CallbackFamily::Covariance, *k_fun,
+                             fun_defs, n_theta > 0 ? (int)n_theta : 0,
+                             spec->args, cov_act == 0u || values_only,
+                             higher_order_hook());
+    if (!spec->prog)
+      refuse_callback("the covariance function " + spec->callback_name,
+                      spec->prog_why);
+    if (n_theta < 0) {
+      // Covariance matrix outputs n_theta * n_theta entries.
+      int64_t total_out = 0;
+      for (const auto& o : spec->prog->outs) total_out += o.len;
+      int64_t d = 0;
+      while (d * d < total_out) ++d;
+      if (d <= 0 || d * d != total_out)
+        c.refuse(e.name + ": covariance function must return a square matrix");
+      n_theta = d;
+    }
+    spec->n_theta = n_theta;
+
+    // Pack ll_args using a separate RetainedCallback descriptor.
+    RetainedCallback ll_cb;
+    int ll_eta_count = 0;
+    const ir::RegionValue ll_eta =
+        region_callback_theta(c, e, 1, 1 + n_ll_args, ll_cb, &ll_eta_count);
+    spec->ll_eta_len = ll_eta_count;
+
+    const bool need_h2 = !values_only;
+    auto ll_res = ir::compile_laplace_ll_programs(
+        *ll_fun, fun_defs, (int)n_theta, ll_cb.args, ll_cb.x_r, need_h2,
+        higher_order_hook());
+    if (!ll_res.ok)
+      refuse_callback("the likelihood function " + mir::function_key(*ll_fun),
+                      ll_res.why);
+
+    auto lp = std::make_shared<LaplaceGeneralPrograms>();
+    lp->primal = std::move(ll_res.primal);
+    lp->jvp = std::move(ll_res.jvp);
+    lp->h2 = std::move(ll_res.h2);
+    lp->n_theta = ll_res.n_theta;
+    lp->n_eta = ll_res.n_eta;
+    lp->n_xr = ll_res.n_xr;
+    lp->x_r = std::move(ll_res.x_r);
+    lp->theta_off = ll_res.theta_off;
+    lp->eta_off = ll_res.eta_off;
+    lp->xr_off = ll_res.xr_off;
+    lp->jvp_v1_off = ll_res.jvp_v1_off;
+    lp->h2_v1_off = ll_res.h2_v1_off;
+    lp->h2_v2_off = ll_res.h2_v2_off;
+    lp->primal_in_len = ll_res.primal_in_len;
+    lp->jvp_in_len = ll_res.jvp_in_len;
+    lp->h2_in_len = ll_res.h2_in_len;
+    spec->ll_progs = std::move(lp);
+
+    const uint8_t eta_act =
+        !values_only && ll_eta_count > 0 ? LaplaceMarginalSpec::kEtaActive : 0u;
+    const uint8_t variant = (call->is_rng || call->is_solve)
+                                ? 0u
+                                : static_cast<uint8_t>(eta_act | cov_act);
+
+    // Pack into at most 4 inputs (KernelCtx::in[6]):
+    //   in[0]: controls ([block_size] or [block_size, tol, max_num_steps,
+    //                    solver, max_ls, allow_fallthrough])
+    //   optional theta_0 (iff with_tol)
+    //   optional ll_eta (iff ll_eta_len > 0)
+    //   optional cov_theta (iff cov_theta_len > 0)
+    std::vector<ir::RegionValue> inputs;
+    std::vector<ir::ValueId> ctrl_parts{c.materialize(as_f64(blk))};
+    if (call->with_tol) {
+      for (size_t k = 1; k < 6; ++k) {
+        ir::RegionValue cv = c.value(e.args[cov_end + k]);
+        if (!region_scalar(cv))
+          c.refuse(e.name + ": laplace options field must be scalar");
+        ctrl_parts.push_back(c.materialize(as_f64(cv)));
+      }
+    }
+    inputs.push_back(region_vector(c.builder().concat(ctrl_parts),
+                                   (int64_t)ctrl_parts.size()));
+    if (call->with_tol) inputs.push_back(as_f64(t0));
+    uint8_t in_mask = 0u;
+    if (ll_eta_count > 0) {
+      if (eta_act) in_mask |= static_cast<uint8_t>(1u << inputs.size());
+      inputs.push_back(ll_eta);
+    }
+    if (cov_param_count > 0) {
+      if (cov_act) in_mask |= static_cast<uint8_t>(1u << inputs.size());
+      inputs.push_back(cov_theta);
+    }
+
+    ir::OuterValue result;
+    if (call->is_solve) {
+      result.kind = ViewKind::Vector;
+      result.len = n_theta + n_theta * n_theta;
+      *out = c.kernel(OP_LAPLACE_LATENT_SOLVE, inputs, result, 0u, 0u, {}, spec,
+                      e.name);
+    } else if (call->is_rng) {
+      result.kind = ViewKind::Vector;
+      result.len = n_theta;
+      *out = c.kernel(OP_LAPLACE_LATENT_RNG, inputs, result, 0u, 0u, {}, spec,
+                      e.name);
+    } else {
+      result.kind = ViewKind::Flat;
+      result.len = 1;
+      *out = c.kernel(OP_LAPLACE_MARGINAL, inputs, result, variant, in_mask, {},
+                      spec, e.name);
+    }
+    return true;
   }
   const bool has_phi = call->has_phi();
   const size_t k_fun_idx = has_phi ? 5 : 4;

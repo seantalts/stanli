@@ -91,6 +91,7 @@ set(STANLI_IR_SOURCES
   runtime/src/unity_stanlir_core.cpp
   runtime/src/unity_stanlir_run.cpp
   runtime/src/stanlir_ad.cpp
+  runtime/src/stanlir_tangent.cpp
   runtime/src/unity_stanlir_passes.cpp
   runtime/src/stanlir_interp.cpp
   runtime/src/stanlir_runner.cpp

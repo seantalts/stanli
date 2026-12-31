@@ -820,6 +820,10 @@ inline std::optional<LaplaceCall> laplace_call(std::string_view name) {
   bool is_rng = false;
   bool is_solve = false;
   std::string_view base;
+  if (name == "laplace_marginal")
+    return LaplaceCall{LaplaceLikelihood::General, false, false, false};
+  if (name == "laplace_marginal_tol")
+    return LaplaceCall{LaplaceLikelihood::General, true, false, false};
   if (name.rfind("laplace_marginal_", 0) == 0) {
     base = name.substr(17);
     bool lpmf = false, lupmf = false;
@@ -828,6 +832,8 @@ inline std::optional<LaplaceCall> laplace_call(std::string_view name) {
     if (!lpmf && !lupmf) return {};
   } else if (name.rfind("laplace_latent_", 0) == 0) {
     base = name.substr(15);
+    if (base == "rng")
+      return LaplaceCall{LaplaceLikelihood::General, false, true, false};
     base = strip_suffix(base, "_rng", &is_rng);
     if (!is_rng) {
       if (base == "solve")
