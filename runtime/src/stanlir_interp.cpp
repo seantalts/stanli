@@ -5395,6 +5395,7 @@ const DynKernelSpec* dyn_kernel_spec(uint16_t opcode) noexcept {
       {OP_VARIANCE, dk_red1_shape, dk_lse_scratch, dk_no_idata, true},
       {OP_CHOLESKY, dk_chol_shape, dk_zero_scratch, dk_chol_idata, false},
       {OP_DETERMINANT, dk_det_shape, dk_zero_scratch, dk_chol_idata, false},
+      {OP_NORM2, dk_red1_shape, dk_zero_scratch, dk_no_idata, false},
       {OP_MULTI_NORMAL_CHOL_LPDF, dk_mvn_chol_shape, dk_mvn_scratch,
        dk_mvn_idata, true},
       {OP_MDIVIDE_LEFT_TRI_LOW, dk_tri_low_shape, dk_zero_scratch,

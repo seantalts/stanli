@@ -1380,6 +1380,7 @@ void suite_kernels(EvidenceReporter& rep) {
       stanli::OP_VARIANCE,
       stanli::OP_CHOLESKY,
       stanli::OP_DETERMINANT,
+      stanli::OP_NORM2,
       stanli::OP_MULTI_NORMAL_CHOL_LPDF,
       stanli::OP_MDIVIDE_LEFT_TRI_LOW,
       stanli::OP_QUAD_FORM,
