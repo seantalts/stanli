@@ -6123,6 +6123,178 @@ void test_mixed_static_and_dyn_loop_tables() {
               std::fabs(got_staged.second - want.second) <= 1e-12);
 }
 
+void test_unswitch_bounds() {
+  auto count_kind = [](const Prog& p, OpKind kind) {
+    int c = 0;
+    std::function<void(RegionId)> walk = [&](RegionId r) {
+      for (OpId oi : p.m.region(r).ops) {
+        const Op op = p.m.op(oi);
+        if (op.kind == kind) ++c;
+        for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+      }
+    };
+    walk(p.m.functions[p.fn].body);
+    return c;
+  };
+
+  // 1. Minimum savings gate: a single trivial Select (0 heavy ops, <8 ops,
+  //    <20% of body) must not unswitch.
+  const Prog trivial = build([](Builder& b) {
+    const ValueId v = b.param(Type::vec(8));
+    const ValueId flag = b.param(Type::scalar());
+    const ValueId c = b.cmp(CmpOp::Gt, flag, b.constant(0.0));
+    const ValueId y = b.param(Type::scalar());
+    const ValueId z = b.param(Type::scalar());
+    b.for_loop(i32(b, 0), i32(b, 7), {},
+               [&](ValueId i, const std::vector<ValueId>&) {
+                 const ValueId e = b.extract(v, {i});
+                 const ValueId a1 = add(b, e, b.constant(1.0));
+                 const ValueId a2 = mul(b, a1, b.constant(2.0));
+                 const ValueId a3 = add(b, a2, b.constant(3.0));
+                 const ValueId a4 = mul(b, a3, b.constant(4.0));
+                 const ValueId a5 = add(b, a4, b.constant(5.0));
+                 const ValueId s = b.select(c, y, z);
+                 b.target_add(add(b, a5, s));
+                 return std::vector<ValueId>{};
+               });
+  });
+  {
+    Prog after = trivial;
+    PassOptions opt;
+    const int n = pass_unswitch_loops(after.m, after.fn, opt);
+    expect_count("trivial select loop not unswitched", n, 0);
+    expect_count("trivial select loop stays single For",
+                 count_kind(after, OpKind::For), 1);
+  }
+
+  // 2. Depth cap: 4 invariant If conditions must cap at unswitch_max_depth (2),
+  //    producing at most 4 loop copies (not 16).
+  const Prog deep = build([](Builder& b) {
+    const ValueId v = b.param(Type::vec(4));
+    const ValueId p0 = b.param(Type::scalar());
+    const ValueId p1 = b.param(Type::scalar());
+    const ValueId p2 = b.param(Type::scalar());
+    const ValueId p3 = b.param(Type::scalar());
+    const ValueId c0 = b.cmp(CmpOp::Gt, p0, b.constant(0.0));
+    const ValueId c1 = b.cmp(CmpOp::Gt, p1, b.constant(0.0));
+    const ValueId c2 = b.cmp(CmpOp::Gt, p2, b.constant(0.0));
+    const ValueId c3 = b.cmp(CmpOp::Gt, p3, b.constant(0.0));
+    b.for_loop(i32(b, 0), i32(b, 3), {},
+               [&](ValueId i, const std::vector<ValueId>&) {
+                 const ValueId e = b.extract(v, {i});
+                 b.if_else(
+                     c0,
+                     [&] {
+                       b.target_add(add(b, e, b.constant(1.0)));
+                       return std::vector<ValueId>{};
+                     },
+                     [&] { return std::vector<ValueId>{}; });
+                 b.if_else(
+                     c1,
+                     [&] {
+                       b.target_add(add(b, e, b.constant(2.0)));
+                       return std::vector<ValueId>{};
+                     },
+                     [&] { return std::vector<ValueId>{}; });
+                 b.if_else(
+                     c2,
+                     [&] {
+                       b.target_add(add(b, e, b.constant(3.0)));
+                       return std::vector<ValueId>{};
+                     },
+                     [&] { return std::vector<ValueId>{}; });
+                 b.if_else(
+                     c3,
+                     [&] {
+                       b.target_add(add(b, e, b.constant(4.0)));
+                       return std::vector<ValueId>{};
+                     },
+                     [&] { return std::vector<ValueId>{}; });
+                 return std::vector<ValueId>{};
+               });
+  });
+  {
+    Prog after = deep;
+    PassOptions opt;
+    const int n = pass_unswitch_loops(after.m, after.fn, opt);
+    expect_true("deep loop unswitches at least once", n >= 1);
+    const int n_fors = count_kind(after, OpKind::For);
+    expect_true("deep loop capped at <= 4 For copies", n_fors <= 4);
+    check_parity("deep loop unswitch parity", deep, after,
+                 {{0.1, 0.2, 0.3, 0.4, 1.0, -1.0, 1.0, -1.0},
+                  {0.1, 0.2, 0.3, 0.4, -1.0, 1.0, -1.0, 1.0}},
+                 1e-12, true);
+  }
+
+  // 3. Body op cap: a loop with > 256 body ops must not be unswitched.
+  const Prog big = build([](Builder& b) {
+    const ValueId x = b.param(Type::scalar());
+    const ValueId flag = b.param(Type::scalar());
+    const ValueId c = b.cmp(CmpOp::Gt, flag, b.constant(0.0));
+    b.for_loop(i32(b, 0), i32(b, 3), {},
+               [&](ValueId, const std::vector<ValueId>&) {
+                 ValueId acc = x;
+                 for (int k = 0; k < 260; ++k)
+                   acc = add(b, acc, b.constant(1.0));
+                 b.if_else(
+                     c,
+                     [&] {
+                       b.target_add(b.unary(UnaryOp::Exp, acc));
+                       return std::vector<ValueId>{};
+                     },
+                     [&] { return std::vector<ValueId>{}; });
+                 return std::vector<ValueId>{};
+               });
+  });
+  {
+    Prog after = big;
+    PassOptions opt;
+    const int n = pass_unswitch_loops(after.m, after.fn, opt);
+    expect_count("oversized loop (>256 ops) not unswitched", n, 0);
+  }
+}
+
+void test_has_observable_effect_rollback() {
+  Module m;
+  Builder b(m);
+  b.begin_function(FunctionRole::LogProb);
+  expect_true("initially no observable effect", !m.has_observable_effect);
+  const Builder::Mark mk0 = b.mark();
+  b.print("hi");
+  expect_true("Print sets has_observable_effect", m.has_observable_effect);
+  b.rollback(mk0);
+  expect_true("rollback clears has_observable_effect",
+              !m.has_observable_effect);
+  const Builder::Mark mk1 = b.mark();
+  MessageSpec spec;
+  spec.chunks = {"unsupported"};
+  b.unsupported_check(spec);
+  expect_true("non-effectful Reject does not set has_observable_effect",
+              !m.has_observable_effect);
+  b.rollback(mk1);
+  // Explicit replace_op / or_op_flags with an effectful Print must update flag.
+  Op p;
+  p.kind = OpKind::Print;
+  p.flags = 0;
+  const OpId pid = m.add_op(p);
+  expect_true("Print without kEffect leaves flag false",
+              !m.has_observable_effect);
+  m.or_op_flags(pid, kEffect);
+  expect_true("or_op_flags(kEffect) on Print sets flag",
+              m.has_observable_effect);
+  b.rollback(mk0);
+  expect_true("rollback after or_op_flags clears flag",
+              !m.has_observable_effect);
+  Op p2;
+  p2.kind = OpKind::FatalError;
+  p2.flags = kEffect;
+  const OpId pid2 = m.add_op(Op{});
+  expect_true("empty op leaves flag false", !m.has_observable_effect);
+  m.replace_op(pid2, p2);
+  expect_true("replace_op with effectful FatalError sets flag",
+              m.has_observable_effect);
+}
+
 int main() {
   return run_pass_cases(
       "test_stanlir_passes_loops",
@@ -6176,5 +6348,8 @@ int main() {
           {"hoist_shared_loop_cones", test_hoist_shared_loop_cones},
           {"mixed_static_and_dyn_loop_tables",
            test_mixed_static_and_dyn_loop_tables},
+          {"unswitch_bounds", test_unswitch_bounds},
+          {"has_observable_effect_rollback",
+           test_has_observable_effect_rollback},
       });
 }
