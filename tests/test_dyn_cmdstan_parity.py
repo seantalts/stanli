@@ -194,7 +194,8 @@ def replay_refs(fixtures_dir: pathlib.Path, refs_path: pathlib.Path,
     if not check_bin.is_file():
         raise SystemExit(f"stanli_check not found: {check_bin}")
     models_ref, recorded = verify_refs.load_refs(refs_path)
-    drift = verify_refs.pin_drift(recorded, ("cmdstan", "stan", "math"))
+    required_pins = ("cmdstan", "stan", "math", "stanc3")
+    drift = verify_refs.pin_drift(recorded, required_pins)
     if drift:
         raise SystemExit(f"{refs_path}: {drift}")
     points = DEFAULT_POINTS
@@ -215,6 +216,12 @@ def replay_refs(fixtures_dir: pathlib.Path, refs_path: pathlib.Path,
             ref = models_ref.get(name)
             if ref is None:
                 print(f"  FAIL {name:30s} missing from refs archive")
+                failed += 1
+                continue
+            eff_recorded = ref.get("recorded", recorded)
+            model_drift = verify_refs.pin_drift(eff_recorded, required_pins)
+            if model_drift:
+                print(f"  FAIL {name:30s} {model_drift}")
                 failed += 1
                 continue
             if ref.get("source_sha256") != source_digest(stan) or ref.get("data_sha256") != source_digest(data):

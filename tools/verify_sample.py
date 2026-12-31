@@ -405,7 +405,7 @@ def record_local(model, stan, dj, exe, strict, allow_rejects=False):
     """One local corpus entry, from CmdStan alone."""
     points = {}
     for point in POINTS:
-        _, ref_status = check_status.run_check(
+        proc, ref_status = check_status.run_check(
             [str(exe), str(dj), "--point", str(point)], timeout=600)
         ref = ref_status.point_lp_grad(point)
         wa = _wa_csv_pair(ref_status.point_wa(point))
@@ -416,10 +416,19 @@ def record_local(model, stan, dj, exe, strict, allow_rejects=False):
         if not accepted(ref):
             if not allow_rejects:
                 raise ValueError(f"CmdStan rejects {model} at point {point}")
-            rec = ref_status.points.get(point) or {}
+            if proc.returncode != 0 or ref_status.torn:
+                raise RuntimeError(
+                    f"CmdStan driver failed for {model} at point {point}: "
+                    f"rc={proc.returncode} torn={ref_status.torn}")
+            rec = ref_status.points.get(point)
+            err_cls = str(rec.get("error", "")).strip() if isinstance(rec, dict) else ""
+            if not isinstance(rec, dict) or rec.get("ok") is not False or not err_cls:
+                raise RuntimeError(
+                    f"CmdStan rejection missing explicit error class for {model} "
+                    f"at point {point}: {rec!r}")
             msg = str(rec.get("message", "")).replace(str(REPO) + "/", "")
             points[str(point)] = {
-                "error": str(rec.get("error", "")),
+                "error": err_cls,
                 "message": msg,
             }
             continue

@@ -1004,11 +1004,22 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
     comp_failed = (status.compile is not None
                    and status.compile.get("ok") is False)
     if "values" not in pt:
+        want_err = str(pt.get("error") or "").strip().lower()
         if record is not None and record.get("ok") is False:
+            if want_err:
+                got_err = str(record.get("error") or "").strip().lower()
+                if got_err != want_err:
+                    return ("REJECT_CLASS_MISMATCH", 0.0, 0, 0,
+                            f"point {point}: CmdStan rejected with {want_err}, "
+                            f"stanli rejected with {got_err or '<empty>'}")
             return ("OK", 0.0, 0, 0, "")
         if record is not None and record.get("ok") is True:
             lp_grad = record.get("lp_grad") or []
             if not accepted(lp_grad):
+                if want_err:
+                    return ("REJECT_CLASS_MISMATCH", 0.0, 0, 0,
+                            f"point {point}: CmdStan rejected with {want_err}, "
+                            "stanli returned all-NaN without rejecting")
                 return ("OK", 0.0, 0, 0, "")
             return ("POINT_NOT_REJECTED", 0.0, 0, 0,
                     f"point {point}: CmdStan rejects it, stanli returned "
