@@ -2844,11 +2844,16 @@ int memo_distinct_loop_ops(Module& m, uint32_t fn_idx) {
       const auto d_const = new_const(m, vt, d_vals.data());
       before[foi.v].push_back(d_const.first);
 
-      // Widening a scalar loop op into a hoisted table can disable ReverseAd's
-      // automatic compensation threshold on the indexed accumulation, so always
-      // stamp kRequiresCompensatedAdjoint on hoisted producers.
-      const uint8_t hoist_flags =
-          static_cast<uint8_t>(op.flags | kRequiresCompensatedAdjoint);
+      // Only stamp kRequiresCompensatedAdjoint when the original scalar loop
+      // op would have folded compensated (n_trips >= kFoldMinTerms, or inside
+      // an enclosing region that may itself be a loop). Avoids forcing TwoSum
+      // indexed scatters on short top-level loops (e.g. N < 256).
+      const bool need_comp =
+          folds_compensated(m.functions[fn_idx].role, n_trips, /*size=*/1,
+                            /*in_loop=*/true) ||
+          (I.op_region[foi.v] != m.functions[fn_idx].body);
+      const uint8_t comp_bit = need_comp ? kRequiresCompensatedAdjoint : 0;
+      const uint8_t hoist_flags = static_cast<uint8_t>(op.flags | comp_bit);
       ValueId tbl{};
       if (is_bin) {
         tbl = add_value(m, vt);
@@ -2866,8 +2871,7 @@ int memo_distinct_loop_ops(Module& m, uint32_t fn_idx) {
           const ValueId i1 = pre_inv_left ? d_const.second : pre_inv;
           const OpId pop = add_op(m, OpKind::Binary, (uint16_t)pre_bin,
                                   {i0, i1}, {ux}, pre_aux, pre_law);
-          m.set_op_flags(pop, static_cast<uint8_t>(
-                                  pre_flags | kRequiresCompensatedAdjoint));
+          m.set_op_flags(pop, static_cast<uint8_t>(pre_flags | comp_bit));
           before[foi.v].push_back(pop);
         }
         tbl = add_value(m, vt);
