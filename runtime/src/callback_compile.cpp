@@ -46,7 +46,7 @@ bool compile_callback_program(
     std::vector<double> x_r;
     size_t at = 0;
     for (const RhsArg& a : args) {
-      if (a.is_param || a.is_int) continue;
+      if (a.is_param || a.is_int || a.is_dyn) continue;
       const size_t len = static_cast<size_t>(a.len);
       if (at + len > spec.x_r.size())
         throw std::logic_error("callback data arguments overrun x_r");
