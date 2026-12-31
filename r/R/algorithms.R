@@ -52,11 +52,12 @@ fit_specs <- list(
                       "nutpie's mass matrix is not one another run can start",
                       "from"))),
   walnuts = list(engine = "walnuts", stan_metric = FALSE,
-                 no_metric = paste("a fit from sample_walnuts() has no Stan",
-                                   "inverse metric: WALNUTS does not report",
-                                   "the metric it adapts"),
+                 no_metric = paste("this WALNUTS fit does not carry the",
+                                   "adapted inverse metric; sample with the",
+                                   "current Stanli version and runtime"),
                  resumable = FALSE, special = "lp__",
-                 diagnostics = character(0),
+                 diagnostics = c(nuts_diagnostics, "rev_fail__",
+                                 "max_halvings__"),
                  rstan = list(method = "sampling", algorithm = "WALNUTS"),
                  sampler_t = "WALNUTS"),
   fixed_param = list(stan_metric = FALSE, resumable = FALSE, special = "lp__",
@@ -141,10 +142,14 @@ validate_stanli_fit <- function(x, metadata = c("sampling", "warmup"),
   w <- if (is.null(x$warmup_draws)) saved else x$warmup_draws
   sampler_columns <- dimnames(x$sampler)[[3L]]
   needed <- if (sampling) c(spec$special, spec$diagnostics) else "lp__"
+  # Legacy saved WALNUTS fits carry only lp__ and stepsize__.
+  cols_ok <- all(needed %in% sampler_columns) ||
+    (sampling && identical(spec$engine, "walnuts") &&
+       identical(sampler_columns, c("lp__", "stepsize__")))
   agree <- length(d) == 3L && length(dim(x$sampler)) == 3L &&
     identical(dim(x$sampler)[1:2], d[1:2]) &&
     (!length(x$columns) || identical(dimnames(x$draws)[[3L]], x$columns)) &&
-    all(needed %in% sampler_columns) &&
+    cols_ok &&
     length(w) == 1L && is.numeric(w) && is.finite(w) && w >= 0 &&
     w == floor(w) && w < d[1L]
   if (agree && sampling) {

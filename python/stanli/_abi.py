@@ -322,6 +322,10 @@ stanli_walnuts_opts._fields_ = [
     ("init", ctypes.POINTER(ctypes.c_double)),
     ("num_threads", ctypes.c_int),
     ("refresh", ctypes.c_int),
+    ("inv_metric", ctypes.POINTER(ctypes.c_double)),
+    ("warmup_seconds", ctypes.POINTER(ctypes.c_double)),
+    ("sampling_seconds", ctypes.POINTER(ctypes.c_double)),
+    ("walnuts_stats", ctypes.POINTER(ctypes.c_double)),
 ]
 
 stanli_pathfinder_init_opts._fields_ = [

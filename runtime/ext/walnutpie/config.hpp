@@ -696,10 +696,10 @@ class WarmupConfigBuilder {
    * @param[in] v The mass matrix estimator initial count.
    * @return This builder for chaining.
    * @throw std::invalid_argument If the initial count is not finite and
-   * positive.
+   * greater than one.
    */
   WarmupConfigBuilder& mass_init_count(double v) {
-    detail::validate_finite_positive(v, "mass_init_count");
+    detail::validate_finite_gt1(v, "mass_init_count");
     cfg_.mass_init_count_ = v;
     return *this;
   }
@@ -948,7 +948,7 @@ class SamplingConfig {
   std::size_t max_iter_ = 1000;
   std::size_t max_trajectory_doublings_ = 5;
   std::size_t max_step_halvings_ = 5;
-  double max_hamiltonian_error_ = 0.5;
+  double max_hamiltonian_error_ = 2.0;
   std::size_t min_micro_steps_ = 1;
   double rhat_converge_tol_ = 1.01;
 };

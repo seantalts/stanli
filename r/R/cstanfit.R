@@ -19,8 +19,8 @@
 #'   CmdStanR's CSV order may differ.
 #' * `$metadata()` includes iteration counts **before** thinning, `thin`,
 #'   `save_warmup`, variable names, chain IDs, and sampler settings, including
-#'   `metric` (`NA` for a fit from [sample_walnuts()],
-#'   whose sampler does not adapt a Stan metric), `step_size_adaptation` (the
+#'   `metric` (`"diag_e"` for current [sample_walnuts()] fits, `NA` for
+#'   legacy ones without a recorded metric), `step_size_adaptation` (the
 #'   step size each chain holds after warmup, `NA` when unavailable) and
 #'   `adapt_engaged` (1 or 0).
 #' * `$inv_metric(matrix = TRUE)` returns the inverse metric each chain holds
@@ -95,7 +95,9 @@ cstan_summary <- function(x, variables = NULL, ...) {
 
 # CmdStanR lists the diagnostics in alphabetical order.
 cstan_diagnostic_names <- function(x) {
-  sort(fit_spec(x)$diagnostics, method = "radix")
+  diags <- sort(fit_spec(x)$diagnostics, method = "radix")
+  present <- dimnames(x$sampler)[[3L]]
+  if (all(diags %in% present)) diags else character(0)
 }
 
 cstan_diagnostics <- function(x, inc_warmup = FALSE, format = "draws_array") {
@@ -128,7 +130,7 @@ cstan_metadata <- function(x) {
 cstan_inv_metric <- function(x, matrix = TRUE) {
   check_flag(matrix, "matrix")
   spec <- fit_spec(x)
-  if (!is.null(spec$no_metric)) stop(spec$no_metric, call. = FALSE)
+  if (is.null(x$inv_metric) && !is.null(spec$no_metric)) stop(spec$no_metric, call. = FALSE)
   if (is.null(x$metric) || length(x$inv_metric) != x$chains ||
       (x$metric != "unit_e" && any(vapply(x$inv_metric, is.null, logical(1)))))
     stop("this fit does not carry the adapted inverse metric; sample with ",

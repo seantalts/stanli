@@ -1051,7 +1051,7 @@ int stanli_constrain(stanli_model* m, const double* q, double* out);
 /* WALNUTS (within-orbit adaptive step-length NUTS, arXiv:2506.18746)
  * multi-chain sampler. Call stanli_walnuts_opts_init before setting fields:
  * seed 1, chains 1, chain_id 1, warmup 1000, samples 1000, max_error 0
- * (runtime default 0.5), init_radius 2, random starts, 1 thread, refresh 0.
+ * (runtime default 2.0), init_radius 2, random starts, 1 thread, refresh 0.
  *
  * `draws`, `stats`, and `values` are chain-major and each may be null.
  * `chain_seconds`, when non-null, receives `opts->chains` per-chain wall
@@ -1073,11 +1073,17 @@ typedef struct {
   int chain_id; /* id of the first chain; chain c uses chain_id + c */
   int warmup;
   int samples;
-  double max_error;   /* <= 0 uses the runtime default (0.5) */
+  double max_error;   /* <= 0 uses the runtime default (2.0) */
   double init_radius; /* uniform(-r, r) on the unconstrained scale */
   const double* init; /* chains * n_unconstrained, or null for random starts */
   int num_threads;    /* honoured only when stanli_thread_safe(); default 1 */
   int refresh;        /* progress interval; 0 disables progress callbacks */
+  /* Appended optional output buffers; older callers with smaller struct_size
+   * leave these null. */
+  double* inv_metric;       /* chains * n_unconstrained diagonal, or null */
+  double* warmup_seconds;   /* chains, or null */
+  double* sampling_seconds; /* chains, or null */
+  double* walnuts_stats;    /* chains * samples * 2: rev_fail__, max_halvings__ */
 } stanli_walnuts_opts;
 void stanli_walnuts_opts_init(stanli_walnuts_opts* o);
 int stanli_sample_walnuts(stanli_model* m, const stanli_walnuts_opts* opts,

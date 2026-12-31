@@ -7,8 +7,8 @@
 stanli_diagnose(fit)
 }
 \arguments{
-\item{fit}{A \code{stanli_fit} from NUTS. The other algorithms have no chains
-to diagnose.}
+\item{fit}{A \code{stanli_fit} from NUTS or WALNUTS. The other algorithms
+have no chains to diagnose.}
 }
 \value{
 A character string of class \code{"stanli_diagnose"} containing the

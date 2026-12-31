@@ -277,6 +277,10 @@ static const stanli_field_layout k_layouts[] = {
   LAYOUT(stanli_walnuts_opts, init),
   LAYOUT(stanli_walnuts_opts, num_threads),
   LAYOUT(stanli_walnuts_opts, refresh),
+  LAYOUT(stanli_walnuts_opts, inv_metric),
+  LAYOUT(stanli_walnuts_opts, warmup_seconds),
+  LAYOUT(stanli_walnuts_opts, sampling_seconds),
+  LAYOUT(stanli_walnuts_opts, walnuts_stats),
   LAYOUT(stanli_optimize_opts, struct_size),
   LAYOUT(stanli_optimize_opts, seed),
   LAYOUT(stanli_optimize_opts, chain_id),
@@ -2528,30 +2532,39 @@ SEXP stanli_r_walnuts(SEXP m, SEXP optlist, SEXP inits, SEXP keep_cols) {
   int64_t n_keep = width;
   const int* col_idx = parse_keep_cols(keep_cols, width, &n_keep);
   const int ncols = p_n_sampler_columns();
-  int lp_col = -1, step_col = -1;
-  for (int c = 0; c < ncols; ++c) {
-    const char* name = p_sampler_column_name(c);
-    if (strcmp(name, "lp__") == 0) lp_col = c;
-    if (strcmp(name, "stepsize__") == 0) step_col = c;
-  }
-  if (lp_col < 0 || step_col < 0)
-    error("runtime does not report lp__ and stepsize__ sampler columns");
+  const int total_scols = ncols + 2;
 
   const size_t raw_len = checked_draw_count(nchain, samples, n, "walnuts raw");
   const size_t vals_len =
       checked_draw_count(nchain, samples, width, "walnuts draws");
   const size_t stats_len =
       checked_draw_count(nchain, samples, ncols, "walnuts stats");
+  const size_t extra_len =
+      checked_draw_count(nchain, samples, 2, "walnuts extra stats");
+  const size_t metric_len =
+      checked_draw_count(nchain, n, 1, "walnuts inv_metric");
   double* raw_buf = (double*)R_alloc(raw_len > 0 ? raw_len : 1, sizeof(double));
   double* vals_buf =
       (double*)R_alloc(vals_len > 0 ? vals_len : 1, sizeof(double));
   double* stats_buf =
       (double*)R_alloc(stats_len > 0 ? stats_len : 1, sizeof(double));
+  double* extra_buf =
+      (double*)R_alloc(extra_len > 0 ? extra_len : 1, sizeof(double));
+  for (size_t i = 0; i < extra_len; ++i) extra_buf[i] = NA_REAL;
 
-  SEXP sampler = PROTECT(alloc3DArray(REALSXP, (int)samples, (int)nchain, 2));
+  SEXP sampler =
+      PROTECT(alloc3DArray(REALSXP, (int)samples, (int)nchain, total_scols));
   double* samp_out = REAL(sampler);
   const R_xlen_t plane = (R_xlen_t)samples * (R_xlen_t)nchain;
   SEXP seconds = PROTECT(allocVector(REALSXP, (R_xlen_t)nchain));
+  SEXP warmup_seconds = PROTECT(allocVector(REALSXP, (R_xlen_t)nchain));
+  SEXP sampling_seconds = PROTECT(allocVector(REALSXP, (R_xlen_t)nchain));
+  SEXP inv_metric = PROTECT(allocVector(REALSXP, (R_xlen_t)metric_len));
+  for (int32_t c = 0; c < nchain; ++c) {
+    REAL(warmup_seconds)[c] = NA_REAL;
+    REAL(sampling_seconds)[c] = NA_REAL;
+  }
+  for (size_t i = 0; i < metric_len; ++i) REAL(inv_metric)[i] = NA_REAL;
 
   stanli_walnuts_opts wo;
   p_walnuts_opts_init(&wo);
@@ -2565,6 +2578,10 @@ SEXP stanli_r_walnuts(SEXP m, SEXP optlist, SEXP inits, SEXP keep_cols) {
   wo.init = has_inits ? REAL(inits) : NULL;
   wo.num_threads = num_threads;
   wo.refresh = refresh;
+  wo.inv_metric = metric_len > 0 ? REAL(inv_metric) : NULL;
+  wo.warmup_seconds = REAL(warmup_seconds);
+  wo.sampling_seconds = REAL(sampling_seconds);
+  wo.walnuts_stats = extra_len > 0 ? extra_buf : NULL;
 
   int interrupted = 0;
   int max_depth = 0;
@@ -2583,11 +2600,11 @@ SEXP stanli_r_walnuts(SEXP m, SEXP optlist, SEXP inits, SEXP keep_cols) {
                                   REAL(seconds), &cb, err, sizeof err);
   flush_messages();
   if (rc != 0) {
-    UNPROTECT(2);
+    UNPROTECT(5);
     error("WALNUTS failed: %s", err[0] ? err : "(no message)");
   }
   if (interrupted || poll_aborted) {
-    UNPROTECT(2);
+    UNPROTECT(5);
     return interrupted_result();
   }
 
@@ -2595,9 +2612,14 @@ SEXP stanli_r_walnuts(SEXP m, SEXP optlist, SEXP inits, SEXP keep_cols) {
     const R_xlen_t col_off = (R_xlen_t)ch * (R_xlen_t)samples;
     const double* chain_stats =
         stats_buf + (size_t)ch * (size_t)samples * (size_t)ncols;
+    const double* chain_extra = extra_buf + (size_t)ch * (size_t)samples * 2;
     for (int64_t s = 0; s < samples; ++s) {
-      samp_out[col_off + s] = chain_stats[s * ncols + lp_col];
-      samp_out[plane + col_off + s] = chain_stats[s * ncols + step_col];
+      for (int k = 0; k < ncols; ++k)
+        samp_out[(R_xlen_t)k * plane + col_off + s] =
+            chain_stats[s * ncols + k];
+      samp_out[(R_xlen_t)ncols * plane + col_off + s] = chain_extra[s * 2 + 0];
+      samp_out[(R_xlen_t)(ncols + 1) * plane + col_off + s] =
+          chain_extra[s * 2 + 1];
     }
   }
 
@@ -2605,10 +2627,13 @@ SEXP stanli_r_walnuts(SEXP m, SEXP optlist, SEXP inits, SEXP keep_cols) {
                                               col_idx, n_keep));
   SEXP raw =
       PROTECT(transpose_draws_3d_buf(raw_buf, nchain, samples, n, NULL, n));
-  SEXP values[4] = {draws, sampler, raw, seconds};
-  const char* names[] = {"draws", "sampler", "unconstrained", "seconds"};
-  SEXP out = named_list(4, names, values);
-  UNPROTECT(4);
+  SEXP values[7] = {draws,          sampler,          raw,       seconds,
+                    warmup_seconds, sampling_seconds, inv_metric};
+  const char* names[] = {"draws",          "sampler",          "unconstrained",
+                         "seconds",        "warmup_seconds",   "sampling_seconds",
+                         "inv_metric"};
+  SEXP out = named_list(7, names, values);
+  UNPROTECT(7);
   return out;
 }
 

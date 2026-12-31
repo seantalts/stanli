@@ -430,6 +430,66 @@ int main() {
     }
   }
 
+  // ---- TransitionStats, extra stats, default max_error = 2.0, split timing -
+  {
+    OpList g;
+    const int x = g.add_slot(3, true);
+    const int zero = g.add_slot(1, false);
+    const int one = g.add_slot(1, false);
+    const int lp = g.add_slot(1, false);
+    stanli::testutil::add_density(g, OP_NORMAL_LPDF, {x, zero, one}, lp);
+    g.result_slot = lp;
+    OpListRunner ex(std::move(g));
+    ex.value_ptr(zero)[0] = 0.0;
+    ex.value_ptr(one)[0] = 1.0;
+
+    WalnutsConfig cfg;
+    expect_in("default max_error", cfg.max_error, 2.0, 2.0);
+    cfg.seed = 19;
+    cfg.warmup = 150;
+    cfg.samples = 100;
+    SamplerStats stats;
+    WalnutsExtraStats extra;
+    auto draws = run_walnuts(ex.executor(), cfg, &stats, {}, {}, &extra);
+    expect_in("diag draw count", (double)draws.size(), 100, 100);
+    expect_in("diag stats count", (double)stats.rows.size(), 100, 100);
+    expect_in("diag extra count", (double)extra.extra_rows.size(), 100, 100);
+    expect_in("diag inv_metric size", (double)extra.inv_metric.size(), 3, 3);
+    for (size_t i = 0; i < extra.inv_metric.size(); ++i) {
+      expect_in("inv_metric positive finite " + std::to_string(i),
+                (std::isfinite(extra.inv_metric[i]) && extra.inv_metric[i] > 0.0)
+                    ? 1
+                    : 0,
+                1, 1);
+    }
+    expect_in("warmup_seconds >= 0",
+              (std::isfinite(extra.warmup_seconds) && extra.warmup_seconds >= 0.0)
+                  ? 1
+                  : 0,
+              1, 1);
+    expect_in(
+        "sampling_seconds >= 0",
+        (std::isfinite(extra.sampling_seconds) && extra.sampling_seconds >= 0.0)
+            ? 1
+            : 0,
+        1, 1);
+    for (size_t s = 0; s < stats.rows.size(); ++s) {
+      const auto& r = stats.rows[s];
+      expect_in("accept_stat in [0,1]", r[1], 0.0, 1.0);
+      expect_in("treedepth in [0,max_depth]", r[3], 0.0, cfg.max_depth);
+      expect_in("n_leapfrog >= 1", r[4] >= 1.0 && std::isfinite(r[4]) ? 1 : 0, 1,
+                1);
+      expect_in("divergent in {0,1}",
+                (r[5] == 0.0 || r[5] == 1.0) ? 1 : 0, 1, 1);
+      expect_in("energy finite", std::isfinite(r[6]) ? 1 : 0, 1, 1);
+      const auto& er = extra.extra_rows[s];
+      expect_in("rev_fail in {0,1}", (er[0] == 0.0 || er[0] == 1.0) ? 1 : 0, 1,
+                1);
+      expect_in("max_halvings in [0,max_step_halvings]", er[1], 0.0,
+                cfg.max_step_halvings);
+    }
+  }
+
   if (failures) {
     std::printf("%d failures\n", failures);
     return 1;

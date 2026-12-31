@@ -45,8 +45,8 @@ returns the six sampler diagnostics in stable alphabetical order;
 CmdStanR's CSV order may differ.
 \item \verb{$metadata()} includes iteration counts \strong{before} thinning, \code{thin},
 \code{save_warmup}, variable names, chain IDs, and sampler settings, including
-\code{metric} (\code{NA} for a fit from \code{\link[=sample_walnuts]{sample_walnuts()}},
-whose sampler does not adapt a Stan metric), \code{step_size_adaptation} (the
+\code{metric} (\code{"diag_e"} for current \code{\link[=sample_walnuts]{sample_walnuts()}} fits, \code{NA} for
+legacy ones without a recorded metric), \code{step_size_adaptation} (the
 step size each chain holds after warmup, \code{NA} when unavailable) and
 \code{adapt_engaged} (1 or 0).
 \item \verb{$inv_metric(matrix = TRUE)} returns the inverse metric each chain holds

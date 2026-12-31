@@ -2599,6 +2599,24 @@ int stanli_sample_walnuts(stanli_model* m, const stanli_walnuts_opts* opts,
     for (int c = 0; c < n_chains; ++c) {
       const auto& chain_res = res[(size_t)c];
       if (chain_seconds != nullptr) chain_seconds[c] = chain_res.seconds;
+      if (o.warmup_seconds != nullptr)
+        o.warmup_seconds[c] = chain_res.extra.warmup_seconds;
+      if (o.sampling_seconds != nullptr)
+        o.sampling_seconds[c] = chain_res.extra.sampling_seconds;
+      if (o.inv_metric != nullptr &&
+          static_cast<int64_t>(chain_res.extra.inv_metric.size()) == n) {
+        copy_doubles(o.inv_metric + (int64_t)c * n,
+                     chain_res.extra.inv_metric.data(), n);
+      }
+      if (o.walnuts_stats != nullptr) {
+        const int64_t rows = std::min<int64_t>(
+            n_stored, static_cast<int64_t>(chain_res.extra.extra_rows.size()));
+        for (int64_t r_i = 0; r_i < rows; ++r_i) {
+          const int64_t at = ((int64_t)c * n_stored + r_i) * 2;
+          o.walnuts_stats[at] = chain_res.extra.extra_rows[(size_t)r_i][0];
+          o.walnuts_stats[at + 1] = chain_res.extra.extra_rows[(size_t)r_i][1];
+        }
+      }
       if (cb.interrupted != nullptr && chain_res.interrupted)
         *cb.interrupted = 1;
       if (!chain_res.error.empty() && failed++ == 0) {
@@ -3713,6 +3731,8 @@ const stanli_field_layout kFieldLayouts[] = {
               samples),
     STANLI_F5(stanli_walnuts_opts, max_error, init_radius, init, num_threads,
               refresh),
+    STANLI_F4(stanli_walnuts_opts, inv_metric, warmup_seconds, sampling_seconds,
+              walnuts_stats),
     STANLI_F8(stanli_fixed_param_opts, struct_size, seed, chains, chain_id,
               samples, thin, init_radius, inits),
     STANLI_F1(stanli_fixed_param_opts, refresh),

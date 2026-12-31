@@ -37,6 +37,7 @@ struct ExecLogpGrad {
   detail::ThrottledPoll* throttle = nullptr;
   bool* stopped = nullptr;
   std::exception_ptr* pending_error = nullptr;
+  int64_t* eval_count = nullptr;
   void operator()(const Eigen::VectorXd& x, double& logp,
                   Eigen::VectorXd& grad) const {
     const int64_t n = ex->n_params();
@@ -75,6 +76,7 @@ struct ExecLogpGrad {
     // The catch matters when this callable is used directly (the step
     // search below); through walnutpie it also intercepts non-standard
     // exceptions before they can hit NoExceptLogpGrad's `noexcept`.
+    if (eval_count != nullptr) ++(*eval_count);
     try {
       logp = ex->gradient(grad.data());
     } catch (const std::exception& e) {
@@ -107,19 +109,26 @@ struct ExecLogpGrad {
 
 // The chain handler walnutpie calls back on: collects stored draws,
 // per-draw stats, and forwards to the streaming and progress observers. Stats
-// rows keep SamplerStats' 7-column CmdStan shape so consumers can share
-// code with NUTS; columns WALNUTS has no analogue for are NaN.
-//   lp__, accept_stat__(NaN), stepsize__, treedepth__(NaN),
-//   n_leapfrog__(NaN), divergent__(NaN), energy__(NaN)
+// rows keep SamplerStats' 7-column CmdStan shape:
+//   lp__, accept_stat__, stepsize__, treedepth__, n_leapfrog__, divergent__,
+//   energy__
+// WALNUTS-specific per-draw fields ({rev_fail__, max_halvings__}) go to
+// `extra` when non-null.
 struct CollectHandler {
   std::vector<std::vector<double>>* out;
   bool retain_draws = true;
   SamplerStats* stats;
+  WalnutsExtraStats* extra = nullptr;
   const DrawObserver* observe;
   const ProgressObserver* progress;
   const std::function<void(int64_t, const double*, const SamplerRow&)>*
       on_stored;
   bool* stopped = nullptr;
+  const walnutpie::TransitionStats* last_stats = nullptr;
+  int64_t* eval_count = nullptr;
+  int max_depth = 10;
+  int64_t n_div = 0;
+  int64_t n_td = 0;
   int64_t warm_i = 0;
   int64_t samp_i = 0;
   double cur_step = std::numeric_limits<double>::quiet_NaN();
@@ -139,11 +148,27 @@ struct CollectHandler {
     if (stopped != nullptr && *stopped) return;
     if (retain_draws) out->emplace_back(q.data(), q.data() + q.size());
     const double nan = std::numeric_limits<double>::quiet_NaN();
-    const SamplerRow row{lp, nan, cur_step, nan, nan, nan, nan};
+    double accept_stat = nan, treedepth = nan, n_leapfrog = nan,
+           divergent = nan, energy = nan, rev_fail = nan, max_halvings = nan;
+    if (last_stats != nullptr) {
+      accept_stat = last_stats->accept_stat();
+      treedepth = static_cast<double>(last_stats->depth);
+      n_leapfrog =
+          eval_count != nullptr ? static_cast<double>(*eval_count) : nan;
+      divergent = last_stats->divergent ? 1.0 : 0.0;
+      energy = last_stats->energy;
+      rev_fail = last_stats->rev_fail ? 1.0 : 0.0;
+      max_halvings = static_cast<double>(last_stats->max_halvings);
+      if (last_stats->divergent) ++n_div;
+      if (static_cast<int>(last_stats->depth) >= max_depth) ++n_td;
+    }
+    const SamplerRow row{lp,         accept_stat, cur_step, treedepth,
+                         n_leapfrog, divergent,   energy};
     if (stats) stats->rows.push_back(row);
+    if (extra) extra->extra_rows.push_back({rev_fail, max_halvings});
     if (on_stored != nullptr && *on_stored) (*on_stored)(samp_i, q.data(), row);
     if (*observe) (*observe)(samp_i, false, q.data());
-    if (*progress) (*progress)(samp_i, false, 0, 0);
+    if (*progress) (*progress)(samp_i, false, n_div, n_td);
     ++samp_i;
   }
   // walnutpie treats a throwing density as logp = -inf, which rejects the
@@ -165,11 +190,18 @@ std::vector<std::vector<double>> run_walnuts(Executor& ex,
                                              const WalnutsConfig& cfg,
                                              SamplerStats* stats,
                                              const DrawObserver& observe,
-                                             const ProgressObserver& progress) {
+                                             const ProgressObserver& progress,
+                                             WalnutsExtraStats* extra) {
   const ActiveChainScope running;
   const int64_t n = ex.n_params();
   if (cfg.interrupted != nullptr) *cfg.interrupted = false;
   if (stats) stats->rows.clear();
+  if (extra) {
+    extra->inv_metric.clear();
+    extra->extra_rows.clear();
+    extra->warmup_seconds = 0.0;
+    extra->sampling_seconds = 0.0;
+  }
   bool stopped = false;
   detail::ThrottledPoll throttle(cfg.poll ? &cfg.poll : nullptr);
   std::vector<std::vector<double>> draws;
@@ -216,10 +248,14 @@ std::vector<std::vector<double>> run_walnuts(Executor& ex,
       Eigen::Map<const Eigen::VectorXd>(q0.data(), (Eigen::Index)n);
 
   if (cfg.retain_draws) draws.reserve((size_t)cfg.samples);
-  CollectHandler handler{&draws,    cfg.retain_draws, stats,   &observe,
-                         &progress, &cfg.on_stored,   &stopped};
-  ExecLogpGrad logp_grad{&ex, cfg.stop, cfg.poll ? &throttle : nullptr,
-                         &stopped, &handler.fatal};
+  int64_t eval_count = 0;
+  CollectHandler handler{&draws,        cfg.retain_draws, stats,
+                         extra,         &observe,         &progress,
+                         &cfg.on_stored, &stopped};
+  handler.eval_count = &eval_count;
+  handler.max_depth = cfg.max_depth;
+  ExecLogpGrad logp_grad{&ex,      cfg.stop,           cfg.poll ? &throttle : nullptr,
+                         &stopped, &handler.fatal,     &eval_count};
 
   // Stan's find_reasonable_epsilon, on the unit metric: one leapfrog step
   // from the init, double or halve until the Hamiltonian error crosses
@@ -293,19 +329,41 @@ std::vector<std::vector<double>> run_walnuts(Executor& ex,
   auto run_steps = [&](const int& count, auto&& step) {
     for (int i = 0; i < count; ++i) {
       if (check_stop()) return false;
+      eval_count = 0;
       step();
       handler.rethrow_fatal();
       if (check_stop()) return false;
     }
     return true;
   };
-  if (!run_steps(cfg.warmup, adaptive)) return finish_interrupted();
+  const auto warmup_started = std::chrono::steady_clock::now();
+  const bool warmup_ok = run_steps(cfg.warmup, adaptive);
+  if (extra) {
+    extra->warmup_seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                      warmup_started)
+            .count();
+  }
+  if (!warmup_ok) return finish_interrupted();
 
   // sampler() freezes the adapted step size, mass matrix, and micro-step
   // floor, and fires on_warmup_complete; the draws it produces are the
   // Markov chain.
   auto sampler = adaptive.sampler();
-  if (!run_steps(cfg.samples, sampler)) return finish_interrupted();
+  if (extra) {
+    const Eigen::VectorXd& inv_m = sampler.inverse_mass_matrix_diagonal();
+    extra->inv_metric.assign(inv_m.data(), inv_m.data() + inv_m.size());
+  }
+  handler.last_stats = &sampler.last_stats();
+  const auto sampling_started = std::chrono::steady_clock::now();
+  const bool sampling_ok = run_steps(cfg.samples, sampler);
+  if (extra) {
+    extra->sampling_seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                      sampling_started)
+            .count();
+  }
+  if (!sampling_ok) return finish_interrupted();
 
   return draws;
 }
@@ -337,7 +395,7 @@ std::vector<WalnutsChainResult> run_walnuts_chains(
     const auto started = std::chrono::steady_clock::now();
     try {
       out[c].draws = run_walnuts(*execs[c], cc, &out[c].stats, chain_observe,
-                                 one_progress);
+                                 one_progress, &out[c].extra);
     } catch (const std::exception& e) {
       out[c].error = e.what();
     }

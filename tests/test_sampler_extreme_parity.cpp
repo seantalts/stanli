@@ -956,8 +956,8 @@ void test_walnuts_exception_and_diagnose_regressions() {
     if (caught) std::printf("PASS WALNUTS P1-1 FatalError rethrown\n");
   }
 
-  // 4. P1-2: genuine WALNUTS NaN diagnostic rows through diagnose_draws &
-  // diagnostic_report.
+  // 4a. WALNUTS now emits finite diagnostic rows compatible with
+  // diagnose_draws & diagnostic_report.
   {
     constexpr int64_t kChains = 2;
     constexpr int64_t kDraws = 40;
@@ -972,10 +972,13 @@ void test_walnuts_exception_and_diagnose_regressions() {
       cfg.warmup = 60;
       cfg.samples = static_cast<int>(kDraws);
       stanli::SamplerStats st;
-      const auto draws = stanli::run_walnuts(ex, cfg, &st);
+      stanli::WalnutsExtraStats extra;
+      const auto draws = stanli::run_walnuts(ex, cfg, &st, {}, {}, &extra);
       check("WALNUTS draw count",
             draws.size() == static_cast<size_t>(kDraws) &&
-                st.rows.size() == static_cast<size_t>(kDraws));
+                st.rows.size() == static_cast<size_t>(kDraws) &&
+                extra.extra_rows.size() == static_cast<size_t>(kDraws) &&
+                extra.inv_metric.size() == static_cast<size_t>(kParams));
       for (int64_t i = 0; i < kDraws; ++i) {
         all_draws.insert(all_draws.end(), draws[static_cast<size_t>(i)].begin(),
                          draws[static_cast<size_t>(i)].end());
@@ -987,26 +990,59 @@ void test_walnuts_exception_and_diagnose_regressions() {
     const stanli::DrawSet ds{all_draws.data(), kChains, kDraws, kParams};
     const auto fd =
         stanli::diagnose_draws(ds, {"x", "y"}, all_stats.data(), 10);
-    check("WALNUTS P1-2 n_divergent == -1", fd.n_divergent == -1);
-    check("WALNUTS P1-2 n_max_treedepth == -1", fd.n_max_treedepth == -1);
-    check("WALNUTS P1-2 per-chain divergent == -1",
+    check("WALNUTS n_divergent >= 0", fd.n_divergent >= 0);
+    check("WALNUTS n_max_treedepth >= 0", fd.n_max_treedepth >= 0);
+    check("WALNUTS per-chain divergent >= 0",
+          fd.divergent_by_chain.size() == 2 && fd.divergent_by_chain[0] >= 0 &&
+              fd.divergent_by_chain[1] >= 0);
+    check("WALNUTS per-chain treedepth >= 0",
+          fd.max_treedepth_by_chain.size() == 2 &&
+              fd.max_treedepth_by_chain[0] >= 0 &&
+              fd.max_treedepth_by_chain[1] >= 0);
+    check("WALNUTS ebfmi finite",
+          fd.ebfmi_by_chain.size() == 2 &&
+              std::isfinite(fd.ebfmi_by_chain[0]) &&
+              std::isfinite(fd.ebfmi_by_chain[1]));
+    const auto rep = stanli::diagnostic_report(fd);
+    check("WALNUTS report divergent available",
+          rep.text.find("Divergent transition counts are unavailable.") ==
+              std::string::npos);
+    check("WALNUTS report treedepth available",
+          rep.text.find("Treedepth saturation counts are unavailable.") ==
+              std::string::npos);
+    std::printf("PASS WALNUTS finite diagnostic rows -> diagnose_draws\n");
+  }
+
+  // 4b. P1-2: synthetic NaN diagnostic rows still map to unavailable sentinels.
+  {
+    const int64_t C = 2, N = 40, P = 2;
+    std::vector<double> all_draws(static_cast<size_t>(C * N * P), 0.1);
+    std::vector<double> all_stats(
+        static_cast<size_t>(C * N * stanli::N_SAMPLER_COLS),
+        std::numeric_limits<double>::quiet_NaN());
+    const stanli::DrawSet ds{all_draws.data(), C, N, P};
+    const auto fd =
+        stanli::diagnose_draws(ds, {"x", "y"}, all_stats.data(), 10);
+    check("P1-2 n_divergent == -1", fd.n_divergent == -1);
+    check("P1-2 n_max_treedepth == -1", fd.n_max_treedepth == -1);
+    check("P1-2 per-chain divergent == -1",
           fd.divergent_by_chain.size() == 2 && fd.divergent_by_chain[0] == -1 &&
               fd.divergent_by_chain[1] == -1);
-    check("WALNUTS P1-2 per-chain treedepth == -1",
+    check("P1-2 per-chain treedepth == -1",
           fd.max_treedepth_by_chain.size() == 2 &&
               fd.max_treedepth_by_chain[0] == -1 &&
               fd.max_treedepth_by_chain[1] == -1);
     const auto rep = stanli::diagnostic_report(fd);
-    check("WALNUTS P1-2 report unavailable >= 2", rep.unavailable >= 2);
-    check("WALNUTS P1-2 report says divergent unavailable",
+    check("P1-2 report unavailable >= 2", rep.unavailable >= 2);
+    check("P1-2 report says divergent unavailable",
           rep.text.find("Divergent transition counts are unavailable.") !=
               std::string::npos);
-    check("WALNUTS P1-2 report says treedepth unavailable",
+    check("P1-2 report says treedepth unavailable",
           rep.text.find("Treedepth saturation counts are unavailable.") !=
               std::string::npos);
-    check("WALNUTS P1-2 report does not claim diverged",
+    check("P1-2 report does not claim diverged",
           rep.text.find("diverged") == std::string::npos);
-    std::printf("PASS WALNUTS P1-2 NaN stats -> unavailable sentinels\n");
+    std::printf("PASS P1-2 NaN stats -> unavailable sentinels\n");
   }
 
   // 5. P1-2: out-of-range finite treedepth and non-finite divergent values.
