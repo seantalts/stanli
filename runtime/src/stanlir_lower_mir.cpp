@@ -12258,8 +12258,6 @@ Val callback_view(const mir::UnsizedView& view, int64_t len,
   return v;
 }
 
-enum class CallbackFamily { Ode, Dae, Algebra, Quadrature, Covariance };
-
 Val make_known_callback_int(const CallbackArg& a, const mir::UnsizedView& view,
                             bool use_reals) {
   const size_t n_vals = use_reals ? a.reals.size() : a.ints.size();
@@ -12283,6 +12281,65 @@ Val make_known_callback_int(const CallbackArg& a, const mir::UnsizedView& view,
   return known_scalar(use_reals ? a.reals[0] : a.ints[0], true);
 }
 
+std::string validate_callback_signature(const mir::FunDef& f, size_t n_args,
+                                        const CallbackContract& spec) {
+  if (f.arg_names.size() != n_args + spec.real_lead_formals)
+    return string(spec.what) + " takes " + to_string(f.arg_names.size()) +
+           " arguments, the call passes " +
+           to_string(n_args + spec.real_lead_formals);
+  if (f.arg_views.size() != f.arg_names.size())
+    return string(spec.what) + " has incomplete argument metadata";
+  for (size_t i = 0; i < f.arg_views.size(); ++i)
+    if (!supported_callback_view(f.arg_views[i]))
+      return string(spec.what) + " argument " + to_string(i + 1) +
+             " has an unsupported logical view";
+  return {};
+}
+
+void unpack_callback_args(Builder& b, const mir::FunDef& f, size_t lead,
+                          const vector<CallbackArg>& args, ValueId param_v,
+                          ValueId xr_v, int64_t n_param, int64_t n_xr,
+                          vector<Val>& vals, vector<bool>& vars) {
+  int64_t param_at = 0, xr_at = 0;
+  for (size_t k = 0; k < args.size(); ++k) {
+    const CallbackArg& a = args[k];
+    const mir::UnsizedView& view = f.arg_views[k + lead];
+    if (a.is_dyn) refuse("dynamic callback arguments are not supported yet");
+    if (a.is_int && !a.is_param) {
+      vals.push_back(make_known_callback_int(a, view, false));
+      vars.push_back(false);
+      continue;
+    }
+    if (binds_as_constant(a)) {
+      Val v = callback_view(view, a.len, &a);
+      if (v.scalar()) v = known_scalar(a.reals[0], false);
+      v.known = true;
+      v.kv = a.reals;
+      vals.push_back(std::move(v));
+      vars.push_back(false);
+      continue;
+    }
+    const ValueId src = a.is_param ? param_v : xr_v;
+    int64_t& at = a.is_param ? param_at : xr_at;
+    Val v = callback_view(view, a.len, &a);
+    v.is_int = a.is_int;
+    ValueId x;
+    if (v.scalar()) {
+      x = b.extract(src, {b.constant_i32((int32_t)at)});
+    } else if (a.len == 0) {
+      v.known = true;
+    } else if (at == 0 && a.len == (a.is_param ? n_param : n_xr)) {
+      x = src;
+    } else {
+      x = b.gather_run(src, b.constant_i32((int32_t)at), (int32_t)a.len);
+    }
+    if (x.valid()) v.v = a.is_int ? b.cast(CastOp::ToI32, x) : x;
+    at += a.len;
+    vals.push_back(std::move(v));
+    vars.push_back(a.is_param && !a.is_int);
+  }
+}
+
 void append_live_out(Lowerer& L, const Val& v, const string& name,
                      vector<ValueId>* results, vector<LiveOut>* outs) {
   if (v.is_dyn())
@@ -12304,25 +12361,13 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
                            const vector<CallbackArg>& args,
                            CallbackFamily family, bool values_only,
                            const HigherOrderFn& higher_order = {}) {
-  const bool dae = family == CallbackFamily::Dae;
+  const CallbackContract spec = callback_contract(family);
+  const bool dae = spec.abi_has_yp;
   const bool quadrature = family == CallbackFamily::Quadrature;
   const bool covariance = family == CallbackFamily::Covariance;
-  const char* what = dae                                 ? "DAE residual"
-                     : quadrature                        ? "integrand"
-                     : covariance                        ? "covariance function"
-                     : family == CallbackFamily::Algebra ? "algebra system"
-                                                         : "right-hand side";
-  const size_t lead = dae ? 3 : 2;
-  if (f.arg_names.size() != args.size() + lead)
-    return refused(string(what) + " takes " + to_string(f.arg_names.size()) +
-                   " arguments, the call passes " +
-                   to_string(args.size() + lead));
-  if (f.arg_views.size() != f.arg_names.size())
-    return refused(string(what) + " has incomplete argument metadata");
-  for (size_t i = 0; i < f.arg_views.size(); ++i)
-    if (!supported_callback_view(f.arg_views[i]))
-      return refused(string(what) + " argument " + to_string(i + 1) +
-                     " has an unsupported logical view");
+  if (string sig_err = validate_callback_signature(f, args.size(), spec);
+      !sig_err.empty())
+    return refused(std::move(sig_err));
   RetryState retry;
   return with_lower_restarts(
       &retry, /*allow_unroll=*/false, /*allow_version=*/false,
@@ -12358,11 +12403,9 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
         };
         // t: the solvers never need its derivative.
         const ValueId t = add_in("t", 1, false, true);
-        const int64_t y_len = (quadrature || covariance) ? 1 : n_y;
-        const ValueId y =
-            add_in("y", y_len, !covariance, quadrature || covariance);
-        const ValueId yp =
-            dae ? add_in("yp", y_len, true, quadrature) : ValueId{};
+        const int64_t y_len = spec.y_scalar ? 1 : n_y;
+        const ValueId y = add_in("y", y_len, spec.y_active, spec.y_scalar);
+        const ValueId yp = dae ? add_in("yp", y_len, true, false) : ValueId{};
         const ValueId th =
             n_th ? add_in("theta", n_th, true, false) : ValueId{};
         const ValueId xr = n_xr ? add_in("x_r", n_xr, false, false) : ValueId{};
@@ -12373,54 +12416,22 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
           vals.push_back(std::move(v));
           vars.push_back(is_var);
         };
-        push_arg(make_val(t), false);
-        Val yv = (quadrature || covariance)
-                     ? Val{}
-                     : callback_view(f.arg_views[1], n_y, nullptr);
-        yv.v = y;
-        push_arg(yv, !covariance);
+        if (spec.real_lead_formals >= 2) push_arg(make_val(t), false);
+        if (spec.real_lead_formals >= 1) {
+          const size_t y_idx = spec.real_lead_formals >= 2 ? 1 : 0;
+          Val yv = spec.y_scalar
+                       ? make_val(y)
+                       : callback_view(f.arg_views[y_idx], n_y, nullptr);
+          yv.v = y;
+          push_arg(std::move(yv), spec.y_active);
+        }
         if (dae) {
           Val ypv = callback_view(f.arg_views[2], n_y, nullptr);
           ypv.v = yp;
-          push_arg(ypv, true);
+          push_arg(std::move(ypv), true);
         }
-        int64_t th_at = 0, xr_at = 0;
-        for (size_t k = 0; k < args.size(); ++k) {
-          const CallbackArg& a = args[k];
-          const mir::UnsizedView& view = f.arg_views[k + lead];
-          if (a.is_dyn)
-            refuse("dynamic callback arguments are not supported yet");
-          if (a.is_int && !a.is_param) {
-            push_arg(make_known_callback_int(a, view, false), false);
-            continue;
-          }
-          if (binds_as_constant(a)) {
-            Val v = callback_view(view, a.len, &a);
-            if (v.scalar()) v = known_scalar(a.reals[0], false);
-            v.known = true;
-            v.kv = a.reals;
-            push_arg(std::move(v), false);
-            continue;
-          }
-          const ValueId src = a.is_param ? th : xr;
-          int64_t& at = a.is_param ? th_at : xr_at;
-          Val v = callback_view(view, a.len, &a);
-          v.is_int = a.is_int;
-          ValueId x;
-          if (v.scalar()) {
-            x = b.extract(src, {b.constant_i32((int32_t)at)});
-          } else if (a.len == 0) {
-            v.known = true;
-          } else if (at == 0 && a.len == (a.is_param ? n_th : n_xr)) {
-            x = src;
-          } else {
-            x = b.gather_run(src, b.constant_i32((int32_t)at), (int32_t)a.len);
-          }
-          if (x.valid()) v.v = a.is_int ? b.cast(CastOp::ToI32, x) : x;
-          at += a.len;
-          push_arg(std::move(v), a.is_param && !a.is_int);
-        }
-        if (quadrature) vals[1].v = y;
+        unpack_callback_args(b, f, spec.real_lead_formals, args, th, xr, n_th,
+                             n_xr, vals, vars);
         // f returns n_y values, as its state does: a vector, or an array of
         // reals in the integrate_ode_* interface (an integrand returns a real;
         // a covariance function returns an n_y x n_y matrix).
@@ -12437,48 +12448,14 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
                      f.results[0].leaf == UnsizedLeaf::Real))) {
           shape = callback_view(f.results[0], n_y, nullptr);
         }
-        optional<Val> out;
-        if (covariance && f.arg_names.size() >= 2 &&
-            f.arg_names[0] == "__stanli_unused_t" &&
-            f.arg_names[1] == "__stanli_unused_y") {
-          mir::FunDef orig = f;
-          orig.arg_names.erase(orig.arg_names.begin(),
-                               orig.arg_names.begin() + 2);
-          if (orig.arg_views.size() >= 2)
-            orig.arg_views.erase(orig.arg_views.begin(),
-                                 orig.arg_views.begin() + 2);
-          if (orig.arg_data_only.size() >= 2)
-            orig.arg_data_only.erase(orig.arg_data_only.begin(),
-                                     orig.arg_data_only.begin() + 2);
-          vector<Val> orig_vals(vals.begin() + 2, vals.end());
-          vector<bool> orig_vars(vars.begin() + 2, vars.end());
-          out = L.callee_body(orig, orig_vals, orig_vars, false,
-                              shape ? &*shape : nullptr);
-        } else if (family == CallbackFamily::Algebra && !f.arg_names.empty() &&
-                   f.arg_names[0] == "__stanli_unused_time") {
-          // Strip the synthetic leading time formal before lowering so @vjp /
-          // @grad lookup sees the original algebraic system signature.
-          mir::FunDef orig = f;
-          orig.arg_names.erase(orig.arg_names.begin());
-          if (!orig.arg_views.empty())
-            orig.arg_views.erase(orig.arg_views.begin());
-          if (!orig.arg_data_only.empty())
-            orig.arg_data_only.erase(orig.arg_data_only.begin());
-          vector<Val> orig_vals(vals.begin() + 1, vals.end());
-          vector<bool> orig_vars(vars.begin() + 1, vars.end());
-          out = L.callee_body(orig, orig_vals, orig_vars, false,
-                              shape ? &*shape : nullptr);
-        } else {
-          out = L.callee_body(f, vals, vars, false, shape ? &*shape : nullptr);
-        }
-        if (!out) refuse_cat(string(what), " returns no value");
+        optional<Val> out =
+            L.callee_body(f, vals, vars, false, shape ? &*shape : nullptr);
+        if (!out) refuse_cat(string(spec.what), " returns no value");
         const int64_t n_out = out->scalar() ? 1 : out->static_len();
         const int64_t want =
             quadrature ? 1 : (covariance ? (int64_t)n_y * n_y : n_y);
         // An ODE right-hand side or an algebraic system of the wrong size
         // compiles: the solver, as Stan Math's, rejects the size when it runs.
-        const bool solver_checks =
-            family == CallbackFamily::Ode || family == CallbackFamily::Algebra;
         if (covariance && n_y == 0) {
           if (out->kind != ViewKind::Matrix || out->static_rows() <= 0 ||
               out->static_rows() != out->static_cols())
@@ -12488,8 +12465,8 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
               out->static_cols() != n_y)
             refuse("covariance function must return a " + to_string(n_y) + "x" +
                    to_string(n_y) + " matrix");
-        } else if (n_out != want && !solver_checks) {
-          refuse(string(what) + " returns " + to_string(n_out) +
+        } else if (n_out != want && !spec.solver_checks_size) {
+          refuse(string(spec.what) + " returns " + to_string(n_out) +
                  " values for " + to_string(want) + " states");
         }
         b.set_results({L.as_real(*out)});
@@ -12499,7 +12476,7 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
         p->kind = ProgramKind::Callback;
         p->ins = std::move(ins);
         p->outs = {LiveOut{"f", n_out, false}};
-        p->callback.n_y = (quadrature || covariance) ? 1 : n_y;
+        p->callback.n_y = y_len;
         p->callback.n_yp = dae ? n_y : 0;
         p->callback.n_theta = n_th;
         p->callback.n_xr = n_xr;
@@ -12708,54 +12685,12 @@ LowerResult lower_mir_model(const std::vector<mir::Stmt>& body,
   return lower_model(body, options, passes, kUnrollMax);
 }
 
-LowerResult compile_ode_callback(const mir::FunDef& f, const FunMap& funs,
-                                 int n_y, const std::vector<CallbackArg>& args,
-                                 bool values_only,
-                                 const HigherOrderFn& higher_order) {
-  return lower_callback(f, funs, n_y, args, CallbackFamily::Ode, values_only,
-                        higher_order);
-}
-
-LowerResult compile_dae_callback(const mir::FunDef& f, const FunMap& funs,
-                                 int n_y, const std::vector<CallbackArg>& args,
-                                 bool values_only,
-                                 const HigherOrderFn& higher_order) {
-  return lower_callback(f, funs, n_y, args, CallbackFamily::Dae, values_only,
-                        higher_order);
-}
-
-LowerResult compile_algebra_callback(const mir::FunDef& f_with_time,
-                                     const FunMap& funs, int n_x,
-                                     const std::vector<CallbackArg>& args,
-                                     bool values_only,
-                                     const HigherOrderFn& higher_order) {
-  return lower_callback(f_with_time, funs, n_x, args, CallbackFamily::Algebra,
-                        values_only, higher_order);
-}
-
-LowerResult compile_quadrature_callback(const mir::FunDef& f,
-                                        const FunMap& funs,
-                                        const std::vector<CallbackArg>& args,
-                                        bool values_only,
-                                        const HigherOrderFn& higher_order) {
-  return lower_callback(f, funs, 1, args, CallbackFamily::Quadrature,
-                        values_only, higher_order);
-}
-
-LowerResult compile_covariance_callback(const mir::FunDef& f,
-                                        const FunMap& funs, int n_theta,
-                                        const std::vector<CallbackArg>& args,
-                                        bool values_only,
-                                        const HigherOrderFn& higher_order) {
-  mir::FunDef wrapped = f;
-  wrapped.arg_names.insert(wrapped.arg_names.begin(),
-                           {"__stanli_unused_t", "__stanli_unused_y"});
-  wrapped.arg_views.insert(wrapped.arg_views.begin(),
-                           {mir::UnsizedView{0, mir::UnsizedLeaf::Real},
-                            mir::UnsizedView{0, mir::UnsizedLeaf::Real}});
-  wrapped.arg_data_only.insert(wrapped.arg_data_only.begin(), {true, true});
-  return lower_callback(wrapped, funs, n_theta, args,
-                        CallbackFamily::Covariance, values_only, higher_order);
+LowerResult compile_callback(CallbackFamily family, const mir::FunDef& f,
+                             const FunMap& funs, int n_y,
+                             const std::vector<CallbackArg>& args,
+                             bool values_only,
+                             const HigherOrderFn& higher_order) {
+  return lower_callback(f, funs, n_y, args, family, values_only, higher_order);
 }
 
 LaplaceLlResult compile_laplace_ll_programs(
@@ -12763,53 +12698,23 @@ LaplaceLlResult compile_laplace_ll_programs(
     const std::vector<CallbackArg>& args, const std::vector<double>& x_r_in,
     bool need_h2, const HigherOrderFn& higher_order) {
   LaplaceLlResult out;
+  const CallbackContract spec = callback_contract(CallbackFamily::LaplaceLl);
   if (n_theta <= 0) {
     out.why = "Laplace likelihood requires n_theta > 0";
     return out;
   }
-  if (f.arg_names.size() != args.size() + 1) {
-    out.why = "Laplace likelihood takes " + to_string(f.arg_names.size()) +
-              " arguments, the call passes " + to_string(args.size() + 1);
+  if (string sig_err = validate_callback_signature(f, args.size(), spec);
+      !sig_err.empty()) {
+    out.why = std::move(sig_err);
     return out;
-  }
-  if (f.arg_views.size() != f.arg_names.size()) {
-    out.why = "Laplace likelihood has incomplete argument metadata";
-    return out;
-  }
-  for (size_t i = 0; i < f.arg_views.size(); ++i) {
-    if (!supported_callback_view(f.arg_views[i])) {
-      out.why = "Laplace likelihood argument " + to_string(i + 1) +
-                " has an unsupported logical view";
-      return out;
-    }
   }
 
-  // Pack runtime x_r (skipping data args bound as constants).
+  // Pack runtime x_r (skipping data args bound as constants) and reject dyn.
   int64_t n_eta = 0, n_xr = 0;
   std::vector<double> packed_xr;
-  size_t xr_src_at = 0;
-  for (const CallbackArg& a : args) {
-    if (a.is_int && !a.is_param) continue;
-    if (a.is_param) {
-      n_eta += a.len;
-      continue;
-    }
-    const size_t len = static_cast<size_t>(a.len);
-    if (xr_src_at + len > x_r_in.size()) {
-      out.why = "Laplace likelihood data arguments overrun x_r";
-      return out;
-    }
-    if (!binds_as_constant(a)) {
-      packed_xr.insert(packed_xr.end(), x_r_in.begin() + xr_src_at,
-                       x_r_in.begin() + xr_src_at + len);
-      n_xr += a.len;
-    }
-    xr_src_at += len;
-  }
-  if (xr_src_at != x_r_in.size()) {
-    out.why = "Laplace likelihood data arguments do not cover x_r";
+  if (!filter_callback_xr(args, x_r_in, &n_eta, &n_xr, &packed_xr, &out.why,
+                          spec.what))
     return out;
-  }
 
   out.n_theta = n_theta;
   out.n_eta = n_eta;
@@ -12858,49 +12763,12 @@ LaplaceLlResult compile_laplace_ll_programs(
 
           vector<Val> vals;
           vector<bool> vars;
-          const auto push_arg = [&](Val v, bool is_var) {
-            vals.push_back(std::move(v));
-            vars.push_back(is_var);
-          };
           Val tv = callback_view(f.arg_views[0], n_theta, nullptr);
           tv.v = th_p;
-          push_arg(std::move(tv), true);
-
-          int64_t eta_at = 0, xr_at = 0;
-          for (size_t k = 0; k < args.size(); ++k) {
-            const CallbackArg& a = args[k];
-            const mir::UnsizedView& view = f.arg_views[k + 1];
-            if (a.is_int && !a.is_param) {
-              push_arg(make_known_callback_int(a, view, false), false);
-              continue;
-            }
-            if (binds_as_constant(a)) {
-              Val v = callback_view(view, a.len, &a);
-              if (v.scalar()) v = known_scalar(a.reals[0], false);
-              v.known = true;
-              v.kv = a.reals;
-              push_arg(std::move(v), false);
-              continue;
-            }
-            const ValueId src = a.is_param ? eta_p : xr_p;
-            int64_t& at = a.is_param ? eta_at : xr_at;
-            Val v = callback_view(view, a.len, &a);
-            v.is_int = a.is_int;
-            ValueId x;
-            if (v.scalar()) {
-              x = b.extract(src, {b.constant_i32((int32_t)at)});
-            } else if (a.len == 0) {
-              v.known = true;
-            } else if (at == 0 && a.len == (a.is_param ? n_eta : n_xr)) {
-              x = src;
-            } else {
-              x = b.gather_run(src, b.constant_i32((int32_t)at),
-                               (int32_t)a.len);
-            }
-            v.v = x;
-            at += a.len;
-            push_arg(std::move(v), a.is_param);
-          }
+          vals.push_back(std::move(tv));
+          vars.push_back(true);
+          unpack_callback_args(b, f, spec.real_lead_formals, args, eta_p, xr_p,
+                               n_eta, n_xr, vals, vars);
 
           const std::optional<Val> r = L.callee_body(f, vals, vars, false);
           if (!r || !r->scalar())

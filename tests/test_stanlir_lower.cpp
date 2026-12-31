@@ -2332,11 +2332,11 @@ void test_dae_algebra_quadrature() {
   dae.results = {kVec};
   dae.body = {
       ret(add(var("yp", kVec), mul(var("k"), var("y", kVec), kVec), kVec))};
-  // Algebra f(t, x, theta) = x - theta (theta a vector), with the leading time.
+  // Algebra f(x, theta) = x - theta (theta a vector); solver ABI keeps dummy t.
   FunDef alg;
   alg.name = "alg";
-  alg.arg_names = {"t", "x", "theta"};
-  alg.arg_views = {kReal, kVec, kVec};
+  alg.arg_names = {"x", "theta"};
+  alg.arg_views = {kVec, kVec};
   alg.results = {kVec};
   alg.body = {ret(sub(var("x", kVec), var("theta", kVec), kVec))};
   // Integrand g(x, xc, theta) = x * exp(-theta * x).
@@ -6251,6 +6251,57 @@ void test_m3_shipped_pipeline_parity() {
   }
 }
 
+void test_laplace_ll_contracts() {
+  // ll_fun(theta, k) = theta[k] (exercises runtime-int ToI32 cast & !is_int
+  // activity mask inside ll_eta).
+  FunDef ll;
+  ll.name = "ll_idx";
+  ll.arg_names = {"theta", "k"};
+  ll.arg_views = {kVec, kInt};
+  ll.results = {kReal};
+  ll.body = {ret(index(var("theta", kVec), {single(var("k", kInt))}, kReal))};
+  FunMap funs;
+
+  // 1. Dynamic callback argument must be refused.
+  {
+    std::vector<CallbackArg> args(1);
+    args[0].is_dyn = true;
+    args[0].len = 1;
+    const LaplaceLlResult res =
+        compile_laplace_ll_programs(ll, funs, 3, args, {}, false);
+    if (res.ok || res.why.find("dynamic") == std::string::npos) {
+      ++failures;
+      std::printf("FAIL LaplaceLl dyn refusal: ok=%d why=%s\n", res.ok,
+                  res.why.c_str());
+    }
+  }
+
+  // 2. Runtime integer in ll_eta casts to I32 and stays inactive.
+  {
+    std::vector<CallbackArg> args(1);
+    args[0].is_int = true;
+    args[0].is_param = true;
+    args[0].len = 1;
+    const LaplaceLlResult res =
+        compile_laplace_ll_programs(ll, funs, 3, args, {}, true);
+    if (!res.ok) {
+      ++failures;
+      std::printf("FAIL LaplaceLl runtime int: %s\n", res.why.c_str());
+    } else {
+      StanLirRunner r(res.primal, false);
+      const std::vector<double> in{10.0, 20.0, 30.0, 2.0};
+      double lp = 0.0;
+      std::vector<double> grad(4, -99.0);
+      full_jacobian(r, in.data(), &lp, grad.data());
+      close("LaplaceLl runtime int value", lp, 20.0);
+      close("LaplaceLl runtime int g0", grad[0], 0.0);
+      close("LaplaceLl runtime int g1", grad[1], 1.0);
+      close("LaplaceLl runtime int g2", grad[2], 0.0);
+      close("LaplaceLl runtime int gk", grad[3], 0.0);
+    }
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"if_else", test_if_else},
@@ -6311,6 +6362,7 @@ int main() {
       {"post_stdlib_unswitch_von_mises", test_post_stdlib_unswitch_von_mises},
       {"m3_shipped_pipeline_parity", test_m3_shipped_pipeline_parity},
       {"dyn_declare_extent_effect_once", test_dyn_declare_extent_effect_once},
+      {"laplace_ll_contracts", test_laplace_ll_contracts},
   };
   for (const auto& c : cases) {
     const int before = failures;
