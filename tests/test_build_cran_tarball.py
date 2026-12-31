@@ -153,6 +153,18 @@ class InventoryTest(unittest.TestCase):
                 cran.unaccounted_sources(root, ["libs/veclift/src/ir.cpp"]),
                 ["libs/veclift/src/new.cpp"])
 
+    def test_duplicate_bundle_member_is_an_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "runtime/src").mkdir(parents=True)
+            (root / "runtime/src/shared.cpp").write_text("int f() { return 1; }\n")
+            (root / "runtime/src/a.cpp").write_text('#include "shared.cpp"\n')
+            (root / "runtime/src/b.cpp").write_text('#include "shared.cpp"\n')
+            with self.assertRaises(cran.PackagingError) as ctx:
+                cran.bundled_sources(
+                    root, ["runtime/src/a.cpp", "runtime/src/b.cpp"])
+            self.assertIn("shared.cpp", str(ctx.exception))
+
     def test_bundle_members_are_accounted_for(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)

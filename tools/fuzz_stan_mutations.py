@@ -3690,6 +3690,13 @@ def main(argv=None) -> int:
                     )
                 )
                 saved_repro = saved_repro or meta_saved
+            if meta_target > 0 and meta_checked_pairs == 0 and not meta_fails and not compiler_crashes:
+                line = (
+                    f"FAIL_META_EMPTY no metamorphic pairs checked "
+                    f"(target={meta_target}, generated={len(meta_entries)})"
+                )
+                print(line, flush=True)
+                meta_fails.append(line)
             print(
                 f"fuzz_stan_mutations: meta_ops={json.dumps(meta_op_counts, sort_keys=True)}",
                 flush=True,

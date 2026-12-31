@@ -644,6 +644,10 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                                                     event, ref=ref))
         # The nightly fuzz job downloads the same artifact from a main push.
         self.assertTrue(enabled(producer, "push"))
+        # Pull requests do not consume stanc-linux (san-pr uses the portable
+        # browser compiler), so PR runs must skip building it.
+        self.assertFalse(enabled(producer, "pull_request", san_pr="true"))
+        self.assertFalse(enabled(producer, "pull_request", san_pr="false"))
         # tsan caches compiled objects so main runs do not recompile from cold,
         # and selects its suite by CTest label rather than a hardcoded regex.
         tsan_uses = [step.get("uses", "") for step in self.jobs["tsan"]["steps"]]
@@ -1209,8 +1213,10 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                              render(build["with"][field], main_context))
         self.assertIn("CCACHE_MAXSIZE=700M",
                       self.step("mac-replay", "Configure and build stanli_check")["run"])
-        self.assertIn("stanli_tests_math_full",
+        self.assertIn("stanli_tests_replay_numerics",
                       self.step("mac-replay", "Configure and build stanli_check")["run"])
+        self.assertNotIn("stanli_tests_math_full",
+                         self.step("mac-replay", "Configure and build stanli_check")["run"])
         arm64_fast = self.step("mac-replay", "ARM64 NEON FMA and ULP checks")["run"]
         self.assertIn("test_stanlir_program_conformance", arm64_fast)
         self.assertIn("test_block_math_ulp", arm64_fast)
@@ -1243,6 +1249,19 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                     if expression(step.get("if", "true"), context)]
         self.assertEqual(len(arm_runs), 1)
         self.assertIn("brew install ccache", arm_runs[0])
+
+    def test_linux_builds_preserve_compiler_warnings(self):
+        for job_name, step_name in (
+                ("build", "Configure and build"),
+                ("asan", "Build with -fsanitize=address,signed-integer-overflow")):
+            with self.subTest(job=job_name):
+                run = self.step(job_name, step_name)["run"]
+                self.assertIn("/usr/bin/time -v -o /tmp/time.out", run)
+                self.assertNotIn("2>/tmp/build.err", run)
+
+    def test_fuzz_nightly_enables_domain_rejection_parity(self):
+        fuzz_path = ROOT / ".github/workflows/fuzz-nightly.yml"
+        self.assertIn("--check-domain-rejection", fuzz_path.read_text())
 
     def test_required_gate_for_r_only_needs_the_r_tests(self):
         expected = {"changes": "success", "static_checks": "success",
@@ -1768,6 +1787,17 @@ class ReleasePromotionTest(unittest.TestCase):
         job = self.jobs["publish-cran-source"]
         self.assertEqual(job["needs"], ["runtime-release", "r-release"])
         self.assertEqual(job["permissions"], {"contents": "write"})
+        self.assertEqual(job.get("concurrency"), {
+            "group": "publish-cran-source",
+            "cancel-in-progress": "false",
+        })
+        pub_steps = [s for s in job["steps"]
+                     if s.get("name") == "Publish orphan cran-source branch"]
+        self.assertEqual(len(pub_steps), 1)
+        pub_run = pub_steps[0]["run"]
+        self.assertIn("--force-with-lease=", pub_run)
+        self.assertNotIn("git push --force ", pub_run)
+        self.assertIn("package_version(", pub_run)
         cases = (
             ("push", "refs/tags/v1.0.0", "success", "skipped", True),
             ("push", "refs/tags/v1.0.0", "failure", "skipped", False),

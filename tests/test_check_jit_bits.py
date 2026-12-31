@@ -75,6 +75,19 @@ class Pinning(unittest.TestCase):
                  if isinstance(node, ast.Call) for k in node.keywords]
         self.assertNotIn("preexec_fn", names)
 
+    def test_worker_cpu_spreads_shards_across_affinity_mask(self):
+        cpus = [2, 5, 8, 11]
+        # --shard I/4 --jobs 1 should land on 4 distinct CPUs, not all on cpus[0].
+        got_single = [check_jit_bits.worker_cpu(cpus, s, 1, 0) for s in range(4)]
+        self.assertEqual(got_single, [2, 5, 8, 11])
+        # --shard I/2 --jobs 2 should give shard 0 -> [2, 5] and shard 1 -> [8, 11].
+        got_multi = [
+            [check_jit_bits.worker_cpu(cpus, s, 2, w) for w in range(2)]
+            for s in range(2)
+        ]
+        self.assertEqual(got_multi, [[2, 5], [8, 11]])
+        self.assertIsNone(check_jit_bits.worker_cpu([None], 3, 1, 0))
+
 
 class FixtureEligibility(unittest.TestCase):
     def _write_fixture(self, root, name, stan, data=None):

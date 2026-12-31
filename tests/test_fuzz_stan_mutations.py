@@ -1234,6 +1234,34 @@ class TestFuzzStanMutations(unittest.TestCase):
         self.assertTrue(reason.startswith("compile_fail:"))
         self.assertIn("synthetic compile failure", reason)
 
+    def test_main_fails_when_metamorphic_checks_zero_pairs(self):
+        import io
+        from contextlib import redirect_stdout
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_check = root / "stanli_check"
+            fake_fuzzer = root / "test_stanlir_fuzzer"
+            fake_lib = root / "libstanli.so"
+            for p in (fake_check, fake_fuzzer, fake_lib):
+                p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                p.chmod(0o755)
+            buf = io.StringIO()
+            fake_done = subprocess.CompletedProcess([], 0, "", "")
+            with mock.patch.object(fsm, "emit_mir", return_value=("ok", "STANLI6:stub")), \
+                 mock.patch.object(fsm.subprocess, "run", return_value=fake_done), \
+                 mock.patch.object(fsm, "generate_metamorphic_pair", return_value=None), \
+                 redirect_stdout(buf):
+                rc = fsm.main([
+                    "--stanli-check", str(fake_check),
+                    "--fuzzer", str(fake_fuzzer),
+                    "--lib", str(fake_lib),
+                    "--no-fd",
+                    "--target-valid", "2",
+                    "--seed", "7",
+                ])
+            self.assertEqual(rc, 1)
+            self.assertIn("FAIL_META_EMPTY", buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

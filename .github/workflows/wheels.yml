@@ -596,14 +596,13 @@ jobs:
           # not the sum, which is exactly the number -j has to fit.
           # Linux only: BSD time on macOS spells the same thing -l.
           if [ "$(uname -s)" = Linux ] && [ -x /usr/bin/time ]; then
-            /usr/bin/time -v cmake --build build-rel \
-              -j ${{ matrix.build_jobs }} 2>/tmp/build.err ||
-              { cat /tmp/build.err; exit 1; }
+            /usr/bin/time -v -o /tmp/time.out cmake --build build-rel \
+              -j ${{ matrix.build_jobs }}
             # A cache-hit build compiles nothing and reports a peak of
             # about 170 MB, which is not headroom and must not be read as
             # any. Qualify the number with the miss count so nobody
             # raises -j off a run that never ran the compiler.
-            kb=$(awk '/[Mm]aximum resident/ {print $NF}' /tmp/build.err)
+            kb=$(awk '/[Mm]aximum resident/ {print $NF}' /tmp/time.out)
             miss=$(ccache -s | awk '
               tolower($0) ~ /misses:|cache miss/ {
                 for (i = 1; i <= NF; ++i)
@@ -1669,7 +1668,7 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DSTANLI_EMBED_STANC=ON
-          cmake --build build-rel -j 4 --target stanli_check stanli_tests_math_full
+          cmake --build build-rel -j 4 --target stanli_check stanli_tests_replay_numerics
           ccache -s
 
       - name: Collect the compiler cache delta
@@ -2548,11 +2547,9 @@ jobs:
   # so on a cache miss both jobs build OCaml at the same time.
   stanc-linux:
     name: stock stanc for the sanitizer jobs
-    needs: changes
     if: >-
       !startsWith(github.ref, 'refs/tags/') &&
-      (github.event_name != 'pull_request' ||
-       needs.changes.outputs.san_pr == 'true')
+      github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     container:
@@ -2774,13 +2771,12 @@ jobs:
           if [ "${{ matrix.shard }}" = signatures ]; then
             target_args=(--target stanli_check stanli_signature_models)
           fi
-          /usr/bin/time -v cmake --build build-asan -j2 "${target_args[@]}" 2>/tmp/build.err ||
-            { cat /tmp/build.err
-              df -h /; du -sh build-asan 2>/dev/null
+          /usr/bin/time -v -o /tmp/time.out cmake --build build-asan -j2 "${target_args[@]}" ||
+            { df -h /; du -sh build-asan 2>/dev/null
               du -sh build-asan/* 2>/dev/null | sort -rh | head -15
               du -sh /mnt/swapfile-asan /home/runner/work 2>/dev/null
               exit 1; }
-          kb=$(awk '/[Mm]aximum resident/ {print $NF}' /tmp/build.err)
+          kb=$(awk '/[Mm]aximum resident/ {print $NF}' /tmp/time.out)
           miss=$(ccache -s | awk '
             tolower($0) ~ /misses:|cache miss/ {
               for (i = 1; i <= NF; ++i)
@@ -4346,6 +4342,9 @@ jobs:
        (startsWith(github.ref, 'refs/tags/r-v') &&
         needs.r-release.result == 'success'))
     needs: [runtime-release, r-release]
+    concurrency:
+      group: publish-cran-source
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -4396,6 +4395,7 @@ jobs:
           sed -i '/^Packaged:/d' "$stage/DESCRIPTION"
           version=$(sed -n 's/^Version: *\([^ ]*\) *$/\1/p' "$stage/DESCRIPTION")
           [ -n "$version" ]
+          repo_root="$PWD"
           cd "$stage"
           git init -b cran-source
           git config user.name "github-actions[bot]"
@@ -4403,11 +4403,28 @@ jobs:
           git add -A
           git commit -q -m "Publish staged CRAN source package ${version} (from ${GITHUB_SHA:0:9})"
           auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          remote_url="https://github.com/${GITHUB_REPOSITORY}.git"
+          old_sha=$(GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+            "$repo_root/tools/with_retry.sh" git ls-remote --heads "$remote_url" cran-source | awk '{print $1}')
+          if [ -n "$old_sha" ]; then
+            GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+              "$repo_root/tools/with_retry.sh" git fetch -q --depth=1 "$remote_url" refs/heads/cran-source
+            old_sha=$(git rev-parse FETCH_HEAD)
+            published_version=$(git show FETCH_HEAD:DESCRIPTION | sed -n 's/^Version: *\([^ ]*\) *$/\1/p')
+            if [ -n "$published_version" ]; then
+              Rscript -e 'args <- commandArgs(TRUE); if (package_version(args[1]) < package_version(args[2])) { message("Refusing to downgrade cran-source from ", args[2], " to ", args[1]); quit(status = 1) }' \
+                "$version" "$published_version"
+            fi
+          fi
           GIT_CONFIG_COUNT=1 \
             GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
             GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
-            git push --force "https://github.com/${GITHUB_REPOSITORY}.git" \
-              HEAD:refs/heads/cran-source
+            git push --force-with-lease="refs/heads/cran-source:${old_sha}" \
+              "$remote_url" HEAD:refs/heads/cran-source
 
   publish:
     # Tags only. PyPI versions can never be reused, so this must not fire

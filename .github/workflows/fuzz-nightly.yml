@@ -324,6 +324,7 @@ jobs:
             --fuzzer build-diff-fuzz/test_stanlir_fuzzer \
             --lib build-diff-fuzz/libstanli.so \
             --include-fixtures \
+            --check-domain-rejection \
             --seed "$seed" \
             --target-valid 250 \
             --max-seconds 600 \

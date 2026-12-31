@@ -334,6 +334,13 @@ def check_case_batch(worker, case, data, expected):
     return compare_pair(case, expected, jit, jit_status, interp, interp_status)
 
 
+def worker_cpu(cpus, shard_idx, n_workers, worker_idx):
+    """Map (shard, worker) to a pinned CPU without colliding across shards."""
+    if not cpus:
+        return None
+    return cpus[(shard_idx * max(1, n_workers) + worker_idx) % len(cpus)]
+
+
 def check_model(check, case, expected, tmp, cpu):
     data = case.data if isinstance(case, FixtureCase) else \
         materialize_data(case, tmp)
@@ -397,7 +404,8 @@ def main():
             env = _worker_env()
             pool_workers = [
                 check_batch.BatchWorker(
-                    pinned([a.check, "--batch"], cpus[w % len(cpus)]),
+                    pinned([a.check, "--batch"],
+                           worker_cpu(cpus, i, n_workers, w)),
                     env=env)
                 for w in range(n_workers)
             ]
@@ -417,7 +425,8 @@ def main():
             with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
                 results = list(pool.map(
                     lambda k: check_model(a.check, cases[names[k]], expected,
-                                          tmp, cpus[k % len(cpus)]),
+                                          tmp,
+                                          worker_cpu(cpus, i, a.jobs, k)),
                     range(len(names))))
     problems = [p for r in results for p in r]
     rejected = sum(name in expected["rejected"] for name in names)
