@@ -1106,11 +1106,7 @@ struct BlockGen {
         const Value ok = b().band(b().cmp(Cond::Ge, x, zero),
                                   b().cmp(Cond::Le, x, vsplat(1.0)));
         const Value xs = b().vselect(ok, x, zero);
-        // Runtime target.has_fma may differ from non-FMA portable C++ by <= 1
-        // ULP
-        // (e.g. x = 0.327), matching build_block_inv_logit /
-        // build_block_log1p_exp.
-        const auto me = mj::math::MathEmitter::vec(b(), W, e.target_.has_fma);
+        const auto me = mj::math::MathEmitter::vec(b(), W, block_math::kBlockMathUseFma);
         const Value r = me.log1p_unit(xs);
         const Value fast = b().vselect(b().cmp(Cond::Eq, xs, zero), xs, r);
         const mj::Block cold = e.block({}, true);
@@ -1145,7 +1141,7 @@ struct BlockGen {
         const Value tab_ptr = ci(static_cast<int64_t>(
             reinterpret_cast<uintptr_t>(mj::math_tables::kExpTab)));
         const mj::MemTag tag_tab{15, true, true};
-        const auto me = mj::math::MathEmitter::vec(b(), W, e.target_.has_fma);
+        const auto me = mj::math::MathEmitter::vec(b(), W, block_math::kBlockMathUseFma);
         const Value fast = me.exp_tab_no_tail(xs, tab_ptr, tag_tab);
         const mj::Block cold = e.block({}, true);
         const mj::Block cont = e.block({Type::F64V});
@@ -2047,7 +2043,7 @@ struct BlockGen {
     // dual-div overlap (e.g. bernoulli_logit).
     if (is_log1p && !pd.valid) return false;
     if (!e.explicit_fma_ok()) return false;
-    const auto me = mj::math::MathEmitter::vec(b(), W, e.target_.has_fma);
+    const auto me = mj::math::MathEmitter::vec(b(), W, block_math::kBlockMathUseFma);
     const Value zero = b().splat(cf(0.0));
     const Value one = b().splat(cf(1.0));
     const Value exp_max = b().splat(cf(block_math::kExpNormalMaxAbs));

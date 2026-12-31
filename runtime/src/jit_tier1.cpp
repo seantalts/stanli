@@ -927,11 +927,9 @@ Value ok_logit(Builder& b, Value x) {
   return ok_norm_pos(b, q);
 }
 
-// Runtime t.has_fma may differ from non-FMA portable C++ by <= 1 ULP
-// (e.g. x = 0.327), matching build_block_inv_logit / build_block_log1p_exp.
 bool build_block_exp(const Target& t, mj::OwnedExecMem& m) {
   return build_unary_simple(
-      t, m, t.has_fma, false, 0.0, ok_exp_abs,
+      t, m, bm::kBlockMathUseFma, false, 0.0, ok_exp_abs,
       [](VecKit& v, Value x) { return v.exp_tab_no_tail_v(x); },
       reinterpret_cast<const void*>(&cold_exp));
 }
@@ -998,7 +996,7 @@ bool build_block_log1p_unchecked(const Target& target, mj::OwnedExecMem& mem) {
   // Use loop-level ok_acc (build_unary_simple) so the hot vector loop has zero
   // per-vector branches, matching build_block_exp / build_block_log.
   return build_unary_simple(
-      target, mem, target.has_fma, false, 0.0, ok_log1p_unit,
+      target, mem, bm::kBlockMathUseFma, false, 0.0, ok_log1p_unit,
       [](VecKit& vk, Value x) {
         const Value r = vk.log1p_unit_v(x);
         return vk.b.vselect(vk.b.cmp(Cond::Eq, x, vk.vf(0.0)), x, r);
