@@ -240,11 +240,12 @@ struct QuadratureState : KernelState {
 // The callback program has the layout that the call passes it.
 bool direct_quadrature_shape_ok(const KernelCtx& ctx,
                                 const QuadratureSpec& spec, int64_t theta_len) {
-  if (!spec.prog || spec.parameter_count < 0 ||
-      theta_len < spec.parameter_count || spec.prog->callback.n_y != 1 ||
-      spec.prog->callback.n_theta != (spec.prog->callback.dyn_args.empty()
-                                          ? spec.parameter_count
-                                          : spec.prog->callback.n_theta) ||
+  const bool has_dyn = spec.prog && !spec.prog->callback.dyn_args.empty();
+  const int64_t min_theta = has_dyn ? 0 : spec.parameter_count;
+  if (!spec.prog || spec.parameter_count < 0 || theta_len < min_theta ||
+      spec.prog->callback.n_y != 1 ||
+      spec.prog->callback.n_theta !=
+          (has_dyn ? spec.prog->callback.n_theta : spec.parameter_count) ||
       static_cast<size_t>(spec.prog->callback.n_xr) != spec.x_r.size() ||
       spec.prog->n_outputs() != 1)
     return false;
@@ -294,7 +295,21 @@ void quadrature_eval(KernelCtx& ctx, const QuadratureSpec& spec) {
     }
     ctx.out.data[0] = 0.0;
     if constexpr (ActiveA || ActiveB || ActiveTheta) {
-      std::fill(ctx.scratch, ctx.scratch + 2 + ctx.in[2].len, 0.0);
+      if (spec.prog && !spec.prog->callback.dyn_args.empty()) {
+        auto* qstate = static_cast<QuadratureState*>(ctx.state);
+        if (!qstate)
+          throw std::logic_error(
+              "quadrature: dynamic args require KernelState");
+        CallbackRunner& cb = qstate->workspace.callback;
+        if (!cb) cb.reset(spec.prog);
+        int64_t theta_len = raw_theta_len;
+        cb.bind_dyn_theta(raw_theta, raw_theta_len, &theta_len);
+        qstate->dyn_hdr_len = raw_theta_len - theta_len;
+        qstate->dyn_theta_len = theta_len;
+        qstate->dyn_scratch.assign(static_cast<size_t>(2 + theta_len), 0.0);
+      } else {
+        std::fill(ctx.scratch, ctx.scratch + 2 + ctx.in[2].len, 0.0);
+      }
     }
     return;
   }
@@ -454,7 +469,7 @@ void quadrature_eval(KernelCtx& ctx, const QuadratureSpec& spec) {
           stanli::checks::throw_domain_error("gradient_of_f",
                                              "The gradient of f", j - 1,
                                              "is nan for parameter ", "");
-        ctx.scratch[1 + j] = v;
+        scratch[1 + j] = v;
       }
       return;
     }

@@ -4977,6 +4977,72 @@ model {
 }
 )",
            "{}", {0.3, -0.2, 0.1, 0.5});
+
+  // 5. Active equal-endpoint quadrature with dynamic vector (zero value/grad).
+  check_fd("dyn_integrate_1d_equal_endpoints",
+           R"(
+functions {
+  real integrand(real x, real xc, vector v) {
+    return sum(v) * x * x;
+  }
+}
+parameters {
+  vector[3] u;
+  real a;
+}
+model {
+  int k = u[1] > 0 ? 2 : 3;
+  vector[k] vk = u[1:k];
+  target += integrate_1d_gauss_kronrod(integrand, a, a, vk);
+}
+)",
+           "{}", {0.5, 0.2, -0.4, 0.7});
+
+  // 6. Quadrature with empty dynamic vector (0 elements, active parameter_count
+  // separated from element count).
+  check_fd("dyn_integrate_1d_empty_arg",
+           R"(
+functions {
+  real integrand(real x, real xc, vector v) {
+    return (num_elements(v) == 0 ? 1.0 : sum(v)) * x * x;
+  }
+}
+parameters {
+  vector[3] u;
+}
+model {
+  int k = u[1] > 0 ? 0 : 2;
+  vector[k] vk = u[1:k];
+  target += integrate_1d_gauss_kronrod(integrand, 0.0, 1.0, vk);
+}
+)",
+           "{}", {0.5, 0.2, -0.4});
+
+  // 7. Laplace marginal with integer-only dynamic argument buffer preserved.
+  check_fd("dyn_laplace_int_only_arg",
+           R"(
+functions {
+  real ll_fun(vector theta, array[] int idx) {
+    real acc = 0.0;
+    for (i in 1:size(idx)) acc += theta[idx[i]];
+    return -0.5 * (square(theta[1]) + square(theta[2])) + acc;
+  }
+  matrix K_fun(real alpha) {
+    return [[square(alpha) + 0.5, 0.1], [0.1, square(alpha) + 0.5]];
+  }
+}
+data {
+  int n;
+  array[n] int idx;
+}
+parameters {
+  real alpha;
+}
+model {
+  target += laplace_marginal(ll_fun, (idx, ), 1, K_fun, (alpha, ));
+}
+)",
+           R"({"n":2,"idx":[1,2]})", {0.5});
 }
 
 void test_bounded_rowvec_vec_matmul_source() {

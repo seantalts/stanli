@@ -717,7 +717,6 @@ static void init_activation_sites(const Module& m, UdfActivation& act) {
 bool is_dyn_solver_opcode(uint16_t opcode) noexcept {
   switch (opcode) {
     case OP_ODE:
-    case OP_ODE_ADJOINT:
     case OP_DAE:
     case OP_ALGEBRA_SOLVER:
     case OP_QUADRATURE:

@@ -1220,7 +1220,9 @@ void unpack_inputs(const KernelCtx& ctx, const LaplaceMarginalSpec& spec,
     opts.theta_0 =
         Eigen::Map<const Eigen::VectorXd>(t0.data, (Eigen::Index)t0.len);
   }
-  const bool has_cov = spec.cov_theta_len > 0 && k < ctx.n_in;
+  const bool has_cov = (spec.cov_theta_len > 0 ||
+                        (spec.prog && !spec.prog->callback.dyn_args.empty())) &&
+                       k < ctx.n_in;
   cov_th_ptr = has_cov ? ctx.in[k].data : nullptr;
   cov_th_len = has_cov ? ctx.in[k].len : 0;
 }
@@ -1244,11 +1246,16 @@ void unpack_general_inputs(const KernelCtx& ctx,
     opts.theta_0 =
         Eigen::Map<const Eigen::VectorXd>(t0.data, (Eigen::Index)t0.len);
   }
-  const bool has_eta = spec.ll_eta_len > 0 && k < ctx.n_in;
+  const bool has_eta = (spec.ll_eta_len > 0 ||
+                        (spec.ll_progs && spec.ll_progs->primal &&
+                         !spec.ll_progs->primal->callback.dyn_args.empty())) &&
+                       k < ctx.n_in;
   eta_ptr = has_eta ? ctx.in[k].data : nullptr;
   eta_len = has_eta ? ctx.in[k].len : 0;
   if (has_eta) ++k;
-  const bool has_cov = spec.cov_theta_len > 0 && k < ctx.n_in;
+  const bool has_cov = (spec.cov_theta_len > 0 ||
+                        (spec.prog && !spec.prog->callback.dyn_args.empty())) &&
+                       k < ctx.n_in;
   cov_th_ptr = has_cov ? ctx.in[k].data : nullptr;
   cov_th_len = has_cov ? ctx.in[k].len : 0;
 }
@@ -1336,8 +1343,13 @@ void laplace_marginal_bwd(KernelCtx& ctx) {
   if (spec.ll_progs) {
     int k = 1;               // skip controls
     if (spec.with_tol) k++;  // skip theta_0
-    const int eta_idx = spec.ll_eta_len > 0 ? k++ : -1;
-    const int cov_idx = spec.cov_theta_len > 0 ? k : -1;
+    const bool has_eta = spec.ll_eta_len > 0 ||
+                         (spec.ll_progs && spec.ll_progs->primal &&
+                          !spec.ll_progs->primal->callback.dyn_args.empty());
+    const bool has_cov = spec.cov_theta_len > 0 ||
+                         (spec.prog && !spec.prog->callback.dyn_args.empty());
+    const int eta_idx = has_eta ? k++ : -1;
+    const int cov_idx = has_cov ? k : -1;
     if (eta_idx >= 0 && (ctx.variant & LaplaceMarginalSpec::kEtaActive) &&
         ctx.in_adj[eta_idx].data != nullptr) {
       int64_t hdr = 0;
@@ -1367,7 +1379,9 @@ void laplace_marginal_bwd(KernelCtx& ctx) {
   const int phi_idx = spec.has_phi ? k++ : -1;
   k++;                     // controls
   if (spec.with_tol) k++;  // theta_0
-  const int cov_idx = spec.cov_theta_len > 0 ? k : -1;
+  const bool has_cov = spec.cov_theta_len > 0 ||
+                       (spec.prog && !spec.prog->callback.dyn_args.empty());
+  const int cov_idx = has_cov ? k : -1;
 
   if ((ctx.variant & LaplaceMarginalSpec::kMeanActive) &&
       ctx.in_adj[mean_idx].data != nullptr) {

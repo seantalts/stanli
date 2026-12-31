@@ -561,22 +561,33 @@ LSH_COLD bool Lowering::region_laplace(const mir::Expr& e, ir::RegionCalls& c,
     const uint8_t cov_act = !values_only && cov_param_count > 0
                                 ? LaplaceMarginalSpec::kCovActive
                                 : 0u;
-    compile_callback_program(*spec, CallbackFamily::Covariance, *k_fun,
-                             fun_defs, n_theta > 0 ? (int)n_theta : 0,
-                             spec->args, cov_act == 0u || values_only,
-                             higher_order_hook());
-    if (!spec->prog)
-      refuse_callback("the covariance function " + spec->callback_name,
-                      spec->prog_why);
-    if (n_theta < 0) {
-      // Covariance matrix outputs n_theta * n_theta entries.
-      int64_t total_out = 0;
-      for (const auto& o : spec->prog->outs) total_out += o.len;
-      int64_t d = 0;
-      while (d * d < total_out) ++d;
-      if (d <= 0 || d * d != total_out)
-        c.refuse(e.name + ": covariance function must return a square matrix");
-      n_theta = d;
+    const ActiveCallbackGuard cov_guard(active_callbacks_, k_fun,
+                                        (int)CallbackFamily::Covariance);
+    if (!cov_guard.inserted) {
+      if (n_theta < 0)
+        c.refuse(e.name +
+                 ": cannot infer covariance dimension on recursive callback");
+      spec->prog.reset();
+      spec->prog_why = "deferred recursive solver callback";
+    } else {
+      compile_callback_program(*spec, CallbackFamily::Covariance, *k_fun,
+                               fun_defs, n_theta > 0 ? (int)n_theta : 0,
+                               spec->args, cov_act == 0u || values_only,
+                               higher_order_hook());
+      if (!spec->prog)
+        refuse_callback("the covariance function " + spec->callback_name,
+                        spec->prog_why);
+      if (n_theta < 0) {
+        // Covariance matrix outputs n_theta * n_theta entries.
+        int64_t total_out = 0;
+        for (const auto& o : spec->prog->outs) total_out += o.len;
+        int64_t d = 0;
+        while (d * d < total_out) ++d;
+        if (d <= 0 || d * d != total_out)
+          c.refuse(e.name +
+                   ": covariance function must return a square matrix");
+        n_theta = d;
+      }
     }
     spec->n_theta = n_theta;
 
@@ -588,31 +599,38 @@ LSH_COLD bool Lowering::region_laplace(const mir::Expr& e, ir::RegionCalls& c,
     spec->ll_eta_len = ll_eta_count;
 
     const bool need_h2 = !values_only;
-    auto ll_res = ir::compile_laplace_ll_programs(
-        *ll_fun, fun_defs, (int)n_theta, ll_cb.args, ll_cb.x_r, need_h2,
-        higher_order_hook());
-    if (!ll_res.ok)
-      refuse_callback("the likelihood function " + mir::function_key(*ll_fun),
-                      ll_res.why);
+    const ActiveCallbackGuard ll_guard(active_callbacks_, ll_fun,
+                                       (int)CallbackFamily::LaplaceLl);
+    if (!ll_guard.inserted) {
+      spec->prog.reset();
+      spec->prog_why = "deferred recursive solver callback";
+    } else {
+      auto ll_res = ir::compile_laplace_ll_programs(
+          *ll_fun, fun_defs, (int)n_theta, ll_cb.args, ll_cb.x_r, need_h2,
+          higher_order_hook());
+      if (!ll_res.ok)
+        refuse_callback("the likelihood function " + mir::function_key(*ll_fun),
+                        ll_res.why);
 
-    auto lp = std::make_shared<LaplaceGeneralPrograms>();
-    lp->primal = std::move(ll_res.primal);
-    lp->jvp = std::move(ll_res.jvp);
-    lp->h2 = std::move(ll_res.h2);
-    lp->n_theta = ll_res.n_theta;
-    lp->n_eta = ll_res.n_eta;
-    lp->n_xr = ll_res.n_xr;
-    lp->x_r = std::move(ll_res.x_r);
-    lp->theta_off = ll_res.theta_off;
-    lp->eta_off = ll_res.eta_off;
-    lp->xr_off = ll_res.xr_off;
-    lp->jvp_v1_off = ll_res.jvp_v1_off;
-    lp->h2_v1_off = ll_res.h2_v1_off;
-    lp->h2_v2_off = ll_res.h2_v2_off;
-    lp->primal_in_len = ll_res.primal_in_len;
-    lp->jvp_in_len = ll_res.jvp_in_len;
-    lp->h2_in_len = ll_res.h2_in_len;
-    spec->ll_progs = std::move(lp);
+      auto lp = std::make_shared<LaplaceGeneralPrograms>();
+      lp->primal = std::move(ll_res.primal);
+      lp->jvp = std::move(ll_res.jvp);
+      lp->h2 = std::move(ll_res.h2);
+      lp->n_theta = ll_res.n_theta;
+      lp->n_eta = ll_res.n_eta;
+      lp->n_xr = ll_res.n_xr;
+      lp->x_r = std::move(ll_res.x_r);
+      lp->theta_off = ll_res.theta_off;
+      lp->eta_off = ll_res.eta_off;
+      lp->xr_off = ll_res.xr_off;
+      lp->jvp_v1_off = ll_res.jvp_v1_off;
+      lp->h2_v1_off = ll_res.h2_v1_off;
+      lp->h2_v2_off = ll_res.h2_v2_off;
+      lp->primal_in_len = ll_res.primal_in_len;
+      lp->jvp_in_len = ll_res.jvp_in_len;
+      lp->h2_in_len = ll_res.h2_in_len;
+      spec->ll_progs = std::move(lp);
+    }
 
     const uint8_t eta_act =
         !values_only && ll_eta_count > 0 ? LaplaceMarginalSpec::kEtaActive : 0u;
@@ -640,11 +658,11 @@ LSH_COLD bool Lowering::region_laplace(const mir::Expr& e, ir::RegionCalls& c,
                                    (int64_t)ctrl_parts.size()));
     if (call->with_tol) inputs.push_back(as_f64(t0));
     uint8_t in_mask = 0u;
-    if (ll_eta_count > 0) {
+    if (ll_eta_count > 0 || ll_eta.view.is_dyn) {
       if (eta_act) in_mask |= static_cast<uint8_t>(1u << inputs.size());
       inputs.push_back(ll_eta);
     }
-    if (cov_param_count > 0) {
+    if (cov_param_count > 0 || cov_theta.view.is_dyn) {
       if (cov_act) in_mask |= static_cast<uint8_t>(1u << inputs.size());
       inputs.push_back(cov_theta);
     }
@@ -734,12 +752,19 @@ LSH_COLD bool Lowering::region_laplace(const mir::Expr& e, ir::RegionCalls& c,
   const uint8_t variant =
       call->is_rng ? 0u : static_cast<uint8_t>(mean_act | phi_act | cov_act);
 
-  compile_callback_program(*spec, CallbackFamily::Covariance, *k_fun, fun_defs,
-                           (int)spec->n_theta, spec->args,
-                           variant == 0u || values_only, higher_order_hook());
-  if (!spec->prog)
-    refuse_callback("the covariance function " + spec->callback_name,
-                    spec->prog_why);
+  const ActiveCallbackGuard cov_guard(active_callbacks_, k_fun,
+                                      (int)CallbackFamily::Covariance);
+  if (!cov_guard.inserted) {
+    spec->prog.reset();
+    spec->prog_why = "deferred recursive solver callback";
+  } else {
+    compile_callback_program(*spec, CallbackFamily::Covariance, *k_fun,
+                             fun_defs, (int)spec->n_theta, spec->args,
+                             variant == 0u || values_only, higher_order_hook());
+    if (!spec->prog)
+      refuse_callback("the covariance function " + spec->callback_name,
+                      spec->prog_why);
+  }
 
   // Pack into at most 6 inputs (KernelCtx::in[6]):
   //   in[0]: y_and_idx (2 * n_y, double-encoded ints)
@@ -786,7 +811,7 @@ LSH_COLD bool Lowering::region_laplace(const mir::Expr& e, ir::RegionCalls& c,
       c.refuse(e.name + ": theta_0 must be a vector");
     inputs.push_back(as_f64(t0));
   }
-  if (cov_param_count > 0) inputs.push_back(cov_theta);
+  if (cov_param_count > 0 || cov_theta.view.is_dyn) inputs.push_back(cov_theta);
 
   ir::OuterValue result;
   if (call->is_rng) {
