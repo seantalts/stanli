@@ -912,6 +912,9 @@ class ArkodeStagingTest(unittest.TestCase):
             '#endif\n'
         )
         out = cran.sanitize_arkode_c("arkode.c", arkode)
+        self.assertIn("#define SUNDIALS_STATIC_DEFINE 1", out)
+        self.assertIn("#include <sundials/sundials_config.h>", out)
+        self.assertIn("SUNDIALS_VERSION_MAJOR != 6 || SUNDIALS_VERSION_MINOR != 1", out)
         self.assertIn("#define STAN_SUNDIALS_FPRINTF(...) ((void)0)", out)
         self.assertIn("#define NO_FPRINTF_OUTPUT 1", out)
         self.assertIn("snprintf(err_type, sizeof(err_type), \"WARNING\");", out)

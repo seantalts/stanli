@@ -202,6 +202,13 @@ ARKODE_IMPL_HEADERS = (
 )
 ARKODE_STDIO_PREAMBLE = (
     "/* STANLI CRAN: disable SUNDIALS logging macros without -include. */\n"
+    "#ifndef SUNDIALS_STATIC_DEFINE\n"
+    "#define SUNDIALS_STATIC_DEFINE 1\n"
+    "#endif\n"
+    "#include <sundials/sundials_config.h>\n"
+    "#if SUNDIALS_VERSION_MAJOR != 6 || SUNDIALS_VERSION_MINOR != 1\n"
+    "#error \"staged ARKODE sources expect SUNDIALS 6.1.x headers\"\n"
+    "#endif\n"
     "#ifndef STAN_SUNDIALS_PRINTF\n"
     "#define STAN_SUNDIALS_PRINTF(...) ((void)0)\n"
     "#endif\n"
@@ -666,9 +673,11 @@ def trace(sources: list[str], cwd: pathlib.Path, include_flags: list[str],
         compiler = toolchain.cc if source.endswith(".c") else toolchain.cxx
         cmd = compiler + include_flags + toolchain.include_flags() + \
             list(fallback_flags) + TRACE_DEFINES + ["-MM", source]
-        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
+                              env=dict(os.environ, LC_ALL="C"))
         if proc.returncode != 0 or re.search(
-                r"(?:fatal error:|No such file or directory)", proc.stderr):
+                r"(?:fatal error:|No such file or directory|file not found)",
+                proc.stderr):
             raise PackagingError(f"-MM failed for {source}:\n{proc.stderr}")
         deps = []
         for d in parse_depfile(proc.stdout):
@@ -731,8 +740,8 @@ COPYRIGHT_HOLDERS = [
     ('"THL A29 Limited, a Tencent company"', "RapidJSON headers"),
     ('"Milo Yip"', "RapidJSON headers"),
     ('"Walnutpie Developers"', "walnutpie headers"),
-    ('"Lawrence Livermore National Security"', "SUNDIALS N_Vector source"),
-    ('"Southern Methodist University"', "SUNDIALS N_Vector source"),
+    ('"Lawrence Livermore National Security"', "SUNDIALS N_Vector and ARKODE sources"),
+    ('"Southern Methodist University"', "SUNDIALS N_Vector and ARKODE sources"),
     ('"Sun Microsystems, Inc."', "FDLIBM-derived special-function coefficients"),
 ]
 

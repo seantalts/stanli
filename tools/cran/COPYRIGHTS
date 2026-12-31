@@ -20,7 +20,10 @@ src/runtime/ext/walnutpie/ ... walnutpie, the WALNUTS sampler
     src/runtime/ext/walnutpie/LICENSE
 
 src/sundials/nvector/serial/nvector_serial.c ... SUNDIALS' serial N_Vector,
-    compiled again at fixed lengths by src/runtime/kernels/fixed_nvector_n*.c
+    compiled again at fixed lengths by src/runtime/kernels/fixed_nvector_n*.c;
+src/sundials/arkode/, src/sundials/arkode_src/, src/sundials/sundials_src/ ...
+    minimal SUNDIALS 6.1.1 ARKODE ERKStep headers and sources (omitted by
+    StanHeaders 2.39.2; stdio calls neutralized on the staged copies)
     Copyright (c) 2002-2022, Lawrence Livermore National Security and
     Southern Methodist University. BSD 3-Clause.
     inst/licenses/sundials-LICENSE
