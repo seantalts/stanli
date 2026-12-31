@@ -561,32 +561,34 @@ LSH_COLD bool Lowering::region_laplace(const mir::Expr& e, ir::RegionCalls& c,
     const uint8_t cov_act = !values_only && cov_param_count > 0
                                 ? LaplaceMarginalSpec::kCovActive
                                 : 0u;
-    const ActiveCallbackGuard cov_guard(active_callbacks_, k_fun,
-                                        (int)CallbackFamily::Covariance);
-    if (!cov_guard.inserted) {
-      if (n_theta < 0)
-        c.refuse(e.name +
-                 ": cannot infer covariance dimension on recursive callback");
-      spec->prog.reset();
-      spec->prog_why = "deferred recursive solver callback";
-    } else {
-      compile_callback_program(*spec, CallbackFamily::Covariance, *k_fun,
-                               fun_defs, n_theta > 0 ? (int)n_theta : 0,
-                               spec->args, cov_act == 0u || values_only,
-                               higher_order_hook());
-      if (!spec->prog)
-        refuse_callback("the covariance function " + spec->callback_name,
-                        spec->prog_why);
-      if (n_theta < 0) {
-        // Covariance matrix outputs n_theta * n_theta entries.
-        int64_t total_out = 0;
-        for (const auto& o : spec->prog->outs) total_out += o.len;
-        int64_t d = 0;
-        while (d * d < total_out) ++d;
-        if (d <= 0 || d * d != total_out)
+    {
+      const ActiveCallbackGuard cov_guard(active_callbacks_, k_fun,
+                                          (int)CallbackFamily::Covariance);
+      if (!cov_guard.inserted) {
+        if (n_theta < 0)
           c.refuse(e.name +
-                   ": covariance function must return a square matrix");
-        n_theta = d;
+                   ": cannot infer covariance dimension on recursive callback");
+        spec->prog.reset();
+        spec->prog_why = "deferred recursive solver callback";
+      } else {
+        compile_callback_program(*spec, CallbackFamily::Covariance, *k_fun,
+                                 fun_defs, n_theta > 0 ? (int)n_theta : 0,
+                                 spec->args, cov_act == 0u || values_only,
+                                 higher_order_hook());
+        if (!spec->prog)
+          refuse_callback("the covariance function " + spec->callback_name,
+                          spec->prog_why);
+        if (n_theta < 0) {
+          // Covariance matrix outputs n_theta * n_theta entries.
+          int64_t total_out = 0;
+          for (const auto& o : spec->prog->outs) total_out += o.len;
+          int64_t d = 0;
+          while (d * d < total_out) ++d;
+          if (d <= 0 || d * d != total_out)
+            c.refuse(e.name +
+                     ": covariance function must return a square matrix");
+          n_theta = d;
+        }
       }
     }
     spec->n_theta = n_theta;
