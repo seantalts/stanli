@@ -2603,7 +2603,7 @@ SEXP stanli_r_walnuts(SEXP m, SEXP optlist, SEXP inits, SEXP keep_cols) {
   wo.num_threads = num_threads;
   wo.refresh = refresh;
   int interrupted = 0;
-  int max_depth = 0;
+  int max_depth = 10;
   stanli_run_callbacks cb;
   p_run_callbacks_init(&cb);
   if (refresh > 0) {

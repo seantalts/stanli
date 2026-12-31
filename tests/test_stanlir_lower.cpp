@@ -4787,6 +4787,352 @@ model {
   check_fail("oob_lo_neg", -2, 4);  // idx = -2 + 1 = -1 -> lo = 0 < 1
 }
 
+void test_recursive_solver_hof_source() {
+  // 1. Recursive UDF calling a solver HOF (ode_rk45) lowers via CallUdf and
+  //    matches finite-difference gradients on interp & JIT.
+  const std::string rec_ode = R"(
+functions {
+  vector decay_rhs(real t, vector y, real k) {
+    return -k * y;
+  }
+  real rec_ode_sum(int n, real y0, real k) {
+    if (n <= 0)
+      return y0;
+    array[1] vector[1] sol = ode_rk45(decay_rhs, [y0]', 0.0, {0.2}, k);
+    return sol[1, 1] + rec_ode_sum(n - 1, sol[1, 1], k);
+  }
+}
+parameters {
+  real y0;
+  real k;
+}
+model {
+  target += rec_ode_sum(3, y0, k);
+}
+)";
+  const std::vector<double> q = {1.5, 0.7};
+  const double eps = 1e-6;
+  for (int native = 0; native < 2; ++native) {
+    if (native && !jit_available()) break;
+    const std::string tag =
+        std::string("rec_ode_sum") + (native ? " (native)" : " (interp)");
+    const SourceRun r =
+        run_source("rec_ode_sum", rec_ode, "{}", q, native != 0);
+    expect_true(tag + ": ok: " + r.error, r.error.empty());
+    if (!r.error.empty()) continue;
+    const double a = std::exp(-0.2 * 0.7);
+    const double want = 1.5 * (a + a * a + 2.0 * a * a * a);
+    close(tag + ": lp", r.lp, want, 1e-5);
+    for (size_t j = 0; j < q.size(); ++j) {
+      std::vector<double> qp = q, qm = q;
+      qp[j] += eps;
+      qm[j] -= eps;
+      const SourceRun rp = run_source("rec_ode_sum", rec_ode, "{}", qp, false);
+      const SourceRun rm = run_source("rec_ode_sum", rec_ode, "{}", qm, false);
+      const double fd = (rp.lp - rm.lp) / (2.0 * eps);
+      close(tag + ": grad[" + std::to_string(j) + "]", r.grad[j], fd, 1e-4);
+    }
+  }
+
+  // 2. Self-recursive solver callback compiles (deferred on cycle) instead of
+  //    failing at compile time with callback nesting limit.
+  const std::string cycle_ode = R"(
+functions {
+  vector cyc_rhs(real t, vector y, real k) {
+    return ode_rk45(cyc_rhs, y, 0.0, {0.1}, k)[1];
+  }
+}
+parameters {
+  real k;
+}
+model {
+  if (k > 100.0)
+    target += ode_rk45(cyc_rhs, [1.0]', 0.0, {0.1}, k)[1, 1];
+  target += -0.5 * square(k);
+}
+)";
+  const SourceRun rc =
+      run_source("cyc_ode_deferred", cycle_ode, "{}", {0.5}, false);
+  expect_true("cyc_ode_deferred: ok: " + rc.error, rc.error.empty());
+  if (rc.error.empty()) {
+    close("cyc_ode_deferred: lp", rc.lp, -0.125, 1e-12);
+    close("cyc_ode_deferred: grad[0]", rc.grad[0], -0.5, 1e-12);
+  }
+
+  // 3. Recursive UDF calling ode_rk45 with a dynamic array[] real sliced inside
+  //    the ODE RHS, plus CheckIndex + FMA-contractible arithmetic + stdlib
+  //    density (lognormal_lcdf) in both model and generated quantities
+  //    (write_array). Guards dynamic callback raw_dims, per-function
+  //    contract_fma after recursive UDF AD, and write_array density inlining.
+  const std::string rec_dyn_arr_ode = R"(
+functions {
+  vector arr_slice_rhs(real t, vector y, array[] real theta,
+                       int n1, int n2) {
+    array[n1] real p1 = theta[1:n1];
+    array[n2] real p2 = theta[n1 + 1:n1 + n2];
+    real rate = p1[1] * p1[2] + p2[1];
+    return -rate * y;
+  }
+  real rec_arr_ode(int depth, array[] real params, array[] real pparams) {
+    int n1 = num_elements(params);
+    int n2 = num_elements(pparams);
+    real base = lognormal_lcdf(1.5 | params[1], exp(params[2])) +
+                params[1] * pparams[1];
+    if (depth <= 0) return base;
+    array[n1 + n2] real theta = append_array(params, pparams);
+    array[1] vector[1] sol =
+        ode_rk45(arr_slice_rhs, [1.0]', 0.0, {0.25}, theta, n1, n2);
+    return base + sol[1, 1] + 0.5 * rec_arr_ode(depth - 1, params, pparams);
+  }
+}
+parameters {
+  array[2] real params;
+  array[1] real pparams;
+}
+model {
+  int d = params[1] > -1e9 ? 2 : 1;
+  target += rec_arr_ode(d, params, pparams);
+}
+generated quantities {
+  int d = params[1] > -1e9 ? 2 : 1;
+  real gq_val = rec_arr_ode(d, params, pparams);
+}
+)";
+  const std::vector<double> q3 = {0.2, -0.3, 0.4};
+  double ref_lp = 0.0;
+  for (int native = 0; native < 2; ++native) {
+    if (native && !jit_available()) break;
+    const std::string tag =
+        std::string("rec_dyn_arr_ode") + (native ? " (native)" : " (interp)");
+    const SourceRun r =
+        run_source("rec_dyn_arr_ode", rec_dyn_arr_ode, "{}", q3, native != 0);
+    expect_true(tag + ": ok: " + r.error, r.error.empty());
+    if (!r.error.empty()) continue;
+    if (native == 0)
+      ref_lp = r.lp;
+    else
+      close(tag + ": interp/native lp parity", r.lp, ref_lp, 1e-12);
+    for (size_t j = 0; j < q3.size(); ++j) {
+      std::vector<double> qp = q3, qm = q3;
+      qp[j] += eps;
+      qm[j] -= eps;
+      const SourceRun rp =
+          run_source("rec_dyn_arr_ode", rec_dyn_arr_ode, "{}", qp, false);
+      const SourceRun rm =
+          run_source("rec_dyn_arr_ode", rec_dyn_arr_ode, "{}", qm, false);
+      const double fd = (rp.lp - rm.lp) / (2.0 * eps);
+      close(tag + ": grad[" + std::to_string(j) + "]", r.grad[j], fd, 1e-4);
+    }
+  }
+  {
+    const StancResult sr = embedded_stanc_compile(
+        rec_dyn_arr_ode.c_str(), "rec_dyn_arr_ode.stan", nullptr, 0, 0);
+    expect_true("rec_dyn_arr_ode wa: stanc3 ok: " + sr.error,
+                sr.mir.has_value());
+    if (sr.mir) {
+      CompiledModel cm = compile_model(*sr.mir, DataMap::from_json("{}"), 1);
+      expect_true("rec_dyn_arr_ode wa: present", cm.write_array.has_value());
+      if (cm.write_array) {
+        expect_true("rec_dyn_arr_ode wa: not truncated",
+                    !cm.write_array->truncated.has_value());
+        Executor wex(std::move(cm.write_array->program));
+        for (size_t j = 0; j < q3.size(); ++j) wex.params_data()[j] = q3[j];
+        wex.run_forward_only();
+        const double gq_val =
+            wex.value_ptr(cm.write_array->columns.back().slot)[0];
+        // Primal-only RK45 in write_array uses different step sizes than
+        // coupled sensitivity RK45 in model; both respect default 1e-6 tol.
+        close("rec_dyn_arr_ode wa: gq_val == lp", gq_val, ref_lp, 1e-5);
+      }
+    }
+  }
+}
+
+void test_dyn_solver_callbacks_source() {
+  auto check_fd = [&](const std::string& label, const std::string& code,
+                      const std::string& data_json,
+                      const std::vector<double>& q, double eps = 1e-6,
+                      double tol = 1e-5) {
+    for (int native = 0; native < 2; ++native) {
+      if (native && !jit_available()) break;
+      const std::string tag = label + (native ? " (native)" : " (interp)");
+      const SourceRun r = run_source(label, code, data_json, q, native != 0);
+      expect_true(tag + ": ok: " + r.error, r.error.empty());
+      if (!r.error.empty()) continue;
+      expect_true(tag + ": finite lp", std::isfinite(r.lp));
+      for (size_t j = 0; j < q.size(); ++j) {
+        std::vector<double> qp = q, qm = q;
+        qp[j] += eps;
+        qm[j] -= eps;
+        const SourceRun rp = run_source(label, code, data_json, qp, false);
+        const SourceRun rm = run_source(label, code, data_json, qm, false);
+        expect_true(tag + ": fd+ ok: " + rp.error, rp.error.empty());
+        expect_true(tag + ": fd- ok: " + rm.error, rm.error.empty());
+        const double fd = (rp.lp - rm.lp) / (2.0 * eps);
+        const double scale = std::max(1.0, std::fabs(fd));
+        if (!(std::fabs(r.grad[j] - fd) <= tol * scale)) {
+          ++failures;
+          std::printf("FAIL %s: grad[%zu] got=%.12g fd=%.12g err=%.3e\n",
+                      tag.c_str(), j, r.grad[j], fd, std::fabs(r.grad[j] - fd));
+        }
+      }
+    }
+  };
+
+  // 1. ODE with dynamic matrix (kMatrixLeaf, rank 2) + dynamic vector.
+  check_fd("dyn_ode_rk45",
+           R"(
+functions {
+  vector rhs(real t, vector y, vector v, matrix M) {
+    real rate = sum(v) + M[1, 1] + M[rows(M), cols(M)];
+    return -rate * y;
+  }
+}
+parameters {
+  vector[3] u;
+  matrix[3, 2] A;
+}
+model {
+  int k = u[1] > 0 ? 2 : 1;
+  vector[k] vk = u[1:k];
+  matrix[k, 2] Mk = A[1:k, :];
+  array[1] vector[1] sol = ode_rk45(rhs, [1.0]', 0.0, {0.5}, vk, Mk);
+  target += sol[1, 1];
+}
+)",
+           "{}", {0.3, -0.2, 0.5, 0.1, 0.4, -0.1, 0.2, -0.3, 0.6});
+
+  // 2. Algebra solver (solve_newton) with dynamic vector.
+  check_fd("dyn_solve_newton",
+           R"(
+functions {
+  vector sys(vector y, vector v) {
+    return [y[1] - sum(v)]';
+  }
+}
+parameters {
+  vector[3] u;
+}
+model {
+  int k = u[1] > 0 ? 3 : 2;
+  vector[k] vk = u[1:k];
+  vector[1] root = solve_newton(sys, [0.0]', vk);
+  target += root[1] * root[1];
+}
+)",
+           "{}", {0.4, -0.5, 0.7});
+
+  // 3. Quadrature (integrate_1d_gauss_kronrod) with dynamic vector.
+  check_fd("dyn_integrate_1d",
+           R"(
+functions {
+  real integrand(real x, real xc, vector v) {
+    return sum(v) * x * x;
+  }
+}
+parameters {
+  vector[3] u;
+}
+model {
+  int k = u[1] > 0 ? 2 : 3;
+  vector[k] vk = u[1:k];
+  target += integrate_1d_gauss_kronrod(integrand, 0.0, 1.0, vk);
+}
+)",
+           "{}", {0.5, 0.2, -0.4});
+
+  // 4. Laplace marginal with dynamic vector passed into ll_fun.
+  check_fd("dyn_laplace_ll_fun",
+           R"(
+functions {
+  real ll_fun(vector theta, vector v, real s) {
+    real acc = 0.0;
+    for (i in 1:num_elements(v)) acc += v[i];
+    return -0.5 * (square(theta[1]) + square(theta[2])) + (acc + s) * theta[1];
+  }
+  matrix K_fun(real alpha, real beta) {
+    return [[square(alpha) + beta, 0.1], [0.1, square(alpha) + beta]];
+  }
+}
+parameters {
+  vector[3] u;
+  real alpha;
+}
+model {
+  int k = u[1] > 0 ? 2 : 3;
+  vector[k] vk = u[1:k];
+  target += laplace_marginal(ll_fun, (vk, 0.5), 1, K_fun, (alpha, 1.0));
+}
+)",
+           "{}", {0.3, -0.2, 0.1, 0.5});
+
+  // 5. Active equal-endpoint quadrature with dynamic vector (zero value/grad).
+  check_fd("dyn_integrate_1d_equal_endpoints",
+           R"(
+functions {
+  real integrand(real x, real xc, vector v) {
+    return sum(v) * x * x;
+  }
+}
+parameters {
+  vector[3] u;
+  real a;
+}
+model {
+  int k = u[1] > 0 ? 2 : 3;
+  vector[k] vk = u[1:k];
+  target += integrate_1d_gauss_kronrod(integrand, a, a, vk);
+}
+)",
+           "{}", {0.5, 0.2, -0.4, 0.7});
+
+  // 6. Quadrature with empty dynamic vector (0 elements, active parameter_count
+  // separated from element count).
+  check_fd("dyn_integrate_1d_empty_arg",
+           R"(
+functions {
+  real integrand(real x, real xc, vector v) {
+    return (num_elements(v) == 0 ? 1.0 : sum(v)) * x * x;
+  }
+}
+parameters {
+  vector[3] u;
+}
+model {
+  int k = u[1] > 0 ? 0 : 2;
+  vector[k] vk = u[1:k];
+  target += integrate_1d_gauss_kronrod(integrand, 0.0, 1.0, vk);
+}
+)",
+           "{}", {0.5, 0.2, -0.4});
+
+  // 7. Laplace marginal with integer-only dynamic argument buffer preserved.
+  check_fd("dyn_laplace_int_only_arg",
+           R"(
+functions {
+  real ll_fun(vector theta, array[] int idx) {
+    real acc = 0.0;
+    for (i in 1:size(idx)) acc += theta[idx[i]];
+    return -0.5 * (square(theta[1]) + square(theta[2])) + acc;
+  }
+  matrix K_fun(real alpha) {
+    return [[square(alpha) + 0.5, 0.1], [0.1, square(alpha) + 0.5]];
+  }
+}
+data {
+  int n;
+  array[n] int idx;
+}
+parameters {
+  real alpha;
+}
+model {
+  target += laplace_marginal(ll_fun, (idx, ), 1, K_fun, (alpha, ));
+}
+)",
+           R"({"n":2,"idx":[1,2]})", {0.5});
+}
+
 void test_bounded_rowvec_vec_matmul_source() {
   const std::string code = R"(
 parameters {
@@ -6251,6 +6597,196 @@ void test_m3_shipped_pipeline_parity() {
   }
 }
 
+#ifdef STANLI_EMBED_STANC
+void test_audit_regressions_source() {
+  // P1.1: void _lp UDF argument gradient propagates to parameters.
+  {
+    const std::string code = R"(
+      functions {
+        void add_quad_lp(real x) {
+          target += -0.5 * x * x;
+        }
+      }
+      parameters { real x; }
+      model { add_quad_lp(x); }
+    )";
+    for (int native = 0; native <= 1; ++native) {
+      const SourceRun r =
+          run_source("p1_1_void_lp_udf", code, "{}", {2.0}, native != 0);
+      close("p1_1 lp", r.lp, -2.0, 1e-10);
+      if (r.grad.size() == 1) close("p1_1 grad", r.grad[0], -2.0, 1e-10);
+    }
+  }
+  // P1.2: dynamic gp_exp_quad_cov with subnormal rho and coincident points.
+  {
+    const std::string code = R"(
+      data { int N; array[N] real x; }
+      parameters { real alpha; real rho; }
+      model {
+        matrix[N, N] K = gp_exp_quad_cov(x, alpha, rho);
+        target += sum(K);
+      }
+    )";
+    const std::string data = R"({"N":2,"x":[0.0,0.0]})";
+    for (int native = 0; native <= 1; ++native) {
+      const SourceRun r = run_source("p1_2_gp_subnormal_rho", code, data,
+                                     {2.0, 1e-160}, native != 0);
+      if (!std::isfinite(r.lp) || std::fabs(r.lp - 16.0) > 1e-10) {
+        ++failures;
+        std::printf("FAIL p1_2 lp native=%d got=%g err=%s\n", native, r.lp,
+                    r.error.c_str());
+      }
+      if (r.grad.size() != 2 || !std::isfinite(r.grad[0]) ||
+          !std::isfinite(r.grad[1])) {
+        ++failures;
+        std::printf("FAIL p1_2 grad non-finite native=%d\n", native);
+      }
+    }
+    // Distinct tiny points with subnormal rho and active x & rho must retain
+    // exact scaled-distance value and gradients (not underflow to 0).
+    const std::string active_x_code = R"(
+      parameters { vector[2] x; real rho; }
+      model {
+        array[2] real xa = {x[1], x[2]};
+        matrix[2, 2] K = gp_exp_quad_cov(xa, 1.0, rho);
+        target += K[1, 2];
+      }
+    )";
+    for (int native = 0; native <= 1; ++native) {
+      const SourceRun r =
+          run_source("p1_2_gp_subnormal_active_x", active_x_code, "{}",
+                     {0.0, 1e-160, 1e-160}, native != 0);
+      const double want_k = std::exp(-0.5);
+      const double want_g = want_k / 1e-160;
+      close("p1_2 active_x K[1,2]", r.lp, want_k, 1e-12);
+      if (r.grad.size() != 3) {
+        ++failures;
+        std::printf("FAIL p1_2 active_x grad size=%zu err=%s\n", r.grad.size(),
+                    r.error.c_str());
+      } else {
+        close("p1_2 active_x d/dx1", r.grad[0], want_g, want_g * 1e-12);
+        close("p1_2 active_x d/dx2", r.grad[1], -want_g, want_g * 1e-12);
+        close("p1_2 active_x d/drho", r.grad[2], want_g, want_g * 1e-12);
+      }
+      // Sub-underflow d2_s with non-zero difference: x={0, 1e-322}, rho=1e-160.
+      const SourceRun r_tiny =
+          run_source("p1_2_gp_tiny_diff", active_x_code, "{}",
+                     {0.0, 1e-322, 1e-160}, native != 0);
+      const double want_tiny_g = (1e-322 / 1e-160) / 1e-160;
+      if (r_tiny.grad.size() == 3) {
+        close("p1_2 tiny_diff d/dx1", r_tiny.grad[0], want_tiny_g, 1e-6);
+        close("p1_2 tiny_diff d/dx2", r_tiny.grad[1], -want_tiny_g, 1e-6);
+      }
+      // Multiply u*u before dividing by rho: x={0, 1e-311}, rho=1e-310.
+      const std::string rho_only_code = R"(
+        data { array[2] real xa; }
+        parameters { real rho; }
+        model {
+          matrix[2, 2] K = gp_exp_quad_cov(xa, 1.0, rho);
+          target += K[1, 2];
+        }
+      )";
+      const SourceRun r_311 =
+          run_source("p1_2_gp_rho_310", rho_only_code, R"({"xa":[0.0,1e-311]})",
+                     {1e-310}, native != 0);
+      const double want_311 = (std::exp(-0.005) * 0.01) / 1e-310;
+      if (r_311.grad.size() == 1)
+        close("p1_2 rho_310 d/drho", r_311.grad[0], want_311, want_311 * 1e-12);
+      // Avoid underflow of factor * (u * u) at sigma=1e-100, x={0,1e-300},
+      // rho=1e-200 (true d/drho = 1e-200).
+      const std::string tiny_sigma_code = R"(
+        data { array[2] real xa; }
+        parameters { real rho; }
+        model {
+          matrix[2, 2] K = gp_exp_quad_cov(xa, 1e-100, rho);
+          target += K[1, 2];
+        }
+      )";
+      const SourceRun r_tiny_sig =
+          run_source("p1_2_gp_tiny_sigma", tiny_sigma_code,
+                     R"({"xa":[0.0,1e-300]})", {1e-200}, native != 0);
+      const double want_tiny_sig = 1e-200;
+      if (r_tiny_sig.grad.size() == 1)
+        close("p1_2 tiny_sigma d/drho", r_tiny_sig.grad[0], want_tiny_sig,
+              want_tiny_sig * 1e-12);
+      // Tiny-rho forward early return still validates finiteness of x.
+      const SourceRun r_inf = run_source(
+          "p1_2_gp_inf_x", active_x_code, "{}",
+          {0.0, std::numeric_limits<double>::infinity(), 1e-160}, native != 0);
+      if (r_inf.error.empty()) {
+        ++failures;
+        std::printf("FAIL p1_2 inf_x did not reject native=%d\n", native);
+      }
+    }
+  }
+  // P1.3: dynamic log_softmax shifts before subtracting log_sum_exp.
+  {
+    const std::string code = R"(
+      data { int N; vector[N] v; }
+      parameters { real x; }
+      model {
+        vector[N] y = log_softmax(v + x);
+        target += y[1] + y[2];
+      }
+    )";
+    const std::string data = R"({"N":2,"v":[1e16,1e16]})";
+    for (int native = 0; native <= 1; ++native) {
+      const SourceRun r =
+          run_source("p1_3_dyn_log_softmax", code, data, {0.0}, native != 0);
+      close("p1_3 lp", r.lp, -2.0 * std::log(2.0), 1e-12);
+    }
+  }
+  // B4: diag_matrix of a dynamic/bounded vector expression.
+  {
+    const std::string code = R"(
+      functions {
+        vector scale_v(vector v, real s) { return s * v; }
+      }
+      data { int N; vector[N] v; }
+      parameters { real s; }
+      model {
+        matrix[N, N] D = diag_matrix(scale_v(v, s));
+        target += trace(D);
+      }
+    )";
+    const std::string data = R"({"N":3,"v":[1.0,2.0,3.0]})";
+    for (int native = 0; native <= 1; ++native) {
+      const SourceRun r =
+          run_source("b4_diag_matrix_expr", code, data, {2.0}, native != 0);
+      close("b4 lp", r.lp, 12.0, 1e-10);
+      if (r.grad.size() == 1) close("b4 grad", r.grad[0], 6.0, 1e-10);
+    }
+  }
+  // B6: dynamic dirichlet validates alpha before theta and handles tiny alpha.
+  {
+    const std::string code = R"(
+      data { int N; vector[N] th; }
+      parameters { vector[N] a; }
+      model {
+        target += dirichlet_lpdf(th | a);
+      }
+    )";
+    const std::string bad_data = R"({"N":2,"th":[0.5,0.9]})";
+    const SourceRun bad =
+        run_source("b6_dirichlet_order", code, bad_data, {-1.0, 1.0}, false);
+    if (bad.error.find("alpha") == std::string::npos &&
+        bad.error.find("prior sample sizes") == std::string::npos) {
+      ++failures;
+      std::printf("FAIL b6 alpha-before-theta err=%s\n", bad.error.c_str());
+    }
+    const std::string ok_data = R"({"N":2,"th":[0.3,0.7]})";
+    const double a = 1e-10;
+    const double expected = std::lgamma(2.0 * a) - 2.0 * std::lgamma(a) +
+                            (a - 1.0) * (std::log(0.3) + std::log(0.7));
+    for (int native = 0; native <= 1; ++native) {
+      const SourceRun ok = run_source("b6_dirichlet_tiny_alpha", code, ok_data,
+                                      {a, a}, native != 0);
+      close("b6 tiny alpha lp", ok.lp, expected, 1e-9);
+    }
+  }
+}
+#endif
+
 void test_laplace_ll_contracts() {
   // ll_fun(theta, k) = theta[k] (exercises runtime-int ToI32 cast & !is_int
   // activity mask inside ll_eta).
@@ -6262,17 +6798,17 @@ void test_laplace_ll_contracts() {
   ll.body = {ret(index(var("theta", kVec), {single(var("k", kInt))}, kReal))};
   FunMap funs;
 
-  // 1. Dynamic callback argument must be refused.
+  // 1. Dynamic callback argument with rank == 0 must be refused.
   {
     std::vector<CallbackArg> args(1);
     args[0].is_dyn = true;
-    args[0].len = 1;
+    args[0].rank = 0;
     const LaplaceLlResult res =
         compile_laplace_ll_programs(ll, funs, 3, args, {}, false);
     if (res.ok || res.why.find("dynamic") == std::string::npos) {
       ++failures;
-      std::printf("FAIL LaplaceLl dyn refusal: ok=%d why=%s\n", res.ok,
-                  res.why.c_str());
+      std::printf("FAIL LaplaceLl dyn invalid rank refusal: ok=%d why=%s\n",
+                  res.ok, res.why.c_str());
     }
   }
 
@@ -6353,7 +6889,10 @@ int main() {
        test_runtime_slice_mixed_bounds_source},
       {"bounded_rowvec_vec_matmul_source",
        test_bounded_rowvec_vec_matmul_source},
+      {"dyn_solver_callbacks_source", test_dyn_solver_callbacks_source},
+      {"recursive_solver_hof_source", test_recursive_solver_hof_source},
       {"parity_builtins_source", test_parity_builtins_source},
+      {"audit_regressions_source", test_audit_regressions_source},
 #endif
       {"log_sum_exp_nan", test_log_sum_exp_nan},
       {"slice_assign_in_place", test_slice_assign_in_place},

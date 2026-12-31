@@ -28,10 +28,12 @@ inline void udf_copy_val(const Module& m, const IrFrame& src_f, ValueId src_v,
     const DynBuf sb = load_dyn_buf(src_f.vals + m.val_offset[src_v.v]);
     double* dst_slot = dst_f.vals + m.val_offset[dst_v.v];
     if (sb.is_empty() && !sb.home().valid()) {
-      if (sb.rank() >= 1 && sb.rank() <= 4)
-        store_dyn_buf(dst_slot, DynBuf::empty(sb.rank(), sb.dims_ptr()));
-      else
+      if (sb.rank() >= 1 && sb.rank() <= kMaxDynRank) {
+        const auto sd = sb.dims_array();
+        store_dyn_buf(dst_slot, DynBuf::empty(sb.rank(), sd.data()));
+      } else {
         store_dyn_buf(dst_slot, DynBuf::empty(dt.rank));
+      }
       return;
     }
     if (!dst_f.dyn_pool) throw std::logic_error("StanLIR: missing dyn_pool");
@@ -40,7 +42,8 @@ inline void udf_copy_val(const Module& m, const IrFrame& src_f, ValueId src_v,
     double* p = dst_f.dyn_pool->resize(h.id, len);
     if (len > 0)
       std::memcpy(p, sb.cdata(), static_cast<size_t>(len) * sizeof(double));
-    store_dyn_buf(dst_slot, DynBuf::owned(p, h, sb.rank(), sb.dims_ptr()));
+    const auto sd = sb.dims_array();
+    store_dyn_buf(dst_slot, DynBuf::owned(p, h, sb.rank(), sd.data()));
     return;
   }
   const int64_t len = dt.storage_doubles();
@@ -67,14 +70,15 @@ inline void udf_accum_adj(const Module& m, uint32_t src_fn_idx,
     const DynBuf sb = load_dyn_buf(sslot);
     if (sb.is_empty()) return;
     if (!dst_f.dyn_pool) throw std::logic_error("StanLIR: missing dyn_pool");
-    const int64_t need = checked_dyn_product(sb.rank(), sb.dims_ptr());
+    const auto sd = sb.dims_array();
+    const int64_t need = checked_dyn_product(sb.rank(), sd.data());
     if (need == 0) return;
     DynBuf db = load_dyn_buf(dslot);
     double* dp = nullptr;
     if (db.is_empty() && !db.home().valid()) {
       const HomeId h = udf_adj_home(m, dc);
       dp = dst_f.dyn_pool->resize_zero(h.id, need);
-      db = DynBuf::owned(dp, h, sb.rank(), sb.dims_ptr());
+      db = DynBuf::owned(dp, h, sb.rank(), sd.data());
       store_dyn_buf(dslot, db);
     } else {
       if (db.len() != need)
@@ -390,6 +394,13 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
         // Complete activation and return to parent.
         StackEntry done = std::move(act_stack.back());
         act_stack.pop_back();
+        struct DoneDropGuard {
+          UdfActivationPool& pool;
+          std::unique_ptr<UdfActivation>& owned;
+          ~DoneDropGuard() {
+            if (owned) udf_drop(pool, std::move(owned));
+          }
+        } done_guard{pool, done.owned};
         const Op done_op = m.op(done.call_oi);
         uint32_t parent_fn =
             act_stack.empty() ? caller_fn : act_stack.back().exec_fn;
@@ -408,15 +419,10 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
             udf_copy_val(m, done.act->frame,
                          callee.results[static_cast<size_t>(k)], parent_f,
                          m.out(done_op, k));
-          try {
-            udf_charge(pool, *done.act);
-            pool.retained.push_back(std::move(done.owned));
-            pool.act_cursor = pool.retained.size();
-            check_overhead_budget();
-          } catch (...) {
-            udf_drop(pool, std::move(done.owned));
-            throw;
-          }
+          udf_charge(pool, *done.act);
+          pool.retained.push_back(std::move(done.owned));
+          pool.act_cursor = pool.retained.size();
+          check_overhead_budget();
         } else {
           const Function& callee = m.functions[done_op.aux];
           const size_t n_res = callee.results.size();
@@ -426,12 +432,7 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
                           m.in(done_op, static_cast<int>(n_res + k)));
           if (done_op.law & kCallUdfLp)
             parent_f.lp_adj += (done.act->frame.lp_adj - done.entry_lp_adj);
-          try {
-            udf_charge(pool, *done.act);
-          } catch (...) {
-            if (done.owned) udf_drop(pool, std::move(done.owned));
-            throw;
-          }
+          udf_charge(pool, *done.act);
           if (done.owned) udf_recycle(pool, std::move(done.owned));
         }
         continue;
@@ -710,6 +711,20 @@ static void init_activation_sites(const Module& m, UdfActivation& act) {
   if (any_state_stack) act.state_stacks.resize(m.sites.size());
 }
 
+bool is_dyn_solver_opcode(uint16_t opcode) noexcept {
+  switch (opcode) {
+    case OP_ODE:
+    case OP_DAE:
+    case OP_ALGEBRA_SOLVER:
+    case OP_QUADRATURE:
+    case OP_LAPLACE_MARGINAL:
+    case OP_LAPLACE_LATENT_RNG:
+    case OP_LAPLACE_LATENT_SOLVE:
+      return true;
+    default:
+      return false;
+  }
+}
 UdfActivation::UdfActivation() noexcept = default;
 UdfActivation::~UdfActivation() = default;
 

@@ -66,6 +66,7 @@ enum TypeFlags : uint8_t {
 
 inline constexpr int32_t kDyn = -1;
 inline constexpr int64_t kDynBufDoubles = 8;
+inline constexpr uint32_t kMaxDynRank = 12;
 
 // Strong handle identifying a growable 64B-aligned home buffer slot owned by
 // DynStoragePool. id == 0 strictly denotes unowned / empty.
@@ -77,8 +78,9 @@ struct HomeId {
 };
 
 inline int64_t checked_dyn_product(uint32_t rank, const int32_t* dims) {
-  if (rank < 1 || rank > 4)
-    throw std::invalid_argument("DynBuf: rank must be in 1..4 (got " +
+  if (rank < 1 || rank > kMaxDynRank)
+    throw std::invalid_argument("DynBuf: rank must be in 1.." +
+                                std::to_string(kMaxDynRank) + " (got " +
                                 std::to_string(rank) + ")");
   int64_t total = 1;
   for (uint32_t k = 0; k < rank; ++k) {
@@ -116,7 +118,7 @@ inline size_t checked_dyn_bytes(int64_t n_elems) {
 // trailing matrix leaf column-major.
 inline int64_t dyn_storage_offset(uint32_t rank, const int32_t* dims,
                                   const int64_t* idx, bool matrix_leaf) {
-  if (rank < 1 || rank > 4)
+  if (rank < 1 || rank > kMaxDynRank)
     throw std::invalid_argument("DynBuf: rank out of range");
   if (matrix_leaf && rank < 2)
     throw std::logic_error("DynBuf: kMatrixLeaf requires rank >= 2");
@@ -147,7 +149,13 @@ struct DynBuf {
   int32_t dims_[4] = {0, 1, 1, 1};
   uint32_t rank_ = 1;
   HomeId home_{};
-  uint64_t reserved_[4] = {0, 0, 0, 0};
+  // Extensions for dynamic ranks 5..12 (repurposes the 32 previously unused
+  // reserved bytes so sizeof(DynBuf) stays frozen at 64).
+  int32_t ext_dims_[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+
+  int32_t dim_unchecked(uint32_t k) const noexcept {
+    return k < 4 ? dims_[k] : ext_dims_[k - 4];
+  }
 
   static bool is_aligned_64(const double* p) noexcept {
     return (reinterpret_cast<uintptr_t>(p) & 63u) == 0;
@@ -167,17 +175,21 @@ struct DynBuf {
     b.rank_ = rank;
     b.home_ = home;
     for (uint32_t k = 0; k < 4; ++k) b.dims_[k] = k < rank ? dims[k] : 1;
+    for (uint32_t k = 4; k < kMaxDynRank; ++k)
+      b.ext_dims_[k - 4] = k < rank ? dims[k] : 1;
     return b;
   }
 
  public:
   static DynBuf empty(uint32_t rank = 1, const int32_t* dims = nullptr) {
-    int32_t z[4] = {0, 1, 1, 1};
+    if (rank < 1 || rank > kMaxDynRank)
+      throw std::invalid_argument("DynBuf::empty: rank must be in 1.." +
+                                  std::to_string(kMaxDynRank));
+    int32_t z[kMaxDynRank];
+    for (uint32_t k = 0; k < kMaxDynRank; ++k) z[k] = 1;
     if (dims != nullptr) {
-      for (uint32_t k = 0; k < rank && k < 4; ++k) z[k] = dims[k];
+      for (uint32_t k = 0; k < rank; ++k) z[k] = dims[k];
     } else {
-      if (rank < 1 || rank > 4)
-        throw std::invalid_argument("DynBuf::empty: rank must be in 1..4");
       for (uint32_t k = 0; k < rank; ++k) z[k] = 0;
     }
     return make_checked(nullptr, HomeId{}, rank, z, false);
@@ -201,23 +213,39 @@ struct DynBuf {
   uint32_t rank() const noexcept { return rank_; }
   HomeId home() const noexcept { return home_; }
   bool is_empty() const noexcept { return val_bits_ == 0; }
+  // Valid for ranks 1..4; use copy_dims() / dims_array() for arbitrary ranks.
   const int32_t* dims_ptr() const noexcept { return dims_; }
+  void copy_dims(int32_t* out) const noexcept {
+    for (uint32_t k = 0; k < rank_ && k < kMaxDynRank; ++k)
+      out[k] = dim_unchecked(k);
+  }
+  std::array<int32_t, kMaxDynRank> dims_array() const noexcept {
+    std::array<int32_t, kMaxDynRank> out;
+    out.fill(1);
+    for (uint32_t k = 0; k < rank_ && k < kMaxDynRank; ++k)
+      out[k] = dim_unchecked(k);
+    return out;
+  }
   int32_t dim(uint32_t k) const {
     if (k >= rank_) throw std::out_of_range("DynBuf::dim: axis out of range");
-    return dims_[k];
+    return dim_unchecked(k);
   }
-  int64_t len() const { return checked_dyn_product(rank_, dims_); }
+  int64_t len() const {
+    int32_t d[kMaxDynRank];
+    copy_dims(d);
+    return checked_dyn_product(rank_, d);
+  }
   bool shape_matches(const DynBuf& o) const noexcept {
     if (rank_ != o.rank_) return false;
     for (uint32_t k = 0; k < rank_; ++k)
-      if (dims_[k] != o.dims_[k]) return false;
+      if (dim_unchecked(k) != o.dim_unchecked(k)) return false;
     return true;
   }
   // Frozen ABI offsets shared with interpreter and veclift JIT.
   static constexpr bool check_frozen_layout() noexcept {
     return offsetof(DynBuf, val_bits_) == 0 && offsetof(DynBuf, dims_) == 8 &&
            offsetof(DynBuf, rank_) == 24 && offsetof(DynBuf, home_) == 28 &&
-           offsetof(DynBuf, reserved_) == 32;
+           offsetof(DynBuf, ext_dims_) == 32;
   }
 };
 static_assert(
@@ -247,7 +275,8 @@ struct Type {
   std::array<int32_t, 4> dims{{1, 1, 1, 1}};
 
   bool is_dyn() const noexcept {
-    for (int k = 0; k < rank; ++k)
+    const uint32_t n = rank < 4 ? rank : 4u;
+    for (uint32_t k = 0; k < n; ++k)
       if (dims[(size_t)k] == kDyn) return true;
     return false;
   }
@@ -284,12 +313,13 @@ struct Type {
     return t;
   }
   static Type dyn(uint8_t r, Elem e = Elem::F64) {
-    if (r < 1 || r > 4)
-      throw std::invalid_argument("Type::dyn: rank must be in 1..4");
+    if (r < 1 || r > kMaxDynRank)
+      throw std::invalid_argument("Type::dyn: rank must be in 1.." +
+                                  std::to_string(kMaxDynRank));
     Type t;
     t.elem = e;
     t.rank = r;
-    for (int k = 0; k < 4; ++k) t.dims[(size_t)k] = k < r ? kDyn : 1;
+    for (uint32_t k = 0; k < 4; ++k) t.dims[(size_t)k] = k < r ? kDyn : 1;
     return t;
   }
   static Type dyn_vec(Elem e = Elem::F64) { return dyn(1, e); }

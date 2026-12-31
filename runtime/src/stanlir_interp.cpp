@@ -14,6 +14,7 @@
 #include <stanli/stanlir_verify.hpp>
 #include <stanli/stanlir_semantics.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
+#include <stanli/stanlir_runner.hpp>
 #include <stanli/block_math.hpp>
 #include "jit_veclift.hpp"
 #include "stanlir_block_prog.hpp"
@@ -459,10 +460,11 @@ std::string op_message(const Module& m, uint32_t aux, size_t n,
       for (size_t k = 0; k < n; ++k) {
         if ((k < spec.shapes.size() && spec.shapes[k].is_dyn) || lens[k] < 0) {
           const DynBuf b = load_dyn_buf(values[k]);
-          if (b.rank() < 1 || b.rank() > 4)
+          if (b.rank() < 1 || b.rank() > kMaxDynRank)
             throw std::logic_error(
                 "StanLIR: dynamic message rank out of range");
-          const int64_t n_el = checked_dyn_product(b.rank(), b.dims_ptr());
+          const auto bd = b.dims_array();
+          const int64_t n_el = checked_dyn_product(b.rank(), bd.data());
           if (n_el != b.len())
             throw std::logic_error("StanLIR: dynamic message length mismatch");
           if (k < dyn_shapes.size()) {
@@ -1863,10 +1865,11 @@ struct ColdCtx {
                             int n_idx, bool matrix_leaf) const {
     if (n_idx != static_cast<int>(b.rank()))
       throw std::invalid_argument("StanLIR: dynamic index rank mismatch");
-    int64_t idxs[4] = {0, 0, 0, 0};
+    int64_t idxs[kMaxDynRank] = {};
     for (int k = 0; k < n_idx; ++k)
       idxs[k] = checked_i32_scalar(V(in(op, first_idx + k))[0]);
-    return dyn_storage_offset(b.rank(), b.dims_ptr(), idxs, matrix_leaf);
+    const auto bd = b.dims_array();
+    return dyn_storage_offset(b.rank(), bd.data(), idxs, matrix_leaf);
   }
   void exec_dyn_adj_accum(const Op& op) const {
     const AdjMode mode = static_cast<AdjMode>(op.sub);
@@ -1892,7 +1895,8 @@ struct ColdCtx {
           double* p = dyn_pool().resize(h.id, sb.len());
           if (sb.len() > 0)
             std::memcpy(p, sb.cdata(), (size_t)sb.len() * sizeof(double));
-          store_dyn_buf(slot, DynBuf::owned(p, h, sb.rank(), sb.dims_ptr()));
+          const auto sd = sb.dims_array();
+          store_dyn_buf(slot, DynBuf::owned(p, h, sb.rank(), sd.data()));
         } else {
           if (db.len() != sb.len())
             throw std::invalid_argument("StanLIR: dyn AdjAccum len mismatch");
@@ -1955,7 +1959,8 @@ struct ColdCtx {
             "StanLIR: DynViewPull base/primal representation mismatch");
       if (m_.type(base_v).is_dyn()) {
         const DynBuf pb = load_dyn_buf(K(base_p));
-        dp = ensure_dyn_adj(base_v, pb.rank(), pb.dims_ptr());
+        const auto pd = pb.dims_array();
+        dp = ensure_dyn_adj(base_v, pb.rank(), pd.data());
         dlen = pb.len();
       } else {
         dp = C(base_v);
@@ -1971,7 +1976,8 @@ struct ColdCtx {
       const ValueId base_v = in(op, 0), base_p = in(op, 1);
       const double dy = V(in(op, 2))[0];
       const DynBuf pb = load_dyn_buf(K(base_p));
-      double* dp = ensure_dyn_adj(base_v, pb.rank(), pb.dims_ptr());
+      const auto pd = pb.dims_array();
+      double* dp = ensure_dyn_adj(base_v, pb.rank(), pd.data());
       if (!dp) return;
       const int64_t idx0 = dyn_linear_index0(pb, op, 3, op.n_in - 3,
                                              m_.type(base_p).has(kMatrixLeaf));
@@ -1997,7 +2003,8 @@ struct ColdCtx {
     if (mode == AdjMode::DynSkipIdx) {
       const DynBuf sb = load_dyn_buf(K(in(op, 1)));
       if (sb.is_empty()) return;
-      double* dp = ensure_dyn_adj(in(op, 0), sb.rank(), sb.dims_ptr());
+      const auto sd = sb.dims_array();
+      double* dp = ensure_dyn_adj(in(op, 0), sb.rank(), sd.data());
       if (!dp) return;
       const int64_t skip0 = dyn_linear_index0(
           sb, op, 2, op.n_in - 2, m_.type(in(op, 1)).has(kMatrixLeaf));
@@ -2026,7 +2033,8 @@ struct ColdCtx {
             "StanLIR: DynGatherPull base/primal representation mismatch");
       if (m_.type(base_v).is_dyn()) {
         const DynBuf pb = load_dyn_buf(K(base_p));
-        dp = ensure_dyn_adj(base_v, pb.rank(), pb.dims_ptr());
+        const auto pd = pb.dims_array();
+        dp = ensure_dyn_adj(base_v, pb.rank(), pd.data());
         dlen = pb.len();
       } else {
         dp = C(base_v);
@@ -2034,6 +2042,9 @@ struct ColdCtx {
       }
       if (!dp) return;
       const double* sp = sb.cdata();
+      if (sb.len() != n_idx)
+        throw std::invalid_argument(
+            "StanLIR: DynGatherPull seed length mismatch");
       for (int64_t k = 0; k < n_idx; ++k)
         dp[checked_index(iv[k], dlen)] += sp[k];
       return;
@@ -2054,13 +2065,17 @@ struct ColdCtx {
             "StanLIR: DynScatterAddPull value/primal representation mismatch");
       if (m_.type(dv).is_dyn()) {
         const DynBuf pb = load_dyn_buf(K(dp_v));
-        dp = ensure_dyn_adj(dv, pb.rank(), pb.dims_ptr());
+        const auto pd = pb.dims_array();
+        dp = ensure_dyn_adj(dv, pb.rank(), pd.data());
         lv = pb.len();
       } else {
         dp = C(dv);
         lv = L(dv);
       }
       if (!dp) return;
+      if (lv != 1 && lv != n_idx)
+        throw std::invalid_argument(
+            "StanLIR: DynScatterAddPull value length mismatch");
       const double* sp = sb.cdata();
       for (int64_t k = 0; k < n_idx; ++k)
         dp[lv == 1 ? 0 : k] += sp[checked_index(iv[k], sb.len())];
@@ -2084,7 +2099,8 @@ struct ColdCtx {
           throw std::logic_error(
               "StanLIR: DynScatterAssignPull base/primal must be dynamic");
         const DynBuf pb = load_dyn_buf(K(base_p));
-        ba = ensure_dyn_adj(base_v, pb.rank(), pb.dims_ptr());
+        const auto pd = pb.dims_array();
+        ba = ensure_dyn_adj(base_v, pb.rank(), pd.data());
       }
       double* va = nullptr;
       int64_t lv = 0;
@@ -2095,7 +2111,8 @@ struct ColdCtx {
               "mismatch");
         if (m_.type(vals_v).is_dyn()) {
           const DynBuf pb = load_dyn_buf(K(vals_p));
-          va = ensure_dyn_adj(vals_v, pb.rank(), pb.dims_ptr());
+          const auto pd = pb.dims_array();
+          va = ensure_dyn_adj(vals_v, pb.rank(), pd.data());
           lv = pb.len();
         } else {
           va = C(vals_v);
@@ -2121,6 +2138,66 @@ struct ColdCtx {
     }
     throw std::logic_error("StanLIR: unhandled dyn AdjMode");
   }
+  void bind_dyn_solver_views(const Op& op, const KernelSite& site,
+                             KernelCtx& ctx, bool backward) const {
+    if (!backward) {
+      const int n = op.n_in;
+      if (n > 6) throw std::logic_error("StanLIR: a kernel takes at most 6");
+      for (int k = 0; k < n; ++k) {
+        const ValueId v = in(op, k);
+        if (m_.type(v).is_dyn()) {
+          const DynBuf b = load_dyn_buf(K(v));
+          ctx.in[k] = Desc{b.data(), b.len()};
+        } else {
+          ctx.in[k] = Desc{K(v), L(v)};
+        }
+      }
+      ctx.n_in = n;
+      const ValueId o0 = out(op, 0);
+      ctx.out = Desc{V(o0), L(o0)};
+      ctx.out2 =
+          op.n_out > 1 ? Desc{V(out(op, 1)), L(out(op, 1))} : Desc{nullptr, 0};
+      ctx.out_adj = ctx.out2_adj = 0.0;
+      ctx.out_adj_vec = Desc{nullptr, 0};
+      return;
+    }
+    const int n = op.law, k_out = (op.n_in - 2 * n) / 2;
+    for (int k = 0; k < n; ++k) {
+      const ValueId orig = in(op, k), val = in(op, n + k);
+      if (m_.type(val).is_dyn()) {
+        const DynBuf vb = load_dyn_buf(K(val));
+        const int64_t vlen = vb.len();
+        ctx.in[k] = Desc{vb.data(), vlen};
+        double* ap = nullptr;
+        if ((site.adjoint_mask >> k) & 1u) {
+          const int32_t d0 = static_cast<int32_t>(vlen);
+          ap = ensure_dyn_adj(orig, 1, &d0);
+        }
+        ctx.in_adj[k] = Desc{ap, vlen};
+      } else {
+        ctx.in[k] = Desc{K(val), L(val)};
+        double* c = ((site.adjoint_mask >> k) & 1u) ? C_opt(orig) : nullptr;
+        ctx.in_adj[k] = Desc{c, L(orig)};
+      }
+    }
+    ctx.n_in = n;
+    const ValueId out0 = in(op, 2 * n), val0 = in(op, 2 * n + k_out);
+    ctx.out = Desc{V(val0), L(val0)};
+    const int64_t l0 = L(out0);
+    double* c0 = C_opt(out0);
+    ctx.out_adj_vec = Desc{c0, l0};
+    ctx.out_adj = (c0 && l0 > 0) ? c0[0] : 0.0;
+    if (k_out > 1) {
+      const ValueId out1 = in(op, 2 * n + 1), val1 = in(op, 2 * n + k_out + 1);
+      ctx.out2 = Desc{V(val1), L(val1)};
+      double* c1 = C_opt(out1);
+      ctx.out2_adj = (c1 && L(out1) > 0) ? c1[0] : 0.0;
+    } else {
+      ctx.out2 = Desc{nullptr, 0};
+      ctx.out2_adj = 0.0;
+    }
+  }
+
   int32_t exec_dyn_kernel(const Op& op, const KernelSite& site, KernelCall call,
                           bool backward) const {
     const DynKernelSpec* spec = dyn_kernel_spec(site.opcode);
@@ -2167,10 +2244,13 @@ struct ColdCtx {
               "StanLIR: dynamic CallKernel matrix input requires kMatrixLeaf");
         if (vt.is_dyn()) {
           const DynBuf b = load_dyn_buf(K(v));
+          if (b.rank() > 4)
+            throw std::invalid_argument(
+                "StanLIR: dynamic CallKernel supports rank <= 4");
           ctx.in[k] = Desc{b.data(), b.len()};
           in_shapes[k].rank = b.rank();
-          for (uint32_t d = 0; d < 4; ++d)
-            in_shapes[k].dims[d] = b.dims_ptr()[d];
+          const auto bdims = b.dims_array();
+          for (uint32_t d = 0; d < 4; ++d) in_shapes[k].dims[d] = bdims[d];
           in_shapes[k].len = b.len();
         } else {
           ctx.in[k] = Desc{K(v), L(v)};
@@ -2281,13 +2361,16 @@ struct ColdCtx {
             "kMatrixLeaf");
       if (m_.type(val).is_dyn()) {
         const DynBuf vb = load_dyn_buf(K(val));
+        if (vb.rank() > 4)
+          throw std::invalid_argument(
+              "StanLIR: dynamic backward CallKernel supports rank <= 4");
         ctx.in[k] = Desc{vb.data(), vb.len()};
         in_shapes[k].rank = vb.rank();
-        for (uint32_t d = 0; d < 4; ++d)
-          in_shapes[k].dims[d] = vb.dims_ptr()[d];
+        const auto vdims = vb.dims_array();
+        for (uint32_t d = 0; d < 4; ++d) in_shapes[k].dims[d] = vdims[d];
         in_shapes[k].len = vb.len();
         double* ap = ((site.adjoint_mask >> k) & 1u)
-                         ? ensure_dyn_adj(orig, vb.rank(), vb.dims_ptr())
+                         ? ensure_dyn_adj(orig, vb.rank(), vdims.data())
                          : nullptr;
         ctx.in_adj[k] = Desc{ap, vb.len()};
       } else {
@@ -2320,7 +2403,8 @@ struct ColdCtx {
       ctx.out = Desc{vb0.data(), vlen};
       const DynBuf ab0 = load_dyn_buf(C(out0));
       if (ab0.is_empty() && vlen > 0) {
-        double* ap = ensure_dyn_adj(out0, vb0.rank(), vb0.dims_ptr());
+        const auto vdims0 = vb0.dims_array();
+        double* ap = ensure_dyn_adj(out0, vb0.rank(), vdims0.data());
         ctx.out_adj_vec = Desc{ap, vlen};
         ctx.out_adj = 0.0;
       } else {
@@ -2403,13 +2487,15 @@ struct ColdCtx {
       if (m_.type(in(op, k)).is_dyn()) any_dyn = true;
     for (int k = 0; k < op.n_out; ++k)
       if (m_.type(out(op, k)).is_dyn()) any_dyn = true;
-    if (any_dyn) return exec_dyn_kernel(op, site, call, backward);
+    if (any_dyn && !is_dyn_solver_opcode(site.opcode))
+      return exec_dyn_kernel(op, site, call, backward);
+    const bool dyn_solver = any_dyn;
     auto bind_direct = [&](KernelCtx& ctx, bool is_bwd) {
       init_kernel_ctx_meta(ctx, site, unit_seed(op, site), f_.eval_state,
                            nullptr);
       bind_kernel_views(op, site, ctx, is_bwd);
     };
-    if (calls_directly(site) && !site.state_stack) {
+    if (!dyn_solver && calls_directly(site) && !site.state_stack) {
       KernelCtx& ctx = f_.ctxs[op.aux];
       bind_direct(ctx, backward);
       ctx.scratch = nullptr;
@@ -2422,7 +2508,10 @@ struct ColdCtx {
     KernelCtx& ctx = f_.ctxs[op.aux];
     init_kernel_ctx_meta(ctx, site, unit_seed(op, site), f_.eval_state, state);
     TapeArena& tape = f_.tape;
-    bind_kernel_views(op, site, ctx, backward);
+    if (dyn_solver)
+      bind_dyn_solver_views(op, site, ctx, backward);
+    else
+      bind_kernel_views(op, site, ctx, backward);
     const int64_t len = site.scratch_len;
     if (backward) {
       ctx.scratch = len > 0 ? tape_pop_scratch(tape, len,
@@ -3879,7 +3968,7 @@ struct DirectEval : ColdCtx {
       struct DynSnap {
         bool has_shape = false;
         uint32_t rank = 1;
-        int32_t dims[4] = {0, 1, 1, 1};
+        int32_t dims[kMaxDynRank] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
         std::vector<double> data;
       };
       std::vector<DynSnap> snaps(n);
@@ -3887,12 +3976,12 @@ struct DirectEval : ColdCtx {
         if (!m_.types[dst[k].v].is_dyn()) continue;
         const DynBuf sb = load_dyn_buf(vals + voff(src[k]));
         DynSnap sn;
-        if (sb.rank() >= 1 && sb.rank() <= 4 &&
+        if (sb.rank() >= 1 && sb.rank() <= kMaxDynRank &&
             (!sb.is_empty() || sb.home().valid() ||
              sb.rank() == m_.types[dst[k].v].rank)) {
           sn.has_shape = true;
           sn.rank = sb.rank();
-          for (uint32_t d = 0; d < 4; ++d) sn.dims[d] = sb.dims_ptr()[d];
+          sb.copy_dims(sn.dims);
           const int64_t len = sb.len();
           if (len > 0) sn.data.assign(sb.cdata(), sb.cdata() + len);
         } else {
@@ -4493,22 +4582,29 @@ struct DirectEval : ColdCtx {
           const ValueId x = in(op, k);
           if (m_.type(x).is_dyn()) {
             const DynBuf b = load_dyn_buf(K(x));
-            const bool has_shape = b.rank() >= 1 && b.rank() <= 4;
-            int32_t zdims[4] = {0, 1, 1, 1};
+            const bool has_shape = b.rank() >= 1 && b.rank() <= kMaxDynRank;
+            std::array<int32_t, kMaxDynRank> dp;
+            dp.fill(1);
             const uint32_t rank = has_shape ? b.rank() : m_.type(x).rank;
-            if (!has_shape) {
-              for (uint32_t d = 0; d < rank && d < 4; ++d) zdims[d] = 0;
+            if (has_shape) {
+              b.copy_dims(dp.data());
+            } else {
+              for (uint32_t d = 0; d < rank && d < kMaxDynRank; ++d) dp[d] = 0;
             }
-            const int32_t* dp = has_shape ? b.dims_ptr() : zdims;
             const int64_t len = has_shape ? b.len() : 0;
-            tape.reserve_f64(tape.f64_top + len + 6);
+            // Keep exact 6-double trailer for rank 1..4; use (rank + 2) for
+            // rank 5..12 (pop reads rank at scan - 2 first).
+            const int64_t meta_n =
+                rank <= 4 ? 6 : (static_cast<int64_t>(rank) + 2);
+            tape.reserve_f64(tape.f64_top + len + meta_n);
             if (len > 0) tape.push_f64(b.cdata(), len);
-            double meta[6] = {
-                static_cast<double>(dp[0]), static_cast<double>(dp[1]),
-                static_cast<double>(dp[2]), static_cast<double>(dp[3]),
-                static_cast<double>(rank),  static_cast<double>(len),
-            };
-            tape.push_f64(meta, 6);
+            double meta[kMaxDynRank + 2];
+            const uint32_t n_dims_written = rank <= 4 ? 4u : rank;
+            for (uint32_t d = 0; d < n_dims_written; ++d)
+              meta[d] = static_cast<double>(dp[d]);
+            meta[n_dims_written] = static_cast<double>(rank);
+            meta[n_dims_written + 1] = static_cast<double>(len);
+            tape.push_f64(meta, meta_n);
             continue;
           }
           const int64_t len = L(x);
@@ -4544,20 +4640,22 @@ struct DirectEval : ColdCtx {
           if (m_.type(y).is_dyn()) {
             if (scan < 6) [[unlikely]]
               throw std::logic_error("StanLIR: kDyn f64 tape underflow (meta)");
-            scan -= 6;
-            const int32_t dims[4] = {
-                checked_tape_i32(tape.f64[scan + 0], "dim0"),
-                checked_tape_i32(tape.f64[scan + 1], "dim1"),
-                checked_tape_i32(tape.f64[scan + 2], "dim2"),
-                checked_tape_i32(tape.f64[scan + 3], "dim3"),
-            };
-            const int32_t rank_i = checked_tape_i32(tape.f64[scan + 4], "rank");
-            if (rank_i < 1 || rank_i > 4 ||
+            const int32_t rank_i = checked_tape_i32(tape.f64[scan - 2], "rank");
+            if (rank_i < 1 || rank_i > static_cast<int32_t>(kMaxDynRank) ||
                 static_cast<uint32_t>(rank_i) != m_.type(y).rank)
               throw std::logic_error("StanLIR: kDyn f64 tape rank mismatch");
             const uint32_t rank = static_cast<uint32_t>(rank_i);
+            const int64_t meta_n =
+                rank <= 4 ? 6 : (static_cast<int64_t>(rank) + 2);
+            if (scan < meta_n) [[unlikely]]
+              throw std::logic_error("StanLIR: kDyn f64 tape underflow (meta)");
             const int64_t len =
-                checked_tape_i64(tape.f64[scan + 5], scan, "len");
+                checked_tape_i64(tape.f64[scan - 1], scan - meta_n, "len");
+            scan -= meta_n;
+            int32_t dims[kMaxDynRank];
+            std::fill_n(dims, kMaxDynRank, 1);
+            for (uint32_t d = 0; d < rank; ++d)
+              dims[d] = checked_tape_i32(tape.f64[scan + d], "dim");
             if (checked_dyn_product(rank, dims) != len)
               throw std::logic_error(
                   "StanLIR: kDyn f64 tape product/len mismatch");
@@ -4578,19 +4676,22 @@ struct DirectEval : ColdCtx {
           int64_t src_off;
           int64_t len;
           uint32_t rank;
-          int32_t dims[4];
+          int32_t dims[kMaxDynRank];
         };
         std::vector<DynTarget> dyn_targets;
         for (int k = op.n_out - 1; k >= 0; --k) {
           const ValueId y = out(op, k);
           if (m_.type(y).is_dyn()) {
-            cur -= 6;
             DynTarget dt;
             dt.y = y;
-            for (int d = 0; d < 4; ++d)
+            dt.rank = static_cast<uint32_t>(tape.f64[cur - 2]);
+            dt.len = static_cast<int64_t>(tape.f64[cur - 1]);
+            const int64_t meta_n =
+                dt.rank <= 4 ? 6 : (static_cast<int64_t>(dt.rank) + 2);
+            cur -= meta_n;
+            std::fill_n(dt.dims, kMaxDynRank, 1);
+            for (uint32_t d = 0; d < dt.rank; ++d)
               dt.dims[d] = static_cast<int32_t>(tape.f64[cur + d]);
-            dt.rank = static_cast<uint32_t>(tape.f64[cur + 4]);
-            dt.len = static_cast<int64_t>(tape.f64[cur + 5]);
             cur -= dt.len;
             dt.src_off = cur;
             const HomeId h = primal_home(y);
@@ -4840,11 +4941,11 @@ struct DirectEval : ColdCtx {
             throw std::logic_error(
                 "StanLIR: dynamic Copy requires matching dynamic operands");
           const DynBuf sb = load_dyn_buf(K(x));
-          if (sb.rank() >= 1 && sb.rank() <= 4) {
+          if (sb.rank() >= 1 && sb.rank() <= kMaxDynRank) {
             if (sb.rank() != yt.rank)
               throw std::invalid_argument(
                   "StanLIR: dynamic Copy runtime rank mismatch");
-            for (uint32_t d = 0; d < yt.rank; ++d) {
+            for (uint32_t d = 0; d < yt.rank && d < 4; ++d) {
               if (yt.dims[d] != kDyn && sb.dim(d) != yt.dims[d])
                 throw std::invalid_argument(
                     "StanLIR: dynamic Copy fixed dimension mismatch");
@@ -4936,7 +5037,8 @@ struct DirectEval : ColdCtx {
           double* p = dyn_pool().resize(h.id, slen);
           if (slen > 0)
             std::memcpy(p, sb.cdata(), (size_t)slen * sizeof(double));
-          store_dyn_buf(V(y), DynBuf::owned(p, h, sb.rank(), sb.dims_ptr()));
+          const auto sd = sb.dims_array();
+          store_dyn_buf(V(y), DynBuf::owned(p, h, sb.rank(), sd.data()));
           return 0;
         }
         const double* c = C(v);
@@ -4948,7 +5050,8 @@ struct DirectEval : ColdCtx {
       }
       case OpKind::DynAlloc: {
         const uint32_t rank = op.law;
-        int32_t dims[4] = {1, 1, 1, 1};
+        int32_t dims[kMaxDynRank];
+        std::fill_n(dims, kMaxDynRank, 1);
         for (uint32_t k = 0; k < rank; ++k) {
           const int64_t d = checked_i32_scalar(V(in(op, (int)k))[0]);
           if (d < 0)
@@ -4991,11 +5094,12 @@ struct DirectEval : ColdCtx {
         const int64_t len0 = checked_i32_scalar(V(in(op, 2))[0]);
         if (lo0 < 0 || len0 < 0 || lo0 > blen || len0 > blen - lo0)
           throw std::out_of_range("StanLIR: DynView range out of bounds");
-        int32_t dims[4] = {1, 1, 1, 1};
+        int32_t dims[kMaxDynRank];
+        std::fill_n(dims, kMaxDynRank, 1);
         uint32_t rank = 1;
         if (op.n_in >= 5) {
           rank = static_cast<uint32_t>(op.n_in - 3);
-          if (rank > 4)
+          if (rank > kMaxDynRank)
             throw std::invalid_argument("StanLIR: DynView rank out of range");
           for (uint32_t k = 0; k < rank; ++k) {
             const int64_t dk = checked_i32_scalar(V(in(op, 3 + (int)k))[0]);
@@ -5063,7 +5167,8 @@ struct DirectEval : ColdCtx {
           if (n > 0 && p != src.cdata())
             std::memcpy(p, src.cdata(), (size_t)n * sizeof(double));
           p[idx0] = new_val;
-          store_dyn_buf(V(y), DynBuf::owned(p, h, src.rank(), src.dims_ptr()));
+          const auto sd = src.dims_array();
+          store_dyn_buf(V(y), DynBuf::owned(p, h, src.rank(), sd.data()));
         }
         return 0;
       }
@@ -5123,7 +5228,8 @@ struct DirectEval : ColdCtx {
           else
             p[slot] = v;
         }
-        store_dyn_buf(V(y), DynBuf::owned(p, h, bb.rank(), bb.dims_ptr()));
+        const auto bd = bb.dims_array();
+        store_dyn_buf(V(y), DynBuf::owned(p, h, bb.rank(), bd.data()));
         return 0;
       }
       case OpKind::DynMaterialize: {
@@ -6735,6 +6841,163 @@ void InterpRunner::callback_forward(const double* params, double* results) {
 
 void InterpRunner::callback_backward(const double* seeds, double* grad) {
   run_backward(seeds, 0.0, grad);
+}
+
+namespace {
+
+int64_t decode_dyn_arg_dims(const double* dyn_hdr, size_t& hdr_at,
+                            uint32_t rank, int32_t* dims_out) {
+  if (rank < 1 || rank > kMaxDynRank)
+    throw std::logic_error("StanLIR: dynamic callback arg rank out of range");
+  std::fill_n(dims_out, kMaxDynRank, 1);
+  for (uint32_t d = 0; d < rank; ++d) {
+    const double raw = dyn_hdr[hdr_at++];
+    if (!std::isfinite(raw) || raw != std::trunc(raw) || raw < 0.0 ||
+        raw > static_cast<double>(INT32_MAX))
+      throw std::invalid_argument("StanLIR: invalid dynamic callback dim");
+    dims_out[d] = static_cast<int32_t>(raw);
+  }
+  return checked_dyn_product(rank, dims_out);
+}
+
+}  // namespace
+
+void InterpRunner::callback_values_dyn(
+    const double* params, const double* dyn_hdr, const double* dyn_theta,
+    int64_t dyn_theta_len, const std::vector<CallbackArgLayout>& dyn_args,
+    double* results) {
+  const uint32_t fn_id = lp_fn_ != kNone ? lp_fn_ : ad_.fwd_fn;
+  const Function& fn = m_.functions[fn_id];
+  prepare(0, true);
+#ifdef STANLI_HAVE_POISON_SCRATCH
+  poison_working_vals();
+#endif
+  size_t hdr_at = 0, dyn_i = 0;
+  int64_t dyn_off = 0;
+  const double* sp = params;
+  for (ValueId p : fn.params) {
+    const Type& pt = m_.type(p);
+    if (pt.is_dyn()) {
+      if (dyn_i >= dyn_args.size())
+        throw std::logic_error("StanLIR: dynamic callback arg count mismatch");
+      const CallbackArgLayout& a = dyn_args[dyn_i++];
+      int32_t dims[kMaxDynRank];
+      const int64_t len = decode_dyn_arg_dims(dyn_hdr, hdr_at, a.rank, dims);
+      if (dyn_off + len > dyn_theta_len)
+        throw std::invalid_argument("StanLIR: dynamic callback theta overrun");
+      store_dyn_buf(vals_.get() + m_.val_offset[p.v],
+                    len == 0 ? DynBuf::empty(a.rank, dims)
+                             : DynBuf::view(dyn_theta + dyn_off, a.rank, dims));
+      dyn_off += len;
+    } else {
+      const int64_t len = pt.size();
+      copy_values(vals_.get() + m_.val_offset[p.v], sp, len);
+      sp += len;
+    }
+  }
+  run_or_throw(fn_id);
+  copy_fn_results(m_, fn_id, vals_.get(), results);
+  frame_.tape.reset();
+  sites_.reset_state_stacks();
+  udf_pool_.reset_all();
+}
+
+void InterpRunner::callback_forward_dyn(
+    const double* params, const double* dyn_hdr, const double* dyn_theta,
+    int64_t dyn_theta_len, const std::vector<CallbackArgLayout>& dyn_args,
+    double* results) {
+  const uint32_t fn_id = ad_.fwd_fn;
+  const Function& fn = m_.functions[fn_id];
+  prepare(0, false);
+#ifdef STANLI_HAVE_POISON_SCRATCH
+  poison_working_vals();
+#endif
+  size_t hdr_at = 0, dyn_i = 0;
+  int64_t dyn_off = 0;
+  const double* sp = params;
+  for (ValueId p : fn.params) {
+    const Type& pt = m_.type(p);
+    if (pt.is_dyn()) {
+      if (dyn_i >= dyn_args.size())
+        throw std::logic_error("StanLIR: dynamic callback arg count mismatch");
+      const CallbackArgLayout& a = dyn_args[dyn_i++];
+      int32_t dims[kMaxDynRank];
+      const int64_t len = decode_dyn_arg_dims(dyn_hdr, hdr_at, a.rank, dims);
+      if (dyn_off + len > dyn_theta_len)
+        throw std::invalid_argument("StanLIR: dynamic callback theta overrun");
+      store_dyn_buf(vals_.get() + m_.val_offset[p.v],
+                    len == 0 ? DynBuf::empty(a.rank, dims)
+                             : DynBuf::view(dyn_theta + dyn_off, a.rank, dims));
+      dyn_off += len;
+    } else {
+      const int64_t len = pt.size();
+      copy_values(vals_.get() + m_.val_offset[p.v], sp, len);
+      sp += len;
+    }
+  }
+  run_or_throw(fn_id);
+  frame_.reverse_ready = true;
+  copy_fn_results(m_, fn_id, vals_.get(), results);
+}
+
+void InterpRunner::callback_backward_dyn(
+    const double* seeds, double* grad, double* dyn_theta_grad,
+    const double* dyn_hdr, int64_t dyn_theta_len,
+    const std::vector<CallbackArgLayout>& dyn_args) {
+  if (!frame_.reverse_ready)
+    throw std::logic_error(
+        "StanLIR: a reverse sweep needs a successful forward first");
+#ifdef STANLI_HAVE_POISON_SCRATCH
+  poison_all_adj();
+#endif
+  zero_values(adj_.data(), (size_t)adj_zero_);
+  rewind_frame_for_sweep(frame_, sites_);
+  frame_.lp_adj = 0.0;
+  frame_.mode = 0;
+  if (seeds)
+    add_seed_cells(adj_.data(), result_cells_.data(), result_cells_.size(),
+                   seeds);
+  run_or_throw(ad_.bwd_fn);
+  const Function& fwd = m_.functions[ad_.fwd_fn];
+  const Function& bwd = m_.functions[ad_.bwd_fn];
+  size_t hdr_at = 0, dyn_i = 0;
+  int64_t dyn_off = 0;
+  double* sg = grad;
+  for (ValueId p : fwd.params) {
+    const Type& pt = m_.type(p);
+    const uint32_t c =
+        p.v < bwd.val_to_adj_cell.size() ? bwd.val_to_adj_cell[p.v] : kNone;
+    if (pt.is_dyn()) {
+      const CallbackArgLayout& a = dyn_args[dyn_i++];
+      int32_t dims[kMaxDynRank];
+      const int64_t len = decode_dyn_arg_dims(dyn_hdr, hdr_at, a.rank, dims);
+      if (dyn_off + len > dyn_theta_len)
+        throw std::invalid_argument("StanLIR: dynamic callback theta overrun");
+      if (dyn_theta_grad && len > 0) {
+        if (a.active && c != kNone) {
+          const DynBuf ab = load_dyn_buf(adj_.data() + bwd.adj_cell_offset[c]);
+          if (!ab.is_empty() && ab.len() == len) {
+            std::memcpy(dyn_theta_grad + dyn_off, ab.cdata(),
+                        static_cast<size_t>(len) * sizeof(double));
+          } else {
+            zero_values(dyn_theta_grad + dyn_off, static_cast<size_t>(len));
+          }
+        } else {
+          zero_values(dyn_theta_grad + dyn_off, static_cast<size_t>(len));
+        }
+      }
+      dyn_off += len;
+    } else {
+      const int64_t len = pt.size();
+      if (sg) {
+        if (c != kNone)
+          copy_values(sg, adj_.data() + bwd.adj_cell_offset[c], len);
+        else
+          zero_values(sg, static_cast<size_t>(len));
+        sg += len;
+      }
+    }
+  }
 }
 
 }  // namespace ir

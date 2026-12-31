@@ -1073,7 +1073,7 @@ typedef struct {
   int chain_id; /* id of the first chain; chain c uses chain_id + c */
   int warmup;
   int samples;
-  double max_error;   /* <= 0 uses the runtime default (2.0) */
+  double max_error;   /* 0 uses the runtime default (2.0) */
   double init_radius; /* uniform(-r, r) on the unconstrained scale */
   const double* init; /* chains * n_unconstrained, or null for random starts */
   int num_threads;    /* honoured only when stanli_thread_safe(); default 1 */

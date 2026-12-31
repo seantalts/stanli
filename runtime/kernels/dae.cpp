@@ -109,6 +109,9 @@ struct DaeCache {
 struct DaeState : KernelState {
   CallbackRunner runner;
   DaeCache cache;
+  std::vector<double> dyn_scratch;
+  int64_t dyn_hdr_len = 0;
+  int64_t dyn_theta_len = 0;
 };
 
 KernelState* make_dae_state(const KernelShape&) { return new DaeState(); }
@@ -322,8 +325,15 @@ class DaeSolve {
           }
         }
         if (d.theta_var) {
-          for (int j = 0; j < m; ++j)
-            d.g[(size_t)j] = j < n_theta ? 0.0 + grad[1 + 2 * n + j] : 0.0;
+          const int64_t dyn_n = (int64_t)d.cb->dyn_grad_buf.size();
+          for (int j = 0; j < m; ++j) {
+            if (j < n_theta)
+              d.g[(size_t)j] = 0.0 + grad[1 + 2 * n + j];
+            else if (j - n_theta < dyn_n)
+              d.g[(size_t)j] = 0.0 + d.cb->dyn_grad_buf[(size_t)(j - n_theta)];
+            else
+              d.g[(size_t)j] = 0.0;
+          }
           for (int j = 0; j < m; ++j) {
             auto ressp = N_VGetArrayPointer(ress[ns - m + j]);
             ressp[i] += d.g[(size_t)j];
@@ -368,7 +378,7 @@ void check_dae_arguments(const double* yy0, const double* yp0, int64_t S,
 void dae_fwd(KernelCtx& ctx) {
   const DaeSpec& spec = *static_cast<const DaeSpec*>(ctx.udata);
   const int64_t S = ctx.in[0].len;
-  const int64_t P = ctx.in[2].len;
+  int64_t P = ctx.in[2].len;
   const bool runtime_times = ctx.n_in >= 5;
   const bool has_controls = ctx.n_in == 4 || ctx.n_in == 6;
   const double* controls = has_controls ? ctx.in[ctx.n_in - 1].data : nullptr;
@@ -390,9 +400,19 @@ void dae_fwd(KernelCtx& ctx) {
   const double atol = controls ? controls[1] : spec.atol;
   const int64_t max_steps =
       controls ? static_cast<int64_t>(controls[2]) : spec.max_steps;
-  check_dae_arguments(ctx.in[0].data, ctx.in[1].data, S, t0, ts, rtol, atol,
-                      max_steps, ctx.in[2].data, P, spec.x_r);
   if (!spec.prog) missing_callback_program("DAE residual");
+  CallbackRunner local_runner;
+  DaeCache local_cache;
+  auto* dstate = static_cast<DaeState*>(ctx.state);
+  CallbackRunner& runner = dstate ? dstate->runner : local_runner;
+  DaeCache& cache = dstate ? dstate->cache : local_cache;
+  runner.bind(spec.prog);
+  const bool has_dyn = !spec.prog->callback.dyn_args.empty();
+  const double* theta =
+      runner.bind_dyn_theta(ctx.in[2].data, ctx.in[2].len, &P);
+  const int64_t hdr_len = ctx.in[2].len - P;
+  check_dae_arguments(ctx.in[0].data, ctx.in[1].data, S, t0, ts, rtol, atol,
+                      max_steps, theta, P, spec.x_r);
   const ir::CallbackLayout& L = spec.prog->callback;
   if (L.n_y != S || L.n_yp != S || L.n_theta > P ||
       L.n_xr != (int64_t)spec.x_r.size() || spec.prog->n_outputs() != S)
@@ -400,27 +420,49 @@ void dae_fwd(KernelCtx& ctx) {
   if (ctx.out.len != (int64_t)ts.size() * S)
     throw std::runtime_error("OP_DAE output shape does not match solve times");
 
-  CallbackRunner local_runner;
-  DaeCache local_cache;
-  CallbackRunner& runner =
-      ctx.state ? static_cast<DaeState*>(ctx.state)->runner : local_runner;
-  DaeCache& cache =
-      ctx.state ? static_cast<DaeState*>(ctx.state)->cache : local_cache;
-  runner.bind(spec.prog);
   const bool yy_lanes = (mask & 0x1u) != 0;
   const bool yp_lanes = (mask & 0x2u) != 0;
   const bool theta_lanes = (mask & 0x4u) != 0;
   const int64_t W = 2 * S + P;
-  if (mask != 0) std::fill(ctx.scratch, ctx.scratch + ctx.out.len * W, 0.0);
-  DaeSolve solve(cache, spec, runner, ctx.in[2].data, S, yy_lanes, yp_lanes,
-                 theta_lanes, P);
+  double* scratch = ctx.scratch;
+  if (has_dyn) {
+    if (!dstate)
+      throw std::logic_error("DAE: dynamic args require KernelState");
+    dstate->dyn_hdr_len = hdr_len;
+    dstate->dyn_theta_len = P;
+    if (mask != 0) {
+      dstate->dyn_scratch.assign(static_cast<size_t>(ctx.out.len * W), 0.0);
+      scratch = dstate->dyn_scratch.data();
+    } else {
+      scratch = nullptr;
+    }
+  } else if (mask != 0) {
+    std::fill(ctx.scratch, ctx.scratch + ctx.out.len * W, 0.0);
+  }
+  DaeSolve solve(cache, spec, runner, theta, S, yy_lanes, yp_lanes, theta_lanes,
+                 P);
   solve.run(ctx.in[0].data, ctx.in[1].data, t0, ts, rtol, atol, max_steps,
-            ctx.out.data, ctx.scratch, W);
+            ctx.out.data, scratch, W);
 }
 
 void dae_bwd(KernelCtx& ctx) {
-  scatter_jacobian_bwd(
-      ctx, 0, 3, static_cast<uint8_t>(solver_activity(ctx).byte() & 0x7u));
+  const DaeSpec& spec = *static_cast<const DaeSpec*>(ctx.udata);
+  const uint8_t mask = static_cast<uint8_t>(solver_activity(ctx).byte() & 0x7u);
+  if (spec.prog && !spec.prog->callback.dyn_args.empty()) {
+    auto* dstate = static_cast<DaeState*>(ctx.state);
+    if (!dstate || mask == 0) return;
+    KernelCtx sub_ctx = ctx;
+    sub_ctx.in[2] =
+        Desc{ctx.in[2].data + dstate->dyn_hdr_len, dstate->dyn_theta_len};
+    sub_ctx.in_adj[2] = ctx.in_adj[2].data
+                            ? Desc{ctx.in_adj[2].data + dstate->dyn_hdr_len,
+                                   dstate->dyn_theta_len}
+                            : Desc{nullptr, 0};
+    sub_ctx.scratch = dstate->dyn_scratch.data();
+    scatter_jacobian_bwd(sub_ctx, 0, 3, mask);
+    return;
+  }
+  scatter_jacobian_bwd(ctx, 0, 3, mask);
 }
 
 int64_t dae_scratch(const KernelShape& shape) {

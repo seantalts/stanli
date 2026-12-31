@@ -1,24 +1,5 @@
 schema_version = 1
-policy_version = "2026-08-23.1"
-
-# Stan parameters are real-valued today.  Complex signatures need a separate
-# source convention and a real projection before log-density parity has a
-# well-defined meaning; stanli deliberately does not promise that surface yet.
-[[classification]]
-id = "complex-types"
-status = "expected_unsupported"
-reason = "Complex arguments and results are outside stanli's current runtime contract."
-contains_complex = true
-
-# Tuple results require destructuring and lane-wise reduction.  They are kept
-# visible as a reviewed product boundary until the runtime and generator both
-# have tuple value support.  Complex tuples are owned by the preceding rule.
-[[classification]]
-id = "tuple-results"
-status = "expected_unsupported"
-reason = "Tuple-valued results are not represented by stanli's value graph."
-return_kind = "tuple"
-contains_complex = false
+policy_version = "2026-12-31.1"
 
 # Two correct adaptive integrators at rtol 1e-6 each carry their own
 # O(rtol) discretization error, so their answers may legitimately differ
@@ -271,3 +252,32 @@ names = [
 ]
 max_ulp = 10
 abs_tol = 1e-15
+
+# Analytical reverse-mode VJPs for spectral, SVD, and complex Schur
+# decompositions match CmdStan to 0 ULP on log density (with gauge-invariant
+# column-projector reductions) and <= 4.5e-16 absolute on every gradient lane,
+# but term-ordering differences between Stanli's analytical pullback and Stan
+# Math's tape move near-zero gradient entries by tens to ~1000 ULP at
+# ~1e-17..4.5e-16 absolute. max_ulp keeps the default 10-ULP gate on larger
+# magnitudes; abs_tol = 1e-14 covers near-zero gradient cancellation with
+# two orders of headroom.
+[[numeric_gate]]
+id = "matrix-decomp-vjp-order"
+reason = "Analytical spectral/SVD/Schur reverse-mode VJPs match CmdStan to <= 4.5e-16 absolute; term ordering shifts near-zero gradient lanes beyond 10 ULP."
+names = [
+  "complex_schur_decompose",
+  "complex_schur_decompose_t",
+  "complex_schur_decompose_u",
+  "eigendecompose",
+  "eigendecompose_sym",
+  "eigenvalues",
+  "eigenvalues_sym",
+  "eigenvectors",
+  "eigenvectors_sym",
+  "singular_values",
+  "svd",
+  "svd_U",
+  "svd_V",
+]
+max_ulp = 10
+abs_tol = 1e-14

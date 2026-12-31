@@ -9,7 +9,8 @@ from typing import Callable, Dict, Optional, Sequence, Tuple, Union
 
 from .domains import (probability_values, scalar_values,
                       semantic_inapplicability)
-from .signatures import ArrayType, AtomicType, Inventory, Signature, StanType
+from .signatures import (COMPLEX_ATOMS, ArrayType, AtomicType, Inventory,
+                         Signature, StanType, TupleType)
 
 
 POINT_LANES = (
@@ -20,7 +21,42 @@ POINT_LANES = (
 
 GENERATED_CONTAINERS = frozenset({"vector", "row_vector", "matrix"})
 ELEMENT_OFFSETS = (-0.05, 0.04, -0.02, 0.06)
+IMAG_ELEMENT_OFFSETS = (0.03, -0.04, 0.05, -0.02)
 GENERATED_ATOMS = frozenset({"int", "real", *GENERATED_CONTAINERS})
+COMPOSITE_ATOMS = frozenset({*GENERATED_ATOMS, *COMPLEX_ATOMS})
+
+COMPLEX_REAL_CENTERS = (0.65, 1.25, 0.85, 1.45, 0.55, 1.15, 0.95, 1.35)
+COMPLEX_IMAG_CENTERS = (0.35, 0.45, -0.55, 0.25, -0.45, 0.35, -0.25, 0.55)
+COMPLEX_PERTURBATION = 0.0625
+
+SYMMETRIC_MATRIX_NAMES = frozenset(
+    {"eigendecompose_sym", "eigenvalues_sym", "eigenvectors_sym"}
+)
+WELL_CONDITIONED_MATRIX_NAMES = frozenset(
+    {
+        "complex_schur_decompose",
+        "complex_schur_decompose_t",
+        "complex_schur_decompose_u",
+        "csr_extract",
+        "eigendecompose",
+        "eigenvalues",
+        "eigenvectors",
+        "mdivide_right",
+        "qr",
+        "qr_thin",
+        "singular_values",
+        "svd",
+        "svd_U",
+        "svd_V",
+    }
+)
+WELL_CONDITIONED_REAL_2X2 = (2.4, 0.35, -0.25, 3.7)
+WELL_CONDITIONED_COMPLEX_2X2 = (
+    (2.4, 0.3),
+    (0.35, -0.2),
+    (-0.25, 0.4),
+    (3.7, -0.6),
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -367,7 +403,719 @@ class VectorizedCaseSpec:
         return tuple(declarations)
 
 
-GeneratedSpec = Union[ScalarCaseSpec, VectorizedCaseSpec]
+def _is_composite_type(value: StanType) -> bool:
+    if isinstance(value, AtomicType):
+        return value.name in COMPOSITE_ATOMS
+    if isinstance(value, ArrayType):
+        return _is_composite_type(value.element)
+    if isinstance(value, TupleType):
+        return bool(value.elements) and all(
+            _is_composite_type(element) for element in value.elements)
+    return False
+
+
+def _composite_depth(value: StanType) -> int:
+    if isinstance(value, ArrayType):
+        return value.rank + _composite_depth(value.element)
+    if isinstance(value, TupleType):
+        return max((_composite_depth(el) for el in value.elements), default=0)
+    if not isinstance(value, AtomicType):
+        return 0
+    if value.name in ("vector", "row_vector", "complex_vector",
+                      "complex_row_vector"):
+        return 1
+    if value.name in ("matrix", "complex_matrix"):
+        return 2
+    return 0
+
+
+def _composite_dimensions(signature: Signature) -> Tuple[int, ...]:
+    if signature.name == "to_matrix" and len(signature.arguments) >= 3:
+        first = signature.arguments[0]
+        if _composite_depth(first) == 1:
+            return (4,)
+    depths = [_composite_depth(value)
+              for value in signature.arguments + (signature.result,)]
+    depth = max(depths)
+    if depth == 0:
+        return ()
+    if depth <= 2:
+        return (2,) * depth
+    if signature.name in {"head", "tail", "segment"}:
+        return (2,) + (1,) * (depth - 1)
+    digest = hashlib.sha256(signature.canonical_id.encode("utf-8")).digest()
+    selected = int.from_bytes(digest[:4], "big") % depth
+    return tuple(2 if index == selected else 1 for index in range(depth))
+
+
+def _composite_arg_lane_count(value: StanType, dimensions: Sequence[int],
+                              axis: int = 0) -> int:
+    if isinstance(value, ArrayType):
+        array_dimensions = dimensions[axis:axis + value.rank]
+        return (_product(array_dimensions)
+                * _composite_arg_lane_count(value.element, dimensions,
+                                            axis + value.rank))
+    if isinstance(value, TupleType):
+        return sum(_composite_arg_lane_count(el, dimensions, axis)
+                   for el in value.elements)
+    if not isinstance(value, AtomicType):
+        return 0
+    if value.name == "real":
+        return 1
+    if value.name == "complex":
+        return 2
+    if value.name in ("vector", "row_vector"):
+        return dimensions[axis]
+    if value.name in ("complex_vector", "complex_row_vector"):
+        return 2 * dimensions[axis]
+    if value.name == "matrix":
+        return dimensions[axis] * dimensions[axis + 1]
+    if value.name == "complex_matrix":
+        return 2 * dimensions[axis] * dimensions[axis + 1]
+    return 0
+
+
+def _composite_type_decl(value: StanType, name: str,
+                         dimensions: Sequence[int], axis: int = 0) -> str:
+    if isinstance(value, ArrayType):
+        array_dimensions = ", ".join(
+            str(x) for x in dimensions[axis:axis + value.rank])
+        return (f"array[{array_dimensions}] "
+                f"{_composite_type_decl(value.element, name, dimensions, axis + value.rank)}")
+    if isinstance(value, TupleType):
+        inner = ", ".join(
+            _composite_sized_type(el, dimensions, axis)
+            for el in value.elements)
+        return f"tuple({inner}) {name}"
+    return f"{_composite_sized_type(value, dimensions, axis)} {name}"
+
+
+def _composite_sized_type(value: StanType, dimensions: Sequence[int],
+                          axis: int = 0) -> str:
+    if isinstance(value, ArrayType):
+        array_dimensions = ", ".join(
+            str(x) for x in dimensions[axis:axis + value.rank])
+        return (f"array[{array_dimensions}] "
+                f"{_composite_sized_type(value.element, dimensions, axis + value.rank)}")
+    if isinstance(value, TupleType):
+        inner = ", ".join(
+            _composite_sized_type(el, dimensions, axis)
+            for el in value.elements)
+        return f"tuple({inner})"
+    if not isinstance(value, AtomicType):
+        raise ValueError(f"cannot declare composite {value.canonical()}")
+    if value.name in ("int", "real", "complex"):
+        return value.name
+    if value.name in ("vector", "row_vector", "complex_vector",
+                      "complex_row_vector"):
+        return f"{value.name}[{dimensions[axis]}]"
+    if value.name in ("matrix", "complex_matrix"):
+        return f"{value.name}[{dimensions[axis]}, {dimensions[axis + 1]}]"
+    raise ValueError(f"cannot declare composite {value.canonical()}")
+
+
+def _stan_unsized_type(value: StanType) -> str:
+    if isinstance(value, ArrayType):
+        return (f"array[{',' * (value.rank - 1)}] "
+                f"{_stan_unsized_type(value.element)}")
+    if isinstance(value, TupleType):
+        return ("tuple("
+                + ", ".join(_stan_unsized_type(el) for el in value.elements)
+                + ")")
+    if isinstance(value, AtomicType):
+        return value.name
+    raise ValueError(f"cannot spell unsized Stan type {value.canonical()}")
+
+
+def _helper_name_for(value: StanType, tag: str = "") -> str:
+    key = (tag + ":" if tag else "") + value.canonical()
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+    prefix = f"conformance_reduce_{tag}_" if tag else "conformance_reduce_"
+    return prefix + digest
+
+
+def _emit_generic_reduce_body(value: StanType, expr: str,
+                              indent: str,
+                              seq: Optional[list[int]] = None) \
+        -> Tuple[str, ...]:
+    if seq is None:
+        seq = [0]
+    uid = seq[0]
+    seq[0] += 1
+    if isinstance(value, ArrayType):
+        lines = []
+        cur = expr
+        cur_indent = indent
+        for dim in range(value.rank):
+            var = f"el_{uid}_{dim}"
+            lines.append(f"{cur_indent}for ({var} in {cur}) {{")
+            cur = var
+            cur_indent += "  "
+        lines.extend(_emit_generic_reduce_body(value.element, cur,
+                                               cur_indent, seq))
+        for dim in range(value.rank - 1, -1, -1):
+            lines.append(f"{indent}{'  ' * dim}}}")
+        return tuple(lines)
+    if isinstance(value, TupleType):
+        lines = []
+        for idx, element in enumerate(value.elements, 1):
+            lines.extend(_emit_generic_reduce_body(
+                element, f"{expr}.{idx}", indent, seq))
+        return tuple(lines)
+    if not isinstance(value, AtomicType):
+        raise ValueError(f"cannot reduce composite {value.canonical()}")
+    if value.name in ("real", "int"):
+        return (
+            f"{indent}idx += 1;",
+            f"{indent}acc += (1.0 + ((idx * idx * 3 + idx * 5) % 17) / 32.0) * {expr};",
+        )
+    if value.name == "complex":
+        return (
+            f"{indent}idx += 1;",
+            f"{indent}real w_{uid} = 1.0 + ((idx * idx * 3 + idx * 5) % 17) / 32.0;",
+            f"{indent}acc += w_{uid} * get_real({expr}) "
+            f"+ (w_{uid} + 0.15625) * get_imag({expr});",
+        )
+    if value.name in ("vector", "row_vector"):
+        size_fn = "rows" if value.name == "vector" else "cols"
+        v = f"k_{uid}"
+        return (
+            f"{indent}for ({v} in 1:{size_fn}({expr})) {{",
+            f"{indent}  idx += 1;",
+            f"{indent}  acc += (1.0 + ((idx * idx * 3 + idx * 5) % 17) / 32.0) * {expr}[{v}];",
+            f"{indent}}}",
+        )
+    if value.name in ("complex_vector", "complex_row_vector"):
+        size_fn = "rows" if value.name == "complex_vector" else "cols"
+        v = f"k_{uid}"
+        return (
+            f"{indent}for ({v} in 1:{size_fn}({expr})) {{",
+            f"{indent}  idx += 1;",
+            f"{indent}  real w_{uid} = 1.0 + ((idx * idx * 3 + idx * 5) % 17) / 32.0;",
+            f"{indent}  acc += w_{uid} * get_real({expr}[{v}]) "
+            f"+ (w_{uid} + 0.15625) * get_imag({expr}[{v}]);",
+            f"{indent}}}",
+        )
+    if value.name == "matrix":
+        r = f"r_{uid}"
+        c = f"c_{uid}"
+        return (
+            f"{indent}for ({r} in 1:rows({expr})) {{",
+            f"{indent}  for ({c} in 1:cols({expr})) {{",
+            f"{indent}    idx += 1;",
+            f"{indent}    acc += (1.0 + ((idx * idx * 3 + idx * 5) % 17) / 32.0) * {expr}[{r}, {c}];",
+            f"{indent}  }}",
+            f"{indent}}}",
+        )
+    if value.name == "complex_matrix":
+        r = f"r_{uid}"
+        c = f"c_{uid}"
+        return (
+            f"{indent}for ({r} in 1:rows({expr})) {{",
+            f"{indent}  for ({c} in 1:cols({expr})) {{",
+            f"{indent}    idx += 1;",
+            f"{indent}    real w_{uid} = 1.0 + ((idx * idx * 3 + idx * 5) % 17) / 32.0;",
+            f"{indent}    acc += w_{uid} * get_real({expr}[{r}, {c}]) "
+            f"+ (w_{uid} + 0.15625) * get_imag({expr}[{r}, {c}]);",
+            f"{indent}  }}",
+            f"{indent}}}",
+        )
+    raise ValueError(f"cannot reduce composite {value.canonical()}")
+
+
+def _generic_reduce_helper(value: StanType) -> Tuple[str, str]:
+    name = _helper_name_for(value)
+    param = _stan_unsized_type(value)
+    body = _emit_generic_reduce_body(value, "x", "    ")
+    source = "\n".join((
+        f"  real {name}({param} x) {{",
+        "    real acc = 0;",
+        "    int idx = 0;",
+        *body,
+        "    return acc;",
+        "  }",
+    ))
+    return name, source
+
+
+_COL_PROJ_REAL_HELPER = (
+    "conformance_reduce_col_proj_real",
+    "\n".join((
+        "  real conformance_reduce_col_proj_real(matrix V) {",
+        "    real acc = 0;",
+        "    int idx = 0;",
+        "    for (k in 1:cols(V)) {",
+        "      real wk = 1.0 + ((k * 3) % 7) / 32.0;",
+        "      for (i in 1:rows(V)) {",
+        "        for (j in i:rows(V)) {",
+        "          idx += 1;",
+        "          real w = wk * (1.0 + ((idx * 5) % 11) / 32.0);",
+        "          acc += w * (V[i, k] * V[j, k]);",
+        "        }",
+        "      }",
+        "    }",
+        "    return acc;",
+        "  }",
+    )),
+)
+
+_COL_PROJ_COMPLEX_HELPER = (
+    "conformance_reduce_col_proj_complex",
+    "\n".join((
+        "  real conformance_reduce_col_proj_complex(complex_matrix V) {",
+        "    real acc = 0;",
+        "    int idx = 0;",
+        "    for (k in 1:cols(V)) {",
+        "      real wk = 1.0 + ((k * 3) % 7) / 32.0;",
+        "      for (i in 1:rows(V)) {",
+        "        idx += 1;",
+        "        real wd = wk * (1.0 + ((idx * 5) % 11) / 32.0);",
+        "        acc += wd * norm(V[i, k]);",
+        "        for (j in (i + 1):rows(V)) {",
+        "          idx += 1;",
+        "          real w = wk * (1.0 + ((idx * 5) % 11) / 32.0);",
+        "          complex p = V[i, k] * conj(V[j, k]);",
+        "          acc += w * get_real(p) + (w + 0.15625) * get_imag(p);",
+        "        }",
+        "      }",
+        "    }",
+        "    return acc;",
+        "  }",
+    )),
+)
+
+_SCHUR_T_HELPER = (
+    "conformance_reduce_schur_t",
+    "\n".join((
+        "  real conformance_reduce_schur_t(complex_matrix T) {",
+        "    real acc = 0;",
+        "    int idx = 0;",
+        "    for (i in 1:rows(T)) {",
+        "      idx += 1;",
+        "      real wd = 1.0 + ((idx * 5) % 11) / 32.0;",
+        "      acc += wd * get_real(T[i, i]) + (wd + 0.15625) * get_imag(T[i, i]);",
+        "      for (j in 1:cols(T)) {",
+        "        if (j != i) {",
+        "          idx += 1;",
+        "          real w = 1.0 + ((idx * 5) % 11) / 32.0;",
+        "          acc += w * norm(T[i, j]);",
+        "        }",
+        "      }",
+        "    }",
+        "    return acc;",
+        "  }",
+    )),
+)
+
+_QR_HELPER = (
+    "conformance_reduce_qr",
+    "\n".join((
+        "  real conformance_reduce_qr(tuple(matrix, matrix) qr_res) {",
+        "    real acc = 0;",
+        "    int idx = 0;",
+        "    for (k in 1:cols(qr_res.1)) {",
+        "      real wk = 1.0 + ((k * 3) % 7) / 32.0;",
+        "      for (i in 1:rows(qr_res.1)) {",
+        "        for (j in i:rows(qr_res.1)) {",
+        "          idx += 1;",
+        "          acc += wk * (1.0 + ((idx * 5) % 11) / 32.0) * (qr_res.1[i, k] * qr_res.1[j, k]);",
+        "        }",
+        "        for (j in 1:cols(qr_res.2)) {",
+        "          idx += 1;",
+        "          acc += wk * (1.0 + ((idx * 7) % 13) / 32.0) * (qr_res.1[i, k] * qr_res.2[k, j]);",
+        "        }",
+        "      }",
+        "      for (i in 1:cols(qr_res.2)) {",
+        "        for (j in i:cols(qr_res.2)) {",
+        "          idx += 1;",
+        "          acc += wk * (1.0 + ((idx * 5) % 11) / 32.0) * (qr_res.2[k, i] * qr_res.2[k, j]);",
+        "        }",
+        "      }",
+        "    }",
+        "    return acc;",
+        "  }",
+    )),
+)
+
+
+def _reduction_plan(signature: Signature) \
+        -> Tuple[Optional[str], Tuple[Tuple[str, str], ...]]:
+    """Return (helper_call_name_or_None_for_inline_real, required_helpers)."""
+    name = signature.name
+    result = signature.result
+    if isinstance(result, AtomicType) and result.name == "real":
+        return None, ()
+    if name in ("eigenvectors", "eigenvectors_sym", "svd_U", "svd_V",
+                "complex_schur_decompose_u"):
+        if isinstance(result, AtomicType) and result.name == "complex_matrix":
+            return _COL_PROJ_COMPLEX_HELPER[0], (_COL_PROJ_COMPLEX_HELPER,)
+        if isinstance(result, AtomicType) and result.name == "matrix":
+            return _COL_PROJ_REAL_HELPER[0], (_COL_PROJ_REAL_HELPER,)
+    if name == "complex_schur_decompose_t":
+        return _SCHUR_T_HELPER[0], (_SCHUR_T_HELPER,)
+    if name in ("qr", "qr_thin"):
+        return _QR_HELPER[0], (_QR_HELPER,)
+    if name in ("eigendecompose", "eigendecompose_sym"):
+        if isinstance(result, TupleType) and len(result.elements) == 2:
+            vec_h_name, vec_h_src = _generic_reduce_helper(result.elements[1])
+            is_c = (isinstance(result.elements[0], AtomicType)
+                    and result.elements[0].name == "complex_matrix")
+            proj = _COL_PROJ_COMPLEX_HELPER if is_c else _COL_PROJ_REAL_HELPER
+            h_name = _helper_name_for(result, "eigen")
+            h_src = "\n".join((
+                f"  real {h_name}({_stan_unsized_type(result)} e) {{",
+                f"    return {proj[0]}(e.1) + 1.21875 * {vec_h_name}(e.2);",
+                "  }",
+            ))
+            return h_name, (proj, (vec_h_name, vec_h_src), (h_name, h_src))
+    if name == "complex_schur_decompose":
+        h_name = _helper_name_for(result, "schur")
+        # Include the gauge-invariant coupled contraction U * T * U^H so a sign
+        # flip on T[1, 2] or phase desynchronization between U and T is caught.
+        h_src = "\n".join((
+            f"  real {h_name}({_stan_unsized_type(result)} s) {{",
+            "    real coupled = 0;",
+            "    int idx = 0;",
+            "    for (a in 1:rows(s.1)) {",
+            "      for (b in 1:rows(s.1)) {",
+            "        complex entry = to_complex(0, 0);",
+            "        for (i in 1:cols(s.1)) {",
+            "          for (j in 1:cols(s.2)) {",
+            "            entry += s.1[a, i] * s.2[i, j] * conj(s.1[b, j]);",
+            "          }",
+            "        }",
+            "        idx += 1;",
+            "        real w = 1.0 + ((idx * idx * 3 + idx * 5) % 17) / 32.0;",
+            "        coupled += w * get_real(entry) + (w + 0.15625) * get_imag(entry);",
+            "      }",
+            "    }",
+            f"    return {_COL_PROJ_COMPLEX_HELPER[0]}(s.1) "
+            f"+ 1.21875 * {_SCHUR_T_HELPER[0]}(s.2) + 0.5 * coupled;",
+            "  }",
+        ))
+        return h_name, (_COL_PROJ_COMPLEX_HELPER, _SCHUR_T_HELPER,
+                        (h_name, h_src))
+    if name == "svd" and isinstance(result, TupleType) and len(result.elements) == 3:
+        s_name, s_src = _generic_reduce_helper(result.elements[1])
+        is_c = (isinstance(result.elements[0], AtomicType)
+                and result.elements[0].name == "complex_matrix")
+        proj = _COL_PROJ_COMPLEX_HELPER if is_c else _COL_PROJ_REAL_HELPER
+        h_name = _helper_name_for(result, "svd")
+        if is_c:
+            cross_lines = (
+                "    real cross = 0;",
+                "    int idx = 0;",
+                "    for (k in 1:rows(s.2)) {",
+                "      for (i in 1:rows(s.1)) {",
+                "        for (j in 1:rows(s.3)) {",
+                "          idx += 1;",
+                "          real w = 1.0 + ((idx * 5) % 11) / 32.0;",
+                "          complex p = s.1[i, k] * conj(s.3[j, k]);",
+                "          cross += w * get_real(p) + (w + 0.15625) * get_imag(p);",
+                "        }",
+                "      }",
+                "    }",
+            )
+        else:
+            cross_lines = (
+                "    real cross = 0;",
+                "    int idx = 0;",
+                "    for (k in 1:rows(s.2)) {",
+                "      for (i in 1:rows(s.1)) {",
+                "        for (j in 1:rows(s.3)) {",
+                "          idx += 1;",
+                "          cross += (1.0 + ((idx * 5) % 11) / 32.0) * (s.1[i, k] * s.3[j, k]);",
+                "        }",
+                "      }",
+                "    }",
+            )
+        h_src = "\n".join((
+            f"  real {h_name}({_stan_unsized_type(result)} s) {{",
+            *cross_lines,
+            f"    return {proj[0]}(s.1) + 1.21875 * {s_name}(s.2) "
+            f"+ 1.34375 * {proj[0]}(s.3) + 0.5 * cross;",
+            "  }",
+        ))
+        return h_name, (proj, (s_name, s_src), (h_name, h_src))
+    helper = _generic_reduce_helper(result)
+    return helper[0], (helper,)
+
+
+def _count_int_leaves(value: StanType, dimensions: Sequence[int],
+                      axis: int = 0) -> int:
+    if isinstance(value, ArrayType):
+        return (_product(dimensions[axis:axis + value.rank])
+                * _count_int_leaves(value.element, dimensions,
+                                    axis + value.rank))
+    if isinstance(value, TupleType):
+        return sum(_count_int_leaves(el, dimensions, axis)
+                   for el in value.elements)
+    if isinstance(value, AtomicType) and value.name == "int":
+        return 1
+    return 0
+
+
+def _composite_int_args(signature: Signature,
+                        dimensions: Sequence[int]) -> Tuple[int, ...]:
+    n_ints = sum(_count_int_leaves(arg, dimensions)
+                 for arg in signature.arguments)
+    if n_ints == 0:
+        return ()
+    name = signature.name
+    if name == "block" and n_ints == 4:
+        return (1, 1, dimensions[0], dimensions[1])
+    if name in ("col", "row") and n_ints == 1:
+        return (1,)
+    if name == "sub_col" and n_ints == 3:
+        return (1, 1, dimensions[0])
+    if name == "sub_row" and n_ints == 3:
+        return (1, 1, dimensions[1])
+    if name in ("head", "tail") and n_ints == 1:
+        return (dimensions[0],)
+    if name == "segment" and n_ints == 2:
+        return (1, dimensions[0])
+    if name in ("rep_vector", "rep_row_vector") and n_ints == 1:
+        return (2,)
+    if name == "rep_matrix":
+        return (2,) * n_ints
+    if name == "rep_array":
+        return (2,) + (1,) * (n_ints - 1)
+    if name == "to_matrix":
+        if n_ints == 2:
+            return (2, 2)
+        if n_ints == 3:
+            return (2, 2, 1)
+    return (2,) * n_ints
+
+
+def _composite_literal(value: StanType, next_int: Callable[[], int],
+                       next_real: Callable[[], str],
+                       next_complex: Callable[[], str],
+                       dimensions: Sequence[int], axis: int = 0) -> str:
+    if isinstance(value, ArrayType):
+        array_dimensions = dimensions[axis:axis + value.rank]
+
+        def array_at(dimension: int) -> str:
+            if dimension == len(array_dimensions):
+                return _composite_literal(value.element, next_int, next_real,
+                                          next_complex, dimensions,
+                                          axis + value.rank)
+            members = (array_at(dimension + 1)
+                       for _ in range(array_dimensions[dimension]))
+            return "{" + ", ".join(members) + "}"
+
+        return array_at(0)
+    if isinstance(value, TupleType):
+        members = (_composite_literal(el, next_int, next_real, next_complex,
+                                      dimensions, axis)
+                   for el in value.elements)
+        return "(" + ", ".join(members) + ")"
+    if not isinstance(value, AtomicType):
+        raise ValueError(f"cannot initialize composite {value.canonical()}")
+    if value.name == "int":
+        return str(next_int())
+    if value.name == "real":
+        return next_real()
+    if value.name == "complex":
+        return next_complex()
+    if value.name == "vector":
+        return "[" + ", ".join(
+            next_real() for _ in range(dimensions[axis])) + "]'"
+    if value.name == "row_vector":
+        return "[" + ", ".join(
+            next_real() for _ in range(dimensions[axis])) + "]"
+    if value.name == "matrix":
+        rows = ("[" + ", ".join(
+            next_real() for _ in range(dimensions[axis + 1])) + "]"
+                for _ in range(dimensions[axis]))
+        return "[" + ", ".join(rows) + "]"
+    if value.name == "complex_vector":
+        return "[" + ", ".join(
+            next_complex() for _ in range(dimensions[axis])) + "]'"
+    if value.name == "complex_row_vector":
+        return "[" + ", ".join(
+            next_complex() for _ in range(dimensions[axis])) + "]"
+    if value.name == "complex_matrix":
+        rows = ("[" + ", ".join(
+            next_complex() for _ in range(dimensions[axis + 1])) + "]"
+                for _ in range(dimensions[axis]))
+        return "[" + ", ".join(rows) + "]"
+    raise ValueError(f"cannot initialize composite {value.canonical()}")
+
+
+@dataclasses.dataclass(frozen=True)
+class CompositeCaseSpec:
+    """Type-directed case for complex and/or tuple signatures."""
+
+    signature: Signature
+    dimensions: Tuple[int, ...]
+    domain_profile: str
+    perturbation: float = COMPLEX_PERTURBATION
+
+    @property
+    def case_id(self) -> str:
+        return self.signature.case_id
+
+    @property
+    def inventory_id(self) -> str:
+        return self.signature.canonical_id
+
+    @property
+    def _is_sym_real(self) -> bool:
+        return (self.signature.name in SYMMETRIC_MATRIX_NAMES
+                and len(self.signature.arguments) == 1
+                and isinstance(self.signature.arguments[0], AtomicType)
+                and self.signature.arguments[0].name == "matrix")
+
+    @property
+    def _is_hermitian_complex(self) -> bool:
+        return (self.signature.name in SYMMETRIC_MATRIX_NAMES
+                and len(self.signature.arguments) == 1
+                and isinstance(self.signature.arguments[0], AtomicType)
+                and self.signature.arguments[0].name == "complex_matrix")
+
+    @property
+    def parameter_count(self) -> int:
+        if self._is_sym_real or self._is_hermitian_complex:
+            return 3
+        return sum(_composite_arg_lane_count(arg, self.dimensions)
+                   for arg in self.signature.arguments)
+
+    @property
+    def expected_zero_lanes(self) -> Tuple[int, ...]:
+        name = self.signature.name
+        if name == "get_real":
+            return tuple(range(1, self.parameter_count, 2))
+        if name == "get_imag":
+            return tuple(range(0, self.parameter_count, 2))
+        if name in ("diagonal", "trace") and self.dimensions == (2, 2):
+            if self.signature.contains_complex:
+                return (2, 3, 4, 5)
+            return (1, 2)
+        if name == "symmetrize_from_lower_tri" and self.dimensions == (2, 2):
+            if self.signature.contains_complex:
+                return (2, 3)
+            return (1,)
+        if name in ("col", "sub_col") and self.dimensions == (2, 2):
+            if self.signature.contains_complex:
+                return (2, 3, 6, 7)
+            return (1, 3)
+        if name in ("row", "sub_row") and self.dimensions == (2, 2):
+            if self.signature.contains_complex:
+                return (4, 5, 6, 7)
+            return (2, 3)
+        return ()
+
+    def helper_definitions(self) -> Tuple[Tuple[str, str], ...]:
+        _, helpers = _reduction_plan(self.signature)
+        return helpers
+
+    def render_body(self, offset: int, weight: float) -> Tuple[str, ...]:
+        declarations = []
+        arguments = []
+        theta_lane = 0
+        int_values = _composite_int_args(self.signature, self.dimensions)
+        int_index = 0
+
+        def next_int() -> int:
+            nonlocal int_index
+            value = int_values[int_index]
+            int_index += 1
+            return value
+
+        if self._is_sym_real:
+            d1 = f"(1.5 + {self.perturbation:.17g} * theta[{offset + 1}])"
+            off = f"(0.45 + {self.perturbation:.17g} * theta[{offset + 2}])"
+            d2 = f"(3.2 + {self.perturbation:.17g} * theta[{offset + 3}])"
+            declarations.append(
+                f"matrix[2, 2] conformance_arg_1 = [[{d1}, {off}], [{off}, {d2}]];")
+            arguments.append("conformance_arg_1")
+            theta_lane = 3
+        elif self._is_hermitian_complex:
+            # Stan Math checks `m[i, j] == m[j, i]` (not conjugate) before
+            # invoking SelfAdjointEigenSolver, so a real-symmetric matrix in
+            # complex_matrix satisfies both symmetry and Hermitian invariants.
+            d1 = f"(1.5 + {self.perturbation:.17g} * theta[{offset + 1}])"
+            off = f"(0.45 + {self.perturbation:.17g} * theta[{offset + 2}])"
+            d2 = f"(3.2 + {self.perturbation:.17g} * theta[{offset + 3}])"
+            declarations.append(
+                "complex_matrix[2, 2] conformance_arg_1 = "
+                f"[[to_complex({d1}, 0), to_complex({off}, 0)], "
+                f"[to_complex({off}, 0), to_complex({d2}, 0)]];")
+            arguments.append("conformance_arg_1")
+            theta_lane = 3
+        else:
+            well_cond = self.signature.name in WELL_CONDITIONED_MATRIX_NAMES
+            for index, argument in enumerate(self.signature.arguments):
+                base_re = COMPLEX_REAL_CENTERS[index % len(COMPLEX_REAL_CENTERS)]
+                base_im = COMPLEX_IMAG_CENTERS[index % len(COMPLEX_IMAG_CENTERS)]
+                real_lanes = _composite_arg_lane_count(argument, self.dimensions)
+                elem_idx = 0
+                use_wc_real = (well_cond and isinstance(argument, AtomicType)
+                               and argument.name == "matrix"
+                               and self.dimensions == (2, 2))
+                use_wc_cplx = (well_cond and isinstance(argument, AtomicType)
+                               and argument.name == "complex_matrix"
+                               and self.dimensions == (2, 2))
+
+                def next_real() -> str:
+                    nonlocal theta_lane, elem_idx
+                    if use_wc_real:
+                        center = WELL_CONDITIONED_REAL_2X2[elem_idx % 4]
+                    else:
+                        off = (ELEMENT_OFFSETS[elem_idx % len(ELEMENT_OFFSETS)]
+                               if real_lanes > 1 else 0.0)
+                        center = base_re + off
+                    elem_idx += 1
+                    expr = (f"({center:.17g} + {self.perturbation:.17g} "
+                            f"* theta[{offset + theta_lane + 1}])")
+                    theta_lane += 1
+                    return expr
+
+                def next_complex() -> str:
+                    nonlocal theta_lane, elem_idx
+                    if use_wc_cplx:
+                        re_c, im_c = WELL_CONDITIONED_COMPLEX_2X2[elem_idx % 4]
+                    else:
+                        re_off = (ELEMENT_OFFSETS[elem_idx % len(ELEMENT_OFFSETS)]
+                                  if real_lanes > 2 else 0.0)
+                        im_off = (IMAG_ELEMENT_OFFSETS[
+                                      elem_idx % len(IMAG_ELEMENT_OFFSETS)]
+                                  if real_lanes > 2 else 0.0)
+                        re_c = base_re + re_off
+                        im_c = base_im + im_off
+                    elem_idx += 1
+                    re_expr = (f"({re_c:.17g} + {self.perturbation:.17g} "
+                               f"* theta[{offset + theta_lane + 1}])")
+                    im_expr = (f"({im_c:.17g} + {self.perturbation:.17g} "
+                               f"* theta[{offset + theta_lane + 2}])")
+                    theta_lane += 2
+                    return f"to_complex({re_expr}, {im_expr})"
+
+                literal = _composite_literal(argument, next_int, next_real,
+                                             next_complex, self.dimensions)
+                if isinstance(argument, AtomicType) and argument.name == "int":
+                    arguments.append(literal)
+                else:
+                    arg_name = f"conformance_arg_{index + 1}"
+                    declarations.append(
+                        f"{_composite_type_decl(argument, arg_name, self.dimensions)} "
+                        f"= {literal};")
+                    arguments.append(arg_name)
+
+        if theta_lane != self.parameter_count:
+            raise ValueError(f"{self.inventory_id}: composite lane mismatch")
+        call = f"{self.signature.name}({', '.join(arguments)})"
+        helper_name, _ = _reduction_plan(self.signature)
+        if helper_name is None:
+            declarations.append(f"contribution += {weight:.17g} * {call};")
+        else:
+            declarations.append(
+                f"contribution += {weight:.17g} * {helper_name}({call});")
+        return tuple(declarations)
+
+
+GeneratedSpec = Union[ScalarCaseSpec, VectorizedCaseSpec, CompositeCaseSpec]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -495,13 +1243,45 @@ def vectorized_case_for(signature: Signature,
     return VectorizedCaseSpec(signature, scalar)
 
 
+def composite_case_for(signature: Signature) -> Optional[CompositeCaseSpec]:
+    """Generate type-directed cases for complex and/or tuple signatures."""
+    if (signature.structural_inapplicability() is not None
+            or semantic_inapplicability(signature) is not None
+            or signature.is_rng or not signature.arguments):
+        return None
+    has_tuple = (signature.result.contains_kind("tuple")
+                 or any(arg.contains_kind("tuple")
+                        for arg in signature.arguments))
+    if not signature.contains_complex and not has_tuple:
+        return None
+    if not _is_composite_type(signature.result):
+        return None
+    if any(not _is_composite_type(arg) for arg in signature.arguments):
+        return None
+    dimensions = _composite_dimensions(signature)
+    if signature.contains_complex and has_tuple:
+        profile = "complex-tuple"
+    elif has_tuple:
+        profile = "tuple"
+    else:
+        profile = "complex"
+    spec = CompositeCaseSpec(signature, dimensions, profile)
+    if spec.parameter_count <= 0:
+        return None
+    return spec
+
+
 def generated_inventory(inventory: Inventory) -> Tuple[GeneratedSpec, ...]:
     scalar_by_id = {signature.canonical_id: signature
                     for signature in inventory.signatures}
-    cases = list(scalar_inventory(inventory))
+    cases: list[GeneratedSpec] = list(scalar_inventory(inventory))
     cases.extend(
         case for signature in inventory.signatures
         for case in [vectorized_case_for(signature, scalar_by_id)]
+        if case is not None)
+    cases.extend(
+        case for signature in inventory.signatures
+        for case in [composite_case_for(signature)]
         if case is not None)
     ids = [case.inventory_id for case in cases]
     if len(ids) != len(set(ids)):
@@ -527,9 +1307,16 @@ def _case_points(spec: GeneratedSpec, width: int, offset: int) \
 
 def _source(specs: Sequence[GeneratedSpec], offsets: Sequence[int],
             weights: Sequence[float], parameter_count: int) -> str:
+    helpers: Dict[str, str] = {}
+    helper_order: list[str] = []
     branches = []
     for index, (spec, offset, weight) in enumerate(
             zip(specs, offsets, weights), 1):
+        if isinstance(spec, CompositeCaseSpec):
+            for h_name, h_src in spec.helper_definitions():
+                if h_name not in helpers:
+                    helpers[h_name] = h_src
+                    helper_order.append(h_name)
         prefix = "if" if index == 1 else "else if"
         branches.extend([
             f"  {prefix} (active_case == {index}) {{",
@@ -538,10 +1325,15 @@ def _source(specs: Sequence[GeneratedSpec], offsets: Sequence[int],
         branches.extend(f"    {line}"
                         for line in spec.render_body(offset, weight))
         branches.append("  }")
+    helper_block = (
+        "\n".join(helpers[h_name] for h_name in helper_order) + "\n"
+        if helper_order else ""
+    )
     return (
         "// Generated by harnesses/conformance/generate.py; do not edit.\n"
         "functions {\n"
-        "  real conformance_generated_jacobian(int active_case, vector theta) {\n"
+        + helper_block
+        + "  real conformance_generated_jacobian(int active_case, vector theta) {\n"
         "    real contribution = 0;\n"
         + "\n".join("  " + line for line in branches) + "\n"
         "    return contribution;\n"

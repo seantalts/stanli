@@ -93,7 +93,7 @@ bool dyn_or_static_shape_compat(const Type& a, const Type& b) {
     return false;
   if (!a.is_dyn()) return a.size() == b.size();
   if (a.has(kMatrixLeaf) != b.has(kMatrixLeaf)) return false;
-  for (uint32_t d = 0; d < a.rank; ++d) {
+  for (uint32_t d = 0; d < a.rank && d < 4; ++d) {
     if (a.dims[d] != kDyn && b.dims[d] != kDyn && a.dims[d] != b.dims[d])
       return false;
   }
@@ -201,14 +201,16 @@ struct Verifier {
       return failf(fn, reg, op, "ValueId %lld out of range (types=%lld)",
                    ll(v.v), ll(m.types.size()));
     const Type& t = m.types[v.v];
-    if (t.rank > 4)
+    const bool is_dyn = t.is_dyn();
+    if (t.rank > (is_dyn ? kMaxDynRank : 4u))
       return failf(fn, reg, op, "ValueId %lld has invalid rank %lld", ll(v.v),
                    ll(t.rank));
     if (t.has(kMatrixLeaf) && t.rank < 2)
       return failf(fn, reg, op,
                    "ValueId %lld has kMatrixLeaf with rank %lld < 2", ll(v.v),
                    ll(t.rank));
-    for (int k = 0; k < t.rank; ++k) {
+    const int n_dims = is_dyn ? std::min<int>(t.rank, 4) : (int)t.rank;
+    for (int k = 0; k < n_dims; ++k) {
       if (t.dims[static_cast<size_t>(k)] < 0 &&
           t.dims[static_cast<size_t>(k)] != kDyn)
         return failf(fn, reg, op, "ValueId %lld has negative dim %lld", ll(v.v),
@@ -389,7 +391,7 @@ struct Verifier {
         if (xt.elem != yt.elem || xt.rank != yt.rank)
           return fail("Copy dynamic operands must match elem and rank", fn_id,
                       r, oi);
-        for (uint32_t d = 0; d < xt.rank; ++d) {
+        for (uint32_t d = 0; d < xt.rank && d < 4; ++d) {
           if (xt.dims[d] != kDyn && yt.dims[d] != kDyn &&
               xt.dims[d] != yt.dims[d])
             return fail("Copy dynamic fixed dimension mismatch", fn_id, r, oi);
@@ -600,7 +602,48 @@ struct Verifier {
       if (m.types[m.in(op, k).v].is_dyn()) any_dyn = true;
     for (int k = 0; k < op.n_out; ++k)
       if (m.types[m.out(op, k).v].is_dyn()) any_dyn = true;
-    if (any_dyn) {
+    if (any_dyn && is_dyn_solver_opcode(site.opcode)) {
+      // Stateful solver kernels accept dynamic F64 rank-1 packed theta inputs
+      // while keeping all outputs static.
+      if (!is_bwd) {
+        for (int k = 0; k < op.n_in; ++k) {
+          const Type& it = m.types[m.in(op, k).v];
+          if (it.is_dyn() && (it.elem != Elem::F64 || it.rank != 1))
+            return fail("dynamic solver CallKernel input must be rank-1 F64",
+                        fn_id, r, oi);
+        }
+        for (int k = 0; k < op.n_out; ++k) {
+          if (m.types[m.out(op, k).v].is_dyn())
+            return fail("dynamic solver CallKernel output must be static",
+                        fn_id, r, oi);
+        }
+      } else {
+        const int n_fwd_in = static_cast<int>(op.law);
+        if (2 * n_fwd_in > static_cast<int>(op.n_in) ||
+            (static_cast<int>(op.n_in) - 2 * n_fwd_in) % 2 != 0)
+          return fail("dynamic solver backward CallKernel arity mismatch",
+                      fn_id, r, oi);
+        for (int k = 0; k < n_fwd_in; ++k) {
+          const Type& orig_t = m.types[m.in(op, k).v];
+          const Type& val_t = m.types[m.in(op, n_fwd_in + k).v];
+          if (orig_t.is_dyn() != val_t.is_dyn() ||
+              (orig_t.is_dyn() &&
+               (orig_t.elem != Elem::F64 || orig_t.rank != 1 ||
+                val_t.rank != 1 || val_t.elem != Elem::F64)))
+            return fail(
+                "dynamic solver backward CallKernel input pair mismatch", fn_id,
+                r, oi);
+        }
+        const int k_out = (static_cast<int>(op.n_in) - 2 * n_fwd_in) / 2;
+        for (int j = 0; j < k_out; ++j) {
+          if (m.types[m.in(op, 2 * n_fwd_in + j).v].is_dyn() ||
+              m.types[m.in(op, 2 * n_fwd_in + k_out + j).v].is_dyn())
+            return fail(
+                "dynamic solver backward CallKernel output must be static",
+                fn_id, r, oi);
+        }
+      }
+    } else if (any_dyn) {
       const DynKernelSpec* dspec = dyn_kernel_spec(site.opcode);
       if (dspec == nullptr)
         return failf(fn_id, r, oi,
@@ -961,6 +1004,11 @@ struct Verifier {
           return fail(
               "AdjAccum::DynScatterAddPull operand type/rank/shape mismatch",
               fn_id, r, oi);
+        if (!t0.is_dyn() && !t3.is_dyn() && t0.size() != 1 &&
+            t0.size() != t3.size())
+          return fail(
+              "AdjAccum::DynScatterAddPull static value/index length mismatch",
+              fn_id, r, oi);
         break;
       }
       case AdjMode::DynScatterAssignPull: {
@@ -985,7 +1033,8 @@ struct Verifier {
         break;
       }
       case AdjMode::DynLoadPull: {
-        if (op.n_in < 4 || op.n_in > 7) return bad_arity("4..7");
+        if (op.n_in < 4 || op.n_in > static_cast<int>(3 + kMaxDynRank))
+          return bad_arity("4..15");
         const Type& t0 = m.type(m.in(op, 0));
         const Type& t1 = m.type(m.in(op, 1));
         const Type& t2 = m.type(m.in(op, 2));
@@ -1001,7 +1050,8 @@ struct Verifier {
         break;
       }
       case AdjMode::DynStorePull: {
-        if (op.n_in < 3 || op.n_in > 6) return bad_arity("3..6");
+        if (op.n_in < 3 || op.n_in > static_cast<int>(2 + kMaxDynRank))
+          return bad_arity("3..14");
         const Type& t0 = m.type(m.in(op, 0));
         const Type& t1 = m.type(m.in(op, 1));
         if (t0.rank != 0 || !t1.is_dyn() || t0.elem != t1.elem ||
@@ -1016,7 +1066,8 @@ struct Verifier {
         break;
       }
       case AdjMode::DynSkipIdx: {
-        if (op.n_in < 3 || op.n_in > 6) return bad_arity("3..6");
+        if (op.n_in < 3 || op.n_in > static_cast<int>(2 + kMaxDynRank))
+          return bad_arity("3..14");
         const Type& t0 = m.type(m.in(op, 0));
         const Type& t1 = m.type(m.in(op, 1));
         if (!t0.is_dyn() || !dyn_or_static_shape_compat(t0, t1) ||
@@ -1031,7 +1082,8 @@ struct Verifier {
         break;
       }
       case AdjMode::DynZeroSlot:
-        if (op.n_in < 2 || op.n_in > 5) return bad_arity("2..5");
+        if (op.n_in < 2 || op.n_in > static_cast<int>(1 + kMaxDynRank))
+          return bad_arity("2..13");
         if (!m.type(m.in(op, 0)).is_dyn() ||
             m.type(m.in(op, 0)).rank != op.n_in - 1)
           return fail("AdjAccum::DynZeroSlot base type/rank mismatch", fn_id, r,
@@ -1732,8 +1784,8 @@ struct Verifier {
         case OpKind::TapeReadTrip:
           break;
         case OpKind::DynAlloc: {
-          if (op.law < 1 || op.law > 4)
-            return fail("DynAlloc rank (law) must be in 1..4", fn_id, r, oi);
+          if (op.law < 1 || op.law > kMaxDynRank)
+            return fail("DynAlloc rank (law) must be in 1..12", fn_id, r, oi);
           if (op.aux > static_cast<uint32_t>(DynInitKind::ScalarFill))
             return fail("DynAlloc invalid DynInitKind (aux)", fn_id, r, oi);
           const auto init = static_cast<DynInitKind>(op.aux);
@@ -1764,9 +1816,11 @@ struct Verifier {
           break;
         }
         case OpKind::DynView: {
-          if ((op.n_in != 3 && (op.n_in < 5 || op.n_in > 7)) || op.n_out != 1)
-            return fail("DynView requires 3 or 5..7 inputs and 1 output", fn_id,
-                        r, oi);
+          if ((op.n_in != 3 &&
+               (op.n_in < 5 || op.n_in > static_cast<int>(3 + kMaxDynRank))) ||
+              op.n_out != 1)
+            return fail("DynView requires 3 or 5..15 inputs and 1 output",
+                        fn_id, r, oi);
           if (m.type(m.in(op, 0)).rank < 1)
             return fail("DynView base must be a container (rank >= 1)", fn_id,
                         r, oi);
@@ -1799,7 +1853,8 @@ struct Verifier {
           break;
         }
         case OpKind::DynLoad: {
-          if (op.n_in < 2 || op.n_in > 5 || op.n_out != 1)
+          if (op.n_in < 2 || op.n_in > static_cast<int>(1 + kMaxDynRank) ||
+              op.n_out != 1)
             return fail("DynLoad operand count invalid", fn_id, r, oi);
           const Type& bt = m.type(m.in(op, 0));
           if (!bt.is_dyn() || bt.rank != op.n_in - 1)
@@ -1817,7 +1872,8 @@ struct Verifier {
           break;
         }
         case OpKind::DynStore: {
-          if (op.n_in < 3 || op.n_in > 6 || op.n_out != 1)
+          if (op.n_in < 3 || op.n_in > static_cast<int>(2 + kMaxDynRank) ||
+              op.n_out != 1)
             return fail("DynStore operand count invalid", fn_id, r, oi);
           const Type& bt = m.type(m.in(op, 0));
           if (!bt.is_dyn() || bt.rank != op.n_in - 2)

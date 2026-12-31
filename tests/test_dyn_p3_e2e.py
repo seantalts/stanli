@@ -274,9 +274,36 @@ model {
     )
     print("PASS nested_oob")
 
+    for jit in (False, True):
+        ok_lines, _ = run_stan(
+            sc,
+            "nested_rank5",
+            """
+data { int<lower=0> nk; }
+parameters { real a; }
+model {
+  int m = 1;
+  for (t in 1:nk) {
+    if (a > -1e9) m = t;
+    array[m, 2, 2] matrix[2, 2] arr5;
+    arr5[1, 1, 1, 1, 1] = a;
+    target += arr5[1, 1, 1, 1, 1];
+  }
+}
+""",
+            '{"nk": 2}',
+            jit=jit,
+        )
+        assert len(ok_lines) == 1, f"nested_rank5 jit={jit}: {ok_lines}"
+        vals = [float(tok) for tok in ok_lines[0].split()[1:]]
+        assert len(vals) == 2 and abs(vals[0] - 0.2) < 1e-12 and abs(vals[1] - 2.0) < 1e-12, (
+            f"nested_rank5 jit={jit}: unexpected {ok_lines}"
+        )
+    print("PASS nested_rank5 (interp==jit)")
+
     run_stan(
         sc,
-        "nested_rank5_refused",
+        "nested_rank13_refused",
         """
 data { int<lower=0> nk; }
 parameters { real a; }
@@ -284,16 +311,16 @@ model {
   int m = 1;
   for (t in 1:nk) {
     if (a > -1e9) m = t;
-    array[m, 2, 2] matrix[2, 2] bad;
-    bad[1, 1, 1, 1, 1] = a;
-    target += bad[1, 1, 1, 1, 1];
+    array[m, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1] matrix[1, 1] bad;
+    bad[1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1] = a;
+    target += bad[1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1];
   }
 }
 """,
         '{"nk": 2}',
-        expect_err="rank > 4",
+        expect_err="rank > 12",
     )
-    print("PASS nested_rank5_refused")
+    print("PASS nested_rank13_refused")
 
     # 7. P3-C: parameter-dependent dynamic reduce_sum (nested dynamic slice + shared arg)
     #    checked against an independent direct-loop reference.

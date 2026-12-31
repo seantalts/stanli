@@ -156,8 +156,9 @@ inline VecXcd unpack_vec(const double* re, const double* im, int64_t len) {
 inline double spectral_tol(const MatXcd& a, const MatXcd& b) {
   const double a_max = a.size() > 0 ? a.cwiseAbs().maxCoeff() : 0.0;
   const double b_max = b.size() > 0 ? b.cwiseAbs().maxCoeff() : 0.0;
-  const double scale = std::max(1.0, a_max + b_max);
-  return 64.0 * std::numeric_limits<double>::epsilon() * scale;
+  const double scale = a_max + b_max;
+  return scale == 0.0 ? 0.0
+                      : 64.0 * std::numeric_limits<double>::epsilon() * scale;
 }
 
 }  // namespace stanli::cx_linalg

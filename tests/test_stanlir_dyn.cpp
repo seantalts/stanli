@@ -115,9 +115,9 @@ void suite_types(EvidenceReporter& rep) {
   rep.begin_case("p1.types.layout_and_pool", "interp");
   rep.record_check(throws_any([] { (void)Type::dyn(0); }),
                    "Type::dyn(0) throws");
-  rep.record_check(throws_any([] { (void)Type::dyn(5); }),
-                   "Type::dyn(5) throws");
-  for (int r = 1; r <= 4; ++r) {
+  rep.record_check(throws_any([] { (void)Type::dyn(kMaxDynRank + 1); }),
+                   "Type::dyn(kMaxDynRank + 1) throws");
+  for (int r = 1; r <= static_cast<int>(kMaxDynRank); ++r) {
     const Type t = Type::dyn(r);
     rep.record_check(
         t.is_dyn() && t.rank == r && t.storage_doubles() == kDynBufDoubles,
@@ -181,8 +181,9 @@ void suite_types(EvidenceReporter& rep) {
                    "checked_dyn_product rejects negative");
   rep.record_check(throws_any([&] { (void)checked_dyn_product(0, d1); }),
                    "checked_dyn_product rejects rank 0");
-  rep.record_check(throws_any([&] { (void)checked_dyn_product(5, d1); }),
-                   "checked_dyn_product rejects rank 5");
+  rep.record_check(
+      throws_any([&] { (void)checked_dyn_product(kMaxDynRank + 1, d1); }),
+      "checked_dyn_product rejects rank > kMaxDynRank");
   const int32_t huge3[3] = {1 << 22, 1 << 22, 1 << 22};
   rep.record_check(throws_any([&] { (void)checked_dyn_product(3, huge3); }),
                    "checked_dyn_product rejects int64 overflow");
@@ -1460,6 +1461,80 @@ void suite_ops_and_ad(EvidenceReporter& rep) {
     rep.check_near(out[1], 15.0, 1e-12, "dynamic Copy source mutated");
     rep.check_near(out[2], 0.0, 0.0, "dynamic Copy [0,3] dim0");
     rep.check_near(out[3], 3.0, 0.0, "dynamic Copy [0,3] dim1");
+  }
+  // Rank 5 & 6 dynamic containers: elemwise, reduction, indexing, empty inner
+  // dim, DynDim axes 4..5, tape push/pop, and reverse-AD finite-difference.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar());
+    const ValueId y = b.param(Type::scalar());
+    const ValueId d5 =
+        b.dyn_alloc({b.constant_i32(2), b.constant_i32(2), b.constant_i32(1),
+                     b.constant_i32(2), b.constant_i32(3)},
+                    Elem::F64, DynInitKind::ScalarFill, x);
+    // Elemwise + reduction loop along innermost dim of rank-5 array.
+    const auto loop_res = b.for_loop(
+        b.constant_i32(0), b.constant_i32(2), {b.constant(0.0), d5},
+        [&](ValueId i, const std::vector<ValueId>& c) {
+          const ValueId v =
+              b.dyn_load(c[1], {b.constant_i32(1), b.constant_i32(0),
+                                b.constant_i32(0), b.constant_i32(1), i});
+          const ValueId nv =
+              b.binary(BinaryOp::Add, b.binary(BinaryOp::Mul, v, y),
+                       b.cast(CastOp::ToF64, i));
+          const ValueId st =
+              b.dyn_store(c[1],
+                          {b.constant_i32(1), b.constant_i32(0),
+                           b.constant_i32(0), b.constant_i32(1), i},
+                          nv);
+          return std::vector<ValueId>{
+              b.binary(
+                  BinaryOp::Add, c[0],
+                  b.dyn_load(st, {b.constant_i32(1), b.constant_i32(0),
+                                  b.constant_i32(0), b.constant_i32(1), i})),
+              st};
+        });
+    const ValueId d6 =
+        b.dyn_alloc({b.constant_i32(2), b.constant_i32(1), b.constant_i32(2),
+                     b.constant_i32(2), b.constant_i32(2), b.constant_i32(3)},
+                    Elem::F64, DynInitKind::ScalarFill, y, true);
+    const ValueId d6b =
+        b.dyn_store(d6,
+                    {b.constant_i32(1), b.constant_i32(0), b.constant_i32(1),
+                     b.constant_i32(0), b.constant_i32(1), b.constant_i32(2)},
+                    b.binary(BinaryOp::Mul, x, y));
+    const ValueId e6 =
+        b.dyn_alloc({b.constant_i32(2), b.constant_i32(0), b.constant_i32(3),
+                     b.constant_i32(2), b.constant_i32(4), b.constant_i32(5)},
+                    Elem::F64, DynInitKind::Zero);
+    const ValueId dim_term =
+        b.cast(CastOp::ToF64,
+               b.binary(BinaryOp::IAdd, b.dyn_dim(loop_res[1], 4),
+                        b.binary(BinaryOp::IAdd, b.dyn_dim(d6b, 5),
+                                 b.binary(BinaryOp::IAdd, b.dyn_dim(e6, 1),
+                                          b.dyn_dim(e6, 5)))));
+    b.target_add(b.binary(
+        BinaryOp::Add,
+        b.binary(BinaryOp::Add, loop_res[0],
+                 b.dyn_load(d6b, {b.constant_i32(1), b.constant_i32(0),
+                                  b.constant_i32(1), b.constant_i32(0),
+                                  b.constant_i32(1), b.constant_i32(2)})),
+        b.binary(BinaryOp::Add,
+                 b.dyn_load(d6b, {b.constant_i32(0), b.constant_i32(0),
+                                  b.constant_i32(0), b.constant_i32(0),
+                                  b.constant_i32(0), b.constant_i32(0)}),
+                 dim_term)));
+    const AdResult ad = prepare_ad(rep, m, fn);
+    InterpRunner r(m, ad, fn);
+    // lp = sum_{i=0..2}(x*y + i) + x*y + y + (3 + 3 + 0 + 5) = 4*x*y + y + 14
+    const std::vector<double> pt = {1.5, -2.0};
+    double grad[2] = {};
+    const double lp = r.gradient(pt.data(), 1.0, grad);
+    rep.check_near(lp, 4.0 * 1.5 * (-2.0) + (-2.0) + 14.0, 1e-12,
+                   "ranks 5..6 lp");
+    check_fd_grad(rep, r, pt, "ranks 5..6 reverse AD vs FD", 1e-6, 1e-6);
   }
   rep.end_case();
 }

@@ -396,8 +396,9 @@ std::vector<WalnutsChainResult> run_walnuts_chains(
     const DrawObserver chain_observe = n_chains == 1 ? observe : DrawObserver{};
     const auto started = std::chrono::steady_clock::now();
     try {
-      out[c].draws = run_walnuts(*execs[c], cc, &out[c].stats, chain_observe,
-                                 one_progress, &out[c].extra);
+      out[c].draws =
+          run_walnuts(*execs[c], cc, cc.retain_draws ? &out[c].stats : nullptr,
+                      chain_observe, one_progress, &out[c].extra);
     } catch (const std::exception& e) {
       out[c].error = e.what();
     }

@@ -14,9 +14,9 @@ from .evaluate import evaluate_generated_case
 from .mpmath_arbitrate import (DEFAULT_MPMATH_DPS, MpmathEvaluator,
                                default_mpmath_evaluator, mpmath_available,
                                mpmath_unavailable_reason)
-from .generate import (GeneratedCase, GeneratedShard, VectorizedCaseSpec,
-                       generated_inventory, make_scalar_shards,
-                       make_subshard_source)
+from .generate import (CompositeCaseSpec, GeneratedCase, GeneratedShard,
+                       VectorizedCaseSpec, generated_inventory,
+                       make_scalar_shards, make_subshard_source)
 from .oracle import (OracleError, ReferenceBuild, ToolchainVersions,
                      cached_reference_build, prepare_reference_runtime,
                      validate_toolchain)
@@ -29,7 +29,7 @@ from .transport import (TransportError, transport_identity,
                         worker_environment)
 
 
-SCALAR_GENERATOR_VERSION = "typed-shards-v4-bridgestan"
+SCALAR_GENERATOR_VERSION = "typed-shards-v5-complex-tuple"
 
 
 def _failure(case, status: ResultStatus, reason: str,
@@ -348,6 +348,14 @@ def run_scalar_phase(report: ConformanceReport, inventory: Inventory,
          "scalar_shards": len(shards), "generated_cases": len(specs),
          "vectorized_cases": sum(isinstance(spec, VectorizedCaseSpec)
                                  for spec in specs),
+         "composite_cases": sum(isinstance(spec, CompositeCaseSpec)
+                                for spec in specs),
+         "complex_cases": sum(spec.signature.contains_complex
+                              for spec in specs),
+         "tuple_cases": sum(
+             spec.signature.result.contains_kind("tuple")
+             or any(a.contains_kind("tuple") for a in spec.signature.arguments)
+             for spec in specs),
          "probability_cases": sum(spec.signature.is_probability
                                   for spec in specs),
          "reference_cache_hits": sum(build.cache_hit for build in builds),

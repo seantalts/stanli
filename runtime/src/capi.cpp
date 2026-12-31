@@ -438,7 +438,7 @@ bool read_sized_opts(const T* src, T* dst, void (*init_fn)(T*),
   if (sz > sizeof(T))
     return struct_size_err("struct_size exceeds runtime size of ", type_name,
                            err, err_len);
-  std::memset(dst, 0, sizeof(T));
+  init_fn(dst);
   std::memcpy(dst, src, sz);
   dst->struct_size = sizeof(T);
   return true;
@@ -2868,15 +2868,19 @@ int stanli_sample_check(const stanli_sample_opts* o,
 
 int64_t stanli_n_stored_draws(const stanli_sample_opts* o) {
   if (o == nullptr) return 0;
-  const int64_t thin = o->thin > 0 ? (int64_t)o->thin : 1;
+  stanli_sample_opts norm;
+  if (!read_sized_opts(o, &norm, stanli_sample_opts_init, "stanli_sample_opts",
+                       nullptr, 0))
+    return 0;
+  const int64_t thin = norm.thin > 0 ? (int64_t)norm.thin : 1;
   const int64_t offset =
-      o->resume_in != nullptr && o->resume_in_len != nullptr
-          ? resume_offset(o->resume_in[0], o->resume_in_len[0])
+      norm.resume_in != nullptr && norm.resume_in_len != nullptr
+          ? resume_offset(norm.resume_in[0], norm.resume_in_len[0])
           : 0;
-  const int64_t samples = o->samples > 0 ? (int64_t)o->samples : 0;
-  const int64_t warmup = o->warmup > 0 ? (int64_t)o->warmup : 0;
+  const int64_t samples = norm.samples > 0 ? (int64_t)norm.samples : 0;
+  const int64_t warmup = norm.warmup > 0 ? (int64_t)norm.warmup : 0;
   return kept_before(offset + samples, thin) - kept_before(offset, thin) +
-         (o->save_warmup ? kept_before(warmup, thin) : 0);
+         (norm.save_warmup ? kept_before(warmup, thin) : 0);
 }
 
 size_t stanli_resume_size(const stanli_model* m) {
@@ -3456,7 +3460,11 @@ void stanli_fixed_param_opts_init(stanli_fixed_param_opts* o) {
 
 int64_t stanli_fixed_param_n_draws(const stanli_fixed_param_opts* o) {
   if (o == nullptr) return 0;
-  return kept_before(o->samples, o->thin > 0 ? (int64_t)o->thin : 1);
+  stanli_fixed_param_opts norm;
+  if (!read_sized_opts(o, &norm, stanli_fixed_param_opts_init,
+                       "stanli_fixed_param_opts", nullptr, 0))
+    return 0;
+  return kept_before(norm.samples, norm.thin > 0 ? (int64_t)norm.thin : 1);
 }
 
 int stanli_fixed_param(stanli_model* m, const stanli_fixed_param_opts* opts,
@@ -3541,7 +3549,12 @@ void stanli_pathfinder_opts_init(stanli_pathfinder_opts* o) {
 }
 
 int64_t stanli_pathfinder_max_draws(const stanli_pathfinder_opts* o) {
-  return o == nullptr ? 0 : stanli::pathfinder_max_draws(pathfinder_config(*o));
+  if (o == nullptr) return 0;
+  stanli_pathfinder_opts norm;
+  if (!read_sized_opts(o, &norm, stanli_pathfinder_opts_init,
+                       "stanli_pathfinder_opts", nullptr, 0))
+    return 0;
+  return stanli::pathfinder_max_draws(pathfinder_config(norm));
 }
 
 int stanli_pathfinder(stanli_model* m, const stanli_pathfinder_opts* opts,

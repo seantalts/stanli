@@ -1885,6 +1885,48 @@ int main() {
   test_optimize_chain_ids();
   test_optimize_validates_init();
   test_optimize_without_jacobian();
+  // Truncated sized options structs with nonzero trailing bytes must use
+  // default values identically across capacity queries and execution.
+  {
+    stanli_sample_opts full;
+    stanli_sample_opts_init(&full);
+    full.samples = 17;
+    full.warmup = 10;
+    full.thin = 1;
+    full.save_warmup = 0;
+    stanli_sample_opts trunc;
+    std::memset(&trunc, 0xFF, sizeof(trunc));
+    const size_t cut = offsetof(stanli_sample_opts, samples) + sizeof(int);
+    std::memcpy(&trunc, &full, cut);
+    trunc.struct_size = cut;
+    expect("truncated sample_opts n_stored_draws ignores trailing garbage",
+           stanli_n_stored_draws(&trunc) == 17);
+
+    stanli_fixed_param_opts fp_full;
+    stanli_fixed_param_opts_init(&fp_full);
+    fp_full.samples = 13;
+    stanli_fixed_param_opts fp_trunc;
+    std::memset(&fp_trunc, 0xFF, sizeof(fp_trunc));
+    const size_t fp_cut =
+        offsetof(stanli_fixed_param_opts, samples) + sizeof(int);
+    std::memcpy(&fp_trunc, &fp_full, fp_cut);
+    fp_trunc.struct_size = fp_cut;
+    expect("truncated fixed_param_opts n_draws ignores trailing garbage",
+           stanli_fixed_param_n_draws(&fp_trunc) == 13);
+
+    stanli_pathfinder_opts pf_full;
+    stanli_pathfinder_opts_init(&pf_full);
+    pf_full.num_draws = 11;
+    stanli_pathfinder_opts pf_trunc;
+    std::memset(&pf_trunc, 0xFF, sizeof(pf_trunc));
+    const size_t pf_cut =
+        offsetof(stanli_pathfinder_opts, num_draws) + sizeof(int);
+    std::memcpy(&pf_trunc, &pf_full, pf_cut);
+    pf_trunc.struct_size = pf_cut;
+    expect("truncated pathfinder_opts max_draws ignores trailing garbage",
+           stanli_pathfinder_max_draws(&pf_trunc) ==
+               stanli_pathfinder_max_draws(&pf_full));
+  }
   if (failures) {
     std::printf("%d failures\n", failures);
     return 1;

@@ -513,10 +513,20 @@ class Desugarer {
       val = mk_call("rep_matrix", {val, dims[ad], dims[ad + 1]},
                     {0, UnsizedLeaf::Matrix});
     if (ad == 0) return val;
-    std::vector<Expr> args = {std::move(val)};
-    args.insert(args.end(), dims.begin(),
-                dims.begin() + static_cast<ptrdiff_t>(ad));
-    return mk_call("rep_array", std::move(args), target_view);
+    // Stan's rep_array takes at most 3 dimension arguments per call; nest
+    // calls from innermost to outermost for higher-rank arrays (ranks 4..7).
+    UnsizedView cur_view{0, target_view.leaf};
+    size_t pos = ad;
+    while (pos > 0) {
+      const size_t chunk = std::min<size_t>(3, pos);
+      pos -= chunk;
+      cur_view.depth = static_cast<uint8_t>(cur_view.depth + chunk);
+      std::vector<Expr> args = {std::move(val)};
+      args.insert(args.end(), dims.begin() + static_cast<ptrdiff_t>(pos),
+                  dims.begin() + static_cast<ptrdiff_t>(pos + chunk));
+      val = mk_call("rep_array", std::move(args), cur_view);
+    }
+    return val;
   }
 
   Expr zero_like(const Expr& donor, std::vector<Stmt>& out) {
@@ -1019,7 +1029,23 @@ class Desugarer {
       throw CompileError("unsupported internal complex call: " + e.name);
     }
 
-    const std::string& fn = e.name;
+    auto normalize_cx_fn = [&](const std::string& name) -> std::string {
+      if (e.fn_lib != Expr::Lib::StanLib) return name;
+      if (e.args.size() == 1) {
+        if (name == "plus") return "PPlus__";
+        if (name == "minus") return "PMinus__";
+        if (name == "transpose") return "Transpose__";
+      } else if (e.args.size() == 2) {
+        if (name == "add") return "Plus__";
+        if (name == "subtract") return "Minus__";
+        if (name == "multiply") return "Times__";
+        if (name == "divide") return "Divide__";
+        if (name == "elt_multiply") return "EltTimes__";
+        if (name == "elt_divide") return "EltDivide__";
+      }
+      return name;
+    };
+    const std::string fn = normalize_cx_fn(e.name);
     if (fn == "to_complex") {
       if (e.args.empty()) return {mk_real(0.0), mk_real(0.0)};
       if (e.args.size() == 1) return desugar_complex_expr(e.args[0], out);
@@ -1044,6 +1070,10 @@ class Desugarer {
           promote_to_real(desugar_real_expr(e.args[0], out), out), out);
       Expr th = bind_temp(
           promote_to_real(desugar_real_expr(e.args[1], out), out), out);
+      out.push_back(mk_if(
+          mk_bin("Less__", r, mk_real(0.0), kInt),
+          {mk_internal_stmt("FnReject", {mk_str("polar: magnitude must be "
+                                                "non-negative")})}));
       return {mk_bin("Times__", r, mk_unary("cos", th, kReal), kReal),
               mk_bin("Times__", std::move(r),
                      mk_unary("sin", std::move(th), kReal), kReal)};
@@ -1340,7 +1370,8 @@ class Desugarer {
         const bool is_and = e.kind == Expr::EAnd;
         std::string id = fresh("sc");
         out.push_back(mk_decl_u(id, kInt, e.data_only, mk_int(is_and ? 0 : 1)));
-        rb.push_back(mk_assign(id, {}, std::move(rhs)));
+        rb.push_back(mk_assign(
+            id, {}, mk_bin("NEquals__", std::move(rhs), mk_int(0), kInt)));
         out.push_back(mk_if(
             is_and ? std::move(lhs) : mk_unary("PNot__", std::move(lhs), kInt),
             std::move(rb)));

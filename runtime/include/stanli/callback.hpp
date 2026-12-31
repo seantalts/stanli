@@ -114,6 +114,15 @@ inline constexpr CallbackContract callback_contract(CallbackFamily family) {
   return {"callback", 0, false, false, false, false, false, false};
 }
 
+// Total number of shape-header doubles prepended to packed theta when a
+// callback has dynamic container arguments (zero for static callbacks).
+inline int64_t dyn_callback_hdr_len(
+    const std::vector<ir::CallbackArgLayout>& dyn_args) noexcept {
+  int64_t n = 0;
+  for (const ir::CallbackArgLayout& a : dyn_args) n += a.rank;
+  return n;
+}
+
 // Filters runtime x_r entries matching non-constant, non-integer, non-param
 // bindings in `args` and computes total packed param and x_r element counts.
 // Returns false with an explanatory message in *why on contract violation.
@@ -181,8 +190,12 @@ std::vector<Active> pack_callback_arguments(
         binding.ints = std::move(*values);
       } else {
         auto value = get_active(i, binding);
-        binding.is_param = true;
-        binding.len = value.second;
+        if (binding.is_dyn) {
+          binding.len = 0;
+        } else {
+          binding.is_param = true;
+          binding.len = value.second;
+        }
         active.push_back(std::move(value.first));
       }
     } else if (!runtime_values && is_data(i)) {
@@ -198,8 +211,12 @@ std::vector<Active> pack_callback_arguments(
       retained.x_r.insert(retained.x_r.end(), values.begin(), values.end());
     } else {
       auto value = get_active(i, binding);
-      binding.is_param = true;
-      binding.len = value.second;
+      if (binding.is_dyn) {
+        binding.len = 0;
+      } else {
+        binding.is_param = true;
+        binding.len = value.second;
+      }
       active.push_back(std::move(value.first));
     }
     retained.args.push_back(std::move(binding));

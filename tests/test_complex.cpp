@@ -2449,6 +2449,74 @@ void test_p1b_complex_linalg_dispatch() {
         )",
                        "{}", {0.0}, "singular");
   }
+  // Regression: polar(r < 0, theta) throws domain_error, and short-circuit
+  // &&/|| normalize truthy non-1 RHS values when desugaring emits statements.
+  {
+    expect_eval_throws("cx_polar_negative_r",
+                       R"(
+          parameters { real r; }
+          model {
+            complex z = polar(r, 0.5);
+            target += get_real(z);
+          }
+        )",
+                       "{}", {-1.0}, "non-negative");
+    const std::string sc_code = R"(
+      parameters { real a; }
+      model { target += -0.5 * a * a; }
+      generated quantities {
+        complex z = to_complex(2.0, 0.0);
+        int a_and = 1 && (get_real(z) > 0 ? 5 : 0);
+        int a_or = 0 || (get_real(z) > 0 ? 7 : 0);
+      }
+    )";
+    CompiledModel cm =
+        compile_stan_model("cx_short_circuit_norm", sc_code, "{}");
+    EvalResult res = eval_both_engines("cx_short_circuit_norm", cm, {0.5});
+    auto get_wa = [&](const std::string& name) -> double {
+      for (size_t i = 0; i < res.wa_names.size(); ++i)
+        if (res.wa_names[i] == name) return res.write_array[i];
+      return -999.0;
+    };
+    expect_true("cx_short_circuit_norm and==1", get_wa("a_and") == 1.0);
+    expect_true("cx_short_circuit_norm or==1", get_wa("a_or") == 1.0);
+  }
+}
+
+void test_named_complex_operators_and_high_rank_to_complex() {
+  // Verify the 9 StanLib named complex operator aliases (plus, minus, add,
+  // subtract, multiply, divide, elt_multiply, elt_divide, transpose) match
+  // operator semantics and rank-4 to_complex scalar broadcast lowers cleanly.
+  const std::string src = R"(
+    parameters {
+      real a;
+      real b;
+      real c;
+      real d;
+    }
+    model {
+      complex z1 = to_complex(a, b);
+      complex z2 = to_complex(c, d);
+      complex s = add(plus(z1), subtract(minus(z2), divide(z1, z2)));
+      complex_row_vector[2] rv = [z1, z2];
+      complex_vector[2] cv = transpose(rv);
+      complex ip = multiply(rv, cv);
+      complex_matrix[2, 2] M = [[z1, z2], [z2, z1]];
+      complex_matrix[2, 2] Mt = transpose(M);
+      complex_matrix[2, 2] P = elt_divide(elt_multiply(M, Mt), M);
+      array[2, 1, 1, 1] real arr4 = {{{{c}}}, {{{d}}}};
+      array[2, 1, 1, 1] complex bc = to_complex(a, arr4);
+      target += get_real(s) + 0.5 * get_imag(s)
+              + get_real(ip) + 0.25 * get_imag(ip)
+              + get_real(P[1, 2]) + get_imag(P[2, 1])
+              + get_real(bc[1, 1, 1, 1]) + get_imag(bc[2, 1, 1, 1]);
+    }
+  )";
+  const CompiledModel cm = compile_stan_model("named_cx_ops_rank4", src);
+  const std::vector<double> q = {1.2, -0.7, 0.9, 0.4};
+  const EvalResult r = eval_both_engines("named_cx_ops_rank4", cm, q);
+  expect_true("named_cx_ops_rank4 finite lp", std::isfinite(r.lp));
+  check_finite_diff_grad("named_cx_ops_rank4", cm, q, r.grad);
 }
 
 }  // namespace
@@ -2474,5 +2542,6 @@ int main() {
   test_p1a_hermitian_add_diag_symmetrize_and_print();
   test_to_vector_and_row_vector_array();
   test_p1b_complex_linalg_dispatch();
+  test_named_complex_operators_and_high_rank_to_complex();
   return finish("test_complex");
 }

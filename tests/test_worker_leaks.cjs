@@ -293,7 +293,7 @@ function makeMockWasm(overrides = {}) {
     // optional, and C++ writes constrained/write_array rows with cooperative
     // polling.
     _stanli_pathfinder: (
-        _m, optsPtr, valuesPtr, _lp, _lpa, _path, _nDraws, sumPtr,
+        _m, optsPtr, valuesPtr, _lp, _lpa, _path, nDrawsPtr, sumPtr,
         runCbPtr, errPtr, errLen) => {
       const chainId = new Int32Array(buf, optsPtr + 8, 1)[0];
       const numDraws = new Int32Array(buf, optsPtr + 16, 1)[0];
@@ -325,11 +325,17 @@ function makeMockWasm(overrides = {}) {
         }
         return false;
       };
-      if (checkPoll()) return 0;
+      if (checkPoll()) {
+        if (nDrawsPtr) new BigInt64Array(buf, nDrawsPtr, 1)[0] = 0n;
+        return 0;
+      }
       for (let i = 0; i < 2; ++i) {
         if (overrides.cancelAtWarmup === i && overrides.cancelView)
           Atomics.store(overrides.cancelView, 0, 1);
-        if (checkPoll()) return 0;
+        if (checkPoll()) {
+          if (nDrawsPtr) new BigInt64Array(buf, nDrawsPtr, 1)[0] = 0n;
+          return 0;
+        }
         if (cb) cb(i, -i);
       }
       for (let i = 0; valuesPtr && i < numDraws; ++i) {
@@ -337,6 +343,7 @@ function makeMockWasm(overrides = {}) {
         f64[valuesPtr / 8 + 2 * i] = i + offset;
         f64[valuesPtr / 8 + 2 * i + 1] = -i + (overrides.useWa ? 200 : 20);
       }
+      if (nDrawsPtr) new BigInt64Array(buf, nDrawsPtr, 1)[0] = BigInt(numDraws);
       if (sumPtr) f64.set([0.5, 3, -1, 2], sumPtr / 8);
       return 0;
     },

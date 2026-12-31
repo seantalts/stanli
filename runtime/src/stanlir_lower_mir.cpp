@@ -639,8 +639,13 @@ Val val_of(const OuterValue& ov) {
   v.set_raw_rows(ov.rows);
   v.set_raw_cols(ov.cols);
   v.set_raw_dims(ov.dims);
-  if (v.kind == ViewKind::Array && v.raw_dims().empty())
+  if (ov.is_dyn) {
+    v.set_dyn_rank(ov.dyn_rank);
+    if (v.kind == ViewKind::Array && v.raw_dims().empty())
+      v.set_raw_dims(vector<int64_t>(ov.dyn_rank, 0));
+  } else if (v.kind == ViewKind::Array && v.raw_dims().empty()) {
     v.set_raw_dims({v.raw_len()});
+  }
   v.is_int = ov.is_int;
   return v;
 }
@@ -650,10 +655,20 @@ OuterValue outer_of(const Val& v) {
   OuterValue o;
   o.kind = v.kind;
   o.leaf = v.leaf;
-  o.len = v.scalar() ? 1 : v.static_len();
-  o.rows = v.static_rows();
-  o.cols = v.static_cols();
-  o.dims = v.static_dims();
+  if (v.is_dyn()) {
+    o.is_dyn = true;
+    o.dyn_rank = v.dyn_rank();
+    o.matrix_leaf = (v.kind == ViewKind::Matrix ||
+                     (v.kind == ViewKind::Array && v.leaf == ViewKind::Matrix));
+    o.len = -1;
+    o.rows = -1;
+    o.cols = -1;
+  } else {
+    o.len = v.scalar() ? 1 : v.static_len();
+    o.rows = v.static_rows();
+    o.cols = v.static_cols();
+    o.dims = v.static_dims();
+  }
   o.is_int = v.is_int;
   return o;
 }
@@ -1933,6 +1948,7 @@ struct Frame {
 struct RecUdfState {
   std::set<const mir::FunDef*> rec_fns;
   std::set<const mir::FunDef*> lp_fns;
+  std::set<const mir::FunDef*> solver_fns;
   std::map<std::string, uint32_t> fn_map;
 };
 
@@ -2782,6 +2798,7 @@ class Lowerer {
   };
   struct SpecInlineBail {};
   optional<RecInlineBudget> spec_inline_;
+  int speculative_solver_rec_depth_ = 0;
   // The constrained parameters in read order (log_prob's results).
   vector<Val> param_vals_;
   // The sum of the Jacobian terms so far, in read order (CmdStan's lp__).
@@ -2926,8 +2943,13 @@ class Lowerer {
   }
   void pack_ins_lens(const vector<Val>& args, vector<ValueId>& ins,
                      vector<int64_t>& lens, bool check_nonempty = false,
-                     const string& err_name = {}) {
+                     const string& err_name = {}, bool allow_dyn = false) {
     for (const Val& a : args) {
+      if (allow_dyn && a.is_dyn()) {
+        ins.push_back(a.v);
+        lens.push_back(0);
+        continue;
+      }
       const int64_t n = a.static_len();
       if (check_nonempty && !a.scalar() && n == 0)
         refuse_cat("a bound of ", err_name, " evaluated to nothing");
@@ -6821,7 +6843,7 @@ Val Lowerer::eval_extent_int(const Expr& e) {
       }
     }
     ~SnapshotGuard() {
-      if (at) --L.open_snapshots_;
+      if (at && --L.open_snapshots_ == 0) L.value_set_log_.clear();
     }
   } snap(*this, may_fallback);
   const Val v = expr(e);
@@ -7597,7 +7619,7 @@ Val Lowerer::kernel(uint16_t opcode, const vector<Val>& args, Val out,
   }
   vector<ValueId> ins;
   vector<int64_t> lens;
-  pack_ins_lens(args, ins, lens);
+  pack_ins_lens(args, ins, lens, false, {}, is_dyn_solver_opcode(opcode));
   KernelSite site;
   if (!bind_kernel_site(opcode, variant, lens, out_len, std::move(idata),
                         std::move(udata), &site))
@@ -9845,8 +9867,9 @@ Type Lowerer::canonical_rec_view_type(const mir::UnsizedView& view) const {
     extra = 1;
   }
   const int rank = view.depth + extra;
-  if (rank < 1 || rank > 4)
-    refuse("recursive UDF dynamic container rank > 4 is not supported");
+  if (rank < 1 || rank > kMaxDynRank)
+    refuse("recursive UDF dynamic container rank > " + to_string(kMaxDynRank) +
+           " is not supported");
   Type t = Type::dyn(static_cast<uint8_t>(rank), elem);
   if (mat_leaf) t.flags |= kMatrixLeaf;
   return t;
@@ -10304,7 +10327,7 @@ Val Lowerer::transform(const Expr& e, const CallableTransformSpec& tr) {
   out.is_int = false;
   vector<ValueId> ins;
   vector<int64_t> lens;
-  pack_ins_lens(args, ins, lens);
+  pack_ins_lens(args, ins, lens, false, {}, is_dyn_solver_opcode(opcode));
   const int64_t out_len = out.scalar() ? 1 : out.static_len();
   const vector<ValueId> ys = emit_bound_kernel(
       b_, opcode, variant, ins, lens, out_len, std::move(idata), nullptr,
@@ -11199,9 +11222,7 @@ Val Lowerer::call(const Expr& e) {
     refuse_cat("internal function ", e.name);
   }
   if (e.fn_suffix == mir::FnSuffix::Rng) return rng(e);
-  if (skip_bounded_expr_ == &e) {
-    skip_bounded_expr_ = nullptr;
-  } else {
+  if (skip_bounded_expr_ != &e) {
     if (optional<Val> dr = try_dyn_reduction(e)) return *dr;
     if (optional<Val> dl = try_dyn_linalg(e)) return *dl;
     if (optional<Val> de = try_dyn_elementwise(e)) return *de;
@@ -12324,47 +12345,50 @@ std::shared_ptr<StanLirProgram> finish_program(
   // including the programs (solver callbacks, islands) that run no model
   // pipeline. For a model's programs the pipeline has inlined them already.
   pass_inline_stdlib_densities(*m, fn, PassOptions{});
+  // Only inline/reverse-AD callable_udf functions reachable from `fn`
+  // (build_tangent_ir may leave superseded primal callees in m->functions).
+  std::vector<uint8_t> reachable(m->functions.size(), 0);
+  std::vector<uint32_t> work{fn};
+  reachable[fn] = 1;
+  while (!work.empty()) {
+    const uint32_t cur = work.back();
+    work.pop_back();
+    std::vector<RegionId> stack{m->functions[cur].body};
+    while (!stack.empty()) {
+      const RegionId r = stack.back();
+      stack.pop_back();
+      for (OpId oi : m->region(r).ops) {
+        const Op op = m->op(oi);
+        if (op.kind == OpKind::CallUdf &&
+            (op.sub == static_cast<uint16_t>(CallUdfMode::Forward) ||
+             op.sub == static_cast<uint16_t>(CallUdfMode::Backward)) &&
+            op.aux < m->functions.size() && !reachable[op.aux]) {
+          reachable[op.aux] = 1;
+          work.push_back(op.aux);
+        }
+        for (int k = 0; k < op.n_regions; ++k) stack.push_back(op.region_id(k));
+      }
+    }
+  }
+  std::vector<uint32_t> rec_fns;
+  for (uint32_t fi = 0; fi < static_cast<uint32_t>(m->functions.size()); ++fi) {
+    const Function& f = m->functions[fi];
+    if (fi != fn && reachable[fi] && f.callable_udf && f.udf_bwd_fn == kNone)
+      rec_fns.push_back(fi);
+  }
+  for (uint32_t fi : rec_fns)
+    pass_inline_stdlib_densities(*m, fi, PassOptions{});
   auto p = std::make_shared<StanLirProgram>();
   p->plain_fn = fn;
   p->multi_sweep = multi_sweep;
   if (gradient) {
-    // Only reverse-AD callable_udf functions reachable from `fn`
-    // (build_tangent_ir may leave superseded primal callees in m->functions).
-    std::vector<uint8_t> reachable(m->functions.size(), 0);
-    std::vector<uint32_t> work{fn};
-    reachable[fn] = 1;
-    while (!work.empty()) {
-      const uint32_t cur = work.back();
-      work.pop_back();
-      std::vector<RegionId> stack{m->functions[cur].body};
-      while (!stack.empty()) {
-        const RegionId r = stack.back();
-        stack.pop_back();
-        for (OpId oi : m->region(r).ops) {
-          const Op op = m->op(oi);
-          if (op.kind == OpKind::CallUdf &&
-              (op.sub == static_cast<uint16_t>(CallUdfMode::Forward) ||
-               op.sub == static_cast<uint16_t>(CallUdfMode::Backward)) &&
-              op.aux < m->functions.size() && !reachable[op.aux]) {
-            reachable[op.aux] = 1;
-            work.push_back(op.aux);
-          }
-          for (int k = 0; k < op.n_regions; ++k)
-            stack.push_back(op.region_id(k));
-        }
-      }
-    }
-    std::vector<uint32_t> rec_fns;
-    for (uint32_t fi = 0; fi < static_cast<uint32_t>(m->functions.size());
-         ++fi) {
-      const Function& f = m->functions[fi];
-      if (fi != fn && reachable[fi] && f.callable_udf && f.udf_bwd_fn == kNone)
-        rec_fns.push_back(fi);
-    }
+    bool ran_fn_cleanup = false;
     if (!rec_fns.empty()) {
+      // Run fn's cleanup passes before differentiating recursive helpers so
+      // copy propagation sees fn before layout_values aliases CheckIndex slots.
+      run_cleanup_passes(*m, fn);
+      ran_fn_cleanup = true;
       std::map<uint32_t, uint32_t> remap;
-      for (uint32_t fi : rec_fns)
-        pass_inline_stdlib_densities(*m, fi, PassOptions{});
       for (uint32_t fi : rec_fns) {
         AdOptions uopt;
         uopt.multi_sweep = multi_sweep;
@@ -12393,6 +12417,7 @@ std::shared_ptr<StanLirProgram> finish_program(
     opt.contract_fma = fma;
     opt.joint = joint;
     opt.enable_remat = enable_remat;
+    opt.run_cleanup = !ran_fn_cleanup;
     p->ad = build_reverse_ad(*m, fn, opt);
   } else {
     note_strict_env_ignored();
@@ -12566,12 +12591,41 @@ std::string validate_callback_signature(const mir::FunDef& f, size_t n_args,
 void unpack_callback_args(Builder& b, const mir::FunDef& f, size_t lead,
                           const vector<CallbackArg>& args, ValueId param_v,
                           ValueId xr_v, int64_t n_param, int64_t n_xr,
-                          vector<Val>& vals, vector<bool>& vars) {
+                          const vector<ValueId>& dyn_params, vector<Val>& vals,
+                          vector<bool>& vars) {
   int64_t param_at = 0, xr_at = 0;
+  size_t dyn_at = 0;
   for (size_t k = 0; k < args.size(); ++k) {
     const CallbackArg& a = args[k];
     const mir::UnsizedView& view = f.arg_views[k + lead];
-    if (a.is_dyn) refuse("dynamic callback arguments are not supported yet");
+    if (a.is_dyn) {
+      if (dyn_at >= dyn_params.size())
+        refuse("dynamic callback argument mismatch");
+      Val v;
+      if (view.depth) {
+        v.kind = ViewKind::Array;
+        v.leaf = leaf_of_unsized(view.leaf);
+      } else if (view.leaf == UnsizedLeaf::Vector) {
+        v.kind = ViewKind::Vector;
+      } else if (view.leaf == UnsizedLeaf::RowVector) {
+        v.kind = ViewKind::RowVector;
+      } else if (view.leaf == UnsizedLeaf::Matrix) {
+        v.kind = ViewKind::Matrix;
+        v.leaf = ViewKind::Matrix;
+      } else {
+        refuse("dynamic callback argument must be a container");
+      }
+      v.set_raw_len(-1);
+      v.set_raw_rows(-1);
+      v.set_raw_cols(-1);
+      v.set_dyn_rank(a.rank);
+      if (v.kind == ViewKind::Array) v.set_raw_dims(vector<int64_t>(a.rank, 0));
+      v.is_int = a.is_int;
+      v.v = dyn_params[dyn_at++];
+      vals.push_back(std::move(v));
+      vars.push_back(a.is_param && !a.is_int);
+      continue;
+    }
     if (a.is_int && !a.is_param) {
       vals.push_back(make_known_callback_int(a, view, false));
       vars.push_back(false);
@@ -12653,8 +12707,14 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
         // alone folds when it is lowered.
         std::vector<CallbackArgLayout> dyn_args;
         for (const CallbackArg& a : args) {
-          if (a.is_dyn)
-            refuse("dynamic callback arguments are not supported yet");
+          if (a.is_dyn) {
+            if (a.rank < 1 || a.rank > kMaxDynRank)
+              refuse("dynamic callback argument rank out of range");
+            dyn_args.push_back(CallbackArgLayout{true, a.rank, a.matrix_leaf,
+                                                 a.is_int,
+                                                 a.is_param && !a.is_int, 0});
+            continue;
+          }
           if ((a.is_int && !a.is_param) || binds_as_constant(a)) continue;
           (a.is_param ? n_th : n_xr) += a.len;
         }
@@ -12676,6 +12736,15 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
         const ValueId th =
             n_th ? add_in("theta", n_th, true, false) : ValueId{};
         const ValueId xr = n_xr ? add_in("x_r", n_xr, false, false) : ValueId{};
+        vector<ValueId> dyn_params;
+        dyn_params.reserve(dyn_args.size());
+        for (size_t di = 0; di < dyn_args.size(); ++di) {
+          const CallbackArgLayout& da = dyn_args[di];
+          Type dt = Type::dyn(da.rank, da.is_int ? Elem::I32 : Elem::F64);
+          if (da.matrix_leaf) dt.flags |= kMatrixLeaf;
+          const ValueId dv = b.param(dt, da.active, da.active);
+          dyn_params.push_back(dv);
+        }
 
         vector<Val> vals;
         vector<bool> vars;
@@ -12698,7 +12767,7 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
           push_arg(std::move(ypv), true);
         }
         unpack_callback_args(b, f, spec.real_lead_formals, args, th, xr, n_th,
-                             n_xr, vals, vars);
+                             n_xr, dyn_params, vals, vars);
         // f returns n_y values, as its state does: a vector, or an array of
         // reals in the integrate_ode_* interface (an integrand returns a real;
         // a covariance function returns an n_y x n_y matrix).
@@ -12976,12 +13045,22 @@ LaplaceLlResult compile_laplace_ll_programs(
     return out;
   }
 
-  // Pack runtime x_r (skipping data args bound as constants) and reject dyn.
+  // Pack runtime x_r (skipping data args bound as constants) and collect dyn.
   int64_t n_eta = 0, n_xr = 0;
   std::vector<double> packed_xr;
   if (!filter_callback_xr(args, x_r_in, &n_eta, &n_xr, &packed_xr, &out.why,
                           spec.what))
     return out;
+  std::vector<CallbackArgLayout> dyn_args;
+  for (const CallbackArg& a : args) {
+    if (!a.is_dyn) continue;
+    if (a.rank < 1 || a.rank > kMaxDynRank) {
+      out.why = "dynamic callback argument rank out of range";
+      return out;
+    }
+    dyn_args.push_back(CallbackArgLayout{true, a.rank, a.matrix_leaf, a.is_int,
+                                         a.is_param && !a.is_int, 0});
+  }
 
   out.n_theta = n_theta;
   out.n_eta = n_eta;
@@ -13027,6 +13106,13 @@ LaplaceLlResult compile_laplace_ll_programs(
           const ValueId xr_p =
               n_xr > 0 ? b.param(Type::vec((int32_t)n_xr), false, false)
                        : ValueId{};
+          vector<ValueId> dyn_params;
+          dyn_params.reserve(dyn_args.size());
+          for (const CallbackArgLayout& da : dyn_args) {
+            Type dt = Type::dyn(da.rank, da.is_int ? Elem::I32 : Elem::F64);
+            if (da.matrix_leaf) dt.flags |= kMatrixLeaf;
+            dyn_params.push_back(b.param(dt, da.active, da.active));
+          }
 
           vector<Val> vals;
           vector<bool> vars;
@@ -13035,7 +13121,7 @@ LaplaceLlResult compile_laplace_ll_programs(
           vals.push_back(std::move(tv));
           vars.push_back(true);
           unpack_callback_args(b, f, spec.real_lead_formals, args, eta_p, xr_p,
-                               n_eta, n_xr, vals, vars);
+                               n_eta, n_xr, dyn_params, vals, vars);
 
           const std::optional<Val> r = L.callee_body(f, vals, vars, false);
           if (!r || !r->scalar())
@@ -13075,6 +13161,7 @@ LaplaceLlResult compile_laplace_ll_programs(
     if (has_v1) p.ins.push_back(LiveIn{"v1", n_theta, false, false});
     if (has_v2) p.ins.push_back(LiveIn{"v2", n_theta, false, false});
     p.outs.push_back(LiveOut{"ll", 1});
+    p.callback.dyn_args = dyn_args;
   };
 
   // 1. Primal program: (theta, [eta], [x_r]) -> ll
@@ -13607,6 +13694,8 @@ bool exact_direct_callback(const StanLirProgram& program, std::string* why) {
     return false;
   };
   if (why) why->clear();
+  if (!program.callback.dyn_args.empty())
+    return no("dynamic callback arguments");
   if (!program.module || program.plain_fn == kNone)
     return no("no plain function");
   const Module& m = *program.module;

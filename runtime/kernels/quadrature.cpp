@@ -232,14 +232,20 @@ double checked_component(const QuadratureWorkspace& ws,
 
 struct QuadratureState : KernelState {
   QuadratureWorkspace workspace;
+  std::vector<double> dyn_scratch;
+  int64_t dyn_hdr_len = 0;
+  int64_t dyn_theta_len = 0;
 };
 
 // The callback program has the layout that the call passes it.
 bool direct_quadrature_shape_ok(const KernelCtx& ctx,
-                                const QuadratureSpec& spec) {
-  if (!spec.prog || spec.parameter_count < 0 ||
-      ctx.in[2].len < spec.parameter_count || spec.prog->callback.n_y != 1 ||
-      spec.prog->callback.n_theta != spec.parameter_count ||
+                                const QuadratureSpec& spec, int64_t theta_len) {
+  const bool has_dyn = spec.prog && !spec.prog->callback.dyn_args.empty();
+  const int64_t min_theta = has_dyn ? 0 : spec.parameter_count;
+  if (!spec.prog || spec.parameter_count < 0 || theta_len < min_theta ||
+      spec.prog->callback.n_y != 1 ||
+      spec.prog->callback.n_theta !=
+          (has_dyn ? spec.prog->callback.n_theta : spec.parameter_count) ||
       static_cast<size_t>(spec.prog->callback.n_xr) != spec.x_r.size() ||
       spec.prog->n_outputs() != 1)
     return false;
@@ -250,7 +256,8 @@ template <bool ActiveA, bool ActiveB, bool ActiveTheta>
 void quadrature_eval(KernelCtx& ctx, const QuadratureSpec& spec) {
   const double a = ctx.in[0].data[0];
   const double b = ctx.in[1].data[0];
-  const double* theta = ctx.in[2].data;
+  const double* raw_theta = ctx.in[2].data;
+  const int64_t raw_theta_len = ctx.in[2].len;
   const double* controls = ctx.n_in == 4 ? ctx.in[3].data : nullptr;
   const double relative = controls ? controls[0] : spec.relative_tolerance;
   const bool modern = spec.method != mir::QuadratureMethod::Integrate1D;
@@ -288,7 +295,21 @@ void quadrature_eval(KernelCtx& ctx, const QuadratureSpec& spec) {
     }
     ctx.out.data[0] = 0.0;
     if constexpr (ActiveA || ActiveB || ActiveTheta) {
-      std::fill(ctx.scratch, ctx.scratch + 2 + ctx.in[2].len, 0.0);
+      if (spec.prog && !spec.prog->callback.dyn_args.empty()) {
+        auto* qstate = static_cast<QuadratureState*>(ctx.state);
+        if (!qstate)
+          throw std::logic_error(
+              "quadrature: dynamic args require KernelState");
+        CallbackRunner& cb = qstate->workspace.callback;
+        if (!cb) cb.reset(spec.prog);
+        int64_t theta_len = raw_theta_len;
+        cb.bind_dyn_theta(raw_theta, raw_theta_len, &theta_len);
+        qstate->dyn_hdr_len = raw_theta_len - theta_len;
+        qstate->dyn_theta_len = theta_len;
+        qstate->dyn_scratch.assign(static_cast<size_t>(2 + theta_len), 0.0);
+      } else {
+        std::fill(ctx.scratch, ctx.scratch + 2 + ctx.in[2].len, 0.0);
+      }
     }
     return;
   }
@@ -297,20 +318,36 @@ void quadrature_eval(KernelCtx& ctx, const QuadratureSpec& spec) {
   // generated-quantities call keeps going without its program, as Stan Math
   // would until the first call of the integrand.
   if (!spec.prog) missing_callback_program("quadrature integrand");
-  if (!direct_quadrature_shape_ok(ctx, spec))
-    throw std::logic_error("quadrature: integrand program and call disagree");
-
   QuadratureWorkspace local_workspace;
-  QuadratureWorkspace& ws =
-      ctx.state ? static_cast<QuadratureState*>(ctx.state)->workspace
-                : local_workspace;
-
-  const size_t n_th = static_cast<size_t>(spec.parameter_count);
-  const double* x_r = spec.x_r.data();
+  auto* qstate = static_cast<QuadratureState*>(ctx.state);
+  QuadratureWorkspace& ws = qstate ? qstate->workspace : local_workspace;
   CallbackRunner& cb = ws.callback;
   if (!cb) cb.reset(spec.prog);
-  const ir::FastCallbackFn fast_cb = cb.fast();
+  int64_t theta_len = raw_theta_len;
+  const double* theta = cb.bind_dyn_theta(raw_theta, raw_theta_len, &theta_len);
+  const bool has_dyn = !spec.prog->callback.dyn_args.empty();
+  const int64_t hdr_len = raw_theta_len - theta_len;
+  if (!direct_quadrature_shape_ok(ctx, spec, theta_len))
+    throw std::logic_error("quadrature: integrand program and call disagree");
+  double* scratch = ctx.scratch;
+  if (has_dyn) {
+    if (!qstate)
+      throw std::logic_error("quadrature: dynamic args require KernelState");
+    qstate->dyn_hdr_len = hdr_len;
+    qstate->dyn_theta_len = theta_len;
+    if constexpr (ActiveA || ActiveB || ActiveTheta) {
+      qstate->dyn_scratch.assign(static_cast<size_t>(2 + theta_len), 0.0);
+      scratch = qstate->dyn_scratch.data();
+    } else {
+      scratch = nullptr;
+    }
+  }
+
   const ir::CallbackLayout& layout = spec.prog->callback;
+  const size_t n_th = has_dyn ? static_cast<size_t>(theta_len)
+                              : static_cast<size_t>(spec.parameter_count);
+  const double* x_r = spec.x_r.data();
+  const ir::FastCallbackFn fast_cb = cb.fast();
 
   auto eval_f_plain = [&](double x, double xc) -> double {
     double out = 0.0;
@@ -323,13 +360,13 @@ void quadrature_eval(KernelCtx& ctx, const QuadratureSpec& spec) {
   };
 
   auto write_endpoint_partials = [&]() {
-    const int64_t scratch_len = 2 + ctx.in[2].len;
-    std::fill(ctx.scratch, ctx.scratch + scratch_len, 0.0);
+    const int64_t scratch_len = 2 + theta_len;
+    std::fill(scratch, scratch + scratch_len, 0.0);
     if constexpr (ActiveA) {
-      if (!std::isinf(a)) ctx.scratch[0] = -eval_f_plain(a, 0.0);
+      if (!std::isinf(a)) scratch[0] = -eval_f_plain(a, 0.0);
     }
     if constexpr (ActiveB) {
-      if (!std::isinf(b)) ctx.scratch[1] = eval_f_plain(b, 0.0);
+      if (!std::isinf(b)) scratch[1] = eval_f_plain(b, 0.0);
     }
   };
 
@@ -345,7 +382,7 @@ void quadrature_eval(KernelCtx& ctx, const QuadratureSpec& spec) {
       if (std::isnan(v))
         stanli::checks::throw_domain_error("gradient_of_f", "The gradient of f",
                                            j - 1, "is nan for parameter ", "");
-      ctx.scratch[1 + j] = v;
+      scratch[1 + j] = v;
     }
   };
   if constexpr (!ActiveTheta) {
@@ -378,13 +415,24 @@ void quadrature_eval(KernelCtx& ctx, const QuadratureSpec& spec) {
         cb.in.resize(n_in);
         cb.in[0] = x;
         cb.in[1] = xc;
-        std::copy(theta, theta + n_th, cb.in.begin() + 2);
-        std::copy(x_r, x_r + L.n_xr, cb.in.begin() + 2 + n_th);
+        std::copy(theta, theta + L.n_theta, cb.in.begin() + 2);
+        std::copy(x_r, x_r + L.n_xr, cb.in.begin() + 2 + L.n_theta);
+        if (has_dyn) {
+          cb.dyn_grad_buf.assign(static_cast<size_t>(cb.dyn_theta_len), 0.0);
+          cb.dyn_theta_grad =
+              cb.dyn_grad_buf.empty() ? nullptr : cb.dyn_grad_buf.data();
+        } else {
+          cb.dyn_theta_grad = nullptr;
+        }
         cb.forward(cb.in.data(), out);
         ws.seed.assign(1, 1.0);
         ws.sweep.resize(n_in);
         cb.backward(ws.seed.data(), ws.sweep.data());
-        std::copy(ws.sweep.begin() + 2, ws.sweep.begin() + 2 + n_th, d);
+        std::copy(ws.sweep.begin() + 2, ws.sweep.begin() + 2 + L.n_theta, d);
+        if (has_dyn) {
+          std::copy(cb.dyn_grad_buf.begin(), cb.dyn_grad_buf.end(),
+                    d + L.n_theta);
+        }
       }
       if (*out == 0.0)
         for (size_t j = 0; j < n_th; ++j)
@@ -421,7 +469,7 @@ void quadrature_eval(KernelCtx& ctx, const QuadratureSpec& spec) {
           stanli::checks::throw_domain_error("gradient_of_f",
                                              "The gradient of f", j - 1,
                                              "is nan for parameter ", "");
-        ctx.scratch[1 + j] = v;
+        scratch[1 + j] = v;
       }
       return;
     }
@@ -458,9 +506,27 @@ void quadrature_fwd(KernelCtx& ctx) {
 }
 
 void quadrature_bwd(KernelCtx& ctx) {
-  scatter_jacobian_bwd(
-      ctx, 0, std::min(ctx.n_in, 3),
-      static_cast<uint8_t>(solver_activity(ctx).byte() & 0x7u));
+  const auto& spec = *static_cast<const QuadratureSpec*>(ctx.udata);
+  const uint8_t mask = static_cast<uint8_t>(solver_activity(ctx).byte() & 0x7u);
+  if (spec.prog && !spec.prog->callback.dyn_args.empty()) {
+    if (mask == 0) return;
+    const auto* qstate = static_cast<const QuadratureState*>(ctx.state);
+    if (!qstate) return;
+    const double adj =
+        ctx.out_adj_vec.data ? ctx.out_adj_vec.data[0] : ctx.out_adj;
+    const double* row = qstate->dyn_scratch.data();
+    if ((mask & 0x1u) && ctx.in_adj[0].data)
+      ctx.in_adj[0].data[0] += adj * row[0];
+    if ((mask & 0x2u) && ctx.in_adj[1].data)
+      ctx.in_adj[1].data[0] += adj * row[1];
+    if ((mask & 0x4u) && ctx.in_adj[2].data) {
+      double* dst = ctx.in_adj[2].data + qstate->dyn_hdr_len;
+      for (int64_t i = 0; i < qstate->dyn_theta_len; ++i)
+        dst[i] += adj * row[2 + i];
+    }
+    return;
+  }
+  scatter_jacobian_bwd(ctx, 0, std::min(ctx.n_in, 3), mask);
 }
 
 int64_t quadrature_scratch(const KernelShape& shape) {

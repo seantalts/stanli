@@ -23,7 +23,7 @@ inline constexpr BuiltinTupleSpec kBuiltinTuples[] = {
     {"eigendecompose_sym", 2, 0x3},
     {"eigendecompose", 2, 0x3},
     {"complex_schur_decompose", 2, 0x3},
-    {"svd", 3, 0x7},
+    {"svd", 3, 0x5},
     {"csr_extract", 3, 0},
     {"generate_laplace_options", 6, 0},
     {"laplace_latent_solve", 2, 0},

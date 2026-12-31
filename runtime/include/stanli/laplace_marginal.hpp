@@ -82,6 +82,7 @@ struct ModeEstimate {
   Eigen::MatrixXd K_root;                   // solver 2: lower Cholesky of K
   Eigen::PartialPivLU<Eigen::MatrixXd> LU;  // solver 3: LU of B = I + K * W
   int solver_used = 1;
+  bool converged = false;
 };
 
 // Core solver entry points (exposed for unit tests).

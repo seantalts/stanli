@@ -211,6 +211,22 @@ def test_runtime_path_names_the_loaded_library():
           "runtime_path" in stanli.__all__ and "bridgestan_data" in stanli.__all__)
 
 
+def test_bridgestan_data_reentrant_close():
+    m = stanli.Model(stan_code=NORMAL)
+
+    class ReentrantDict(dict):
+        def items(self):
+            m.close()
+            return super().items()
+
+    raised = False
+    try:
+        m.bridgestan_data(data=ReentrantDict(x=1.0))
+    except Exception:
+        raised = True
+    check("reentrant close during bridgestan_data raises cleanly", raised)
+
+
 def main():
     test_runtime_path_names_the_loaded_library()
     test_bridgestan_data_is_the_embed_payload()
@@ -218,6 +234,7 @@ def main():
     test_two_models_through_one_library()
     test_wrong_build_is_loud()
     test_bridgestan_model_sugar()
+    test_bridgestan_data_reentrant_close()
     if failures:
         print(f"{len(failures)} failures")
         return 1

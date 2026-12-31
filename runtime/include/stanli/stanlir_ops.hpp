@@ -155,18 +155,18 @@ struct OpTraits {
   X(TapeReadF64,  32, kStagePostAD | kStageCore,              kTraitReadsTape | kTraitSideEffect,                        0,  0, 1, -1, 0) \
   X(TapeReadBit,  33, kStagePostAD | kStageCore,              kTraitReadsTape | kTraitSideEffect,                        0,  0, 1,  1, 0) \
   X(TapeReadTrip, 34, kStagePostAD | kStageCore,              kTraitReadsTape | kTraitSideEffect,                        0,  0, 1,  1, 0) \
-  X(AdjAccum,     35, kStagePostAD | kStageCore,              kTraitWritesAdj | kTraitSideEffect,                        1,  8, 0,  0, 0) \
+  X(AdjAccum,     35, kStagePostAD | kStageCore,              kTraitWritesAdj | kTraitSideEffect,                        1, 15, 0,  0, 0) \
   X(AdjZero,      36, kStagePostAD | kStageCore,              kTraitWritesAdj | kTraitSideEffect,                        0,  5, 0,  0, 0) \
   X(AdjRead,      37, kStagePostAD | kStageCore,              kTraitNone,                                                1,  5, 1,  1, 0) \
   X(Copy,         38, kStageHigh | kStagePostAD,              kTraitPure,                                                1,  1, 1,  1, 0) \
   X(CheckIndex,   39, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow,                                            1,  1, 1,  1, 0) \
   X(DotRun,            40, kStageHigh | kStagePostAD | kStageCore, kTraitPure | kTraitPassesPointers,                     4,  4, 1,  1, 0) \
   X(CustomVjp,         41, kStageHigh,                             kTraitHasRegions,                                      2, -1, 1, -1, 1) \
-  X(DynAlloc,          42, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow | kTraitPassesPointers,                 1,  5, 1,  1, 0) \
-  X(DynView,           43, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow | kTraitPassesPointers,                 3,  7, 1,  1, 0) \
+  X(DynAlloc,          42, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow | kTraitPassesPointers,                 1, 13, 1,  1, 0) \
+  X(DynView,           43, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow | kTraitPassesPointers,                 3, 15, 1,  1, 0) \
   X(DynDim,            44, kStageHigh | kStagePostAD | kStageCore, kTraitPure,                                            1,  1, 1,  1, 0) \
-  X(DynLoad,           45, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow,                                        2,  5, 1,  1, 0) \
-  X(DynStore,          46, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow | kTraitPassesPointers,                 3,  6, 1,  1, 0) \
+  X(DynLoad,           45, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow,                                        2, 13, 1,  1, 0) \
+  X(DynStore,          46, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow | kTraitPassesPointers,                 3, 14, 1,  1, 0) \
   X(DynGather,         47, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow | kTraitPassesPointers,                 2,  2, 1,  1, 0) \
   X(DynScatterAdd,     48, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow | kTraitPassesPointers,                 3,  3, 1,  1, 0) \
   X(DynScatterAssign,  49, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow | kTraitPassesPointers,                 3,  3, 1,  1, 0) \

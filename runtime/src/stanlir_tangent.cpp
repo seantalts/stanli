@@ -469,8 +469,9 @@ class TangentCloner {
       }
       if (op.kind == OpKind::DynStore || op.kind == OpKind::DynScatterAdd ||
           op.kind == OpKind::DynScatterAssign) {
-        if (op.n_in > 0 && is_act(m_.in(op, op.n_in - 1)))
-          any_changed |= mark_act(act, m_.in(op, 0));
+        if (op.n_out > 0 && ((op.n_in > 0 && is_act(m_.in(op, 0))) ||
+                             (op.n_in > 0 && is_act(m_.in(op, op.n_in - 1)))))
+          any_changed |= mark_act(act, m_.out(op, 0));
         continue;
       }
       bool any_in = false;
@@ -561,9 +562,14 @@ class TangentCloner {
         const auto top = static_cast<TernaryOp>(op.sub);
         const Type out_t = m_.type(src_out[0]);
         if (top == TernaryOp::Fma) {
-          ValueId t = mul_t(in_p[1], da);
-          t = add_opt(t, mul_t(in_p[0], db));
-          t = add_opt(t, dc);
+          const bool neg_p = (op.aux & kFmaNegProduct) != 0;
+          const bool neg_a = (op.aux & kFmaNegAddend) != 0;
+          ValueId pa = in_p[0], pb = in_p[1];
+          if (neg_p) pa = b_.unary(UnaryOp::Neg, pa);
+          ValueId t = mul_t(neg_p ? b_.unary(UnaryOp::Neg, pb) : pb, da);
+          t = add_opt(t, mul_t(pa, db));
+          t = add_opt(t,
+                      (dc.valid() && neg_a) ? b_.unary(UnaryOp::Neg, dc) : dc);
           set_t(src_out[0], broadcast_to_result(t, out_t, outs[0]));
           return;
         }
@@ -1985,10 +1991,13 @@ TangentResult build_tangent_ir(Module& m, uint32_t src_fn,
     return r;
   }
   const Function src_copy = m.functions[src_fn];
+  Builder rb(m);
+  const Builder::Mark saved = rb.mark();
   try {
     TangentCloner cloner(m, src_copy, opts);
     return cloner.run();
   } catch (const TangentAbort& a) {
+    rb.rollback(saved);
     TangentResult r;
     r.why = a.why;
     return r;

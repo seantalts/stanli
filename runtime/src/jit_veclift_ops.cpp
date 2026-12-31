@@ -1914,15 +1914,18 @@ bool Emitter::lower_dyn_dim(const Op& op) {
         store_cold_lp();
         b().call((const void*)&h_throw_range, mj::sig_of(&h_throw_range), {F_});
       });
-  const Value dim = b().load(Type::I32, slot, (int32_t)(8 + op.aux * 4), {});
+  const int32_t dim_off = op.aux < 4
+                              ? (8 + static_cast<int32_t>(op.aux) * 4)
+                              : (32 + static_cast<int32_t>(op.aux - 4) * 4);
+  const Value dim = b().load(Type::I32, slot, dim_off, {});
   put(y, 0, b().i32_to_f64(dim), dim, true);
   return true;
 }
 
 bool Emitter::lower_dyn_load(OpId oi, const Op& op) {
-  if (op.n_in < 2 || op.n_in > 5 || op.n_out != 1) return false;
+  if (op.n_in < 2 || op.n_out != 1) return false;
   const ValueId base = in(op, 0), y = out(op, 0);
-  if (!is_dyn(base)) return emit_dyn_helper(oi);
+  if (!is_dyn(base) || op.n_in > 5) return emit_dyn_helper(oi);
   const int rank_n = op.n_in - 1;
   const Value slot = b().add(V_, ci(voff(base) * 8));
   const Value data_ptr = b().load(Type::I64, slot, 0, {});

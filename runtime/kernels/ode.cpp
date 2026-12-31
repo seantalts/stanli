@@ -307,6 +307,9 @@ struct OdeState : KernelState {
   DirectRkWorkspace direct_rk;
   DirectCvodesCache direct_cvodes;
   CallbackRunner fallback_runner;
+  std::vector<double> dyn_scratch;
+  int64_t dyn_hdr_len = 0;
+  int64_t dyn_theta_len = 0;
 };
 
 KernelState* make_ode_state(const KernelShape&) { return new OdeState(); }
@@ -408,9 +411,18 @@ class DirectRkDerivative {
       workspace_.callback.jacobian_rows(
           workspace_.f.data(), [&](size_t r, const double* g) {
             for (size_t c = 0; c < n_y; ++c) jy[r * n_y + c] = 0.0 + g[1 + c];
-            if constexpr (ThetaAutodiff)
+            if constexpr (ThetaAutodiff) {
               for (size_t c = 0; c < n_th; ++c)
                 jth[r * stride + c] = 0.0 + g[1 + n_y + c];
+              if (!L.dyn_args.empty()) {
+                for (size_t c = 0;
+                     c < workspace_.callback.dyn_grad_buf.size() &&
+                     n_th + c < stride;
+                     ++c)
+                  jth[r * stride + n_th + c] =
+                      0.0 + workspace_.callback.dyn_grad_buf[c];
+              }
+            }
           });
       return;
     }
@@ -1347,27 +1359,44 @@ void ode_fwd(KernelCtx& ctx) {
           ? 0
           : static_cast<uint8_t>(solver_activity(ctx).byte() & 0xfu);
   const bool runtime_times = ctx.n_in >= 4;
-  const int64_t S = ctx.in[0].len, P = ctx.in[1].len;
+  auto* ostate = static_cast<OdeState*>(ctx.state);
+  const bool has_dyn = s.prog && !s.prog->callback.dyn_args.empty();
+  KernelCtx sub_ctx = ctx;
+  int64_t hdr_len = 0;
+  const int64_t S = ctx.in[0].len;
+  int64_t P = ctx.in[1].len;
+  if (has_dyn) {
+    if (!ostate)
+      throw std::logic_error("ODE: dynamic args require KernelState");
+    CallbackRunner& bind_cb = ostate->direct_rk.callback;
+    if (!bind_cb) bind_cb.reset(s.prog);
+    const double* theta =
+        bind_cb.bind_dyn_theta(ctx.in[1].data, ctx.in[1].len, &P);
+    hdr_len = ctx.in[1].len - P;
+    ostate->fallback_runner.bind(s.prog);
+    (void)ostate->fallback_runner.bind_dyn_theta(ctx.in[1].data, ctx.in[1].len);
+    ostate->dyn_hdr_len = hdr_len;
+    ostate->dyn_theta_len = P;
+    sub_ctx.in[1] = Desc{const_cast<double*>(theta), P};
+  }
   const int64_t N = runtime_times ? ctx.in[3].len : (int64_t)s.ts.size();
   const int64_t W = S + P + (runtime_times ? 1 + N : 0);
   const double t0 = runtime_times ? ctx.in[2].data[0] : s.t0;
   const double* ts_values = runtime_times ? ctx.in[3].data : s.ts.data();
-  const double* controls = ode_runtime_controls(ctx);
+  const double* controls = ode_runtime_controls(sub_ctx);
   const bool rk = s.solver == OdeSpec::RK45 || s.solver == OdeSpec::CKRK;
   if (mask == 0 && rk) {
     // Stan Math's own value-only solve.
     CallbackRunner local_runner;
-    CallbackRunner& runner =
-        ctx.state ? static_cast<OdeState*>(ctx.state)->fallback_runner
-                  : local_runner;
+    CallbackRunner& runner = ostate ? ostate->fallback_runner : local_runner;
     if (s.prog) runner.bind(s.prog);
-    const std::vector<double> theta(ctx.in[1].data, ctx.in[1].data + P);
+    const std::vector<double> theta(sub_ctx.in[1].data, sub_ctx.in[1].data + P);
     const std::vector<double> ts(ts_values, ts_values + N);
-    const auto solution =
-        solve_values_rk(s, &runner, ctx.in[0].data, S, theta, t0, ts, controls);
+    const auto solution = solve_values_rk(s, &runner, sub_ctx.in[0].data, S,
+                                          theta, t0, ts, controls);
     for (size_t n = 0; n < solution.size(); ++n)
       for (int64_t k = 0; k < S; ++k)
-        ctx.out.data[(int64_t)n * S + k] = solution[n][k];
+        sub_ctx.out.data[(int64_t)n * S + k] = solution[n][k];
     return;
   }
   if (!s.prog) missing_callback_program("ODE function");
@@ -1379,20 +1408,22 @@ void ode_fwd(KernelCtx& ctx) {
   const uint8_t lanes = static_cast<uint8_t>(
       ((mask & 0x1u) || t0_active ? 0x1u : 0u) | (mask & 0x2u ? 0x2u : 0u));
   const bool jacobian = mask != 0;
+  if (has_dyn && jacobian) {
+    ostate->dyn_scratch.assign(static_cast<size_t>(ctx.out.len * W), 0.0);
+    sub_ctx.scratch = ostate->dyn_scratch.data();
+  }
   dispatch_bool_mask<2>(lanes, [&](auto y_lanes, auto theta_lanes) {
     if (rk)
       solve_direct_rk<y_lanes.value, theta_lanes.value>(
-          ctx, s, t0, ts_values, (size_t)N, (size_t)W, controls, jacobian);
+          sub_ctx, s, t0, ts_values, (size_t)N, (size_t)W, controls, jacobian);
     else
       solve_direct_cvodes<y_lanes.value, theta_lanes.value>(
-          ctx, s, t0, ts_values, (size_t)N, (size_t)W, controls, jacobian);
+          sub_ctx, s, t0, ts_values, (size_t)N, (size_t)W, controls, jacobian);
   });
   if (t0_active || ts_active) {
     DirectRkWorkspace local_workspace;
-    DirectRkWorkspace& workspace =
-        ctx.state ? static_cast<OdeState*>(ctx.state)->direct_rk
-                  : local_workspace;
-    ode_time_columns(ctx, s, workspace, t0, ts_values, (size_t)N, (size_t)W,
+    DirectRkWorkspace& workspace = ostate ? ostate->direct_rk : local_workspace;
+    ode_time_columns(sub_ctx, s, workspace, t0, ts_values, (size_t)N, (size_t)W,
                      t0_active, ts_active);
   }
 }
@@ -1400,8 +1431,23 @@ void ode_fwd(KernelCtx& ctx) {
 void ode_bwd(KernelCtx& ctx) {
   // Input 4 (when n_in == 5) is runtime controls and never carries adjoints.
   const int end_in = ctx.n_in >= 4 ? 4 : 2;
-  scatter_jacobian_bwd(
-      ctx, 0, end_in, static_cast<uint8_t>(solver_activity(ctx).byte() & 0xfu));
+  const OdeSpec& s = *static_cast<const OdeSpec*>(ctx.udata);
+  const uint8_t mask = static_cast<uint8_t>(solver_activity(ctx).byte() & 0xfu);
+  if (s.prog && !s.prog->callback.dyn_args.empty()) {
+    auto* ostate = static_cast<OdeState*>(ctx.state);
+    if (!ostate || mask == 0) return;
+    KernelCtx sub_ctx = ctx;
+    sub_ctx.in[1] =
+        Desc{ctx.in[1].data + ostate->dyn_hdr_len, ostate->dyn_theta_len};
+    sub_ctx.in_adj[1] = ctx.in_adj[1].data
+                            ? Desc{ctx.in_adj[1].data + ostate->dyn_hdr_len,
+                                   ostate->dyn_theta_len}
+                            : Desc{nullptr, 0};
+    sub_ctx.scratch = ostate->dyn_scratch.data();
+    scatter_jacobian_bwd(sub_ctx, 0, end_in, mask);
+    return;
+  }
+  scatter_jacobian_bwd(ctx, 0, end_in, mask);
 }
 
 int64_t ode_scratch(const KernelShape& shape) {
