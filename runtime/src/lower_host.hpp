@@ -544,6 +544,8 @@ struct Lowering {
                                ir::RegionValue* out);
   bool region_quadrature(const mir::Expr& e, ir::RegionCalls& c,
                          ir::RegionValue* out);
+  bool region_laplace(const mir::Expr& e, ir::RegionCalls& c,
+                      ir::RegionValue* out);
   bool region_ode(const mir::Expr& e, ir::RegionCalls& c, ir::RegionValue* out);
   bool region_ode_adjoint(const mir::Expr& e, ir::RegionCalls& c,
                           ir::RegionValue* out);

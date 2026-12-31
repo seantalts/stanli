@@ -13,10 +13,6 @@
   "cause": "Both throw the same transformed-data array assignment size mismatch (2 vs 3), but stanli names the desugared real component td_complex_array.real instead of td_complex_array.",
   "status": "data_message_mismatch"
  },
- "code-gen/laplace_bernoulli_logit.stan": {
-  "cause": "unsupported function laplace_marginal_bernoulli_logit_lpmf",
-  "status": "unsupported"
- },
  "code-gen/laplace_functionals.stan": {
   "cause": "unsupported function laplace_marginal",
   "status": "unsupported"
@@ -48,8 +44,11 @@
   }
  },
  "code-gen/laplace_poisson_log.stan": {
-  "cause": "unsupported function laplace_marginal_poisson_log_lpmf",
-  "status": "unsupported"
+  "cause": "lp_grad agrees on all 5 points and write_array agrees on points 0-2; points 3-4 write_array RNG draws agree to <= 5.3e-8 (stanli runs one final Newton polish step after |obj_curr - obj_prev| < tolerance, reaching the fixed point where K * theta_grad matches to ~1e-13 vs Stan Math returning the prior step where K * theta_grad differs by ~1e-7).",
+  "points": {
+   "3": "mismatch",
+   "4": "mismatch"
+  }
  },
  "compiler-optimizations/mem_patterns/reductions_allowed.stan": {
   "cause": "tp_matrix_aos_from_mix takes a branch on sum(soa_x) > 0 for a matrix of 50 values. At point 1 the values cancel exactly: their exact sum is 0, CmdStan's in-order sum is 6.9e-18, and stanli's compensated sum is 0, so CmdStan takes the first branch (aos_x + aos_y) and stanli the second (aos_y), which is the branch of the exact sum.",
@@ -75,10 +74,6 @@
    "2": "mismatch",
    "4": "mismatch"
   }
- },
- "function-signatures/math/functions/generate_laplace_options.stan": {
-  "cause": "generate_laplace_options, which returns a tuple, is not supported yet | in: (UTuple (UVector UReal UInt UInt UInt UInt))",
-  "status": "unsupported"
  },
  "function-signatures/math/matrix/add_diag.stan": {
   "cause": "complex numbers are not supported yet (in variable C) | in: (SComplexMatrix ((pattern (Var N)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))) ((pattern (Var N)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",

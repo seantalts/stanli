@@ -6,6 +6,7 @@
 
 #include <stanli/estimate.hpp>
 #include <stanli/laplace.hpp>
+#include <stanli/laplace_marginal.hpp>
 #include <stanli/sparse_factor.hpp>
 
 #include <stan/math.hpp>
@@ -1223,6 +1224,179 @@ void test_finite_draw_mean() {
   expect_true("finite_draw_mean throws on mismatched draw size", threw);
 }
 
+void test_p2a_laplace_marginal_core() {
+  using namespace stanli::laplace_marginal;
+
+  // 1. Intentional Solver-2 posterior covariance fix vs Stan Math
+  // laplace_base_rng.hpp:59 (scalar K=2, W=3 => A = 2/7, NOT -22/7).
+  {
+    Eigen::MatrixXd K(1, 1);
+    K(0, 0) = 2.0;
+    ModeEstimate est;
+    est.solver_used = 2;
+    est.K_root = Eigen::MatrixXd::Constant(1, 1, std::sqrt(2.0));
+    est.L = Eigen::MatrixXd::Constant(1, 1, std::sqrt(7.0));
+    est.W_r = Eigen::SparseMatrix<double>(1, 1);
+    est.W_r.insert(0, 0) = 3.0;
+    est.W_r.makeCompressed();
+    const Eigen::MatrixXd A = posterior_covariance(K, est);
+    expect_true("solver 2 posterior_covariance exact (2/7, not -22/7)",
+                std::fabs(A(0, 0) - 2.0 / 7.0) < 1e-13);
+  }
+
+  // 2. Option validation: explicit empty theta_0 rejected;
+  //    max_steps_line_search == 0 accepted; theta_size < block_size rejected.
+  struct SimpleLik final : LikelihoodPrimal, LikelihoodContractions {
+    Eigen::VectorXd y;
+    Eigen::VectorXd mean;
+    explicit SimpleLik(Eigen::VectorXd yy, Eigen::VectorXd mm)
+        : y(std::move(yy)), mean(std::move(mm)) {}
+    double value_and_grad(const Eigen::VectorXd& th,
+                          Eigen::VectorXd& g) override {
+      g.resize(th.size());
+      double ll = 0.0;
+      for (Eigen::Index i = 0; i < th.size(); ++i) {
+        const double u = th[i] + mean[i];
+        const double mu = std::exp(u);
+        ll += y[i] * u - mu - std::lgamma(y[i] + 1.0);
+        g[i] = y[i] - mu;
+      }
+      return ll;
+    }
+    void neg_hessian_diag(const Eigen::VectorXd& th,
+                          Eigen::VectorXd& W) override {
+      W.resize(th.size());
+      for (Eigen::Index i = 0; i < th.size(); ++i)
+        W[i] = std::exp(th[i] + mean[i]);
+    }
+    void neg_hessian_blocks(const Eigen::VectorXd& th, int,
+                            Eigen::SparseMatrix<double>& W) override {
+      Eigen::VectorXd wd;
+      neg_hessian_diag(th, wd);
+      W.resize(th.size(), th.size());
+      for (Eigen::Index i = 0; i < th.size(); ++i) W.insert(i, i) = wd[i];
+      W.makeCompressed();
+    }
+    void contract_s2_and_arg_hess(const Eigen::VectorXd& th,
+                                  const Eigen::MatrixXd& A, int, double out_adj,
+                                  Eigen::VectorXd& s2,
+                                  double* arg_adj_out) override {
+      s2.resize(th.size());
+      for (Eigen::Index i = 0; i < th.size(); ++i) {
+        const double mu = std::exp(th[i] + mean[i]);
+        s2[i] = -0.5 * A(i, i) * mu;
+        if (arg_adj_out) arg_adj_out[i] += out_adj * s2[i];
+      }
+    }
+    void contract_arg_direct_and_implicit(const Eigen::VectorXd& th,
+                                          const Eigen::VectorXd& v,
+                                          double out_adj,
+                                          double* arg_adj_out) override {
+      if (!arg_adj_out) return;
+      for (Eigen::Index i = 0; i < th.size(); ++i) {
+        const double mu = std::exp(th[i] + mean[i]);
+        arg_adj_out[i] += out_adj * ((y[i] - mu) - mu * v[i]);
+      }
+    }
+  };
+  struct ConstCov final : CovarianceProvider {
+    Eigen::MatrixXd K;
+    Eigen::MatrixXd K_adj;
+    explicit ConstCov(Eigen::MatrixXd k) : K(std::move(k)) {}
+    void eval(Eigen::MatrixXd& out) override { out = K; }
+    void vjp(const Eigen::MatrixXd& ka) override { K_adj = ka; }
+  };
+
+  Eigen::MatrixXd K(2, 2);
+  K << 1.5, 0.4, 0.4, 1.2;
+  SimpleLik lik((Eigen::VectorXd(2) << 2.0, 5.0).finished(),
+                (Eigen::VectorXd(2) << -0.3, 0.2).finished());
+
+  // Empty explicit theta_0 must throw.
+  {
+    Options bad;
+    bad.has_init_theta = true;
+    bad.theta_0.resize(0);
+    bool threw = false;
+    try {
+      (void)find_mode(K, lik, bad);
+    } catch (const std::domain_error&) {
+      threw = true;
+    }
+    expect_true("laplace_marginal rejects explicit empty theta_0", threw);
+  }
+  // K.rows() < hessian_block_size must throw.
+  {
+    Options bad;
+    bad.hessian_block_size = 3;
+    bool threw = false;
+    try {
+      (void)find_mode(K, lik, bad);
+    } catch (const std::domain_error&) {
+      threw = true;
+    }
+    expect_true("laplace_marginal rejects dim < hessian_block_size", threw);
+  }
+
+  // 3. All 3 solvers agree on lmd, posterior covariance, mean grad, and K grad
+  //    (plus central FD check on mean and K, and max_steps_line_search = 0).
+  std::vector<double> lmds;
+  std::vector<Eigen::MatrixXd> As;
+  for (int solver : {1, 2, 3}) {
+    Options opts;
+    opts.solver = solver;
+    opts.tolerance = 1e-12;
+    opts.max_steps_line_search = (solver == 1) ? 0 : 1000;
+    ConstCov cov(K);
+    Eigen::VectorXd g_mean = Eigen::VectorXd::Zero(2);
+    ModeEstimate est;
+    const double lmd = laplace_marginal_value_and_grad(
+        cov, lik, &lik, opts, 1.0, g_mean.data(), &est);
+    lmds.push_back(lmd);
+    As.push_back(posterior_covariance(K, est));
+    expect_true("laplace_marginal solver_used matches requested",
+                est.solver_used == solver);
+
+    const double eps = 1e-6;
+    for (int i = 0; i < 2; ++i) {
+      Eigen::VectorXd mp = lik.mean, mm = lik.mean;
+      mp[i] += eps;
+      mm[i] -= eps;
+      SimpleLik lp(lik.y, mp), lm(lik.y, mm);
+      const double fd =
+          (find_mode(K, lp, opts).lmd - find_mode(K, lm, opts).lmd) /
+          (2.0 * eps);
+      expect_true("laplace_marginal mean grad matches FD",
+                  std::fabs(g_mean[i] - fd) < 1e-6);
+    }
+    // Check symmetric K perturbation for K_adj.
+    for (int r = 0; r < 2; ++r) {
+      for (int c = r; c < 2; ++c) {
+        Eigen::MatrixXd Kp = K, Km = K;
+        Kp(r, c) += eps;
+        Km(r, c) -= eps;
+        if (r != c) {
+          Kp(c, r) += eps;
+          Km(c, r) -= eps;
+        }
+        const double fd =
+            (find_mode(Kp, lik, opts).lmd - find_mode(Km, lik, opts).lmd) /
+            (2.0 * eps);
+        const double got =
+            (r == c) ? cov.K_adj(r, c) : (cov.K_adj(r, c) + cov.K_adj(c, r));
+        expect_true("laplace_marginal K grad matches FD",
+                    std::fabs(got - fd) < 1e-6);
+      }
+    }
+  }
+  for (int i = 1; i < 3; ++i) {
+    expect_true("solvers 1/2/3 agree on lmd",
+                std::fabs(lmds[i] - lmds[0]) < 1e-10);
+    expect_true("solvers 1/2/3 agree on posterior_covariance",
+                (As[i] - As[0]).norm() < 1e-9);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1252,5 +1426,6 @@ int main() {
   test_many_saddles_lanczos_repair_matches_dense();
   test_all_latent_has_no_hyperparameters();
   test_bad_arguments_are_refused();
+  test_p2a_laplace_marginal_core();
   return finish("test_laplace");
 }

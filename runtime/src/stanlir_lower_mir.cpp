@@ -5144,6 +5144,31 @@ void Lowerer::multi_assign(const Stmt& s) {
                 make_csr_part_val(std::move(csr->v), true),
                 make_csr_part_val(std::move(csr->u), true)};
     }
+  } else if (call.name == "generate_laplace_options" &&
+             call.fn_lib == Expr::Lib::StanLib && call.args.size() == 1) {
+    if (s.fn_args.size() != 6)
+      refuse("generate_laplace_options returned the wrong number of values");
+    const Val a0 = expr(call.args[0]);
+    Val theta0;
+    if (a0.is_int && a0.scalar()) {
+      if (!a0.known)
+        refuse("generate_laplace_options(int): size must be known");
+      const int64_t n = static_cast<int64_t>(a0.kv[0]);
+      if (n < 0) refuse("generate_laplace_options(int): size must be >= 0");
+      theta0.kind = ViewKind::Vector;
+      theta0.set_cap_len(n);
+      theta0.known = true;
+      theta0.kv.assign((size_t)n, 0.0);
+      if (n > 0)
+        theta0.v = b_.broadcast(b_.constant(0.0), Type::vec((int32_t)n));
+    } else if (!a0.is_int && a0.kind == ViewKind::Vector) {
+      theta0 = a0;
+    } else {
+      refuse("generate_laplace_options: expected int size or vector theta_0");
+    }
+    values = {std::move(theta0),        known_scalar(1.49012e-08, false),
+              known_scalar(500, true),  known_scalar(1, true),
+              known_scalar(1000, true), known_scalar(1, true)};
   }
   if (!values.empty()) {
   } else if (call.name == "csr_extract" && call.fn_lib == Expr::Lib::StanLib) {
@@ -15585,7 +15610,7 @@ Val callback_view(const mir::UnsizedView& view, int64_t len,
   return v;
 }
 
-enum class CallbackFamily { Ode, Dae, Algebra, Quadrature };
+enum class CallbackFamily { Ode, Dae, Algebra, Quadrature, Covariance };
 
 Val make_known_callback_int(const CallbackArg& a, const mir::UnsizedView& view,
                             bool use_reals) {
@@ -15629,8 +15654,10 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
                            const HigherOrderFn& higher_order = {}) {
   const bool dae = family == CallbackFamily::Dae;
   const bool quadrature = family == CallbackFamily::Quadrature;
+  const bool covariance = family == CallbackFamily::Covariance;
   const char* what = dae                                 ? "DAE residual"
                      : quadrature                        ? "integrand"
+                     : covariance                        ? "covariance function"
                      : family == CallbackFamily::Algebra ? "algebra system"
                                                          : "right-hand side";
   const size_t lead = dae ? 3 : 2;
@@ -15676,8 +15703,9 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
         };
         // t: the solvers never need its derivative.
         const ValueId t = add_in("t", 1, false, true);
-        const int64_t y_len = quadrature ? 1 : n_y;
-        const ValueId y = add_in("y", y_len, true, quadrature);
+        const int64_t y_len = (quadrature || covariance) ? 1 : n_y;
+        const ValueId y =
+            add_in("y", y_len, !covariance, quadrature || covariance);
         const ValueId yp =
             dae ? add_in("yp", y_len, true, quadrature) : ValueId{};
         const ValueId th =
@@ -15691,10 +15719,11 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
           vars.push_back(is_var);
         };
         push_arg(make_val(t), false);
-        Val yv =
-            quadrature ? Val{} : callback_view(f.arg_views[1], n_y, nullptr);
+        Val yv = (quadrature || covariance)
+                     ? Val{}
+                     : callback_view(f.arg_views[1], n_y, nullptr);
         yv.v = y;
-        push_arg(yv, true);
+        push_arg(yv, !covariance);
         if (dae) {
           Val ypv = callback_view(f.arg_views[2], n_y, nullptr);
           ypv.v = yp;
@@ -15736,16 +15765,40 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
         }
         if (quadrature) vals[1].v = y;
         // f returns n_y values, as its state does: a vector, or an array of
-        // reals in the integrate_ode_* interface (an integrand returns a real).
+        // reals in the integrate_ode_* interface (an integrand returns a real;
+        // a covariance function returns an n_y x n_y matrix).
         optional<Val> shape;
-        if (!quadrature && f.results.size() == 1 &&
-            (mir::is_unsized(f.results[0], UnsizedLeaf::Vector) ||
-             (f.results[0].depth == 1 &&
-              f.results[0].leaf == UnsizedLeaf::Real)))
+        if (covariance) {
+          Val ms;
+          ms.kind = ViewKind::Matrix;
+          ms.set_cap_dims({n_y, n_y});
+          ms.set_cap_len((int64_t)n_y * n_y);
+          shape = ms;
+        } else if (!quadrature && f.results.size() == 1 &&
+                   (mir::is_unsized(f.results[0], UnsizedLeaf::Vector) ||
+                    (f.results[0].depth == 1 &&
+                     f.results[0].leaf == UnsizedLeaf::Real))) {
           shape = callback_view(f.results[0], n_y, nullptr);
+        }
         optional<Val> out;
-        if (family == CallbackFamily::Algebra && !f.arg_names.empty() &&
-            f.arg_names[0] == "__stanli_unused_time") {
+        if (covariance && f.arg_names.size() >= 2 &&
+            f.arg_names[0] == "__stanli_unused_t" &&
+            f.arg_names[1] == "__stanli_unused_y") {
+          mir::FunDef orig = f;
+          orig.arg_names.erase(orig.arg_names.begin(),
+                               orig.arg_names.begin() + 2);
+          if (orig.arg_views.size() >= 2)
+            orig.arg_views.erase(orig.arg_views.begin(),
+                                 orig.arg_views.begin() + 2);
+          if (orig.arg_data_only.size() >= 2)
+            orig.arg_data_only.erase(orig.arg_data_only.begin(),
+                                     orig.arg_data_only.begin() + 2);
+          vector<Val> orig_vals(vals.begin() + 2, vals.end());
+          vector<bool> orig_vars(vars.begin() + 2, vars.end());
+          out = L.callee_body(orig, orig_vals, orig_vars, false,
+                              shape ? &*shape : nullptr);
+        } else if (family == CallbackFamily::Algebra && !f.arg_names.empty() &&
+                   f.arg_names[0] == "__stanli_unused_time") {
           // Strip the synthetic leading time formal before lowering so @vjp /
           // @grad lookup sees the original algebraic system signature.
           mir::FunDef orig = f;
@@ -15763,7 +15816,8 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
         }
         if (!out) refuse_cat(string(what), " returns no value");
         const int64_t n_out = out->scalar() ? 1 : out->static_len();
-        const int64_t want = quadrature ? 1 : n_y;
+        const int64_t want =
+            quadrature ? 1 : (covariance ? (int64_t)n_y * n_y : n_y);
         // An ODE right-hand side or an algebraic system of the wrong size
         // compiles: the solver, as Stan Math's, rejects the size when it runs.
         const bool solver_checks =
@@ -15778,7 +15832,7 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
         p->kind = ProgramKind::Callback;
         p->ins = std::move(ins);
         p->outs = {LiveOut{"f", n_out, false}};
-        p->callback.n_y = quadrature ? 1 : n_y;
+        p->callback.n_y = (quadrature || covariance) ? 1 : n_y;
         p->callback.n_yp = dae ? n_y : 0;
         p->callback.n_theta = n_th;
         p->callback.n_xr = n_xr;
@@ -16018,6 +16072,22 @@ LowerResult compile_quadrature_callback(const mir::FunDef& f,
                                         const HigherOrderFn& higher_order) {
   return lower_callback(f, funs, 1, args, CallbackFamily::Quadrature,
                         values_only, higher_order);
+}
+
+LowerResult compile_covariance_callback(const mir::FunDef& f,
+                                        const FunMap& funs, int n_theta,
+                                        const std::vector<CallbackArg>& args,
+                                        bool values_only,
+                                        const HigherOrderFn& higher_order) {
+  mir::FunDef wrapped = f;
+  wrapped.arg_names.insert(wrapped.arg_names.begin(),
+                           {"__stanli_unused_t", "__stanli_unused_y"});
+  wrapped.arg_views.insert(wrapped.arg_views.begin(),
+                           {mir::UnsizedView{0, mir::UnsizedLeaf::Real},
+                            mir::UnsizedView{0, mir::UnsizedLeaf::Real}});
+  wrapped.arg_data_only.insert(wrapped.arg_data_only.begin(), {true, true});
+  return lower_callback(wrapped, funs, n_theta, args,
+                        CallbackFamily::Covariance, values_only, higher_order);
 }
 
 std::shared_ptr<StanLirProgram> make_program(std::shared_ptr<Module> m,

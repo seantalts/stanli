@@ -76,7 +76,7 @@ struct RetainedCallback {
   std::string prog_why;
 };
 
-enum class CallbackFamily { Ode, Dae, Algebra, Quadrature };
+enum class CallbackFamily { Ode, Dae, Algebra, Quadrature, Covariance };
 
 namespace ir {
 class RegionCalls;

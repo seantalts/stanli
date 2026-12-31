@@ -122,6 +122,7 @@ void register_matrix_kernels();
 void register_library_kernels();
 void register_algebra_kernels();
 void register_quadrature_kernels();
+void register_laplace_marginal_kernels();
 void register_ode_kernels();
 void register_dae_kernels();
 void register_ode_adjoint_kernels();
@@ -144,6 +145,7 @@ static void register_all_kernels() {
   register_library_kernels();
   register_algebra_kernels();
   register_quadrature_kernels();
+  register_laplace_marginal_kernels();
   register_ode_kernels();
   register_dae_kernels();
   register_ode_adjoint_kernels();
