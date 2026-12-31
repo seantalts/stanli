@@ -426,11 +426,22 @@ def classify(ref, run, unstable=(), status=None, cmdstan_nan_grad=None,
     return "verified", {}, []
 
 
+def _is_x86_64():
+    return platform.machine().lower() in ("x86_64", "amd64")
+
+
 def ledger_verdict(status, points, entry, details=None):
     """None when the computed result matches the ledger, else a message."""
-    want = (("points", entry["points"]) if entry and "points" in entry
-            else (entry["status"], {}) if entry and "status" in entry
-            else None)
+    base_points = entry.get("points") if entry else None
+    extra_x86 = (entry.get("x86_64_points")
+                 if entry and _is_x86_64() else None)
+    if entry and (base_points is not None or extra_x86 is not None):
+        merged = dict(base_points or {})
+        merged.update(extra_x86 or {})
+        want = ("points", merged)
+    else:
+        want = ((entry["status"], {}) if entry and "status" in entry
+                else None)
     got = (status, points) if status in DIVERGES else None
     if want == got:
         if entry and entry.get("cause", "").startswith("UNTRIAGED"):
@@ -652,14 +663,20 @@ def inventory_problems(models, refs, ledger, overrides, no_data_allowlist=None):
             problems.append(f"override copy {copy} differs from upstream "
                             f"{path}; a changed source is a 'source' override")
     for path, entry in ledger.items():
-        if "cause" not in entry or ("status" in entry) + ("points" in entry) != 1:
-            problems.append(f"ledger entry {path} needs a cause and one of "
-                            "status or points")
-        elif "status" in entry and entry["status"] not in DIVERGES[1:]:
+        has_status = "status" in entry
+        has_points = "points" in entry
+        has_x86_points = "x86_64_points" in entry
+        if "cause" not in entry or (has_status and (has_points or has_x86_points)) or not (
+                has_status or has_points or has_x86_points):
+            problems.append(f"ledger entry {path} needs a cause and status or "
+                            "points/x86_64_points")
+        elif has_status and entry["status"] not in DIVERGES[1:]:
             problems.append(f"ledger entry {path}: unknown status")
-        elif "points" in entry and not set(entry["points"].values()) <= set(
-                POINT_VERDICTS[2:]):
-            problems.append(f"ledger entry {path}: unknown point verdict")
+        else:
+            for field in ("points", "x86_64_points"):
+                if field in entry and not set(entry[field].values()) <= set(
+                        POINT_VERDICTS[2:]):
+                    problems.append(f"ledger entry {path}: unknown point verdict")
     return problems
 
 

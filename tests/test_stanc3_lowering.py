@@ -240,12 +240,13 @@ CASES = [
         transformed parameters { array[2] complex z = {r, 3}; }
         model { r ~ normal(0, 1); }""",
      {}, {"values": [0.1, 0.1, 0.0, 3.0, 0.0]}),
-    ("unsupported complex builtin is refused, not lowered as real",
+    ("complex fft lowers through pure-double kernel",
      """data { complex_vector[2] x; }
         parameters { real r; }
-        model { complex_vector[2] y = fft(x); r ~ normal(0, 1); }""",
+        transformed parameters { complex_vector[2] y = fft(x); }
+        model { r ~ normal(0, 1); }""",
      {"x": [[1, 0], [0, 1]]},
-     {"compile_fail": "complex function 'fft' is not supported yet"}),
+     {"values": [0.1, 1.0, 1.0, 1.0, -1.0]}),
     ("adding vectors of different sizes",
      """parameters { vector[2] v; }
         model { v ~ normal(0, 1); target += sum(v + [1, 2, 3]'); }""",

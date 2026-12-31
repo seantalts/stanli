@@ -580,6 +580,8 @@ std::optional<size_t> library_results(const std::string& name) {
       {"qr", 2},
       {"qr_thin", 2},
       {"eigendecompose_sym", 2},
+      {"eigendecompose", 2},
+      {"complex_schur_decompose", 2},
       {"svd", 3},
       {"csr_extract", 3},
       {"generate_laplace_options", 6},
