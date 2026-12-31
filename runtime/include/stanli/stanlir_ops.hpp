@@ -763,7 +763,7 @@ static_assert(stanli::kCtxAdjOverwrite == 1u << 1,
               "kCtxAdjOverwrite must match kernel_types.hpp");
 
 // CallUdf sub/law encoding.
-enum class CallUdfMode : uint16_t { Forward = 0, Backward = 1 };
+enum class CallUdfMode : uint16_t { Forward = 0, Backward = 1, ReadTarget = 2 };
 inline constexpr uint8_t kCallUdfLp = 1u << 0;
 inline constexpr uint8_t kCallUdfCompensated = 1u << 1;
 

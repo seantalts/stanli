@@ -5439,13 +5439,13 @@ inline std::unique_ptr<UdfActivation> udf_acquire(const Module& m,
   } else {
     act = std::make_unique<UdfActivation>();
   }
-  if (!act->sites_ready) {
-    init_activation_sites(m, *act);
-    act->sites_ready = true;
-  }
-  if (act->vals.size() < static_cast<size_t>(m.n_vals))
-    act->vals.resize(static_cast<size_t>(m.n_vals), 0.0);
   try {
+    if (!act->sites_ready) {
+      init_activation_sites(m, *act);
+      act->sites_ready = true;
+    }
+    if (act->vals.size() < static_cast<size_t>(m.n_vals))
+      act->vals.resize(static_cast<size_t>(m.n_vals), 0.0);
     udf_charge(pool, *act);
   } catch (...) {
     udf_drop(pool, std::move(act));
@@ -5464,6 +5464,11 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
           ? *static_cast<UdfActivationPool*>(caller_frame.udf_ctx)
           : local_pool;
   const Op root_op = m.op(call_op);
+  if (root_op.sub == static_cast<uint16_t>(CallUdfMode::ReadTarget)) {
+    const ValueId out_v = m.out(root_op, 0);
+    caller_frame.vals[m.val_offset[out_v.v]] = caller_frame.effective_lp();
+    return 0;
+  }
   const bool is_bwd =
       root_op.sub == static_cast<uint16_t>(CallUdfMode::Backward);
 
@@ -5511,11 +5516,23 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
     }
   } guard{pool, act_stack};
 
+  size_t cont_bytes = 0;
+  auto check_overhead_budget = [&]() {
+    size_t extra =
+        act_stack.capacity() * sizeof(StackEntry) +
+        pool.retained.capacity() * sizeof(std::unique_ptr<UdfActivation>) +
+        pool.free_list.capacity() * sizeof(std::unique_ptr<UdfActivation>) +
+        cont_bytes;
+    if (pool.live_bytes + extra > pool.byte_limit)
+      throw std::runtime_error(
+          "StanLIR: recursive UDF activation memory budget exceeded");
+  };
   auto check_budget = [&](size_t next_depth) {
     if (pool.interrupt_check && pool.interrupt_check())
       throw std::runtime_error("StanLIR: recursive UDF execution interrupted");
     if (next_depth > pool.depth_limit)
       throw std::runtime_error("StanLIR: recursive UDF depth limit exceeded");
+    check_overhead_budget();
   };
 
   auto push_forward = [&](uint32_t parent_fn, IrFrame& parent_f, OpId oi) {
@@ -5541,7 +5558,12 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
     rf.region_id = callee.body.v;
     rf.kind = RegFrame::Body;
     e.regs.push_back(rf);
-    act_stack.push_back(std::move(e));
+    try {
+      act_stack.push_back(std::move(e));
+    } catch (...) {
+      udf_drop(pool, std::move(e.owned));
+      throw;
+    }
     act->fn_idx = op.aux;
     act->bwd_fn = callee.udf_bwd_fn;
     act->is_lp = (op.law & kCallUdfLp) != 0;
@@ -5602,7 +5624,12 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
     rf.region_id = bfn.body.v;
     rf.kind = RegFrame::Body;
     e.regs.push_back(rf);
-    act_stack.push_back(std::move(e));
+    try {
+      act_stack.push_back(std::move(e));
+    } catch (...) {
+      udf_drop(pool, std::move(e.owned));
+      throw;
+    }
     if (act->adj.size() < static_cast<size_t>(bfn.n_adj))
       act->adj.resize(static_cast<size_t>(bfn.n_adj), 0.0);
     if (!act->adj.empty())
@@ -5625,10 +5652,18 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
     else
       push_forward(caller_fn, caller_frame, call_op);
 
+    size_t dispatch_tick = 0;
     while (!act_stack.empty()) {
       if (pool.interrupt_check && pool.interrupt_check())
         throw std::runtime_error(
             "StanLIR: recursive UDF execution interrupted");
+      if ((++dispatch_tick & 63u) == 0) {
+        cont_bytes = 0;
+        for (const StackEntry& se : act_stack)
+          cont_bytes += se.regs.capacity() * sizeof(RegFrame);
+        udf_charge(pool, *act_stack.back().act);
+        check_overhead_budget();
+      }
       const size_t top_idx = act_stack.size() - 1;
       UdfActivation* cur_act = act_stack[top_idx].act;
       const uint32_t cur_fn = act_stack[top_idx].exec_fn;
@@ -5669,6 +5704,12 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
             udf_accum_adj(m, done.exec_fn, done.act->frame, callee.params[k],
                           parent_fn, parent_f,
                           m.in(done_op, static_cast<int>(n_res + k)));
+          try {
+            udf_charge(pool, *done.act);
+          } catch (...) {
+            if (done.owned) udf_drop(pool, std::move(done.owned));
+            throw;
+          }
           if (done.owned) udf_recycle(pool, std::move(done.owned));
         }
         continue;
@@ -5850,6 +5891,12 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
         continue;
       }
       if (op.kind == OpKind::CallUdf) {
+        if (op.sub == static_cast<uint16_t>(CallUdfMode::ReadTarget)) {
+          const ValueId out_v = m.out(op, 0);
+          cur_act->frame.vals[m.val_offset[out_v.v]] =
+              cur_act->frame.effective_lp();
+          continue;
+        }
         const bool sub_bwd =
             op.sub == static_cast<uint16_t>(CallUdfMode::Backward);
         if (sub_bwd != is_bwd)
@@ -5864,6 +5911,15 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
       if (eval.exec_op(oi, op) != 0) [[unlikely]] {
         caller_frame.exception = cur_act->frame.exception;
         return 1;
+      }
+      if (op.kind == OpKind::TapePushF64 || op.kind == OpKind::TapePushBit ||
+          op.kind == OpKind::DynAlloc || op.kind == OpKind::DynStore ||
+          op.kind == OpKind::DynMaterialize || op.kind == OpKind::DynView ||
+          op.kind == OpKind::DynGather || op.kind == OpKind::DynScatterAdd ||
+          op.kind == OpKind::DynScatterAssign ||
+          op.kind == OpKind::CallKernel) {
+        udf_charge(pool, *cur_act);
+        check_overhead_budget();
       }
     }
 
@@ -6154,7 +6210,7 @@ size_t UdfActivation::approx_bytes() const noexcept {
   total += vals.capacity() * sizeof(double);
   total += adj.capacity() * sizeof(double);
   total += static_cast<size_t>(frame.tape.f64_cap) * sizeof(double);
-  total += static_cast<size_t>(frame.tape.bit_cap);
+  total += (static_cast<size_t>(frame.tape.bit_cap) + 7u) / 8u;
   total += static_cast<size_t>(frame.tape.trip_cap) * sizeof(int64_t);
   total += dyn_pool.bytes_allocated();
   total += ctxs.capacity() * sizeof(KernelCtx);
@@ -6606,10 +6662,6 @@ inline void copy_fn_results(const Module& m, uint32_t fn, const double* vals,
 
 void InterpRunner::load_params(const Function& fn, const double* params) {
   for (ValueId p : fn.params) {
-    if (m_.type(p).is_dyn())
-      throw std::logic_error(
-          "StanLIR: dynamic runner parameter cannot be loaded via flat "
-          "load_params");
     const int64_t len = m_.type(p).size();
     copy_values(vals_.get() + m_.val_offset[p.v], params, len);
     params += len;
