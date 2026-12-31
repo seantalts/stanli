@@ -269,6 +269,7 @@ function samplePathfinder(M, model, req, samples, width, errPtr, errLen) {
         samples;
     const valuesPtr = scope.alloc(8 * samples * width);
     const nDrawsPtr = scope.alloc(8);
+    new BigInt64Array(M.HEAPF64.buffer, nDrawsPtr, 1)[0] = 0n;
     const sumPtr = scope.alloc(8 * 4);
     const path = [];
     const co = structLayout(M, "stanli_run_callbacks");
@@ -283,7 +284,7 @@ function samplePathfinder(M, model, req, samples, width, errPtr, errLen) {
         model, optsPtr, valuesPtr, 0, 0, 0, nDrawsPtr, sumPtr, runCbPtr, errPtr,
         errLen);
     if (rc !== 0) throw new Error(M.UTF8ToString(errPtr));
-    const nDraws = Number(M.HEAP32[nDrawsPtr / 4]);
+    const nDraws = Number(new BigInt64Array(M.HEAPF64.buffer, nDrawsPtr, 1)[0]);
     const sum = Array.from(M.HEAPF64.subarray(sumPtr / 8, sumPtr / 8 + 4));
     return {
       cols: transposeCols(M, valuesPtr, nDraws, width),
