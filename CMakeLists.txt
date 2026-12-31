@@ -1957,7 +1957,7 @@ set(STANLI_TESTS
   test_sum_accuracy
   test_lower
   test_lower_views
-  test_native_matrix_pullbacks test_lyapunov
+  test_native_matrix_pullbacks test_lyapunov test_complex_linalg
   test_novar_p1
   test_data test_e2e test_sampling
   test_ode_prog test_stanlir_program_conformance test_fixed_nvector
@@ -3017,7 +3017,7 @@ set(STANLI_SAN_PR_TESTS
   test_cf_matrix test_bounded_containers test_bounded_metamorphic
   test_solver_runtime
   test_novar_p3 test_quadrature test_jit_unload
-  test_lyapunov test_ablate_pass)
+  test_lyapunov test_complex_linalg test_ablate_pass)
 foreach(_stanli_san_pr_test IN LISTS STANLI_SAN_PR_TESTS)
   if(TEST ${_stanli_san_pr_test})
     set_property(TEST ${_stanli_san_pr_test} APPEND PROPERTY
