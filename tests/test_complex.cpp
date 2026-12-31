@@ -1727,6 +1727,32 @@ void test_user_udf_solve_lyapunov() {
   expect_near("udf_solve_lyapunov: grad[1]", res.grad[1], 1.0, 1e-12);
 }
 
+void test_to_vector_and_row_vector_array() {
+  const std::string code = R"(
+    parameters {
+      complex_matrix[2, 2] A;
+    }
+    model {
+      array[2] complex_vector[2] cols = to_vector_array(A);
+      array[2] complex_row_vector[2] rows = to_row_vector_array(A);
+      target += get_real(cols[1, 2]) + 2.0 * get_imag(cols[2, 1]) +
+                3.0 * get_real(rows[1, 2]) + 4.0 * get_imag(rows[2, 1]);
+    }
+  )";
+  CompiledModel cm = compile_stan_model("cx_to_vec_rowvec_array", code, "{}");
+  // Column-major pairs (re, im) for A(1,1), A(2,1), A(1,2), A(2,2):
+  EvalResult res = eval_both_engines("cx_to_vec_rowvec_array", cm,
+                                     {1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0});
+  // cols[1,2]=A(2,1) re=3; cols[2,1]=A(1,2) im=6; rows[1,2]=A(1,2) re=5;
+  // rows[2,1]=A(2,1) im=4.
+  expect_near("cx_to_vec_rowvec_array: lp", res.lp,
+              3.0 + 2.0 * 6.0 + 3.0 * 5.0 + 4.0 * 4.0, 1e-12);
+  expect_near("cx_to_vec_rowvec_array: dRe(2,1)", res.grad[2], 1.0, 1e-12);
+  expect_near("cx_to_vec_rowvec_array: dIm(2,1)", res.grad[3], 4.0, 1e-12);
+  expect_near("cx_to_vec_rowvec_array: dRe(1,2)", res.grad[4], 3.0, 1e-12);
+  expect_near("cx_to_vec_rowvec_array: dIm(1,2)", res.grad[5], 2.0, 1e-12);
+}
+
 }  // namespace
 
 int main() {
@@ -1747,5 +1773,6 @@ int main() {
   test_empty_containers_and_div_validation();
   test_fail_closed_refusals();
   test_user_udf_solve_lyapunov();
+  test_to_vector_and_row_vector_array();
   return finish("test_complex");
 }
