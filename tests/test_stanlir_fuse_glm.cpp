@@ -2960,6 +2960,36 @@ void check_propto_nonfinite_x() {
 
 }  // namespace
 
+void check_mixed_static_and_dyn() {
+  using namespace irglm;
+  IrCase c;
+  c.fam = GlmFamily::NormalId;
+  c.gathers = 1;
+  c.name = "stanlir normal_id mixed static+dyn";
+  GlmFn f = build_glm_fn(c);
+  // Prepend an unrelated dynamic allocation so has_dyn_types(f.m, f.fn) is
+  // true while the static GLM site remains fusible.
+  {
+    ir::Builder b(f.m);
+    const ir::RegionId root = f.m.functions[f.fn].body;
+    const size_t before = f.m.region(root).ops.size();
+    b.set_region(root);
+    const ir::ValueId buf =
+        b.dyn_alloc({b.constant_i32(3)}, Elem::F64, ir::DynInitKind::Zero);
+    (void)b.dyn_store(buf, {b.constant_i32(0)}, b.constant(0.0));
+    auto& ops = f.m.region(root).ops;
+    std::rotate(ops.begin(), ops.begin() + (ptrdiff_t)before, ops.end());
+  }
+  expect_true(c.name + ": has dyn types", ir::has_dyn_types(f.m, f.fn));
+  const IrRun ref = run_ir(program_of(f), f.x, false);
+  expect_true(c.name + ": fused static site",
+              pass_fuse_glm_gather(f.m, f.fn, FuseGlmOptions{}) == 1);
+  expect_true(c.name + ": fused kernel present",
+              count_sites(f, OP_FUSED_GLM_GATHER) == 1);
+  const IrRun got = run_ir(program_of(f), f.x, false);
+  expect_close(c.name, got, ref, (double)c.N);
+}
+
 int main() {
   family_matrix(GlmFamily::BernoulliLogit);
   family_matrix(GlmFamily::PoissonLog);
@@ -2977,6 +3007,7 @@ int main() {
   check_concurrent_lgamma_factorial();
   check_env();
   check_stanlir_pass();
+  check_mixed_static_and_dyn();
   irglm::check_vectorize_then_fuse();
   check_linear_density_lift();
   check_rating_scale_models();

@@ -4792,6 +4792,86 @@ void check_cran_limit_cores_parfor_cap() {
 #endif
 }
 
+void check_segmented_over_64_carried() {
+  constexpr int64_t K = 80;
+  constexpr int64_t N = 24;  // 6 segments of 4 trips
+  auto m = std::make_shared<Module>();
+  m->data_pool.resize((size_t)N);
+  for (int64_t i = 0; i < N; ++i)
+    m->data_pool[(size_t)i] = 0.25 + 0.03 * (double)(i % 5);
+  Builder b(*m);
+  const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+  const ValueId theta = b.param(Type::vec(2), true, true);
+  const ValueId xs = b.data(Type::vec((int32_t)N), 0);
+  const ValueId t0 = b.extract(theta, {b.constant_i32(0)});
+  const ValueId t1 = b.extract(theta, {b.constant_i32(1)});
+  const ValueId c0 = b.constant(0.0);
+  const ValueId ci0 = b.constant_i32(0);
+  const ValueId ci4 = b.constant_i32(4);
+  std::vector<ValueId> inits((size_t)K, c0);
+  const auto out = b.for_loop(
+      ci0, b.constant_i32((int32_t)(N - 1)), inits,
+      [&](ValueId iv, const std::vector<ValueId>& st) {
+        const ValueId xi = b.extract(xs, {iv});
+        const ValueId is_reset =
+            b.cmp(CmpOp::Eq, b.binary(BinaryOp::IMod, iv, ci4), ci0);
+        const ValueId seed = b.binary(BinaryOp::Add, t0, xi);
+        std::vector<ValueId> next((size_t)K);
+        for (int64_t k = 0; k < K; ++k) {
+          const ValueId base = b.if_else(
+              is_reset, [&]() { return std::vector<ValueId>{seed}; },
+              [&]() { return std::vector<ValueId>{st[(size_t)k]}; })[0];
+          const ValueId upd = b.binary(
+              BinaryOp::Add, base,
+              b.binary(BinaryOp::Mul, t1, b.constant(0.01 * (double)(k + 1))));
+          next[(size_t)k] = upd;
+        }
+        b.target_add(b.binary(BinaryOp::Mul, next[0], next[(size_t)(K - 1)]));
+        return next;
+      });
+  (void)out;
+  b.set_results({});
+
+  const auto a = analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
+  expect_true(
+      "n_out=80 segmented loop accepted (>64 carried slots): " + a.reason,
+      a.safe);
+  expect_true("n_out=80 segmented loop has >= 2 segments",
+              a.segments.size() >= 2);
+  if (!a.safe) return;
+
+  auto serial_m = std::make_shared<Module>(*m);
+  auto par_m = std::make_shared<Module>(*m);
+  {
+    ChunkScope disable(ChunkLayer::Loop, -1);
+    expect_true("n_out=80 serial not outlined",
+                pass_outline_parfor_loops(*serial_m, fn) == 0);
+  }
+  {
+    ChunkScope force(ChunkLayer::Loop, 4);
+    expect_true("n_out=80 segmented loop outlined OP_PAR_FOR",
+                pass_outline_parfor_loops(*par_m, fn) == 1);
+  }
+
+  const std::vector<double> x{0.7, -0.4};
+  auto oprog =
+      compile_high_module(serial_m, fn, {LiveIn{"theta", 2, true, true}});
+  auto pprog = compile_high_module(par_m, fn, {LiveIn{"theta", 2, true, true}});
+  StanLirRunner orunner(oprog);
+  std::vector<double> og(2, 0.0);
+  const double olp = orunner.gradient(nullptr, x.data(), nullptr, og.data());
+
+  ReduceExecutionContext ctx(thread_safe_build() ? 4 : 1,
+                             ReduceExecutionContext::ParForOnly{});
+  StanLirRunner prunner(pprog);
+  std::vector<double> pg(2, 0.0);
+  const double plp = prunner.gradient(&ctx, x.data(), nullptr, pg.data());
+  expect_true("n_out=80 segmented lp parity", std::fabs(plp - olp) <= 1e-12);
+  for (size_t i = 0; i < x.size(); ++i)
+    expect_true("n_out=80 segmented grad[" + std::to_string(i) + "] parity",
+                std::fabs(pg[i] - og[i]) <= 1e-12);
+}
+
 int main() {
   check_analysis();
   check_bit_exact_parity(3);
@@ -4821,6 +4901,7 @@ int main() {
   check_segmented_nuts_bit_exact();
   check_segmented_soundness_regressions();
   check_serial_direct_and_comp_scatter();
+  check_segmented_over_64_carried();
   check_cran_limit_cores_parfor_cap();
   return finish("test_parfor_loops");
 }

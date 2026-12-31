@@ -838,6 +838,42 @@ void test_product_cancellation() {
               same_bits(got, eval(*on_j.ex, q)));
 }
 
+void test_mixed_static_and_dyn() {
+  using namespace stanli::ir;
+  Module m;
+  constexpr int N = 256, P = 16;
+  m.data_pool.resize((size_t)(N * P), 1.0);
+  // Two distinct rows repeated 128 times each (saves 4064 >= kMinProductSaved).
+  for (int j = 0; j < P; ++j)
+    for (int i = 0; i < N; ++i)
+      m.data_pool[(size_t)(j * N + i)] =
+          (i % 2 == 0) ? 1.0 + j : -0.5 * (j + 1);
+  Builder b(m);
+  const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+  // Unrelated dynamic allocation so has_dyn_types is true.
+  const ValueId buf =
+      b.dyn_alloc({b.constant_i32(4)}, Elem::F64, DynInitKind::Zero);
+  (void)b.dyn_store(buf, {b.constant_i32(0)}, b.constant(0.0));
+  const ValueId x = b.data(Type::mat(N, P), 0);
+  const ValueId beta = b.param(Type::vec(P), true, true);
+  const ValueId w = b.data(Type::vec(N), 0);
+  KernelSite site;
+  const bool bound =
+      bind_kernel_site(OP_MATVEC, 0, {N, P}, N, {N, P}, nullptr, &site);
+  expect_true("mixed static+dyn unique_row: OP_MATVEC bound", bound);
+  site.adjoint_mask = 0x2;
+  const ValueId mu =
+      b.call_kernel(b.add_site(std::move(site)), {x, beta}, {Type::vec(N)})[0];
+  b.target_add(b.reduce(ReduceOp::Sum, b.binary(BinaryOp::Mul, mu, w)));
+  b.set_results({});
+  expect_true("mixed static+dyn unique_row: has dyn types",
+              has_dyn_types(m, fn));
+  UniqueRowStats st;
+  const int changed = pass_unique_rows(m, fn, &st);
+  expect_true("mixed static+dyn unique_row: deduplicated static matmul",
+              changed == 1 && st.products_deduplicated == 1);
+}
+
 }  // namespace
 
 int main() {
@@ -852,6 +888,7 @@ int main() {
   test_poisson_scalar_outcome();
   test_product_range();
   test_product_cancellation();
+  test_mixed_static_and_dyn();
   std::printf("worst relative difference: lp %.3g, gradient %.3g\n", worst_lp,
               worst_grad);
   return finish("test_stanlir_unique_row");

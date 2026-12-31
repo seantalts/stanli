@@ -597,18 +597,23 @@ bool pure_kind(const Module& m, const Op& op) {
   return false;
 }
 
-bool pure_subtree(const Module& m, const Op& op, bool allow_throw) {
+bool pure_subtree(const Module& m, const Op& op, bool allow_throw,
+                  bool allow_reject, bool allow_check_index) {
   for (int k = 0; k < op.n_regions; ++k)
     for (OpId oi : m.region(op, k).ops) {
       const Op x = m.op(oi);
-      if (x.kind == OpKind::Yield) continue;
+      if (x.kind == OpKind::Yield ||
+          (allow_check_index && x.kind == OpKind::CheckIndex) ||
+          (allow_reject && x.kind == OpKind::Reject))
+        continue;
       if (!allow_throw && (x.flags & (kMayThrow | kKeepUnread))) return false;
       if (is_control(x.kind)) {
         if (x.kind == OpKind::For && (x.law & (kForReverse | kLoopPushTrip)))
           return false;
         if (x.kind == OpKind::While && (x.law & kLoopPushTrip)) return false;
         if (x.kind == OpKind::If && (x.law & kIfPushBit)) return false;
-        if (!pure_subtree(m, x, allow_throw)) return false;
+        if (!pure_subtree(m, x, allow_throw, allow_reject, allow_check_index))
+          return false;
         continue;
       }
       if (!pure_kind(m, x)) return false;

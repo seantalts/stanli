@@ -242,7 +242,9 @@ class IrGlmFuser {
     index();
     std::vector<OpId> sites;
     for (OpId oi : order_)
-      if (m_.op(oi).kind == OpKind::CallKernel) sites.push_back(oi);
+      if (m_.op(oi).kind == OpKind::CallKernel &&
+          !ir::op_tree_has_dyn(m_, m_.op(oi), reg_dyn_))
+        sites.push_back(oi);
     int fused = 0;
     for (OpId oi : sites)
       if (rows ? fuse_rows(oi) : fuse_one(oi)) {
@@ -291,6 +293,7 @@ class IrGlmFuser {
     op_region_.assign(m_.num_ops(), RegionId{});
     region_parent_.assign(m_.regions.size(), RegionId{});
     order_.clear();
+    reg_dyn_ = ir::compute_region_has_dyn(m_, m_.functions[fn_].body);
     walk(m_.functions[fn_].body, RegionId{});
     for (ValueId r : m_.functions[fn_].results) ++uses_[r.v];
   }
@@ -1009,6 +1012,7 @@ class IrGlmFuser {
   std::vector<OpId> def_;
   std::vector<RegionId> val_region_, op_region_, region_parent_;
   std::vector<uint32_t> uses_;
+  std::vector<uint8_t> reg_dyn_;
   std::vector<OpId> order_;
   mutable std::vector<uint32_t> cone_mark_;
   mutable uint32_t cone_gen_ = 0;
@@ -1506,18 +1510,14 @@ bool IrGlmFuser::fuse_rows(OpId oi) {
 int pass_fuse_glm_gather(ir::Module& m, uint32_t fn_idx,
                          const FuseGlmOptions& options) {
   if (!options.enabled || fn_idx >= m.functions.size()) return 0;
-  if (ir::is_post_ad_role(m.functions[fn_idx].role) ||
-      ir::has_dyn_types(m, fn_idx))
-    return 0;
+  if (ir::is_post_ad_role(m.functions[fn_idx].role)) return 0;
   return IrGlmFuser(m, fn_idx, options).run();
 }
 
 int pass_fuse_categorical_glm(ir::Module& m, uint32_t fn_idx) {
   if (fn_idx >= m.functions.size()) return 0;
   const ir::FunctionRole role = m.functions[fn_idx].role;
-  if (ir::is_post_ad_role(role) || role == ir::FunctionRole::Callback ||
-      ir::has_dyn_types(m, fn_idx))
-    return 0;
+  if (ir::is_post_ad_role(role) || role == ir::FunctionRole::Callback) return 0;
   // Only the batching passes make rows calls.
   if (std::none_of(m.sites.begin(), m.sites.end(), [](const ir::KernelSite& s) {
         return s.opcode == OP_CATEGORICAL && (s.variant & kCategoricalRows);

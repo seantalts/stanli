@@ -6032,6 +6032,97 @@ void test_hoist_shared_loop_cones() {
 
 }  // namespace
 
+void test_mixed_static_and_dyn_loop_tables() {
+  // Verify loop_data_tables + run_staged_loop_partial_eval still optimize
+  // an unrelated static loop in a function that also has a dynamic loop.
+  Prog p = build([](Builder& b) {
+    // Dynamic allocation + loop (must be left untouched).
+    const ValueId n_dyn = b.constant_i32(4);
+    const ValueId buf = b.dyn_alloc({n_dyn}, Elem::F64, DynInitKind::Zero);
+    const ValueId acc0 = b.constant(0.0);
+    const ValueId dyn_sum = b.for_loop(
+        b.constant_i32(0), b.constant_i32(3), {acc0},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          const ValueId v = b.dyn_load(buf, {iv});
+          return std::vector<ValueId>{b.binary(BinaryOp::Add, st[0], v)};
+        })[0];
+    // Static data-only loop over cos(k) that loop_data_tables folds.
+    const ValueId th = b.param(Type::scalar());
+    const ValueId static_sum = b.for_loop(
+        b.constant_i32(0), b.constant_i32(7), {acc0},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          const ValueId term = b.unary(UnaryOp::Cos, b.cast(CastOp::ToF64, iv));
+          return std::vector<ValueId>{b.binary(BinaryOp::Add, st[0], term)};
+        })[0];
+    b.target_add(b.binary(BinaryOp::Add, dyn_sum,
+                          b.binary(BinaryOp::Add, th, static_sum)));
+  });
+  expect_true("mixed static+dyn loop_tables: has dyn types",
+              has_dyn_types(p.m, p.fn));
+  const int changed = pass_loop_data_tables(p.m, p.fn, PassOptions{});
+  expect_true("mixed static+dyn loop_tables: static loop optimized",
+              changed > 0);
+  // Check numerical agreement against unoptimized copy.
+  Prog unopt = build([](Builder& b) {
+    const ValueId n_dyn = b.constant_i32(4);
+    const ValueId buf = b.dyn_alloc({n_dyn}, Elem::F64, DynInitKind::Zero);
+    const ValueId acc0 = b.constant(0.0);
+    const ValueId dyn_sum = b.for_loop(
+        b.constant_i32(0), b.constant_i32(3), {acc0},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          const ValueId v = b.dyn_load(buf, {iv});
+          return std::vector<ValueId>{b.binary(BinaryOp::Add, st[0], v)};
+        })[0];
+    const ValueId th = b.param(Type::scalar());
+    const ValueId static_sum = b.for_loop(
+        b.constant_i32(0), b.constant_i32(7), {acc0},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          const ValueId term = b.unary(UnaryOp::Cos, b.cast(CastOp::ToF64, iv));
+          return std::vector<ValueId>{b.binary(BinaryOp::Add, st[0], term)};
+        })[0];
+    b.target_add(b.binary(BinaryOp::Add, dyn_sum,
+                          b.binary(BinaryOp::Add, th, static_sum)));
+  });
+  double x = 0.5;
+  const auto eval_mod = [&](Module m) {
+    const auto ad = build_reverse_ad(m, p.fn);
+    lower_to_core(m);
+    InterpRunner r(m, ad, p.fn);
+    const double lp = r.forward(&x);
+    double g = 0.0;
+    r.backward(&g);
+    return std::make_pair(lp, g);
+  };
+  const auto want = eval_mod(unopt.m);
+  const auto got = eval_mod(p.m);
+  expect_true("mixed static+dyn loop_tables: lp parity",
+              std::fabs(got.first - want.first) <= 1e-12);
+  expect_true("mixed static+dyn loop_tables: grad parity",
+              std::fabs(got.second - want.second) <= 1e-12);
+
+  // Also exercise run_staged_loop_partial_eval() directly on a fresh copy so
+  // the per-loop gate at stanlir_loop_tables.cpp:4580 is covered.
+  Prog staged = unopt;
+  pass_detail::StagedLoopEvalOptions sopt;
+  sopt.slice_and_gather = true;
+  sopt.hoist_and_spec = true;
+  sopt.partition_selects = true;
+  sopt.fold_target_terms = true;
+  const pass_detail::StagedLoopEvalResult sr =
+      pass_detail::run_staged_loop_partial_eval(staged.m, staged.fn,
+                                                PassOptions{}, sopt, nullptr);
+  const int sr_total = sr.slice_and_gather_rewrites +
+                       sr.hoist_and_spec_rewrites + sr.partition_rewrites +
+                       sr.target_fold_rewrites;
+  expect_true("mixed static+dyn staged_loop_eval: static loop optimized",
+              sr_total > 0);
+  const auto got_staged = eval_mod(staged.m);
+  expect_true("mixed static+dyn staged_loop_eval: lp parity",
+              std::fabs(got_staged.first - want.first) <= 1e-12);
+  expect_true("mixed static+dyn staged_loop_eval: grad parity",
+              std::fabs(got_staged.second - want.second) <= 1e-12);
+}
+
 int main() {
   return run_pass_cases(
       "test_stanlir_passes_loops",
@@ -6083,5 +6174,7 @@ int main() {
           {"collapse_sym_cov_exp_loops", test_collapse_sym_cov_exp_loops},
           {"localize_dead_col_carried", test_localize_dead_col_carried},
           {"hoist_shared_loop_cones", test_hoist_shared_loop_cones},
+          {"mixed_static_and_dyn_loop_tables",
+           test_mixed_static_and_dyn_loop_tables},
       });
 }

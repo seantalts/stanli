@@ -29,16 +29,6 @@ using std::vector;
 
 namespace {
 
-void resolve_data_ptr(const Module& m, const PassOptions& opt,
-                      const double** data, int64_t* data_size) {
-  *data = opt.data_ptr;
-  *data_size = opt.data_size;
-  if (!*data && !m.data_pool.empty()) {
-    *data = m.data_pool.data();
-    *data_size = (int64_t)m.data_pool.size();
-  }
-}
-
 Type vec_type(int64_t n, Elem elem = Elem::F64, uint8_t flags = 0) {
   Type t = Type::vec((int32_t)n, elem);
   t.flags = flags;
@@ -53,15 +43,6 @@ Type scalar_type(Elem elem, uint8_t flags = 0) {
 
 bool is_int_double(double x) { return std::isfinite(x) && std::trunc(x) == x; }
 
-bool const_fwd_for(const Module& m, const FnInfo& I, OpId for_oi, int64_t* lo,
-                   int64_t* hi) {
-  if (for_oi.v >= I.op_region.size() || !I.op_region[for_oi.v].valid())
-    return false;
-  const Op fo = m.op(for_oi);
-  return !(fo.law & kForReverse) && fo.n_regions == 1 &&
-         for_bounds(m, I, fo, lo, hi) && *hi >= *lo;
-}
-
 int64_t extract_const_idx(const Module& m, const FnInfo& I, const Op& op) {
   return (op.kind == OpKind::Extract && op.n_in >= 2)
              ? const_flat_index(m, I, op, 1, op.n_in - 1, m.type(m.in(op, 0)))
@@ -69,16 +50,6 @@ int64_t extract_const_idx(const Module& m, const FnInfo& I, const Op& op) {
 }
 
 uint8_t static_flag(const Type& t) { return (uint8_t)(t.flags & kStaticVar); }
-
-bool same_shape_flags(const Type& a, const Type& b) {
-  return same_shape(a, b) && static_flag(a) == static_flag(b);
-}
-
-bool is_data_arg(const Module& m, const Op& op, const double* data,
-                 int64_t data_size) {
-  return op.kind == OpKind::Arg && data &&
-         (int64_t)op.aux + len(m, m.out(op, 0)) <= data_size;
-}
 
 bool is_gather2(const Op& op) {
   return op.kind == OpKind::Gather && op.n_in == 2 && op.n_out == 1;
@@ -90,11 +61,6 @@ bool has_flag(const vector<uint8_t>& v, size_t i) {
 
 bool has_any(const vector<uint8_t>& v) {
   return std::find(v.begin(), v.end(), 1) != v.end();
-}
-
-template <class Fn>
-void walk_op_regions(const Module& m, const Op& o, Fn&& fn) {
-  for (int k = 0; k < o.n_regions; ++k) walk_region(m, o.region_id(k), fn);
 }
 
 bool is_forced_if(const Module& m, const Op& op, ValueId cond, int force_val) {
@@ -155,18 +121,6 @@ int run_dead_code(Module& m, uint32_t fn_idx, PassStats* stats) {
   const int removed = dead_code(m, fn_idx);
   if (stats) stats->ops_removed += removed;
   return removed;
-}
-
-template <class Fn>
-void rewrite_regions(Module& m, RegionId root, Fn&& emit_op) {
-  vector<RegionId> regions;
-  walk_regions(m, root, [&](RegionId r) { regions.push_back(r); });
-  for (RegionId r : regions) {
-    vector<OpId> ops;
-    ops.reserve(m.region(r).ops.size());
-    for (OpId oi : m.region(r).ops) emit_op(oi, ops);
-    m.region(r).ops = std::move(ops);
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -288,6 +242,7 @@ class Recorder {
                                           st_ ? &st_->record_visits : nullptr);
     bind_.assign(m_.types.size(), kUnbound);
     stamp_.assign(m_.types.size(), 0);
+    reg_dyn_ = compute_region_has_dyn(m_, body);
     for (ValueId p : m_.functions[fn_].params) bind_[p.v] = kSelf;
     classify(body);
     outside(body);
@@ -365,6 +320,7 @@ class Recorder {
     class_.assign(m_.num_ops(), kOther);
     walk_region(m_, body, [&](OpId oi, RegionId) {
       const Op o = m_.op(oi);
+      if (op_tree_has_dyn(m_, o, reg_dyn_)) return;
       if (o.kind == OpKind::Const) {
         if (budget_ > 0 && ev_->run_counted(oi, &budget_)) {
           class_[oi.v] = kConst;
@@ -391,6 +347,10 @@ class Recorder {
 
   void outside_op(OpId oi, RegionId r) {
     const Op o = m_.op(oi);
+    if (op_tree_has_dyn(m_, o, reg_dyn_)) {
+      set_outs_self(o);
+      return;
+    }
     double c = 0;
     switch (o.kind) {
       case OpKind::For:
@@ -1583,6 +1543,7 @@ class Recorder {
   int64_t budget_ = 0, cap_ = 0;
   std::unique_ptr<FoldEvaluator> ev_;
   std::unique_ptr<StageMap> stage_;
+  vector<uint8_t> reg_dyn_;
   vector<int32_t> bind_;
   vector<uint32_t> stamp_;  // the recording that bound each value
   uint32_t epoch_ = 0;
@@ -2421,7 +2382,7 @@ int fuse_const_gathers(Module& m, uint32_t fn_idx, int64_t* rem_doubles) {
   for (OpId oi : I.ops) {
     if (has_flag(claimed_ops, oi.v)) continue;
     const Op g2 = m.op(oi);
-    if (!is_gather2(g2)) continue;
+    if (!is_gather2(g2) || op_tree_has_dyn(m, g2, I.region_has_dyn)) continue;
     ValueId src2 = m.in(g2, 0);
     vector<int32_t> idx2;
     if (!const_gather_indices(g2, len(m, src2), &idx2)) continue;
@@ -2636,7 +2597,10 @@ int run_trip_slice_and_gather_rewrites(Module& m, uint32_t fn_idx,
     slice_changes += delta;
     return true;
   };
+  const vector<uint8_t> reg_dyn =
+      compute_region_has_dyn(m, m.functions[fn_idx].body);
   for (auto it = fors.rbegin(); it != fors.rend(); ++it) {
+    if (op_tree_has_dyn(m, m.op(*it), reg_dyn)) continue;
     const int h = hoist_trip_slices(m, fn_idx, *it, ensure_I(), cached_alias);
     if (record_change(h)) dead_code(m, fn_idx);
     const int g = gather_copy_loop(m, fn_idx, *it, ensure_I(), opt, &rem_evals,
@@ -2677,7 +2641,7 @@ int loop_data_tables_with_budget(Module& m, uint32_t fn_idx,
                                  const PassOptions& opt,
                                  const LoopTableOptions& topt, PassStats* stats,
                                  PrepEvalBudget* budget) {
-  if (fn_idx >= m.functions.size() || has_dyn_types(m, fn_idx)) return 0;
+  if (fn_idx >= m.functions.size()) return 0;
   LoopTableOptions eff_topt = topt;
   if (budget) {
     eff_topt.max_evals =
@@ -3007,34 +2971,16 @@ int pass_hoist_trip_slices_and_gathers(Module& m, uint32_t fn_idx,
 
 namespace {
 
-bool data_subtree_impl(const Module& m, const Op& op, bool allow_reject) {
-  for (int k = 0; k < op.n_regions; ++k)
-    for (OpId oi : m.region(op, k).ops) {
-      const Op x = m.op(oi);
-      if (x.kind == OpKind::Yield || x.kind == OpKind::CheckIndex ||
-          (allow_reject && x.kind == OpKind::Reject))
-        continue;
-      if (is_control(x.kind)) {
-        if (x.kind == OpKind::For && (x.law & (kForReverse | kLoopPushTrip)))
-          return false;
-        if (x.kind == OpKind::While && (x.law & kLoopPushTrip)) return false;
-        if (x.kind == OpKind::If && (x.law & kIfPushBit)) return false;
-        if (!data_subtree_impl(m, x, allow_reject)) return false;
-        continue;
-      }
-      if (!pure_kind(m, x)) return false;
-    }
-  return true;
-}
-
 bool data_pure_subtree(const Module& m, const Op& op) {
-  return data_subtree_impl(m, op, /*allow_reject=*/false);
+  return pure_subtree(m, op, /*allow_throw=*/true, /*allow_reject=*/false,
+                      /*allow_check_index=*/true);
 }
 
 // Like data_pure_subtree, but also permits OpKind::Reject (throwing domain
 // checks) for zero-table check-loop elimination and O(1) data reductions.
 bool data_check_only_subtree(const Module& m, const Op& op) {
-  return data_subtree_impl(m, op, /*allow_reject=*/true);
+  return pure_subtree(m, op, /*allow_throw=*/true, /*allow_reject=*/true,
+                      /*allow_check_index=*/true);
 }
 
 bool all_slices_identical(const vector<double>& data, int64_t T,
@@ -3061,6 +3007,7 @@ class LoopDataHoistAndSpec {
   int run() {
     if (budget_->eval_ops >= budget_->max_eval_ops) return 0;
     const RegionId body = m_.functions[fn_].body;
+    reg_dyn_ = compute_region_has_dyn(m_, body);
     {
       const vector<OpId> top_ops = m_.region(body).ops;
       ev_ = std::make_unique<FoldEvaluator>(m_, data_, top_ops,
@@ -3080,7 +3027,7 @@ class LoopDataHoistAndSpec {
       walk_region(m_, body, [&](OpId oi, RegionId) {
         if (budget_->eval_ops >= budget_->max_eval_ops) return;
         const Op op = m_.op(oi);
-        if (op.n_out != 1) return;
+        if (op.n_out != 1 || op_tree_has_dyn(m_, op, reg_dyn_)) return;
         const ValueId y = m_.out(op, 0);
         const bool is_const = op.kind == OpKind::Const;
         if ((is_const || is_data_arg(m_, op, data_, data_size_)) &&
@@ -3341,6 +3288,7 @@ class LoopDataHoistAndSpec {
         continue;
       if (can_drop_top_check && op.kind == OpKind::If && op.n_out == 0 &&
           !(op.law & kIfPushBit) && !(op.flags & kKeepUnread) &&
+          !op_tree_has_dyn(m_, op, reg_dyn_) &&
           data_check_only_subtree(m_, op)) {
         OpReads reads;
         bool ok_reads = lookup_op_reads(op, sc, &reads) && reads.all_uniform;
@@ -3363,6 +3311,7 @@ class LoopDataHoistAndSpec {
   }
 
   void walk_op(OpId oi, const Op& op, RegionId r, Scope& sc) {
+    if (op_tree_has_dyn(m_, op, reg_dyn_)) return;
     if (op.kind == OpKind::CheckIndex) {
       const ValueId in_v = m_.in(op, 0);
       const ValEntry* idx_v = lookup(in_v, sc);
@@ -4014,6 +3963,7 @@ class LoopDataHoistAndSpec {
   uint32_t fn_;
   PassStats* stats_;
   const StageMap& stage_;
+  vector<uint8_t> reg_dyn_;
   const double* data_ = nullptr;
   int64_t data_size_ = 0;
   PrepEvalBudget* budget_ = nullptr;
@@ -4259,6 +4209,7 @@ int partition_data_select_loops_once(Module& m, uint32_t fn_idx,
     for (OpId li : I.ops) {
       if (budget.eval_exhausted()) break;
       const Op loop = m.op(li);
+      if (op_tree_has_dyn(m, loop, I.region_has_dyn)) continue;
       int64_t lo = 0, hi = -1;
       if (!const_fwd_for(m, I, li, &lo, &hi) || !fits_i32(lo) ||
           !fits_i32(hi) ||
@@ -4577,7 +4528,7 @@ StagedLoopEvalResult run_staged_loop_partial_eval(
     const StagedLoopEvalOptions& sopt, PrepEvalBudget* budget,
     PassStats* stats) {
   StagedLoopEvalResult res;
-  if (fn_idx >= m.functions.size() || has_dyn_types(m, fn_idx)) return res;
+  if (fn_idx >= m.functions.size()) return res;
   if (is_post_ad_role(m.functions[fn_idx].role)) return res;
 
   PrepEvalBudget local_budget;
