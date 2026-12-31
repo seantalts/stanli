@@ -543,6 +543,7 @@
     "rank": "tests/fixtures/sort_functions.stan; data and parameter inputs in transformed data, model, and generated quantities; CmdStan references in sized_functions_references.json.gz",
     "scale_matrix_exp_multiply": "tests/fixtures/library_functions.stan; CmdStan references in sized_functions_references.json.gz",
     "solve_lyapunov": "tests/test_lyapunov.cpp exercises real Bartels-Stewart OP_SOLVE_LYAPUNOV on interp and native JIT including pullbacks, edge cases, and error checks",
+    "solve_sylvester": "tests/test_complex.cpp and tests/test_complex_linalg.cpp exercise OP_SOLVE_SYLVESTER on interp and native JIT including pullbacks, edge cases, and error checks",
     "sort_asc": "tests/fixtures/sort_functions.stan; data and parameter inputs in transformed data, model, and generated quantities; CmdStan references in sized_functions_references.json.gz",
     "sort_desc": "tests/fixtures/sort_functions.stan; data and parameter inputs in transformed data, model, and generated quantities; CmdStan references in sized_functions_references.json.gz",
     "sort_indices_asc": "tests/fixtures/sort_functions.stan; data and parameter inputs in transformed data, model, and generated quantities; CmdStan references in sized_functions_references.json.gz",
@@ -563,7 +564,8 @@
     "wiener_lccdf_unnorm": "tests/fixtures/wiener_cdf_forms.stan; four- and seven-parameter forms, with and without precision, in transformed data, graph, and runtime-control lowering against Stan Math in test_lower",
     "wiener_lcdf_unnorm": "tests/fixtures/wiener_cdf_forms.stan; four- and seven-parameter forms, with and without precision, in transformed data, graph, and runtime-control lowering against Stan Math in test_lower",
     "yule_simon_rng": "tests/fixtures/library_functions.stan; CmdStan references in sized_functions_references.json.gz",
-    "zeros_array": "generated tests/fixtures/builtin_signatures fixtures execute every registered constructor overload in transformed data, graph, runtime-control, and generated-quantities contexts"
+    "zeros_array": "generated tests/fixtures/builtin_signatures fixtures execute every registered constructor overload in transformed data, graph, runtime-control, and generated-quantities contexts",
+    "zip_index": "tests/test_stanlir_lower.cpp (parity_builtins_source) exercises interp and native JIT lowering including error checks and pullbacks"
   },
   "models": {
     "containers": {

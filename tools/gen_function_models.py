@@ -71,6 +71,8 @@ def render(stanc_path=None):
     signatures = inventory.signatures
     candidates = {}
     for spec in generated_inventory(inventory):
+        if hasattr(spec, "helper_definitions"):
+            continue
         if rows.get(spec.inventory_id, {}).get("status") != "verified":
             continue
         candidates.setdefault(spec.signature.name, []).append(spec)
@@ -282,7 +284,7 @@ def render(stanc_path=None):
             "exercise pure-double complex linalg dispatch on interpreter and "
             "JIT against CmdStan and finite differences"
         )
-    for name in ("modulus", "symmetrize_from_lower_tri"):
+    for name in ("modulus", "symmetrize_from_lower_tri", "zip_index"):
         focused[name] = (
             "tests/test_stanlir_lower.cpp (parity_builtins_source) exercises "
             "interp and native JIT lowering including error checks and pullbacks"
@@ -290,6 +292,11 @@ def render(stanc_path=None):
     focused["solve_lyapunov"] = (
         "tests/test_lyapunov.cpp exercises real Bartels-Stewart OP_SOLVE_LYAPUNOV "
         "on interp and native JIT including pullbacks, edge cases, and error checks"
+    )
+    focused["solve_sylvester"] = (
+        "tests/test_complex.cpp and tests/test_complex_linalg.cpp exercise "
+        "OP_SOLVE_SYLVESTER on interp and native JIT including pullbacks, edge "
+        "cases, and error checks"
     )
     focused["generate_laplace_options"] = (
         "tests/stanc3_good/function-signatures/math/functions/generate_laplace_options.stan "
