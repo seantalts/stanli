@@ -350,13 +350,8 @@ struct OdeCall {
   std::vector<double> y0, theta, t0, ts, controls;
 };
 
-std::vector<std::vector<double>> ode_inputs(const OdeSpec& spec,
-                                            const OdeCall& c) {
-  std::vector<std::vector<double>> in{c.y0, c.theta};
-  if (!spec.legacy) {
-    in.push_back(c.t0);
-    in.push_back(c.ts);
-  }
+std::vector<std::vector<double>> ode_inputs(const OdeSpec&, const OdeCall& c) {
+  std::vector<std::vector<double>> in{c.y0, c.theta, c.t0, c.ts};
   if (!c.controls.empty()) in.push_back(c.controls);
   return in;
 }
@@ -376,9 +371,8 @@ Result ode_oracle(const OdeSpec& spec, const OdeCall& c,
   r.adj.assign(inputs.size(), {});
   for (size_t k = 0; k < inputs.size(); ++k)
     if ((active >> k) & 1u) r.adj[k].assign(inputs[k].size(), 0.25);
-  const bool runtime_times = !spec.legacy;
-  const std::vector<double> ts_values = runtime_times ? c.ts : spec.ts;
-  const double t0_value = runtime_times ? c.t0[0] : spec.t0;
+  const std::vector<double>& ts_values = c.ts;
+  const double t0_value = c.t0[0];
   try {
     CallbackRunner runner(spec.prog);
     stan::math::nested_rev_autodiff nested;
@@ -425,17 +419,15 @@ Result ode_oracle(const OdeSpec& spec, const OdeCall& c,
       for (Eigen::Index k = 0; k < v.size(); ++k) flat.push_back(v(k));
     for (const T& v : flat) r.value.push_back(stan::math::value_of(v));
     if constexpr (Y || Th || T0 || Ts) {
-      const int64_t W = S + P + (runtime_times ? 1 + N : 0);
+      const int64_t W = S + P + 1 + N;
       std::vector<T_t0> t0_list{t0};
       const std::vector<double> J = jacobian_rows(flat, W, [&](double* row) {
         // y0 here: the promoted copy Stan Math differentiates when only t0
         // is active is a new var, so y0's own adjoint stays zero.
         harvest(row, y0_list);
         harvest(row + S, theta);
-        if (runtime_times) {
-          harvest(row + S + P, t0_list);
-          harvest(row + S + P + 1, ts);
-        }
+        harvest(row + S + P, t0_list);
+        harvest(row + S + P + 1, ts);
       });
       std::vector<int64_t> offsets{0, S, S + P, S + P + 1};
       std::vector<std::vector<double>> adj;
@@ -466,13 +458,15 @@ Result ode_oracle_masked(const OdeSpec& spec, const OdeCall& c,
 void check_ode_site(const std::string& label, const ir::KernelSite& site,
                     const OdeSpec& spec, const OdeCall& call, bool all_masks) {
   const auto inputs = ode_inputs(spec, call);
-  const size_t N = spec.legacy ? spec.ts.size() : call.ts.size();
+  const size_t N = call.ts.size();
   const std::vector<double> w = weights_for(call.y0.size() * N);
-  const int n_masks = spec.legacy ? 4 : 16;
+  const int n_masks = 16;
   for (int mask = 0; mask < n_masks; ++mask) {
     if (!all_masks && mask != 0 && mask != n_masks - 1) continue;
     if (!call.controls.empty() && mask != 0) continue;
     const Result want = ode_oracle_masked(spec, call, w, (uint8_t)mask);
+    expect_true(label + " mask " + std::to_string(mask) + " oracle succeeded",
+                want.error.empty());
     for (bool with_state : {true, false}) {
       const Result got = run_kernel(site, &spec, (uint8_t)mask, inputs,
                                     (uint8_t)mask, w, with_state);
@@ -493,7 +487,7 @@ void ode_errors(const std::string& label, const ir::KernelSite& site,
                 const OdeSpec& spec, const OdeCall& good) {
   const auto check = [&](const std::string& what, const OdeSpec& s,
                          const OdeCall& c, uint8_t mask) {
-    const size_t N = s.legacy ? s.ts.size() : c.ts.size();
+    const size_t N = c.ts.size();
     const std::vector<double> w = weights_for(c.y0.size() * N);
     const Result want = ode_oracle_masked(s, c, w, mask);
     expect_true(label + " " + what + " fails in Stan Math",
@@ -503,17 +497,15 @@ void ode_errors(const std::string& label, const ir::KernelSite& site,
     expect_same(label + " " + what + " mask " + std::to_string(mask), got,
                 want);
   };
-  const uint8_t full = spec.legacy ? 3 : 15;
+  const uint8_t full = 15;
   for (uint8_t mask : {(uint8_t)0, (uint8_t)1, (uint8_t)2, full}) {
-    if (!spec.legacy) {
-      OdeCall c = good;
-      std::swap(c.ts[0], c.ts[1]);
-      check("unsorted times", spec, c, mask);
-      c = good;
-      c.t0[0] = c.ts[0] + 0.5;
-      check("late initial time", spec, c, mask);
-    }
     OdeCall c = good;
+    std::swap(c.ts[0], c.ts[1]);
+    check("unsorted times", spec, c, mask);
+    c = good;
+    c.t0[0] = c.ts[0] + 0.5;
+    check("late initial time", spec, c, mask);
+    c = good;
     c.y0[0] = std::numeric_limits<double>::infinity();
     check("infinite initial state", spec, c, mask);
     c = good;
@@ -623,7 +615,8 @@ model {
   for (const ir::KernelSite* site : sites) {
     const auto& spec = *static_cast<const OdeSpec*>(site->udata.get());
     if (!spec.prog) continue;
-    OdeCall c{{1.0, -0.4}, {}, {}, {}, {}};
+    expect_eq("legacy ODE site passes 4 inputs", (double)site->n_in, 4.0);
+    OdeCall c{{1.0, -0.4}, {}, {0.0}, {0.5, 1.0, 2.0}, {}};
     c.theta.assign((size_t)site->in_len[1], 0.0);
     for (size_t i = 0; i < c.theta.size(); ++i) c.theta[i] = 0.35 + 0.2 * i;
     const std::string label =

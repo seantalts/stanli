@@ -1124,6 +1124,10 @@ class GeneratorTests(unittest.TestCase):
             "min(matrix) => real\n"
             "algebra_solver((vector, vector, data array[] real, data array[] int) => vector, "
             "vector, vector, array[] real, array[] int) => vector\n"
+            "integrate_ode_rk45((real, array[] real, array[] real, data array[] real, data array[] int) => array[] real, "
+            "array[] real, real, array[] real, array[] real, array[] real, array[] int) => array[,] real\n"
+            "block(matrix, int, int, int, int) => matrix\n"
+            "segment(array[] vector, int, int) => array[] vector\n"
             "quantile(vector, real) => real\n"
             "linspaced_vector(int, real, real) => vector\n"
             "hmm_hidden_state_prob(matrix, matrix, vector) => matrix\n",
@@ -1131,7 +1135,7 @@ class GeneratorTests(unittest.TestCase):
         specs = {spec.inventory_id: spec for spec in generated_inventory(inventory)}
         # Data-only signatures (quantile, linspaced_vector, hmm_hidden_state_prob)
         # are semantically inapplicable and not generated.
-        self.assertEqual(len(specs), 8)
+        self.assertEqual(len(specs), 11)
         for spec in specs.values():
             self.assertIsInstance(spec, StructuredCaseSpec)
         self.assertEqual(specs["qr_Q(matrix)=>matrix"].parameter_count, 6)
@@ -1140,6 +1144,19 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(
             specs["normal_id_glm_lpdf(real,vector,real,vector,real)=>real"].parameter_count,
             6)
+        # ODE probe differentiates wrt y0(2), t0(1), ts(2), theta(2) = 7 lanes.
+        ode_id = ("integrate_ode_rk45((real,array[]real,array[]real,"
+                  "data array[]real,data array[]int)=>array[]real,"
+                  "array[]real,real,array[]real,array[]real,array[]real,"
+                  "array[]int)=>array[,]real")
+        self.assertEqual(specs[ode_id].parameter_count, 7)
+        # Non-identity slice probes exclude outer/unused lanes explicitly.
+        self.assertEqual(specs["block(matrix,int,int,int,int)=>matrix"].parameter_count, 9)
+        self.assertEqual(specs["block(matrix,int,int,int,int)=>matrix"].expected_zero_lanes,
+                         (0, 1, 2, 3, 6))
+        self.assertEqual(specs["segment(array[]vector,int,int)=>array[]vector"].parameter_count, 8)
+        self.assertEqual(specs["segment(array[]vector,int,int)=>array[]vector"].expected_zero_lanes,
+                         (0, 1, 6, 7))
         shard = make_scalar_shards(tuple(specs.values()), shard_size=16)[0]
         self.assertIn("conformance_make_simplex3(", shard.source)
         self.assertIn("conformance_make_sym_spd2(", shard.source)

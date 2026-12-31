@@ -923,13 +923,16 @@ def _plan_hof(sig: Signature) -> Optional[Tuple[Tuple[_ArgPlan, ...], str]]:
 
     if name.startswith("integrate_ode"):
         # (f, y0, t0, ts, theta, x_r, x_i[, rel_tol, abs_tol, max_steps])
-        # Note: t0 and ts are data-only in legacy integrate_ode*.
+        # t0 and ts are AutoDiffable with wide separation (0.0 < 0.5 < 1.1) so
+        # ordering holds across all perturbations and every time lane has a
+        # nonzero gradient.
         plans = [
             _inline_literal_plan("conformance_ode_fn", ("conformance_ode_fn",)),
             _make_plain_real_plan(sig.arguments[1], array_dims=(2,),
                                   centers_seq=(1.1, 0.7)),
-            _inline_literal_plan("0.0"),
-            _inline_literal_plan("{0.5, 1.0}"),
+            _make_plain_real_plan(sig.arguments[2], centers_seq=(0.0,)),
+            _make_plain_real_plan(sig.arguments[3], array_dims=(2,),
+                                  centers_seq=(0.5, 1.1)),
             _make_plain_real_plan(sig.arguments[4], array_dims=(2,),
                                   centers_seq=(0.4, 0.3)),
             _inline_literal_plan("{0.0}"),
@@ -1099,11 +1102,15 @@ def _plan_container_builtin(
         ), "container:zip_index"
 
     if name == "block":
+        # Extract proper bottom-right 2x2 subblock (rows 2..3, cols 2..3) of a
+        # 3x3 matrix; row 1 (0,1,2) and col 1 entries (3,6) are excluded.
         return (
-            _make_plain_real_plan(args[0], mat_shape=(2, 2),
-                                  centers_seq=WELL_COND_2X2),
-            _inline_literal_plan("1"),
-            _inline_literal_plan("1"),
+            _make_plain_real_plan(
+                args[0], mat_shape=(3, 3),
+                centers_seq=(0.4, 1.1, -0.3, 0.8, 2.1, 0.35, -0.6, -0.45, 1.65),
+                zero_lanes=(0, 1, 2, 3, 6)),
+            _inline_literal_plan("2"),
+            _inline_literal_plan("2"),
             _inline_literal_plan("2"),
             _inline_literal_plan("2"),
         ), "container:block"
@@ -1141,9 +1148,33 @@ def _plan_container_builtin(
         ), "container:symmetrize_from_lower_tri"
 
     if name in ("head", "tail", "segment"):
-        p0 = _make_plain_real_plan(args[0], vec_len=2, mat_shape=(2, 2))
+        # Use proper subsets on larger outer extents so slicing cannot collapse
+        # to identity: head(3 -> 2), tail(3 -> 2), segment(4 -> [2..3]).
+        arg0 = args[0]
+        rank, atom = _unwrap_array(arg0)
+        assert isinstance(atom, AtomicType)
+        outer = 4 if name == "segment" else 3
+        if rank > 0:
+            adims = (outer,) + (1,) * (rank - 1)
+            vlen = 2
+            leaf_lanes = (1 if atom.name == "real"
+                          else (2 if atom.name in ("vector", "row_vector") else 4))
+        else:
+            adims = None
+            vlen = outer
+            leaf_lanes = 1
+        if name == "head":
+            zero_lanes = tuple(range(2 * leaf_lanes, 3 * leaf_lanes))
+        elif name == "tail":
+            zero_lanes = tuple(range(0, leaf_lanes))
+        else:
+            zero_lanes = (tuple(range(0, leaf_lanes))
+                          + tuple(range(3 * leaf_lanes, 4 * leaf_lanes)))
+        p0 = _make_plain_real_plan(arg0, vec_len=vlen, mat_shape=(2, 2),
+                                   array_dims=adims, zero_lanes=zero_lanes)
         if name == "segment":
-            return (p0, _inline_literal_plan("1"), _inline_literal_plan("2")), f"container:{name}"
+            return (p0, _inline_literal_plan("2"),
+                    _inline_literal_plan("2")), f"container:{name}"
         return (p0, _inline_literal_plan("2")), f"container:{name}"
 
     if name == "rep_vector" or name == "rep_row_vector":
