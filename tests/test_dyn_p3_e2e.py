@@ -427,6 +427,38 @@ model {
         )
     print("PASS dyn_map_rect_var_shard_out matches independent oracle")
 
+    # 10. Rank-3 dynamic array indexed at t[i] (2D DynView + AdjAccum::DynViewPull).
+    r3_view_code = """
+data { int max_d; }
+parameters { real s1; real s2; real s3; real x; }
+model {
+  int a = (s1 > 0.5) ? 3 : ((s1 < -0.5) ? 0 : 2);
+  int b = (s2 > 0.0) ? 3 : 2;
+  int c = (s3 > 0.0) ? 2 : 1;
+  array[a, b, c] real t;
+  for (i in 1:a) for (j in 1:b) for (k in 1:c)
+    t[i, j, k] = x + 0.1 * i;
+  real acc = 0.0;
+  for (i in 1:a) {
+    array[b, c] real sl = t[i];
+    for (j in 1:b) for (k in 1:c)
+      acc += sl[j, k];
+  }
+  target += acc + 0.0 * max_d;
+}
+"""
+    check_parity(sc, "dyn_rank3_view_pull", r3_view_code, '{"max_d": 3}')
+
+    # 11. Data-sized rank-5 array falls through to static lowering (no rank > 4 refusal).
+    r5_static_code = """
+data { int d_int; }
+parameters { array[d_int, 2, 1] matrix[2, 1] m5; }
+model {
+  target += m5[1, 1, 1, 1, 1] + m5[d_int, 2, 1, 2, 1];
+}
+"""
+    check_parity(sc, "static_rank5_matrix_array", r5_static_code, '{"d_int": 2}')
+
     print("ALL P3-A/B/C E2E TESTS PASSED!")
     return 0
 

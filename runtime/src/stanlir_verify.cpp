@@ -929,8 +929,8 @@ struct Verifier {
         const Type& t2 = m.type(m.in(op, 2));
         const Type& t3 = m.type(m.in(op, 3));
         if (t0.rank < 1 || !dyn_or_static_shape_compat(t0, t1) ||
-            !t2.is_dyn() || t2.rank != 1 || t2.elem != t0.elem ||
-            t3.rank != 0 || t3.elem != Elem::I32)
+            !t2.is_dyn() || t2.rank < 1 || t2.rank > t0.rank ||
+            t2.elem != t0.elem || t3.rank != 0 || t3.elem != Elem::I32)
           return fail("AdjAccum::DynViewPull operand type/rank/shape mismatch",
                       fn_id, r, oi);
         break;

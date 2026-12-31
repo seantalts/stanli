@@ -615,13 +615,6 @@ bool Lowerer::try_dyn_declare(const Stmt& s) {
   if (!is_vec && !is_mat && !is_arr) return false;
   const ViewKind leaf = is_arr ? leaf_of_base(type.elem_base) : ViewKind::Flat;
   if (type.dims.empty()) return false;
-  if (type.dims.size() > 4) {
-    if (!std::all_of(type.dims.begin(), type.dims.end(), [&](const Expr& d) {
-          return is_pure_static_known_int(d);
-        }))
-      refuse("dynamic container rank > 4 is not supported");
-    return false;
-  }
   if (std::all_of(type.dims.begin(), type.dims.end(),
                   [&](const Expr& d) { return is_pure_static_known_int(d); }))
     return false;
@@ -651,6 +644,10 @@ bool Lowerer::try_dyn_declare(const Stmt& s) {
   if (!any_runtime) {
     restore_snapshot(*snap.at);
     return false;
+  }
+  if (type.dims.size() > 4) {
+    restore_snapshot(*snap.at);
+    refuse("dynamic container rank > 4 is not supported");
   }
   const ViewKind kind = is_mat   ? ViewKind::Matrix
                         : is_arr ? ViewKind::Array
