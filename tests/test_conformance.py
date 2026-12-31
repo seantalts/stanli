@@ -2008,6 +2008,7 @@ HP_UNCOVERED_STDLIB = frozenset({
     "rayleigh_cdf", "rayleigh_lccdf", "rayleigh_lcdf",
     "skew_double_exponential_cdf", "skew_double_exponential_lccdf",
     "skew_double_exponential_lcdf",
+    "skew_normal_cdf", "skew_normal_lccdf", "skew_normal_lcdf",
     "yule_simon_lpmf",
 })
 
@@ -2188,7 +2189,7 @@ class LiveMpmathTests(unittest.TestCase):
         for name, ints, reals in re.findall(
                 r"X\(OP_\w+,\s*(\w+),\s*(\d+),\s*(\d+)\)", lpmf):
             arities[name] = (int(ints), int(reals))
-        self.assertEqual(len(arities), 93)
+        self.assertEqual(len(arities), 96)
         uncovered = set()
         for name, (ints, reals) in sorted(arities.items()):
             if not has_hp_evaluator(name):

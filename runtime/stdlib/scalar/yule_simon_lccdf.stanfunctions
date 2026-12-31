@@ -1,0 +1,12 @@
+// yule_simon_lccdf(n | alpha), after Stan Math's
+// prim/prob/yule_simon_lccdf.hpp.
+real yule_simon_lccdf(int n, real alpha) {
+  if (any_empty()) return 0;
+  check_positive_finite("yule_simon_lccdf", "Shape parameter", alpha);
+  if (n == 2147483647) return negative_infinity();
+  real in_range = n >= 1 ? 1.0 : 0.0;
+  real n_safe = in_range != 0.0 ? n : 1.0;
+  real ap1 = alpha + 1.0;
+  real lp = lgamma(ap1) + lgamma(n_safe + 1.0) - lgamma(n_safe + ap1);
+  return in_range != 0.0 ? lp : 0.0;
+}

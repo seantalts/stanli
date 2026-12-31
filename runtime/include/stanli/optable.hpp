@@ -280,10 +280,7 @@ double cold_binomial_coefficient_log(double n, double k);
 #define STANLI_SCALAR_CDF_LIST_B(X)                                 \
   X(OP_SCALED_INV_CHI_SQUARE_CDF, scaled_inv_chi_square_cdf, 3)     \
   X(OP_SCALED_INV_CHI_SQUARE_LCCDF, scaled_inv_chi_square_lccdf, 3) \
-  X(OP_SCALED_INV_CHI_SQUARE_LCDF, scaled_inv_chi_square_lcdf, 3)   \
-  X(OP_SKEW_NORMAL_CDF, skew_normal_cdf, 4)                         \
-  X(OP_SKEW_NORMAL_LCCDF, skew_normal_lccdf, 4)                     \
-  X(OP_SKEW_NORMAL_LCDF, skew_normal_lcdf, 4)
+  X(OP_SCALED_INV_CHI_SQUARE_LCDF, scaled_inv_chi_square_lcdf, 3)
 
 // Elementary CDF/LCDF/LCCDFs that the Stan standard library defines
 // (runtime/stdlib/scalar), with no kernel, as above.
@@ -341,16 +338,26 @@ double cold_binomial_coefficient_log(double n, double k);
   X(OP_DOUBLE_EXPONENTIAL_LCCDF, double_exponential_lccdf, 3)           \
   X(OP_BETA_PROPORTION_LCCDF, beta_proportion_lccdf, 3)                 \
   X(OP_BETA_PROPORTION_LCDF, beta_proportion_lcdf, 3)                   \
+  X(OP_SKEW_NORMAL_CDF, skew_normal_cdf, 4)                             \
+  X(OP_SKEW_NORMAL_LCCDF, skew_normal_lccdf, 4)                         \
+  X(OP_SKEW_NORMAL_LCDF, skew_normal_lcdf, 4)                           \
   X(OP_STUDENT_T_CDF, student_t_cdf, 4)                                 \
   X(OP_STUDENT_T_LCCDF, student_t_lccdf, 4)                             \
   X(OP_STUDENT_T_LCDF, student_t_lcdf, 4)
 
 // Integer-outcome CDF/LCDFs that the Stan standard library defines
 // (runtime/stdlib/scalar), with no C++ kernel and no additive-merge trait.
-#define STANLI_STDLIB_INT_CDF_LIST(X)        \
-  X(OP_BERNOULLI_CDF, bernoulli_cdf, 1, 1)   \
-  X(OP_BERNOULLI_LCDF, bernoulli_lcdf, 1, 1) \
-  X(OP_YULE_SIMON_CDF, yule_simon_cdf, 1, 1)
+#define STANLI_STDLIB_INT_CDF_LIST(X)                \
+  X(OP_BERNOULLI_CDF, bernoulli_cdf, 1, 1)           \
+  X(OP_BERNOULLI_LCCDF, bernoulli_lccdf, 1, 1)       \
+  X(OP_BERNOULLI_LCDF, bernoulli_lcdf, 1, 1)         \
+  X(OP_BINOMIAL_CDF, binomial_cdf, 2, 1)             \
+  X(OP_BINOMIAL_LCCDF, binomial_lccdf, 2, 1)         \
+  X(OP_BINOMIAL_LCDF, binomial_lcdf, 2, 1)           \
+  X(OP_NEG_BINOMIAL_2_CDF, neg_binomial_2_cdf, 1, 2) \
+  X(OP_YULE_SIMON_CDF, yule_simon_cdf, 1, 1)         \
+  X(OP_YULE_SIMON_LCCDF, yule_simon_lccdf, 1, 1)     \
+  X(OP_YULE_SIMON_LCDF, yule_simon_lcdf, 1, 1)
 
 #define STANLI_STDLIB_CDF_LIST(X) \
   STANLI_STDLIB_CDF_LIST_A(X)     \
@@ -373,19 +380,15 @@ double cold_binomial_coefficient_log(double n, double k);
 // down, so those three keep waiting for a layout rather than a list line.
 // The binomials carry a second int group and have their own list below.
 #define STANLI_INT_CDF_LIST(X)                              \
-  X(OP_BERNOULLI_LCCDF, bernoulli_lccdf, 1)                 \
   X(OP_BETA_NEG_BINOMIAL_CDF, beta_neg_binomial_cdf, 3)     \
   X(OP_BETA_NEG_BINOMIAL_LCCDF, beta_neg_binomial_lccdf, 3) \
   X(OP_BETA_NEG_BINOMIAL_LCDF, beta_neg_binomial_lcdf, 3)   \
   X(OP_NEG_BINOMIAL_CDF, neg_binomial_cdf, 2)               \
   X(OP_NEG_BINOMIAL_LCCDF, neg_binomial_lccdf, 2)           \
   X(OP_NEG_BINOMIAL_LCDF, neg_binomial_lcdf, 2)             \
-  X(OP_NEG_BINOMIAL_2_CDF, neg_binomial_2_cdf, 2)           \
   X(OP_POISSON_CDF, poisson_cdf, 1)                         \
   X(OP_POISSON_LCCDF, poisson_lccdf, 1)                     \
-  X(OP_POISSON_LCDF, poisson_lcdf, 1)                       \
-  X(OP_YULE_SIMON_LCCDF, yule_simon_lccdf, 1)               \
-  X(OP_YULE_SIMON_LCDF, yule_simon_lcdf, 1)
+  X(OP_POISSON_LCDF, poisson_lcdf, 1)
 
 // The binomials: an outcome group AND a trials group, so idata is the
 // IntGroups (density_layout.hpp) their lpmfs already write rather than raw
@@ -399,10 +402,7 @@ double cold_binomial_coefficient_log(double n, double k);
 #define STANLI_TWO_INT_CDF_LIST(X)                  \
   X(OP_BETA_BINOMIAL_CDF, beta_binomial_cdf, 2)     \
   X(OP_BETA_BINOMIAL_LCCDF, beta_binomial_lccdf, 2) \
-  X(OP_BETA_BINOMIAL_LCDF, beta_binomial_lcdf, 2)   \
-  X(OP_BINOMIAL_CDF, binomial_cdf, 1)               \
-  X(OP_BINOMIAL_LCCDF, binomial_lccdf, 1)           \
-  X(OP_BINOMIAL_LCDF, binomial_lcdf, 1)
+  X(OP_BETA_BINOMIAL_LCDF, beta_binomial_lcdf, 2)
 
 // The distribution functions that build their result with arithmetic on the
 // autodiff scalar rather than through stan-math's partials propagator --
@@ -921,7 +921,7 @@ enum StdlibDensityId : uint16_t {
 };
 static_assert((uint16_t)OP_COUNT_ < kStdlibDensityBase,
               "Opcode enum collided with StdlibDensityId range");
-static_assert(kStdlibDensityEnd_ - kStdlibDensityBase == 96,
+static_assert(kStdlibDensityEnd_ - kStdlibDensityBase == 106,
               "unexpected stdlib density identifier count");
 
 inline constexpr bool is_stdlib_density_id(uint16_t opcode) {

@@ -1,0 +1,12 @@
+// neg_binomial_2_cdf(n | mu, phi), after Stan Math's
+// prim/prob/neg_binomial_2_cdf.hpp.
+real neg_binomial_2_cdf(int n, real mu, real phi) {
+  check_positive_finite("neg_binomial_2_cdf", "Location parameter", mu);
+  check_positive_finite("neg_binomial_2_cdf", "Precision parameter", phi);
+  if (any_empty()) return 1;
+  real in_range = (n >= 0 && n < 2147483647) ? 1.0 : 0.0;
+  real n_safe = in_range != 0.0 ? n : 0.0;
+  real p = phi / (mu + phi);
+  real cdf = inc_beta(phi, n_safe + 1.0, p);
+  return n < 0 ? 0.0 : (n == 2147483647 ? 1.0 : cdf);
+}

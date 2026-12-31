@@ -19,8 +19,6 @@
 #include <stan/math/prim/fun/beta.hpp>
 #include <stan/math/prim/fun/constants.hpp>
 #include <stan/math/prim/fun/digamma.hpp>
-#include <stan/math/prim/fun/erf.hpp>
-#include <stan/math/prim/fun/erfc.hpp>
 #include <stan/math/prim/fun/gamma_p.hpp>
 #include <stan/math/prim/fun/gamma_q.hpp>
 #include <stan/math/prim/fun/grad_F32.hpp>
@@ -34,10 +32,8 @@
 #include <stan/math/prim/fun/lgamma.hpp>
 #include <stan/math/prim/fun/log.hpp>
 #include <stan/math/prim/fun/log1m.hpp>
-#include <stan/math/prim/fun/log1m_exp.hpp>
 #include <stan/math/prim/fun/log_gamma_q_dgamma.hpp>
 #include <stan/math/prim/fun/modified_bessel_first_kind.hpp>
-#include <stan/math/prim/fun/owens_t.hpp>
 #include <stan/math/prim/fun/pow.hpp>
 #include <stan/math/prim/fun/square.hpp>
 #include <stan/math/prim/fun/tgamma.hpp>
@@ -174,21 +170,7 @@ STANLI_DEF_REAL_CHECK(chk_not_nan, stanli::checks::check_not_nan(fn, name, v),
 STANLI_DEF_INT_CHECK(chk_nonneg_int,
                      stanli::checks::check_nonnegative(fn, name, v),
                      s.data[0] >= 0)
-STANLI_DEF_INT_CHECK(chk_not_nan_int,
-                     stanli::checks::check_not_nan(fn, name, v), true)
 #undef STANLI_DEF_INT_CHECK
-
-STANLI_BLOCK_NOINLINE void chk_less_slow(const char* fn, const char* name,
-                                         const RealSpan& s, double hi) {
-  with_real_check(
-      s, [&](const auto& v) { stanli::checks::check_less(fn, name, v, hi); });
-}
-
-inline void chk_less(const char* fn, const char* name, const RealSpan& s,
-                     double hi) {
-  if (s.is_scalar() && s.data[0] < hi) return;
-  chk_less_slow(fn, name, s, hi);
-}
 
 STANLI_BLOCK_NOINLINE void chk_bounded_slow(const char* fn, const char* name,
                                             const RealSpan& s, double lo,
@@ -426,34 +408,6 @@ inline void inc_beta_log_partials(double a, double b, double x, bool comp,
 }
 
 // ---------------------------------------------------------------------------
-// bernoulli_lccdf (cdf and lcdf are in runtime/stdlib/scalar)
-// ---------------------------------------------------------------------------
-void bernoulli_lccdf_impl(KernelCtx& ctx) {
-  ensure_not_elementwise(ctx);
-  static constexpr const char* fn = "bernoulli_lccdf";
-  const IntSpan n = int_span_single(ctx);
-  const RealSpan th = real_span(ctx, 0);
-  chk_sizes(fn, "Random variable", n, "Probability parameter", th);
-  chk_bounded(fn, "Probability parameter", th, 0.0, 1.0);
-  CdfOut<1> out(ctx);
-  if (cdf_early_empty<CdfMode::kLccdf>(out, {n.len, th.len})) return;
-  if (cdf_early_neg<CdfMode::kLccdf>(out, n)) return;
-  for (int64_t i = 0; i < n.len; ++i) {
-    if (n.data[i] >= 1) {
-      out.finish_zero_grads(stan::math::NEGATIVE_INFTY);
-      return;
-    }
-  }
-  const double mult = th.len == n.len ? 1.0 : static_cast<double>(n.len);
-  double sum_log = 0.0;
-  for (int64_t i = 0; i < th.len; ++i) {
-    sum_log += std::log(th.data[i]);
-    out.add(0, i, stan::math::inv(th.data[i]) * mult);
-  }
-  out.finish(sum_log * mult);
-}
-
-// ---------------------------------------------------------------------------
 // beta_{cdf,lcdf,lccdf}
 // ---------------------------------------------------------------------------
 template <CdfMode M>
@@ -629,51 +583,6 @@ void beta_neg_binomial_impl(KernelCtx& ctx) {
               (stan::math::digamma(bpn + 1.0) - d_all + (dF[1] + dF[4]) / F -
                (stan::math::digamma(bd) - d_ab)) *
                   cr);
-    }
-  }
-  out.finish(acc, acc, M == CdfMode::kCdf);
-}
-
-// ---------------------------------------------------------------------------
-// binomial_{cdf,lcdf,lccdf}
-// ---------------------------------------------------------------------------
-template <CdfMode M>
-void binomial_impl(KernelCtx& ctx) {
-  ensure_not_elementwise(ctx);
-  static constexpr const char* fn =
-      cdf_fn<M>("binomial_cdf", "binomial_lcdf", "binomial_lccdf");
-  const IntGroups g = int_groups(ctx.idata, ctx.n_idata, 2);
-  const IntSpan n{g.group[0].values, g.group[0].count, g.group[0].scalar};
-  const IntSpan Ntrials{g.group[1].values, g.group[1].count, g.group[1].scalar};
-  const RealSpan th = real_span(ctx, 0);
-  chk_sizes(fn, "Successes variable", n, "Population size parameter", Ntrials,
-            "Probability parameter", th);
-  chk_nonneg_int(fn, "Population size parameter", Ntrials);
-  chk_bounded(fn, "Probability parameter", th, 0.0, 1.0);
-  CdfOut<1> out(ctx);
-  if (cdf_early_empty<M>(out, {n.len, Ntrials.len, th.len})) return;
-  if (cdf_early_neg<M>(out, n)) return;
-  const int64_t N = max_len({n.len, Ntrials.len, th.len});
-  double acc = (M == CdfMode::kCdf) ? 1.0 : 0.0;
-  for (int64_t i = 0; i < N; ++i) {
-    const double nd = n.at(i), Nd = Ntrials.at(i);
-    if (nd >= Nd) {
-      if constexpr (M == CdfMode::kLccdf) {
-        out.finish_zero_grads(stan::math::NEGATIVE_INFTY);
-        return;
-      }
-      continue;
-    }
-    const double td = th.at(i);
-    const double Pi = (M == CdfMode::kLccdf)
-                          ? stan::math::inc_beta(nd + 1.0, Nd - nd, td)
-                          : stan::math::inc_beta(Nd - nd, nd + 1.0, 1.0 - td);
-    cdf_accum<M>(acc, Pi);
-    if (out.act[0]) {
-      const double denom = stan::math::beta(Nd - nd, nd + 1.0) * Pi;
-      const double g = stan::math::pow(td, nd) *
-                       stan::math::pow(1.0 - td, Nd - nd - 1.0) / denom;
-      out.add(0, i, (M == CdfMode::kLccdf) ? g : -g);
     }
   }
   out.finish(acc, acc, M == CdfMode::kCdf);
@@ -982,7 +891,7 @@ void gamma_log_cdf_impl(KernelCtx& ctx) {
 }
 
 // ---------------------------------------------------------------------------
-// neg_binomial_{cdf,lcdf,lccdf} and neg_binomial_2_cdf
+// neg_binomial_{cdf,lcdf,lccdf} (neg_binomial_2_cdf is in stdlib)
 // ---------------------------------------------------------------------------
 template <CdfMode M>
 void neg_binomial_impl(KernelCtx& ctx) {
@@ -1023,44 +932,6 @@ void neg_binomial_impl(KernelCtx& ctx) {
     }
   }
   out.finish(acc, acc, M == CdfMode::kCdf);
-}
-
-void neg_binomial_2_cdf_impl(KernelCtx& ctx) {
-  ensure_not_elementwise(ctx);
-  static constexpr const char* fn = "neg_binomial_2_cdf";
-  const IntSpan n = int_span_single(ctx);
-  const RealSpan mu = real_span(ctx, 0);
-  const RealSpan phi = real_span(ctx, 1);
-  chk_sizes(fn, "Random variable", n, "Location parameter", mu,
-            "Precision Parameter", phi);
-  chk_pos_finite(fn, "Location parameter", mu);
-  chk_pos_finite(fn, "Precision parameter", phi);
-  chk_not_nan_int(fn, "Random variable", n);
-  CdfOut<2> out(ctx);
-  if (cdf_early_empty<CdfMode::kCdf>(out, {n.len, mu.len, phi.len})) return;
-  if (cdf_early_neg<CdfMode::kCdf>(out, n)) return;
-  const int64_t N = max_len({n.len, mu.len, phi.len});
-  double P = 1.0;
-  for (int64_t i = 0; i < N; ++i) {
-    if (n.at(i) == std::numeric_limits<int>::max()) {
-      out.finish_zero_grads(1.0);
-      return;
-    }
-    const double np1 = n.at(i) + 1.0, md = mu.at(i), pd = phi.at(i);
-    const double inv_mp = stan::math::inv(md + pd);
-    const double p = pd * inv_mp, dd = inv_mp * inv_mp;
-    const double Pi = stan::math::inc_beta(pd, np1, p);
-    P *= Pi;
-    if (out.act[0] || out.act[1]) {
-      double dp = 0.0, dphi = 0.0, db = 0.0;
-      inc_beta_log_partials(pd, np1, p, false, Pi, Pi, true, out.act[1], false,
-                            dp, dphi, db);
-      const double dp_ds = dp * dd;
-      out.add(0, i, -dp_ds * pd);
-      out.add(1, i, dphi + dp_ds * md);
-    }
-  }
-  out.finish(P, P, true);
 }
 
 // ---------------------------------------------------------------------------
@@ -1224,108 +1095,6 @@ void scaled_inv_chi_square_impl(KernelCtx& ctx) {
   out.finish(acc, acc, M == CdfMode::kCdf);
 }
 
-// ---------------------------------------------------------------------------
-// skew_normal_{cdf,lcdf,lccdf}
-// ---------------------------------------------------------------------------
-template <CdfMode M>
-void skew_normal_impl(KernelCtx& ctx) {
-  ensure_not_elementwise(ctx);
-  static constexpr const char* fn =
-      cdf_fn<M>("skew_normal_cdf", "skew_normal_lcdf", "skew_normal_lccdf");
-  const RealSpan y = real_span(ctx, 0);
-  const RealSpan mu = real_span(ctx, 1);
-  const RealSpan sig = real_span(ctx, 2);
-  const RealSpan alp = real_span(ctx, 3);
-  chk_sizes(fn, "Random variable", y, "Location parameter", mu,
-            "Scale parameter", sig, "Shape parameter", alp);
-  chk_not_nan(fn, "Random variable", y);
-  chk_finite(fn, "Location parameter", mu);
-  chk_pos(fn, "Scale parameter", sig);
-  chk_finite(fn, "Shape parameter", alp);
-  CdfOut<4> out(ctx);
-  if (cdf_early_empty<M>(out, {y.len, mu.len, sig.len, alp.len})) return;
-  constexpr bool comp = (M == CdfMode::kLccdf);
-  constexpr double sign = comp ? -1.0 : 1.0;
-  const int64_t N = max_len({y.len, mu.len, sig.len, alp.len});
-  double acc = (M == CdfMode::kCdf) ? 1.0 : 0.0;
-  for (int64_t i = 0; i < N; ++i) {
-    const double yd = y.at(i), md = mu.at(i), sd = sig.at(i), ad = alp.at(i);
-    const double diff = (yd - md) / sd;
-    const double sc = diff / stan::math::SQRT_TWO;
-    const double ems = stan::math::erfc(-sc);
-    const double ot = stan::math::owens_t(diff, ad);
-    const double pi_val =
-        comp ? (1.0 - 0.5 * ems + 2.0 * ot) : (0.5 * ems - 2.0 * ot);
-    cdf_accum<M>(acc, pi_val);
-    const bool cancel_single = (M == CdfMode::kCdf && N == 1);
-    if (out.act[0] || out.act[1] || out.act[2]) {
-      const double f_a = (M == CdfMode::kCdf)
-                             ? stan::math::erfc(-ad * sc)
-                             : (stan::math::erf(ad * sc) + 1.0);
-      const double num = sign * f_a * stan::math::INV_SQRT_TWO_PI *
-                         std::exp(-0.5 * diff * diff);
-      // Divide by pi_val before sd so sd * pi_val cannot underflow to 0; for
-      // single-element CDF the factor pi_val cancels with the returned P.
-      const double rep = cancel_single ? (num / sd) : ((num / pi_val) / sd);
-      out.add(0, i, rep);
-      out.add(1, i, -rep);
-      out.add(2, i, -rep * diff);
-    }
-    if (out.act[3]) {
-      const double a2 = ad * ad;
-      const double num = -sign * 2.0 *
-                         std::exp(-0.5 * diff * diff * (1.0 + a2)) /
-                         ((1.0 + a2) * stan::math::TWO_PI);
-      out.add(3, i, cancel_single ? num : (num / pi_val));
-    }
-  }
-  out.finish(acc, acc, M == CdfMode::kCdf && N != 1);
-}
-
-// ---------------------------------------------------------------------------
-// yule_simon_{lcdf,lccdf} (cdf is in runtime/stdlib/scalar)
-// ---------------------------------------------------------------------------
-template <CdfMode M>
-void yule_simon_impl(KernelCtx& ctx) {
-  ensure_not_elementwise(ctx);
-  static constexpr const char* fn =
-      M == CdfMode::kLcdf ? "yule_simon_lcdf" : "yule_simon_lccdf";
-  const IntSpan n = int_span_single(ctx);
-  const RealSpan a = real_span(ctx, 0);
-  chk_sizes(fn, "Outcome variable", n, "Shape parameter", a);
-  CdfOut<1> out(ctx);
-  if (cdf_early_empty<M>(out, {n.len, a.len})) return;
-  chk_pos_finite(fn, "Shape parameter", a);
-  for (int64_t i = 0; i < n.len; ++i) {
-    if (n.data[i] < 1) {
-      out.finish_zero_grads(neg_oos_val(M));
-      return;
-    }
-    if (n.data[i] == std::numeric_limits<int>::max()) {
-      out.finish_zero_grads(cdf_int_max_val(M));
-      return;
-    }
-  }
-  const int64_t N = max_len({n.len, a.len});
-  double acc = 0.0;
-  for (int64_t i = 0; i < N; ++i) {
-    const double np1 = n.at(i) + 1.0, ap1 = a.at(i) + 1.0;
-    const double nap1 = n.at(i) + ap1;
-    const double log_ccdf = stan::math::lgamma(ap1) + stan::math::lgamma(np1) -
-                            stan::math::lgamma(nap1);
-    const double ccdf = (M == CdfMode::kLccdf) ? 0.0 : std::exp(log_ccdf);
-    if constexpr (M == CdfMode::kLccdf)
-      acc += log_ccdf;
-    else
-      acc += stan::math::log1m_exp(log_ccdf);
-    if (out.act[0]) {
-      const double d = stan::math::digamma(ap1) - stan::math::digamma(nap1);
-      out.add(0, i, M == CdfMode::kLccdf ? d : d * (-ccdf / (1.0 - ccdf)));
-    }
-  }
-  out.finish(acc);
-}
-
 }  // namespace
 
 #define STANLI_CDF3(fn)                                                  \
@@ -1333,11 +1102,9 @@ void yule_simon_impl(KernelCtx& ctx) {
   void fn##_lcdf_fwd_gen(KernelCtx& c) { fn##_impl<CdfMode::kLcdf>(c); } \
   void fn##_lccdf_fwd_gen(KernelCtx& c) { fn##_impl<CdfMode::kLccdf>(c); }
 
-void bernoulli_lccdf_fwd_gen(KernelCtx& c) { bernoulli_lccdf_impl(c); }
 STANLI_CDF3(beta)
 STANLI_CDF3(beta_binomial)
 STANLI_CDF3(beta_neg_binomial)
-STANLI_CDF3(binomial)
 STANLI_CDF3(chi_square)
 void gamma_cdf_fwd_gen(KernelCtx& c) { gamma_cdf_impl(c); }
 void gamma_lcdf_fwd_gen(KernelCtx& c) { gamma_log_cdf_impl<false>(c); }
@@ -1345,18 +1112,10 @@ void gamma_lccdf_fwd_gen(KernelCtx& c) { gamma_log_cdf_impl<true>(c); }
 STANLI_CDF3(inv_chi_square)
 STANLI_CDF3(inv_gamma)
 STANLI_CDF3(neg_binomial)
-void neg_binomial_2_cdf_fwd_gen(KernelCtx& c) { neg_binomial_2_cdf_impl(c); }
 void poisson_cdf_fwd_gen(KernelCtx& c) { poisson_cdf_impl(c); }
 void poisson_lcdf_fwd_gen(KernelCtx& c) { poisson_log_cdf_impl<false>(c); }
 void poisson_lccdf_fwd_gen(KernelCtx& c) { poisson_log_cdf_impl<true>(c); }
 STANLI_CDF3(scaled_inv_chi_square)
-STANLI_CDF3(skew_normal)
-void yule_simon_lcdf_fwd_gen(KernelCtx& c) {
-  yule_simon_impl<CdfMode::kLcdf>(c);
-}
-void yule_simon_lccdf_fwd_gen(KernelCtx& c) {
-  yule_simon_impl<CdfMode::kLccdf>(c);
-}
 #undef STANLI_CDF3
 
 // ---------------------------------------------------------------------------

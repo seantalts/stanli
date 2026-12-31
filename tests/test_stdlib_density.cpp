@@ -2089,8 +2089,8 @@ void cdf_check(std::mt19937_64& rng, std::integral_constant<int, K>,
 }
 
 void test_cdf_std_normal() {
-  check(sizeof(kStdlibCdfOps) / sizeof(kStdlibCdfOps[0]) == 54,
-        "54 stdlib CDF/LCDF/LCCDFs registered");
+  check(sizeof(kStdlibCdfOps) / sizeof(kStdlibCdfOps[0]) == 57,
+        "57 stdlib CDF/LCDF/LCCDFs registered");
   std::mt19937_64 rng(2001);
   auto K1 = std::integral_constant<int, 1>{};
   auto K2 = std::integral_constant<int, 2>{};

@@ -1,0 +1,12 @@
+// skew_normal_lcdf(y | mu, sigma, alpha), after Stan Math's
+// prim/prob/skew_normal_lcdf.hpp.
+real skew_normal_lcdf(real y, real mu, real sigma, real alpha) {
+  check_not_nan("skew_normal_lcdf", "Random variable", y);
+  check_finite("skew_normal_lcdf", "Location parameter", mu);
+  check_positive("skew_normal_lcdf", "Scale parameter", sigma);
+  check_finite("skew_normal_lcdf", "Shape parameter", alpha);
+  if (any_empty()) return 0;
+  real diff = (y - mu) / sigma;
+  real sc = diff / sqrt(2.0);
+  return log(0.5 * erfc(-sc) - 2.0 * owens_t(diff, alpha));
+}

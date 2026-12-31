@@ -1,0 +1,12 @@
+// binomial_cdf(n | N, theta), after Stan Math's prim/prob/binomial_cdf.hpp.
+real binomial_cdf(int n, int N, real theta) {
+  check_nonnegative_int("binomial_cdf", "Population size parameter", N);
+  check_bounded("binomial_cdf", "Probability parameter", theta, 0, 1);
+  if (any_empty()) return 1;
+  real in_range = (n >= 0 && n < N) ? 1.0 : 0.0;
+  real n_safe = in_range != 0.0 ? n : 0.0;
+  real N_safe = in_range != 0.0 ? N : 1.0;
+  real t_safe = in_range != 0.0 ? theta : 0.5;
+  real p = inc_beta(N_safe - n_safe, n_safe + 1.0, 1.0 - t_safe);
+  return n < 0 ? 0.0 : (n >= N ? 1.0 : p);
+}

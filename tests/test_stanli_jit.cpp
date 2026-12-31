@@ -1213,19 +1213,19 @@ void test_compensated_ad_variants() {
     const ValueId a = b.param(Type::vec(N));
     const ValueId p = b.param(Type::scalar());
     const ValueId q = b.param(Type::scalar());
-    const ValueId y_obs = b.constant_vec({0.3, -1.1, 2.0});
+    const ValueId y_obs = b.constant_vec({0.3, 1.1, 2.0});
     const ValueId mu = b.param(Type::vec(3));
+    const ValueId alpha = b.unary(UnaryOp::Exp, mu);
     const ValueId ls = b.param(Type::scalar());
     const ValueId sig = b.unary(UnaryOp::Exp, ls);
-    // Build skew_normal_lcdf site for DensityBackward inside a loop.
+    // Build gamma_lcdf site for DensityBackward inside a loop.
     KernelSite ds;
-    const bool ok = bind_kernel_site(OP_SKEW_NORMAL_LCDF,
-                                     DensityMode{0x6, false, false}.byte(),
-                                     {3, 3, 1, 1}, 1, {}, nullptr, &ds);
-    expect_true("skew_normal_lcdf site binds", ok);
+    const bool ok =
+        bind_kernel_site(OP_GAMMA_LCDF, DensityMode{0x6, false, false}.byte(),
+                         {3, 3, 1}, 1, {}, nullptr, &ds);
+    expect_true("gamma_lcdf site binds", ok);
     ds.adjoint_mask = 0x6;
     const uint32_t dsite = b.add_site(std::move(ds));
-    const ValueId alpha = b.constant(0.5);
 
     const auto out = b.for_loop(
         b.constant_i32(1), b.constant_i32(160), {b.constant(0.0)},
@@ -1242,8 +1242,8 @@ void test_compensated_ad_variants() {
           // Aliased FMA: fma(p, p, q) -> hits h_adj_fma_fold_alias
           const ValueId fm = b.fma(p, p, q);
           // DensityBackward (kCompensated inside 160-trip loop)
-          const ValueId lp_d = b.call_kernel(dsite, {y_obs, mu, sig, alpha},
-                                             {Type::scalar()})[0];
+          const ValueId lp_d =
+              b.call_kernel(dsite, {y_obs, alpha, sig}, {Type::scalar()})[0];
           // TargetAdd inside loop (triggers compensated AdjAccum::Lp)
           b.target_add(lp_d);
           const ValueId term = b.binary(

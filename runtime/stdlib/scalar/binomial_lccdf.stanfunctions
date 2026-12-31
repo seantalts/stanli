@@ -1,0 +1,13 @@
+// binomial_lccdf(n | N, theta), after Stan Math's prim/prob/binomial_lccdf.hpp.
+real binomial_lccdf(int n, int N, real theta) {
+  check_nonnegative_int("binomial_lccdf", "Population size parameter", N);
+  check_bounded("binomial_lccdf", "Probability parameter", theta, 0, 1);
+  if (any_empty()) return 0;
+  if (n >= N) return negative_infinity();
+  real in_range = n >= 0 ? 1.0 : 0.0;
+  real n_safe = in_range != 0.0 ? n : 0.0;
+  real N_safe = in_range != 0.0 ? N : 1.0;
+  real t_safe = in_range != 0.0 ? theta : 0.5;
+  real lp = log(inc_beta(n_safe + 1.0, N_safe - n_safe, t_safe));
+  return in_range != 0.0 ? lp : 0.0;
+}

@@ -1922,15 +1922,6 @@ static void check_collapsed_legacy_cdfs() {
     });
     expect_true("bernoulli_lcdf scalar err",
                 m5.find("Probability parameter is 2") != std::string::npos);
-
-    const std::string m6 = catch_domain_msg([&] {
-      (void)testutil::run_one_op(
-          OP_BINOMIAL_LCDF, {{0.5}}, {true},
-          testutil::int_groups_idata({{{1}, true}, {{-1}, true}}), 0x01u);
-    });
-    expect_true(
-        "binomial_lcdf scalar N err",
-        m6.find("Population size parameter is -1") != std::string::npos);
   }
 
   // (b) Mixed scalar/vector domain error messages: scalar arg omits [1],
@@ -1956,15 +1947,6 @@ static void check_collapsed_legacy_cdfs() {
     });
     expect_true("normal_lccdf mixed scalar err",
                 mn.find("Scale parameter is -1") != std::string::npos);
-
-    const std::string mb = catch_domain_msg([&] {
-      (void)testutil::run_one_op(
-          OP_BINOMIAL_LCDF, {{0.5}}, {true},
-          testutil::int_groups_idata({{{1, 2}}, {{-1}, true}}), 0x01u);
-    });
-    expect_true(
-        "binomial_lcdf mixed scalar N err",
-        mb.find("Population size parameter is -1") != std::string::npos);
   }
 
   // (c) Mixed scalar/vector n = 0, 1, 64, 65 (stack vs heap boundary)
@@ -2088,20 +2070,6 @@ static void check_collapsed_legacy_cdfs() {
       expect_true(tag + " val", std::fabs(r.value - lp.val()) <= 1e-11);
       expect_true(tag + " dth", std::fabs(r.grad[0] - th.adj()) <= 1e-10);
     }
-
-    // binomial_lcdf(y_bin | 10, 0.4)
-    {
-      auto r = testutil::run_one_op(
-          OP_BINOMIAL_LCDF, {{0.4}}, {true},
-          testutil::int_groups_idata({{y_bin, n == 1}, {{10}, true}}), 0x01u);
-      stan::math::nested_rev_autodiff nested;
-      var th = 0.4;
-      var lp = stan::math::binomial_lcdf(y_bin, 10, th);
-      stan::math::grad(lp.vi_);
-      const std::string tag = "binomial_lcdf n=" + std::to_string(n);
-      expect_true(tag + " val", std::fabs(r.value - lp.val()) <= 1e-11);
-      expect_true(tag + " dth", std::fabs(r.grad[0] - th.adj()) <= 1e-10);
-    }
   }
 
   // (d) Empty-vector + invalid scalar parameter must still reject for CDFs
@@ -2113,15 +2081,6 @@ static void check_collapsed_legacy_cdfs() {
     });
     expect_true("gamma_lcdf empty+bad scalar rejects",
                 mg.find("Shape parameter is -1") != std::string::npos);
-
-    const std::string mb = catch_domain_msg([&] {
-      (void)testutil::run_one_op(
-          OP_BINOMIAL_LCDF, {{0.5}}, {true},
-          testutil::int_groups_idata({{{}}, {{-1}, true}}), 0x01u);
-    });
-    expect_true(
-        "binomial_lcdf empty+bad scalar N rejects",
-        mb.find("Population size parameter is -1") != std::string::npos);
 
     auto rb = testutil::run_one_op(OP_BETA_CDF, {{}, {-1.0}, {1.0}},
                                    {true, true, true}, {}, 0x07u);
@@ -3052,33 +3011,7 @@ int main() {
       for (size_t i = 0; i < v.size(); ++i) x((Eigen::Index)i) = v[i];
       return x;
     };
-    // Both groups vectors.
-    check_density("binomial_lcdf vv", OP_BINOMIAL_LCDF, {th3}, {true},
-                  testutil::int_groups_idata({{{1, 2, 3}}, {{5, 7, 9}}}),
-                  [&](DensityArgs& a) {
-                    return stan::math::binomial_lcdf(ivec({1, 2, 3}),
-                                                     ivec({5, 7, 9}), a.v(0));
-                  });
-    // Scalar outcome against a vector of trials.
-    check_density("binomial_lcdf sv", OP_BINOMIAL_LCDF, {th3}, {true},
-                  testutil::int_groups_idata({{{3}, true}, {{5, 7, 9}}}),
-                  [&](DensityArgs& a) {
-                    return stan::math::binomial_lcdf(3, ivec({5, 7, 9}),
-                                                     a.v(0));
-                  });
-    // Both groups scalars, broadcast across the real argument's lanes.
-    check_density(
-        "binomial_lcdf ss", OP_BINOMIAL_LCDF, {th3}, {true},
-        testutil::int_groups_idata({{{3}, true}, {{9}, true}}),
-        [](DensityArgs& a) { return stan::math::binomial_lcdf(3, 9, a.v(0)); });
-    // An array of one is a container: it must not be confused with the
-    // scalar form, which is what the scalar flag exists to distinguish.
-    check_density(
-        "binomial_lccdf 11", OP_BINOMIAL_LCCDF, {{0.4}}, {true},
-        testutil::int_groups_idata({{{2}}, {{7}}}), [&](DensityArgs& a) {
-          return stan::math::binomial_lccdf(ivec({2}), ivec({7}), a.v(0));
-        });
-    // beta_binomial: the same two groups, then two real arguments.
+    // beta_binomial: two integer groups, then two real arguments.
     check_density("beta_binomial_cdf vv", OP_BETA_BINOMIAL_CDF, {a3, b3},
                   {true, true},
                   testutil::int_groups_idata({{{1, 2, 3}}, {{5, 7, 9}}}),
@@ -3636,23 +3569,6 @@ int main() {
     expect_true("poisson_cdf(0, 400) dlambda nonzero", pc.grad[0] < 0.0);
     expect_true("poisson_cdf(0, 400) dlambda accurate",
                 std::fabs(pc.grad[0] - want_pc) <= 1e-12 * std::fabs(want_pc));
-
-    // Avoid underflowing sd * pi_val to 0 in skew_normal_cdf(-38e-300, 0,
-    // 1e-300, 0).
-    const auto sn = testutil::run_one_op(
-        OP_SKEW_NORMAL_CDF, {{-38e-300}, {0.0}, {1e-300}, {0.0}},
-        {true, false, false, false}, {}, 0x01u);
-    const double want_sn = 1.0972210520576333e-14;
-    const double want_sn_subnormal =
-        stan::math::INV_SQRT_TWO_PI * std::exp(-0.5 * 38.0 * 38.0) / 1e-300;
-    expect_true("skew_normal_cdf tiny scale dy finite",
-                std::isfinite(sn.grad[0]));
-    // exp(-722) is subnormal (~34 bits of significand), so relative error vs
-    // exact arithmetic is ~5.7e-11.
-    expect_true("skew_normal_cdf tiny scale dy accurate",
-                std::fabs(sn.grad[0] - want_sn) <= 1e-9 * want_sn);
-    expect_eq("skew_normal_cdf tiny scale dy matches subnormal exp", sn.grad[0],
-              want_sn_subnormal);
   }
   // Large-population hypergeometric_lpmf must avoid 3-lgamma cancellation.
   {

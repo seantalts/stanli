@@ -68,6 +68,15 @@ void check_nonnegative(string fn, string arg, real x) {
   }
 }
 
+void check_nonnegative_int(string fn, string arg, int x) {
+  if (!(x >= 0)) {
+    if (stanli_idx() > 0)
+      reject(fn, ": ", arg, "[", stanli_idx(), "] is ", x,
+             ", but must be nonnegative!");
+    reject(fn, ": ", arg, " is ", x, ", but must be nonnegative!");
+  }
+}
+
 // Stan Math words this check two ways: "nonnegative!" (check_nonnegative)
 // and ">= 0!" (the checks of the counts of an LPMF, and of y in
 // exponential_cdf and the other CDFs that take y >= 0).

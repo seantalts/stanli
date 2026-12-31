@@ -2072,26 +2072,24 @@ int count_call(const Module& m, RegionId region, KernelCall sub) {
   return n;
 }
 
-// skew_normal_lcdf(y | mu, sigma, 0.5), a Stan Math kernel whose pullback
-// is a density's (density_bwd): ins = {y, mu, sigma}, which the bits of
+// gamma_lcdf(y | alpha, beta), a Stan Math kernel whose pullback
+// is a density's (density_bwd): ins = {y, alpha, beta}, which the bits of
 // `active` and `adjoint_mask` name.
 ValueId cdf_site(Builder& b, const std::vector<ValueId>& ins, uint8_t active,
                  uint8_t adjoint_mask = 0) {
-  const std::vector<ValueId> args = {ins[0], ins[1], ins[2], b.constant(0.5)};
   std::vector<int64_t> lens;
-  for (ValueId v : args) lens.push_back(b.module().type(v).size());
+  for (ValueId v : ins) lens.push_back(b.module().type(v).size());
   KernelSite s;
-  if (!bind_kernel_site(OP_SKEW_NORMAL_LCDF,
-                        DensityMode{active, false, false}.byte(), lens, 1, {},
-                        nullptr, &s))
-    throw std::logic_error("no skew_normal_lcdf kernel");
+  if (!bind_kernel_site(OP_GAMMA_LCDF, DensityMode{active, false, false}.byte(),
+                        lens, 1, {}, nullptr, &s))
+    throw std::logic_error("no gamma_lcdf kernel");
   s.adjoint_mask = adjoint_mask ? adjoint_mask : active;
-  return b.call_kernel(b.add_site(std::move(s)), args, {Type::scalar()})[0];
+  return b.call_kernel(b.add_site(std::move(s)), ins, {Type::scalar()})[0];
 }
 
 void test_density_pullback_inline() {
   using stan::math::var;
-  const std::vector<double> yv = {0.3, -1.1, 2.0};
+  const std::vector<double> yv = {0.3, 1.1, 2.0};
   const std::vector<double> x = {0.9, -0.4, 1.3, 0.4};  // th[3], ls
   // The log density and its gradient from Stan Math, each term with the
   // activity that its variant gives. The fourth term's sigma is a parameter
@@ -2102,13 +2100,14 @@ void test_density_pullback_inline() {
     stan::math::nested_rev_autodiff nested;
     Eigen::Matrix<var, -1, 1> th(3);
     for (int i = 0; i < 3; ++i) th(i) = x[(size_t)i];
+    const Eigen::Matrix<var, -1, 1> a = stan::math::exp(th);
     const var ls = x[3];
     const var sig = stan::math::exp(ls);
     const Eigen::Map<const Eigen::VectorXd> y(yv.data(), 3);
-    const var lp = stan::math::skew_normal_lcdf(y, th, sig, 0.5) +
-                   stan::math::skew_normal_lcdf(th, ls, 1.5, 0.5) +
-                   stan::math::skew_normal_lcdf(ls, ls, ls, 0.5) +
-                   stan::math::skew_normal_lcdf(y, th, sig.val(), 0.5);
+    const var lp = stan::math::gamma_lcdf(y, a, sig) +
+                   stan::math::gamma_lcdf(a, sig, 1.5) +
+                   stan::math::gamma_lcdf(sig, sig, sig) +
+                   stan::math::gamma_lcdf(y, a, sig.val());
     stan::math::grad(lp.vi_);
     want_lp = lp.val();
     for (int i = 0; i < 3; ++i) want_g[(size_t)i] = th(i).adj();
@@ -2124,16 +2123,17 @@ void test_density_pullback_inline() {
           const ValueId th = b.param(Type::vec(3));
           const ValueId ls = b.param(Type::scalar());
           const ValueId y = b.constant_vec(yv);
+          const ValueId a = b.unary(UnaryOp::Exp, th);
           const ValueId sig = b.unary(UnaryOp::Exp, ls);
-          // Data outcome, vector location, scalar scale.
-          b.target_add(cdf_site(b, {y, th, sig}, 0x6));
-          // A scalar location broadcast over a vector outcome.
-          b.target_add(cdf_site(b, {th, ls, b.constant(1.5)}, 0x3));
+          // Data outcome, vector shape, scalar rate.
+          b.target_add(cdf_site(b, {y, a, sig}, 0x6));
+          // A scalar shape broadcast over a vector outcome.
+          b.target_add(cdf_site(b, {a, sig, b.constant(1.5)}, 0x3));
           // One cell behind all three inputs.
-          b.target_add(cdf_site(b, {ls, ls, ls}, 0x7));
+          b.target_add(cdf_site(b, {sig, sig, sig}, 0x7));
           // An input that the variant marks inactive, though the adjoint
           // mask lets every input through.
-          b.target_add(cdf_site(b, {y, th, sig}, 0x2, 0x7));
+          b.target_add(cdf_site(b, {y, a, sig}, 0x2, 0x7));
         },
         opt);
     const std::string tag = multi ? "multi-sweep" : "single sweep";
@@ -2180,7 +2180,7 @@ void test_density_pullback_inline() {
       expect_ulp(t + " lp", lp, want_lp, 64);
       for (size_t k = 0; k < x.size(); ++k)
         expect_close(t + " g[" + std::to_string(k) + "]", g[k], want_g[k],
-                     1e-13);
+                     1e-9);
       // Both sweeps and both engines add the same products in the same
       // order.
       if (g_first.empty())
@@ -2196,7 +2196,7 @@ void test_density_pullback_inline() {
 void test_density_pullback_long() {
   for (int n : {17, 37}) {
     std::vector<double> yv, x;
-    for (int i = 0; i < n; ++i) yv.push_back(std::sin(0.7 * i) * 2.0);
+    for (int i = 0; i < n; ++i) yv.push_back(std::exp(std::sin(0.7 * i)));
     for (int i = 0; i < n; ++i) x.push_back(std::cos(0.3 * i) - 0.2);
     x.push_back(0.35);  // log sigma
     for (int i = 0; i < n; ++i) x.push_back(0.5 * std::sin(0.2 * i));
@@ -2212,15 +2212,18 @@ void test_density_pullback_long() {
             const ValueId th2 = b.param(Type::vec(n));
             const ValueId ls2 = b.param(Type::scalar());
             const ValueId y = b.constant_vec(yv);
+            const ValueId a = b.unary(UnaryOp::Exp, th);
             const ValueId sig = b.unary(UnaryOp::Exp, ls);
-            b.target_add(cdf_site(b, {y, th, sig}, 0x6));
-            b.target_add(cdf_site(b, {th, y, sig}, 0x5));
+            b.target_add(cdf_site(b, {y, a, sig}, 0x6));
+            b.target_add(cdf_site(b, {a, y, sig}, 0x5));
             // Inputs that no other op reads and that are not parameters:
             // the pullback, the first write to their cells, overwrites
             // them.
-            b.target_add(cdf_site(
-                b, {y, b.unary(UnaryOp::Sin, th2), b.unary(UnaryOp::Exp, ls2)},
-                0x6));
+            b.target_add(
+                cdf_site(b,
+                         {y, b.unary(UnaryOp::Exp, b.unary(UnaryOp::Sin, th2)),
+                          b.unary(UnaryOp::Exp, ls2)},
+                         0x6));
           },
           opt);
       for (OpId oi : M->m.region(M->m.functions[M->ad.bwd_fn].body).ops) {

@@ -6637,10 +6637,12 @@ int main() {
       acc += stan::math::beta_binomial_cdf(ns, NN, b, bb);
       acc.grad();
 
-      // Direct double CDF kernels (dens::log_inc_beta_grad and Stan Math prim
-      // values) can differ by a few ULP from Stan Math's var tape.
+      // binomial_{cdf,lcdf,lccdf} and neg_binomial_2_cdf now lower through
+      // stdlib inc_beta (dens::log_inc_beta_grad), so summed gradients can
+      // differ from Stan Math's var tape (inc_beta_dda/ddb) by ~5e-15 (~43
+      // ULP).
       for (int i = 0; i < 3; ++i)
-        expect_ulp("dcdf g" + std::to_string(i), grad[i], th(i).adj(), 16);
+        expect_ulp("dcdf g" + std::to_string(i), grad[i], th(i).adj(), 64);
       expect_ulp("dcdf lp", lp, acc.val(), 8);
     }
   }
