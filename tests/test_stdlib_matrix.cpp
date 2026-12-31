@@ -1353,12 +1353,36 @@ void multinomials() {
   VecD bad_logit = logits3;
   bad_logit(1) = kInf;
   // Stan Math v2.41 allows +/-inf in the double (data) overload while still
-  // rejecting non-finite logits in autodiff (var); .stanfunctions cannot
-  // overload on data vs var, so keep check_finite_vector for safety and
-  // verify parameter (mask=1) rejection matches upstream.
-  for (bool propto : {false, true})
+  // rejecting NaN, all -inf, and any non-finite logits in autodiff (var).
+  for (bool propto : {false, true}) {
     compare("logit inf", kMultinomialLogit, {A({1, 2, 3}), V(bad_logit)}, 1,
             propto);
+    compare("data logit +inf miss", kMultinomialLogit,
+            {A({1, 2, 3}), V(bad_logit)}, 0, propto);
+    compare("data logit +inf hit", kMultinomialLogit,
+            {A({0, 3, 0}), V(bad_logit)}, 0, propto);
+    VecD two_pos_inf(3);
+    two_pos_inf << kInf, -1.0, kInf;
+    compare("data logit two +inf split", kMultinomialLogit,
+            {A({2, 0, 1}), V(two_pos_inf)}, 0, propto);
+    compare("data logit +inf zero counts", kMultinomialLogit,
+            {A({0, 0, 0}), V(two_pos_inf)}, 0, propto);
+    VecD one_neg_inf(3);
+    one_neg_inf << -kInf, 0.4, 2.1;
+    compare("data logit -inf zero count", kMultinomialLogit,
+            {A({0, 2, 3}), V(one_neg_inf)}, 0, propto);
+    compare("data logit -inf nonzero count", kMultinomialLogit,
+            {A({1, 2, 3}), V(one_neg_inf)}, 0, propto);
+    VecD all_neg_inf = VecD::Constant(3, -kInf);
+    compare("data logit all -inf", kMultinomialLogit,
+            {A({1, 0, 0}), V(all_neg_inf)}, 0, propto);
+    VecD nan_logit = logits3;
+    nan_logit(2) = kNaN;
+    compare("data logit nan", kMultinomialLogit, {A({1, 0, 1}), V(nan_logit)},
+            0, propto);
+    compare("data logit empty K=0", kMultinomialLogit, {A({}), V(VecD(0))}, 0,
+            propto);
+  }
   // Logits near 1e8: Stan Math adds n_i * (beta_i - log_sum_exp(beta)).
   // dot(n, beta) - sum(n) * log_sum_exp(beta) differs from that by 3e-9 to
   // 2e-8 relative here, which the comparison's 1e-12 would catch.
@@ -1412,9 +1436,37 @@ void categoricals() {
   errors("outcome 4", kCategoricalLogit, {A({1, 4}), V(logits3)});
   VecD bad_logit = logits3;
   bad_logit(1) = kInf;
-  for (bool propto : {false, true})
+  for (bool propto : {false, true}) {
     compare("logit inf", kCategoricalLogit, {A({1, 2}), V(bad_logit)}, 1,
             propto);
+    compare("data logit +inf miss", kCategoricalLogit,
+            {A({1, 2}), V(bad_logit)}, 0, propto);
+    compare("data logit +inf hit", kCategoricalLogit, {A({2, 2}), V(bad_logit)},
+            0, propto);
+    VecD two_pos_inf(3);
+    two_pos_inf << kInf, -1.0, kInf;
+    compare("data logit two +inf split", kCategoricalLogit,
+            {A({1, 3, 1}), V(two_pos_inf)}, 0, propto);
+    VecD one_neg_inf(3);
+    one_neg_inf << -kInf, 0.4, 2.1;
+    compare("data logit -inf miss", kCategoricalLogit,
+            {A({2, 3}), V(one_neg_inf)}, 0, propto);
+    compare("data logit -inf hit", kCategoricalLogit,
+            {A({1, 3}), V(one_neg_inf)}, 0, propto);
+    compare("data logit empty ns -inf", kCategoricalLogit,
+            {A({}), V(one_neg_inf)}, 0, propto);
+    VecD all_neg_inf = VecD::Constant(3, -kInf);
+    compare("data logit all -inf", kCategoricalLogit, {A({1}), V(all_neg_inf)},
+            0, propto);
+    compare("data logit empty ns all -inf", kCategoricalLogit,
+            {A({}), V(all_neg_inf)}, 0, propto);
+    VecD nan_logit = logits3;
+    nan_logit(2) = kNaN;
+    compare("data logit nan", kCategoricalLogit, {A({1}), V(nan_logit)}, 0,
+            propto);
+    compare("data logit empty K=0", kCategoricalLogit, {A({}), V(VecD(0))}, 0,
+            propto);
+  }
 }
 
 // ordered_logistic and ordered_probit with an array of cutpoint vectors,

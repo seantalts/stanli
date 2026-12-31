@@ -9705,6 +9705,195 @@ ValueId prune_additive_terms(Module& m, Builder& b, size_t start_op,
 
 namespace {
 
+Val emit_data_logit_lpmf(Builder& b, bool is_multinomial, ValueId ns_v,
+                         int64_t m_len, ValueId beta_v, int64_t k_len,
+                         bool propto) {
+  const string fn =
+      is_multinomial ? "multinomial_logit_lpmf" : "categorical_logit_lpmf";
+  const char* param_label =
+      is_multinomial ? "log-probabilities parameter" : "log odds parameter";
+  const double pos_inf_d = std::numeric_limits<double>::infinity();
+  const ValueId pos_inf = b.constant(pos_inf_d);
+  const ValueId neg_inf = b.constant(-pos_inf_d);
+  const ValueId zero_d = b.constant(0.0);
+  const ValueId zero_i = b.constant_i32(0);
+  const ValueId one_i = b.constant_i32(1);
+  auto scalar_res = [&](ValueId v) {
+    Val out;
+    out.v = v;
+    return out;
+  };
+  auto load_n = [&](ValueId i) { return to_i32(b, b.extract(ns_v, {i})); };
+  auto load_b = [&](ValueId i) { return b.extract(beta_v, {i}); };
+
+  if (is_multinomial) {
+    if (m_len != k_len) {
+      const ValueId mv = b.constant_i32((int32_t)m_len);
+      const ValueId kv = b.constant_i32((int32_t)k_len);
+      emit_reject(b, MessageError::InvalidArgument,
+                  {fn + ": Size of number of trials variable (",
+                   ") and rows of log-probabilities parameter (",
+                   ") must match in size"},
+                  {mv, kv}, true);
+      return scalar_res(zero_d);
+    }
+    if (m_len > 0) {
+      const ValueId mm1 = b.constant_i32((int32_t)(m_len - 1));
+      (void)for_one(b, zero_i, mm1, zero_i, [&](ValueId i, ValueId acc) {
+        const ValueId ni = load_n(i);
+        const ValueId ip1 = b.binary(BinaryOp::IAdd, i, one_i);
+        reject_if_args(b, b.cmp(CmpOp::Lt, ni, zero_i), MessageError::Domain,
+                       {fn + ": Number of trials variable[", "] is ",
+                        ", but must be nonnegative!"},
+                       {ip1, ni}, true);
+        return acc;
+      });
+    }
+  } else {
+    if (m_len > 0) {
+      const ValueId kv = b.constant_i32((int32_t)k_len);
+      const ValueId mm1 = b.constant_i32((int32_t)(m_len - 1));
+      (void)for_one(b, zero_i, mm1, zero_i, [&](ValueId i, ValueId acc) {
+        const ValueId ni = load_n(i);
+        const ValueId ip1 = b.binary(BinaryOp::IAdd, i, one_i);
+        const ValueId bad = b.binary(BinaryOp::Or, b.cmp(CmpOp::Lt, ni, one_i),
+                                     b.cmp(CmpOp::Gt, ni, kv));
+        if_void(b, bad, [&] {
+          emit_reject(
+              b, MessageError::Domain,
+              {fn + ": categorical outcome out of support[", "] is ",
+               ", but must be in the interval [1, " + to_string(k_len) + "]"},
+              {ip1, ni}, true);
+        });
+        return acc;
+      });
+    }
+  }
+
+  if (k_len == 0) return scalar_res(zero_d);
+
+  const ValueId km1 = b.constant_i32((int32_t)(k_len - 1));
+  // Data case: reject NaN and all -inf; allow +/-inf.
+  (void)for_one(b, zero_i, km1, zero_i, [&](ValueId i, ValueId acc) {
+    const ValueId bi = load_b(i);
+    if_void(b, b.cmp(CmpOp::Ne, bi, bi), [&] {
+      const ValueId ip1 = b.binary(BinaryOp::IAdd, i, one_i);
+      MessageSpec spec;
+      spec.error = MessageError::Domain;
+      spec.chunks = {fn + ": " + param_label + "[", "] is ",
+                     ", but must be not nan!"};
+      MessageShape int_sh, real_sh;
+      int_sh.integer = true;
+      spec.shapes = {int_sh, real_sh};
+      b.message(OpKind::Reject, spec, {ip1, bi});
+    });
+    return acc;
+  });
+  const ValueId mx = emit_minmax_body(b, zero_i, one_i, km1, /*is_max=*/true,
+                                      /*prop_nan=*/true, load_b);
+  reject_if_args(
+      b, b.cmp(CmpOp::Le, mx, neg_inf), MessageError::Domain,
+      {fn + ": " + param_label + " is ", ", but must be greater than -inf"},
+      {mx}, false);
+
+  if (propto || (!is_multinomial && m_len == 0)) return scalar_res(zero_d);
+
+  const ValueId num_inf =
+      for_one(b, zero_i, km1, zero_i, [&](ValueId i, ValueId acc) {
+        const ValueId is_inf = b.cmp(CmpOp::Eq, load_b(i), pos_inf);
+        return b.select(is_inf, b.binary(BinaryOp::IAdd, acc, one_i), acc);
+      });
+  const ValueId has_inf = b.cmp(CmpOp::Gt, num_inf, zero_i);
+  const ValueId true_i1 = b.cmp(CmpOp::Eq, zero_i, zero_i);
+
+  if (!is_multinomial) {
+    const ValueId mm1 = b.constant_i32((int32_t)(m_len - 1));
+    const ValueId out = if_one(
+        b, has_inf,
+        [&] {
+          const ValueId log_ninf = b.unary(UnaryOp::Log, to_f64(b, num_inf));
+          const vector<ValueId> r = b.for_loop(
+              zero_i, mm1, {zero_d, zero_i},
+              [&](ValueId i, const vector<ValueId>& carried) {
+                const ValueId idx = b.binary(BinaryOp::ISub, load_n(i), one_i);
+                const ValueId bi = load_b(idx);
+                const ValueId is_inf = b.cmp(CmpOp::Eq, bi, pos_inf);
+                const ValueId next_lp =
+                    b.binary(BinaryOp::Sub, carried[0], log_ninf);
+                const ValueId next_bad = b.select(is_inf, carried[1], one_i);
+                return vector<ValueId>{next_lp, next_bad};
+              });
+          return b.select(b.cmp(CmpOp::Ne, r[1], zero_i), neg_inf, r[0]);
+        },
+        [&] {
+          const ValueId lse = emit_lse_ir(b, true_i1, zero_i, km1, load_b);
+          return for_one(b, zero_i, mm1, zero_d, [&](ValueId i, ValueId lp) {
+            const ValueId idx = b.binary(BinaryOp::ISub, load_n(i), one_i);
+            const ValueId term = b.binary(BinaryOp::Sub, load_b(idx), lse);
+            return b.binary(BinaryOp::Add, lp, term);
+          });
+        });
+    return scalar_res(out);
+  }
+
+  // Multinomial: combinatorial constant + count-weighted log-softmax terms.
+  const vector<ValueId> comb = b.for_loop(
+      zero_i, km1, {b.constant(1.0), zero_d},
+      [&](ValueId i, const vector<ValueId>& carried) {
+        const ValueId nf = to_f64(b, load_n(i));
+        const ValueId total = b.binary(BinaryOp::Add, carried[0], nf);
+        const ValueId lg = b.unary(
+            UnaryOp::Lgamma, b.binary(BinaryOp::Add, nf, b.constant(1.0)));
+        return vector<ValueId>{total, b.binary(BinaryOp::Sub, carried[1], lg)};
+      });
+  const ValueId lp_comb =
+      b.binary(BinaryOp::Add, comb[1], b.unary(UnaryOp::Lgamma, comb[0]));
+  const ValueId out = if_one(
+      b, has_inf,
+      [&] {
+        const ValueId log_ninf = b.unary(UnaryOp::Log, to_f64(b, num_inf));
+        const vector<ValueId> r = b.for_loop(
+            zero_i, km1, {lp_comb, zero_i},
+            [&](ValueId i, const vector<ValueId>& carried) {
+              const ValueId ni = load_n(i);
+              const ValueId nz = b.cmp(CmpOp::Ne, ni, zero_i);
+              const auto step = if_two(
+                  b, nz,
+                  [&] {
+                    const ValueId is_inf = b.cmp(CmpOp::Eq, load_b(i), pos_inf);
+                    const ValueId next_lp = b.binary(
+                        BinaryOp::Sub, carried[0],
+                        b.binary(BinaryOp::Mul, to_f64(b, ni), log_ninf));
+                    return pair<ValueId, ValueId>{
+                        b.select(is_inf, next_lp, carried[0]),
+                        b.select(is_inf, carried[1], one_i)};
+                  },
+                  [&] {
+                    return pair<ValueId, ValueId>{carried[0], carried[1]};
+                  });
+              return vector<ValueId>{step.first, step.second};
+            });
+        return b.select(b.cmp(CmpOp::Ne, r[1], zero_i), neg_inf, r[0]);
+      },
+      [&] {
+        const ValueId lse = emit_lse_ir(b, true_i1, zero_i, km1, load_b);
+        return for_one(b, zero_i, km1, lp_comb, [&](ValueId i, ValueId lp) {
+          const ValueId ni = load_n(i);
+          const ValueId nz = b.cmp(CmpOp::Ne, ni, zero_i);
+          return if_one(
+              b, nz,
+              [&] {
+                const ValueId term =
+                    b.binary(BinaryOp::Mul, to_f64(b, ni),
+                             b.binary(BinaryOp::Sub, load_b(i), lse));
+                return b.binary(BinaryOp::Add, lp, term);
+              },
+              [&] { return lp; });
+        });
+      });
+  return scalar_res(out);
+}
+
 optional<Val> Lowerer::stdlib_call(const Expr& e, const mir::FunDef& f,
                                    bool elementwise) {
   if (f.arg_names.size() != e.args.size())
@@ -9752,6 +9941,16 @@ optional<Val> Lowerer::stdlib_call(const Expr& e, const mir::FunDef& f,
     refuse_cat(e.name, ": dynamic container unsupported in stdlib call");
   }
   const bool propto = propto_active(e);
+  if (args.size() == 2 && !vars[1] &&
+      (f.name == "categorical_logit_lpmf" ||
+       f.name == "multinomial_logit_lpmf") &&
+      !args[0].scalar() && !args[1].scalar() && args[0].is_int &&
+      !args[1].is_int) {
+    return emit_data_logit_lpmf(b_, f.name == "multinomial_logit_lpmf",
+                                materialize(args[0]), args[0].static_len(),
+                                materialize(args[1]), args[1].static_len(),
+                                propto);
+  }
   // The stdlib's functions call each other, not the model's.
   struct Scope {
     Lowerer& l;

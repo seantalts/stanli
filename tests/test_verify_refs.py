@@ -1981,6 +1981,67 @@ class CorpusArchiveTest(unittest.TestCase):
                       verify_refs.pin_drift({"cmdstan": recorded["cmdstan"],
                                              "stan": recorded["stan"]}))
 
+    def test_reject_class_parity_and_record_local_fail_closed(self):
+        import types
+        import verify_sample
+        import check_status
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            stan = t / "m.stan"
+            dj = t / "m.json"
+            stan.write_text("parameters { real x; } model { x ~ std_normal(); }")
+            dj.write_text("{}")
+            ref_pt = {"error": "domain_error", "message": "bad domain"}
+
+            def run_with(record, rc=0):
+                proc = types.SimpleNamespace(returncode=rc, stdout="", stderr="")
+                status = check_status.CheckStatus(
+                    compile={"ok": True},
+                    points={0: record} if record is not None else {},
+                )
+                return verify_refs.check_point(
+                    "m", stan, dj, t / "chk", 0, ref_pt, 10, False,
+                    ran=(proc, status))
+
+            self.assertEqual(run_with({"ok": False, "error": "domain_error"})[0], "OK")
+            self.assertEqual(
+                run_with({"ok": False, "error": "out_of_range"})[0],
+                "REJECT_CLASS_MISMATCH")
+            self.assertEqual(
+                run_with({"ok": True, "lp_grad": ["nan"]})[0],
+                "REJECT_CLASS_MISMATCH")
+            # Legacy reject entry without error class still accepts any rejection.
+            proc = types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            status = check_status.CheckStatus(
+                compile={"ok": True},
+                points={0: {"ok": False, "error": "out_of_range"}},
+            )
+            self.assertEqual(
+                verify_refs.check_point(
+                    "m", stan, dj, t / "chk", 0, {}, 10, False,
+                    ran=(proc, status))[0],
+                "OK")
+
+            # record_local with allow_rejects=True rejects driver crashes and empty classes.
+            for label, rc, torn, rec in (
+                ("crash", -11, False, {"ok": False, "error": "domain_error"}),
+                ("torn", 0, True, {"ok": False, "error": "domain_error"}),
+                ("empty_err", 0, False, {"ok": False, "error": ""}),
+                ("missing", 0, False, None),
+            ):
+                fake_proc = types.SimpleNamespace(returncode=rc, stdout="", stderr="")
+                fake_status = check_status.CheckStatus(
+                    points={0: rec} if rec is not None else {}, torn=torn)
+                with self.subTest(case=label):
+                    with unittest.mock.patch.object(
+                        check_status, "run_check",
+                        return_value=(fake_proc, fake_status)):
+                        with self.assertRaises(RuntimeError):
+                            verify_sample.record_local(
+                                "m", stan, dj, t / "ref", False,
+                                allow_rejects=True)
+
 
 class PlatformReferenceTest(unittest.TestCase):
     """Platform-specific answers must never silently reduce oracle coverage."""
