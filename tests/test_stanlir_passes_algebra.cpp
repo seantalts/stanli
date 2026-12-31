@@ -5361,7 +5361,8 @@ void test_memo_distinct_loop_ops() {
                  1);
     pass_dce_and_cleanup(div_after.m, div_after.fn);
     check_parity(div_before, div_after, {1e-310},
-                 multi ? "div_safe_subnormal_m2" : "div_safe_subnormal_m1", 0.0);
+                 multi ? "div_safe_subnormal_m2" : "div_safe_subnormal_m1",
+                 0.0);
   }
 
   // (i) Hoisted table producers stamp kRequiresCompensatedAdjoint so M>1

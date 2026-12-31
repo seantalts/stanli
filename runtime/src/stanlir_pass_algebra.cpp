@@ -2866,8 +2866,8 @@ int memo_distinct_loop_ops(Module& m, uint32_t fn_idx) {
           const ValueId i1 = pre_inv_left ? d_const.second : pre_inv;
           const OpId pop = add_op(m, OpKind::Binary, (uint16_t)pre_bin,
                                   {i0, i1}, {ux}, pre_aux, pre_law);
-          m.set_op_flags(
-              pop, static_cast<uint8_t>(pre_flags | kRequiresCompensatedAdjoint));
+          m.set_op_flags(pop, static_cast<uint8_t>(
+                                  pre_flags | kRequiresCompensatedAdjoint));
           before[foi.v].push_back(pop);
         }
         tbl = add_value(m, vt);
