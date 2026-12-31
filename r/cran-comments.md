@@ -51,10 +51,13 @@ macOS (arm64, `--as-cran --no-manual --no-vignettes`): 0 errors |
   serial install (`MAKEFLAGS=-j1`) of this staged tarball took `10m 37.2s`
   (`637.2 s`) with peak RSS `1.80 GiB` (`1,845.0 MiB`) and `0` warnings from
   `stanli` — faster and smaller in memory than rstanarm 2.32.2 (`721 s`,
-  `3.38 GiB`) on the same flags. The staged package compiles 73 C++
-  (unity-bundled) and 4 C sources (77 total).
+  `3.38 GiB`) on the same flags. The staged package compiles 76 C++
+  (unity-bundled) and 13 C sources (89 total: 4 fixed-length N_Vector wrappers
+  plus the minimal 9-file SUNDIALS ARKODE ERKStep subset).
 * Warnings. Under `-O2 -Wall -Wpedantic -Wsign-compare`, staged C/C++ sources
-  compile with 0 errors and 0 warnings on Apple clang 21.0.0 and GCC.
+  compile with 0 errors and 0 warnings on Apple clang 21.0.0 and GCC (under
+  `-Wall -Wextra`, the no-op `STAN_SUNDIALS_FPRINTF` macro in staged ARKODE
+  copies can emit benign `-Wunused-*` notices).
 * Bundled headers. The package needs a newer Stan Math than StanHeaders
   ships, so `src/include/` holds the pinned Stan Math (`438` files, trimmed
   from 946), Stan (36 files), and RapidJSON (24 files) headers that its
@@ -72,9 +75,12 @@ macOS (arm64, `--as-cran --no-manual --no-vignettes`): 0 errors |
 * Zero download code. The package contains no runtime download code at all;
   nothing is downloaded at installation, at load, or by any exported function.
 * Linking. `LinkingTo: BH (>= 1.87.0-1), RcppEigen (>= 0.3.4.0.0),
-  RcppParallel (>= 6.2.0), StanHeaders (>= 2.32.5)`. SUNDIALS comes from
-  StanHeaders (`lib/libStanHeaders.a`, or `StanHeaders.dll` on Windows, as
-  rstan's models link it), Eigen from RcppEigen, TBB from RcppParallel, and
+  RcppParallel (>= 6.2.0), StanHeaders (>= 2.32.5)`. CVODES, IDAS, KINSOL, and
+  core SUNDIALS come from StanHeaders (`lib/libStanHeaders.a`, or
+  `StanHeaders.dll` on Windows, as rstan's models link them); the minimal ARKODE
+  ERKStep headers and 9 C sources (absent from StanHeaders 2.39.2) are staged
+  under `src/sundials/` with CRAN-forbidden stdio neutralized and compiled with
+  `$(C_VISIBILITY)`. Eigen comes from RcppEigen, TBB from RcppParallel, and
   Boost from BH.
 * `SystemRequirements: C++20`: one bundled header library (walnutpie) uses
   concepts.

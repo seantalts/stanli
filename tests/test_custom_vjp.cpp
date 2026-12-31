@@ -19,6 +19,8 @@
 #include <stanli/rhs_arg.hpp>
 #include <stanli/stanc_result.hpp>
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_ad.hpp>
+#include <stanli/stanlir_builder.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_runner.hpp>
@@ -1251,6 +1253,53 @@ model { target += f(theta); }
                   std::string::npos);
 }
 
+// A CustomVjp whose pullback yields constant +0.0 may only detach the
+// derivative edge when the pullback is effect-free. An intrinsically throwing
+// op like CheckIndex (zero instance flags, kTraitMayThrow) must keep the
+// output active so AD does not drop the throwing pullback.
+void zero_pullback_activity_effects() {
+  using namespace stanli::ir;
+  auto run_case = [](bool with_check_index, double yield_zero) {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar(), /*is_param=*/true,
+                              /*active=*/true);
+    const RegionId here = b.current_region();
+    const RegionId pr{(uint32_t)m.regions.size()};
+    m.regions.emplace_back();
+    const ValueId dy = b.new_value(Type::scalar());
+    m.region(pr).args.push_back(dy);
+    b.set_region(pr);
+    if (with_check_index) {
+      const ValueId idx = b.constant_i32(2);
+      const ValueId checked = b.new_value(Type::scalar(Elem::I32));
+      // Zero instance flags: only intrinsic kTraitMayThrow via op_effects().
+      b.emit(OpKind::CheckIndex, 0, {idx}, {checked}, /*aux=*/1, /*law=*/0,
+             /*flags=*/0);
+    }
+    const ValueId z = b.constant(yield_zero);
+    b.emit(OpKind::Yield, 0, {z}, {});
+    b.set_region(here);
+
+    Type out_t = Type::scalar();
+    out_t.flags = kStaticVar;
+    const ValueId out = b.new_value(out_t);
+    b.emit(OpKind::CustomVjp, 0, {x, x}, {out}, /*aux=*/1, /*law=*/0,
+           /*flags=*/0, /*n_regions=*/1, pr);
+    b.emit(OpKind::TargetAdd, 0, {out}, {}, 0, 0, kEffect);
+    compute_activity(m, fn);
+    return (m.type(out).flags & kNeedsAdjoint) != 0;
+  };
+
+  expect_true("pure +0.0 CustomVjp pullback detaches output activity",
+              !run_case(/*with_check_index=*/false, 0.0));
+  expect_true("pure -0.0 CustomVjp pullback preserves signed-zero activity",
+              run_case(/*with_check_index=*/false, -0.0));
+  expect_true("CheckIndex-throwing +0.0 CustomVjp pullback preserves activity",
+              run_case(/*with_check_index=*/true, 0.0));
+}
+
 }  // namespace
 
 int main() {
@@ -1273,7 +1322,8 @@ int main() {
                                          solver_callbacks,
                                          values_only_keeps_stdlib_pullbacks,
                                          malformed_mir,
-                                         higher_order_engines_match};
+                                         higher_order_engines_match,
+                                         zero_pullback_activity_effects};
   for (auto c : cases) {
     try {
       c();

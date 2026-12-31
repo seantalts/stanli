@@ -3,6 +3,7 @@
 #include <R.h>
 #include <Rinternals.h>
 #include <R_ext/Rdynload.h>
+#include <R_ext/Visibility.h>
 #include <stdint.h>
 
 extern SEXP stanli_bridge_load(SEXP);
@@ -139,7 +140,7 @@ static SEXP stanli_bridge_schema_id(void) {
   return mkString(out);
 }
 
-void R_init_stanli(DllInfo* dll) {
+attribute_visible void R_init_stanli(DllInfo* dll) {
   R_registerRoutines(dll, NULL, CallEntries, NULL, NULL);
   R_useDynamicSymbols(dll, FALSE);
 }

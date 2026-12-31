@@ -4,8 +4,11 @@
 #include "expect.hpp"
 
 #include <stanli/compile.hpp>
+#include <stanli/mir_decode.hpp>
 #include <stanli/stanc_result.hpp>
+#include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_model_runner.hpp>
+#include <stanli/stanlir_runner.hpp>
 
 #include <stan/math.hpp>
 
@@ -566,6 +569,392 @@ void test_joseph_vector_v_scalar_and_small_n() {
   }
 }
 
+void test_joseph_matrix_v_small_n() {
+  // With C0 = 1e16 * I, W = 0, V = I, F = I, G = I, m0 = 0, y = 0, T = 2:
+  // After t=1, true posterior covariance is C = (1e16 / (1e16 + 1)) * I ~= I,
+  // so at t=2 Q2 = 2 * I. A subtractive update cancels C to 0 (shifting Q2 to
+  // I and lp by +0.5 * n * log(2)). Exercises the exact scalar identity (n=1)
+  // and explicit Joseph paths (n=2, 3) with active F, G, V, W.
+  for (int n : {1, 2, 3}) {
+    const int T = 2;
+    const double C0val = 1e16;
+    const std::string tag = "joseph_mat_v_n" + std::to_string(n);
+    const std::string src =
+        dlm_model_src(n, T, n, /*v_matrix=*/true, /*propto=*/true);
+    CompiledModel cm = compile_model(stanc(tag, src), DataMap{}, 1);
+    Executor ex(std::move(cm.program));
+
+    std::vector<double> theta;
+    theta.insert(theta.end(), n * T, 0.0);  // y
+    auto push_diag = [&](double d) {
+      for (int col = 0; col < n; ++col)
+        for (int row = 0; row < n; ++row) theta.push_back(row == col ? d : 0.0);
+    };
+    push_diag(1.0);                     // F = I
+    push_diag(1.0);                     // G = I
+    push_diag(1.0);                     // V = I
+    push_diag(0.0);                     // W = 0
+    theta.insert(theta.end(), n, 0.0);  // m0 = 0
+    push_diag(C0val);                   // C0 = 1e16 * I
+
+    expect_eq(tag + ": n_params", ex.n_params(), (int64_t)theta.size());
+    std::copy(theta.begin(), theta.end(), ex.params_data());
+    std::vector<double> grad(theta.size(), 0.0);
+    const double lp = ex.gradient(grad.data());
+    const double vo = ex.forward_value_only();
+    check_close(tag + ": vo==lp", vo, lp, 0.0);
+    const double expected_lp =
+        -0.5 * static_cast<double>(n) * (std::log(C0val + 1.0) + std::log(2.0));
+    check_close(tag + ": lp", lp, expected_lp, 1e-12);
+    // At t=1: d(-0.5*log|Q1|)/dV_ii = -0.5/(C0+1) ~= 0; at t=2: C1 ~= V, so
+    // Q2 = C1 + V ~= 2*V => d(-0.5*log|Q2|)/dV_ii = -0.5 * (1 + 1)/2 = -0.5.
+    const size_t v_off = static_cast<size_t>(n * T + 2 * n * n);
+    for (int i = 0; i < n; ++i)
+      check_close(
+          tag + ": dV(" + std::to_string(i) + "," + std::to_string(i) + ")",
+          grad[v_off + static_cast<size_t>(i * n + i)], -0.5, 1e-12);
+    for (size_t i = 0; i < grad.size(); ++i)
+      expect_true(tag + ": finite grad[" + std::to_string(i) + "]",
+                  std::isfinite(grad[i]));
+  }
+}
+
+void test_joseph_scalar_extreme_range() {
+  // Scalar n == 1, r == 1, T == 2 extreme variance ratios where unguarded
+  // R * (V * Q_inv) underflows V * Q_inv to 0 (e.g. C0 = 1e300, V = 1e-100)
+  // and shifts Q2 from 2*V to V (+0.5*log(2) in lp). Verifies both vector-V
+  // and matrix-V fallback to exact explicit Joseph form without underflow.
+  struct Case {
+    const char* name;
+    double c0;
+    double v;
+    bool test_matrix_v;
+  };
+  // Matrix-V mirrors Stan Math's log_determinant_spd threshold (Q <= 1e-16),
+  // whereas vector-V accepts any Q > 0. Keeping c0 <= 1e307 ensures 1 / Q1
+  // stays normal (> DBL_MIN) while V * Q_inv underflows into deep subnormals
+  // (2e-323 at c0 = 1e307, v = 2e-16, losing ~50 bits on unguarded R*(V/Q)).
+  const Case cases[] = {
+      {"c0_1e300_v_1e-100", 1e300, 1e-100, false},
+      {"c0_1e200_v_1e-200", 1e200, 1e-200, false},
+      {"c0_1e307_v_2e-16", 1e307, 2e-16, true},
+      {"c0_1e-300_v_1e300", 1e-300, 1e300, true},
+  };
+  for (bool v_matrix : {false, true}) {
+    for (const Case& c : cases) {
+      if (v_matrix && !c.test_matrix_v) continue;
+      const std::string tag =
+          std::string("extreme_") + (v_matrix ? "mat_" : "vec_") + c.name;
+      const std::string src =
+          dlm_model_src(/*r=*/1, /*T=*/2, /*n=*/1, v_matrix, /*propto=*/true);
+      CompiledModel cm = compile_model(stanc(tag, src), DataMap{}, 1);
+      Executor ex(std::move(cm.program));
+      // Parameters: y(2), F(1), G(1), V(1), W(1), m0(1), C0(1).
+      const std::vector<double> theta = {0.0, 0.0, 1.0, 1.0,
+                                         c.v, 0.0, 0.0, c.c0};
+      expect_eq(tag + ": n_params", ex.n_params(), (int64_t)theta.size());
+      std::copy(theta.begin(), theta.end(), ex.params_data());
+      std::vector<double> grad(theta.size(), 0.0);
+      const double lp = ex.gradient(grad.data());
+      const double vo = ex.forward_value_only();
+      check_close(tag + ": vo==lp", vo, lp, 0.0);
+
+      // Exact analytic filter for F=G=1, W=0, m0=0, y=[0,0]:
+      // Q1 = C0 + V, C1 = C0 * V / (C0 + V) (evaluated without underflow),
+      // Q2 = C1 + V, lp = -0.5 * (log(Q1) + log(Q2)).
+      const double q1 = c.c0 + c.v;
+      const double c1 =
+          c.c0 >= c.v ? c.v / (1.0 + c.v / c.c0) : c.c0 / (1.0 + c.c0 / c.v);
+      const double q2 = c1 + c.v;
+      const double expected_lp = -0.5 * (std::log(q1) + std::log(q2));
+      check_close(tag + ": lp", lp, expected_lp, 1e-12);
+
+      // d(lp)/dV = -0.5/Q1 - 0.5 * ((C0/Q1)^2 + 1) / Q2.
+      const double r_ratio = c.c0 / q1;
+      const double expected_dv =
+          -0.5 / q1 - 0.5 * (r_ratio * r_ratio + 1.0) / q2;
+      const double dv = grad[4];
+      const double dv_tol =
+          1e-10 *
+          std::max(std::abs(expected_dv), std::numeric_limits<double>::min());
+      expect_true(tag + ": dV got=" + std::to_string(dv) +
+                      " want=" + std::to_string(expected_dv),
+                  std::isfinite(dv) && std::abs(dv - expected_dv) <= dv_tol);
+      for (size_t i = 0; i < grad.size(); ++i)
+        expect_true(tag + ": finite grad[" + std::to_string(i) + "]",
+                    std::isfinite(grad[i]));
+    }
+  }
+}
+
+void test_dlm_tangent_and_hvp() {
+  // Verify forward-mode tangent IR (JVP) and 2nd-order RoF HVP / RoFoF
+  // through compile_laplace_ll_programs on all 6 small-dimension DLM paths
+  // (matrix-V and vector-V for n = r = 1, 2, 3), ensuring no CustomVjp /
+  // stop_grad detaches the Kalman gain A at 2nd order.
+  // Note: for n >= 2, check_psd calls ldlt_d on W/C0/V (and r=3 mat-V calls
+  // ldlt_d on Q inside its near-singular guard), which tangent IR does not
+  // differentiate through; keeping those ldlt_d inputs inactive exercises
+  // active F, G (and V on vector-V / n=1) through the Kalman gain & Joseph
+  // update on n=1,2 (mat-V) and n=1,2,3 (vec-V), plus active m0/y on mat n=3
+  // alongside a direct IR check that zero CustomVjp ops remain in mat n=3.
+  // Check all 6 small-dimension DLM paths with all parameters active contain
+  // zero CustomVjp ops (no stop_grad detachment of the Kalman gain A), and
+  // verify 2nd-order directional derivatives wrt active F, G, V, W, C0 on
+  // matrix-V n = 3 against Stan Math's oracle gradient FD.
+  for (bool v_matrix : {true, false}) {
+    for (int n : {1, 2, 3}) {
+      const std::string tag = std::string("dlm_no_custom_vjp_") +
+                              (v_matrix ? "mat_n" : "vec_n") +
+                              std::to_string(n);
+      const std::string src =
+          dlm_model_src(/*r=*/n, /*T=*/3, /*n=*/n, v_matrix, false);
+      CompiledModel cm = compile_model(stanc(tag, src), DataMap{}, 1);
+      const ir::Module& m = *cm.program.program->module;
+      int custom_vjp_ops = 0;
+      for (size_t k = 0; k < m.num_ops(); ++k)
+        if (m.op(ir::OpId{(uint32_t)k}).kind == ir::OpKind::CustomVjp)
+          ++custom_vjp_ops;
+      expect_eq(tag + ": zero CustomVjp ops", custom_vjp_ops, 0);
+      if (v_matrix && n == 3) {
+        Executor ex(std::move(cm.program));
+        const DlmInputs d = make_random(3, 3, 3, /*v_matrix=*/true, 777);
+        const std::vector<double> base_th = d.flatten_params();
+        const double eps = 1e-6;
+        // Perturb F, G, V (sym), W (sym), C0 (sym) simultaneously.
+        DlmInputs dp = d, dm = d;
+        auto bump = [&](DlmInputs& x, double s) {
+          x.F(0, 1) += s * 0.4;
+          x.G(1, 0) -= s * 0.3;
+          x.V_mat(0, 0) += s * 0.5;
+          x.V_mat(1, 2) += s * 0.2;
+          x.V_mat(2, 1) += s * 0.2;
+          x.W(2, 2) += s * 0.6;
+          x.C0(0, 1) += s * 0.25;
+          x.C0(1, 0) += s * 0.25;
+        };
+        bump(dp, eps);
+        bump(dm, -eps);
+        const std::vector<double> th_p = dp.flatten_params();
+        const std::vector<double> th_m = dm.flatten_params();
+        std::vector<double> gp(base_th.size(), 0.0), gm(base_th.size(), 0.0);
+        std::copy(th_p.begin(), th_p.end(), ex.params_data());
+        (void)ex.gradient(gp.data());
+        std::copy(th_m.begin(), th_m.end(), ex.params_data());
+        (void)ex.gradient(gm.data());
+        const OracleResult ref_p = run_oracle(dp, false);
+        const OracleResult ref_m = run_oracle(dm, false);
+        const int v_off = 3 * 3 + 9 + 9;
+        const int w_off = v_off + 9;
+        const int m0_off = w_off + 9;
+        const int c0_off = m0_off + 3;
+        auto check_hv_range = [&](int lo, int hi) {
+          for (int i = lo; i < hi; ++i) {
+            const double hv = (gp[i] - gm[i]) / (2.0 * eps);
+            const double ref_hv = (ref_p.grad[i] - ref_m.grad[i]) / (2.0 * eps);
+            check_close("dlm_mat_n3_active_2nd[" + std::to_string(i) + "]", hv,
+                        ref_hv, 1e-5);
+          }
+        };
+        auto check_hv_sym = [&](int base, const char* name) {
+          for (int col = 0; col < 3; ++col) {
+            for (int row = col; row < 3; ++row) {
+              const size_t rc = static_cast<size_t>(base + col * 3 + row);
+              if (row == col) {
+                const double hv = (gp[rc] - gm[rc]) / (2.0 * eps);
+                const double ref_hv =
+                    (ref_p.grad[rc] - ref_m.grad[rc]) / (2.0 * eps);
+                check_close(std::string("dlm_mat_n3_active_2nd ") + name +
+                                "_diag[" + std::to_string(row) + "]",
+                            hv, ref_hv, 1e-5);
+              } else {
+                const size_t cr = static_cast<size_t>(base + row * 3 + col);
+                const double hv =
+                    ((gp[rc] + gp[cr]) - (gm[rc] + gm[cr])) / (2.0 * eps);
+                const double ref_hv = ((ref_p.grad[rc] + ref_p.grad[cr]) -
+                                       (ref_m.grad[rc] + ref_m.grad[cr])) /
+                                      (2.0 * eps);
+                check_close(std::string("dlm_mat_n3_active_2nd ") + name +
+                                "_sym(" + std::to_string(row) + "," +
+                                std::to_string(col) + ")",
+                            hv, ref_hv, 1e-5);
+              }
+            }
+          }
+        };
+        check_hv_range(0, v_off);
+        check_hv_sym(v_off, "V");
+        check_hv_sym(w_off, "W");
+        check_hv_range(m0_off, c0_off);
+        check_hv_sym(c0_off, "C0");
+      }
+    }
+  }
+
+  for (bool v_matrix : {true, false}) {
+    for (int n : {1, 2, 3}) {
+      const bool active_wc0 = (n == 1);
+      const bool active_v = (!v_matrix || n == 1);
+      const bool active_fg = !(v_matrix && n == 3);
+      const std::string tag = std::string("dlm_hvp_") +
+                              (v_matrix ? "mat_n" : "vec_n") +
+                              std::to_string(n);
+      std::ostringstream os;
+      os << "functions {\n"
+         << "  real dlm_ll(vector th) {\n"
+         << "    int n = " << n << ";\n"
+         << "    matrix[n, 3] y;\n"
+         << "    matrix[n, n] F;\n"
+         << "    matrix[n, n] G;\n"
+         << "    matrix[n, n] W;\n"
+         << "    matrix[n, n] C0;\n"
+         << "    vector[n] m0 = rep_vector(0.15 + 0.2 * th[3], n);\n";
+      if (v_matrix)
+        os << "    matrix[n, n] V;\n";
+      else
+        os << "    vector[n] V;\n";
+      os << "    for (t in 1:3)\n"
+         << "      for (i in 1:n) y[i, t] = 0.2 * i - 0.15 * t + "
+         << (active_fg ? "0.0" : "0.3 * th[4]") << ";\n"
+         << "    for (j in 1:n) {\n"
+         << "      for (i in 1:n) {\n"
+         << "        real off = (i == j) ? 1.0 : 0.12;\n"
+         << "        F[i, j] = " << (active_fg ? "th[4]" : "0.85")
+         << " * ((i == j) ? 0.9 : 0.15 * (i - j));\n"
+         << "        G[i, j] = " << (active_fg ? "th[5]" : "0.95")
+         << " * ((i == j) ? 0.7 : 0.08 * (j - i));\n"
+         << "        W[i, j] = " << (active_wc0 ? "exp(th[2])" : "0.75")
+         << " * off;\n"
+         << "        C0[i, j] = " << (active_wc0 ? "exp(th[3])" : "1.1")
+         << " * ((i == j) ? 1.2 : 0.1);\n";
+      if (v_matrix)
+        os << "        V[i, j] = " << (active_v ? "exp(th[1])" : "1.2")
+           << " * ((i == j) ? 0.8 : 0.07);\n";
+      os << "      }\n";
+      if (!v_matrix)
+        os << "      V[j] = " << (active_v ? "exp(th[1])" : "1.2")
+           << " * (0.7 + 0.1 * j);\n";
+      os << "    }\n"
+         << "    return gaussian_dlm_obs_lpdf(y | F, G, V, W, m0, C0);\n"
+         << "  }\n"
+         << "}\n"
+         << "parameters { vector[5] th; }\n"
+         << "model { target += dlm_ll(th); }\n";
+
+      const mir::Program prog = decode_program(stanc(tag, os.str()));
+      ir::FunMap funs;
+      const mir::FunDef* ll = nullptr;
+      for (const mir::FunDef& f : prog.fun_defs) {
+        funs[f.name] = &f;
+        if (f.name == "dlm_ll") ll = &f;
+      }
+      expect_true(tag + ": found dlm_ll", ll != nullptr);
+      if (!ll) continue;
+
+      const ir::LaplaceLlResult res = ir::compile_laplace_ll_programs(
+          *ll, funs, /*n_theta=*/5, {}, {}, /*need_h2=*/true);
+      expect_true(tag + ": compile_laplace_ll_programs ok: " + res.why, res.ok);
+      if (!res.ok) continue;
+
+      ir::StanLirRunner r_primal(res.primal, false);
+      ir::StanLirRunner r_jvp(res.jvp, false);
+      ir::StanLirRunner r_h2(res.h2, false);
+
+      const double th[5] = {0.2, -0.3, 0.4, 0.85, 0.95};
+      const double v1[5] = {0.7, -0.5, 0.9, -0.4, 0.6};
+      const double v2[5] = {-0.3, 0.8, -0.6, 0.5, -0.7};
+
+      auto eval_grad = [&](const double* q, double* g_out) {
+        double val = 0.0;
+        r_primal.callback_forward(q, &val);
+        const double seed = 1.0;
+        r_primal.callback_backward(&seed, g_out);
+        return val;
+      };
+
+      double g0[5] = {};
+      (void)eval_grad(th, g0);
+      double dot_g_v1 = 0.0;
+      for (int i = 0; i < 5; ++i) dot_g_v1 += g0[i] * v1[i];
+
+      double in_jvp[10];
+      for (int i = 0; i < 5; ++i) {
+        in_jvp[i] = th[i];
+        in_jvp[5 + i] = v1[i];
+      }
+      double jvp_val = 0.0;
+      r_jvp.callback_forward(in_jvp, &jvp_val);
+      check_close(tag + ": JVP == g.v1", jvp_val, dot_g_v1, 1e-11);
+
+      // 2nd-order RoF HVP: backward of JVP gives H * v1 in grad[0..4].
+      double g_jvp[10] = {};
+      const double seed = 1.0;
+      r_jvp.callback_backward(&seed, g_jvp);
+
+      // Central FD of primal gradient along v1.
+      const double eps = 1e-6;
+      double qp[5], qm[5], gp[5] = {}, gm[5] = {};
+      for (int i = 0; i < 5; ++i) {
+        qp[i] = th[i] + eps * v1[i];
+        qm[i] = th[i] - eps * v1[i];
+      }
+      (void)eval_grad(qp, gp);
+      (void)eval_grad(qm, gm);
+      for (int i = 0; i < 5; ++i) {
+        const double fd_hv = (gp[i] - gm[i]) / (2.0 * eps);
+        check_close(tag + ": RoF HVP[" + std::to_string(i) + "] vs FD",
+                    g_jvp[i], fd_hv, 1e-6);
+      }
+
+      // 2nd-order RoFoF v1^T H v2 matches (H * v1) . v2.
+      double in_h2[15];
+      for (int i = 0; i < 5; ++i) {
+        in_h2[i] = th[i];
+        in_h2[5 + i] = v1[i];
+        in_h2[10 + i] = v2[i];
+      }
+      double h2_val = 0.0;
+      r_h2.callback_forward(in_h2, &h2_val);
+      double ref_h2 = 0.0;
+      for (int i = 0; i < 5; ++i) ref_h2 += g_jvp[i] * v2[i];
+      check_close(tag + ": RoFoF v1^T H v2 == (H*v1).v2", h2_val, ref_h2,
+                  1e-11);
+
+      // 3rd-order RoFoF backward: gradient of v1^T H(th) v2 wrt th matches
+      // central FD of RoF H(th)(v1, v2).
+      double g_h2[15] = {};
+      r_h2.callback_backward(&seed, g_h2);
+      auto eval_h2_via_rof = [&](const double* q) {
+        double in_r[10];
+        for (int k = 0; k < 5; ++k) {
+          in_r[k] = q[k];
+          in_r[5 + k] = v1[k];
+        }
+        double out_r = 0.0;
+        r_jvp.callback_forward(in_r, &out_r);
+        double g_r[10] = {};
+        r_jvp.callback_backward(&seed, g_r);
+        double acc = 0.0;
+        for (int k = 0; k < 5; ++k) acc += g_r[k] * v2[k];
+        return acc;
+      };
+      for (int i = 0; i < 5; ++i) {
+        double qpp[5], qmm[5];
+        for (int k = 0; k < 5; ++k) {
+          qpp[k] = th[k];
+          qmm[k] = th[k];
+        }
+        qpp[i] += eps;
+        qmm[i] -= eps;
+        const double fd_g3 =
+            (eval_h2_via_rof(qpp) - eval_h2_via_rof(qmm)) / (2.0 * eps);
+        check_close(tag + ": RoFoF grad[" + std::to_string(i) + "] vs FD",
+                    g_h2[i], fd_g3, 1e-5);
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -573,5 +962,8 @@ int main() {
   test_empty_and_errors();
   test_executor_reuse_and_threads();
   test_joseph_vector_v_scalar_and_small_n();
+  test_joseph_matrix_v_small_n();
+  test_joseph_scalar_extreme_range();
+  test_dlm_tangent_and_hvp();
   return finish("test_dlm_obs");
 }

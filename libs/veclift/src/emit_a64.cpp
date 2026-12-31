@@ -30,6 +30,7 @@ class A64Emitter final : public Emitter {
   // slots and allocas above the outgoing argument area at sp.
   void prologue(int32_t outgoing) override {
     if (t_.lanes != 2) as_.fail("a64: NEON vectors have 2 lanes");
+    compute_guarded_indices();
     as_.stp_x_pre(29, 30, SP, -16);
     as_.add_imm(true, 29, SP, 0);  // mov x29, sp
     for (int cls = 0; cls < 2; ++cls)
@@ -134,14 +135,13 @@ class A64Emitter final : public Emitter {
       case Remat::Alloca:
         return alloca_addr(r, al_->alloca_off[v]);
       case Remat::Splat: {
-        // One instruction (remat_inst admits no other constant): movi for
-        // zero, else fmov. Otherwise the scalar, then a lane copy.
+        // One instruction: movi for zero, fmov for fp_imm8, else a pc-relative
+        // 128-bit literal load (matching x86-64's RIP-relative load).
         const uint64_t bits = fn_->const_bits(in.a);
         uint32_t imm8 = 0;
         if (bits == 0) return as_.movi_2d_zero(r);
         if (a64::fp_imm8(bits, &imm8)) return as_.fmov_2d(r, imm8);
-        fconst(r, bits);
-        return as_.dup_elem0(r, r);
+        return as_.ldr_lit_q(r, bits);
       }
       case Remat::Add: {
         // add/sub immediate, which leave the flags as they are (|k| <
@@ -186,7 +186,123 @@ class A64Emitter final : public Emitter {
   };
   Asm as_;
   std::vector<Save> saves_;
+  std::vector<uint8_t> guarded_f64_to_i64_;
   int32_t frame_ = 0;
+
+  // Marks Op::F64ToI64 results `x` whose sole observable uses are guarded by
+  //   c1 = Cmp.Ne(I64ToF64(x), raw)
+  //   c2 = Cmp.Uge(x, lim)   with 0 <= lim < 2^62
+  //   BrCond(Or(c1, c2), fail_blk, ok_blk)
+  // where no path from fail_blk reaches a use of `x` or `I64ToF64(x)`
+  // (stopping if control loops back to x's defining block). On ARM64, raw
+  // `fcvtzs x, raw` maps NaN to 0 (rejected by c1), >= 2^63/+Inf to INT64_MAX
+  // (rejected by c2), and < 0/-Inf to negative (rejected by unsigned c2), so
+  // the 5-instruction x86-semantics INT64_MIN fixup is unobservable.
+  void compute_guarded_indices() {
+    if (!fn_) return;
+    const size_t ni = fn_->insts.size();
+    const size_t nb = fn_->blocks.size();
+    guarded_f64_to_i64_.assign(ni, 0);
+    std::vector<uint32_t> def_blk(ni, kNone);
+    std::vector<uint32_t> use_cnt(ni, 0);
+    for (uint32_t b = 0; b < (uint32_t)nb; ++b)
+      for (uint32_t id : fn_->blocks[b].insts) {
+        def_blk[id] = b;
+        for_each_operand(*fn_, fn_->insts[id], [&](uint32_t u) {
+          if (u < ni) ++use_cnt[u];
+        });
+      }
+    std::vector<uint32_t> seen(nb, 0);
+    uint32_t stamp = 0;
+    auto check_or_pair = [&](uint32_t b, uint32_t br_id, uint32_t c1_id,
+                             uint32_t c2_id) {
+      if (c1_id >= ni || c2_id >= ni) return;
+      // Neither comparison may escape the matched Or: raw fcvtzs flips c2
+      // on NaN (0 vs INT64_MIN) and c1 on >= 2^63 (INT64_MAX vs INT64_MIN).
+      if (use_cnt[c1_id] != 1 || use_cnt[c2_id] != 1) return;
+      const Inst& c1 = fn_->insts[c1_id];
+      const Inst& c2 = fn_->insts[c2_id];
+      if (c1.op != Op::Cmp || (veclift::Cond)c1.aux != veclift::Cond::Ne)
+        return;
+      if (c2.op != Op::Cmp || (veclift::Cond)c2.aux != veclift::Cond::Uge)
+        return;
+      if (!fn_->is_const(c2.b)) return;
+      const uint64_t lim = fn_->const_bits(c2.b);
+      if (lim >= (1ull << 62)) return;
+      const uint32_t x = c2.a;
+      if (x >= ni || def_blk[x] != b) return;
+      const Inst& xi = fn_->insts[x];
+      if (xi.op != Op::F64ToI64 || xi.type != Type::I64) return;
+      const uint32_t raw = xi.a;
+      if (raw >= ni || fn_->insts[raw].type != Type::F64) return;
+      auto is_i2f_x = [&](uint32_t v) {
+        return v < ni && fn_->insts[v].op == Op::I64ToF64 &&
+               fn_->insts[v].type == Type::F64 && fn_->insts[v].a == x;
+      };
+      uint32_t i2f_id = kNone;
+      if (is_i2f_x(c1.a) && c1.b == raw)
+        i2f_id = c1.a;
+      else if (is_i2f_x(c1.b) && c1.a == raw)
+        i2f_id = c1.b;
+      else
+        return;
+      const Inst& br = fn_->insts[br_id];
+      Function::Edge edges[2];
+      if (fn_->succs(br, edges) != 2) return;
+      const Function::Edge& fail_edge = edges[0];
+      for (uint32_t i = 0; i < fail_edge.n; ++i)
+        if (fail_edge.args[i] == x || fail_edge.args[i] == i2f_id) return;
+      // Ensure `x` and `i2f_id` have no other uses in `b` (except `ok` edge
+      // args, where the guard guarantees exact equality with x86 semantics),
+      // and no path from fail_edge.block reads either before re-entering `b`.
+      for (uint32_t id : fn_->blocks[b].insts) {
+        if (id == br_id) continue;
+        bool bad_use = false;
+        for_each_operand(*fn_, fn_->insts[id], [&](uint32_t u) {
+          if (u == x && id != c2_id && id != i2f_id) bad_use = true;
+          if (u == i2f_id && id != c1_id) bad_use = true;
+        });
+        if (bad_use) return;
+      }
+      if (++stamp == 0) {
+        std::fill(seen.begin(), seen.end(), 0);
+        stamp = 1;
+      }
+      std::vector<uint32_t> stack{fail_edge.block};
+      while (!stack.empty()) {
+        const uint32_t cur = stack.back();
+        stack.pop_back();
+        if (cur == b || cur >= nb || seen[cur] == stamp) continue;
+        seen[cur] = stamp;
+        for (uint32_t id : fn_->blocks[cur].insts) {
+          bool bad_use = false;
+          for_each_operand(*fn_, fn_->insts[id], [&](uint32_t u) {
+            if (u == x || u == i2f_id) bad_use = true;
+          });
+          if (bad_use) return;
+        }
+        const auto& is = fn_->blocks[cur].insts;
+        if (is.empty()) continue;
+        Function::Edge te[2];
+        const int nt = fn_->succs(fn_->insts[is.back()], te);
+        for (int k = 0; k < nt; ++k) stack.push_back(te[k].block);
+      }
+      guarded_f64_to_i64_[x] = 1;
+    };
+    for (uint32_t b = 0; b < (uint32_t)nb; ++b) {
+      const auto& is = fn_->blocks[b].insts;
+      if (is.empty()) continue;
+      const uint32_t br_id = is.back();
+      const Inst& br = fn_->insts[br_id];
+      if (br.op != Op::BrCond) continue;
+      const uint32_t cond_id = br.a;
+      if (cond_id >= ni || def_blk[cond_id] != b) continue;
+      const Inst& cond = fn_->insts[cond_id];
+      if (cond.op != Op::Or) continue;
+      check_or_pair(b, br_id, cond.a, cond.b);
+      check_or_pair(b, br_id, cond.b, cond.a);
+    }
+  }
 
   void mem(int sz, bool load, int t, int n, int64_t off) {
     if (as_.mem_imm(sz, load, t, n, off)) return;
@@ -586,6 +702,12 @@ void A64Emitter::inst(uint32_t id) {
     }
     case Op::F64ToI32:
     case Op::F64ToI64: {
+      if (in.op == Op::F64ToI64 && id < guarded_f64_to_i64_.size() &&
+          guarded_f64_to_i64_[id]) {
+        const int a = F(in.a, 0), d = D(id, 0);
+        as_.f1(Asm::FCVTZS_X, d, a);
+        return W(id, d);
+      }
       // fcvtzs saturates and maps NaN to 0; the IR (x86's rule) gives the
       // minimum integer for NaN and out-of-range inputs.
       const int a = F(in.a, 0), d = D(id, 0), mn = scratch(0, 1);

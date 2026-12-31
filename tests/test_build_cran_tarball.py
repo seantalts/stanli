@@ -900,5 +900,123 @@ class LdflagsTest(unittest.TestCase):
                         proc.stdout)
 
 
+
+class ArkodeStagingTest(unittest.TestCase):
+    def test_sanitize_arkode_c_rewrites_and_fails_loudly(self):
+        arkode = (
+            'sprintf(err_type,"WARNING");\n'
+            'sprintf(err_type,"ERROR");\n'
+            'vsprintf(msg, msgfmt, ap);\n'
+            '#ifndef NO_FPRINTF_OUTPUT\n'
+            'STAN_SUNDIALS_FPRINTF(stderr, "err");\n'
+            '#endif\n'
+        )
+        out = cran.sanitize_arkode_c("arkode.c", arkode)
+        self.assertIn("#define SUNDIALS_STATIC_DEFINE 1", out)
+        self.assertIn("#include <sundials/sundials_config.h>", out)
+        self.assertIn("SUNDIALS_VERSION_MAJOR != 6 || SUNDIALS_VERSION_MINOR != 1", out)
+        self.assertIn("#define STAN_SUNDIALS_FPRINTF(...) ((void)0)", out)
+        self.assertIn("#define NO_FPRINTF_OUTPUT 1", out)
+        self.assertIn("snprintf(err_type, sizeof(err_type), \"WARNING\");", out)
+        self.assertIn("vsnprintf(msg, sizeof(msg), msgfmt, ap);", out)
+        self.assertNotIn("vsprintf(", out)
+        with self.assertRaises(cran.PackagingError):
+            cran.sanitize_arkode_c("arkode.c", "/* missing expected */")
+        with self.assertRaises(cran.PackagingError):
+            cran.sanitize_arkode_c("arkode_adapt.c", "fprintf(fp, \"x\");")
+
+        # Harmless string literals (including "//" and "printf") must pass.
+        ok = 'const char *msg = "printf http://example.org";\n'
+        self.assertIn(ok, cran.sanitize_arkode_c("arkode_adapt.c", ok))
+
+        # "//" inside a string literal must not hide forbidden code after it.
+        with self.assertRaises(cran.PackagingError):
+            cran.sanitize_arkode_c(
+                "arkode_adapt.c",
+                'const char *u = "http://x"; fprintf(fp, "y");\n')
+
+        # Nested #ifdef inside #ifndef NO_FPRINTF_OUTPUT stays suppressed,
+        # while the #else branch IS checked.
+        nested_ok = (
+            '#ifndef NO_FPRINTF_OUTPUT\n'
+            '#ifdef SUNDIALS_DEBUG\n'
+            'fprintf(stderr, "dbg");\n'
+            '#endif\n'
+            'fprintf(stderr, "err");\n'
+            '#endif\n'
+        )
+        self.assertIn("#define NO_FPRINTF_OUTPUT 1",
+                      cran.sanitize_arkode_c("arkode_adapt.c", nested_ok))
+        else_bad = (
+            '#ifndef NO_FPRINTF_OUTPUT\n'
+            'fprintf(stderr, "suppressed");\n'
+            '#else\n'
+            'fprintf(stderr, "exposed");\n'
+            '#endif\n'
+        )
+        with self.assertRaises(cran.PackagingError):
+            cran.sanitize_arkode_c("arkode_adapt.c", else_bad)
+
+        # Full forbidden-symbol coverage (including __fprintf_chk/__vfprintf_chk).
+        for bad_call in ('puts("x");', 'exit(1);', 'abort();',
+                         'int r = rand();', 'srand(1);',
+                         '__fprintf_chk(fp, 1, "x");',
+                         '__vfprintf_chk(fp, 1, "x", ap);'):
+            with self.subTest(bad_call=bad_call):
+                with self.assertRaises(cran.PackagingError):
+                    cran.sanitize_arkode_c("arkode_adapt.c", bad_call)
+
+        # #else after #elif must still be audited conservatively.
+        elif_else_bad = (
+            '#ifndef NO_FPRINTF_OUTPUT\n'
+            'fprintf(stderr, "suppressed");\n'
+            '#elif defined(ALT)\n'
+            'int ok = 1;\n'
+            '#else\n'
+            'fprintf(stderr, "exposed_after_elif");\n'
+            '#endif\n'
+        )
+        with self.assertRaises(cran.PackagingError):
+            cran.sanitize_arkode_c("arkode_adapt.c", elif_else_bad)
+
+        # Backslash-newline line continuations must not hide comments or tokens.
+        cont_bad = 'fp\\\nrintf(fp, "x");\n'
+        with self.assertRaises(cran.PackagingError):
+            cran.sanitize_arkode_c("arkode_adapt.c", cont_bad)
+        cont_comment_bad = '/\\\n/ comment\nfprintf(fp, "x");\n'
+        with self.assertRaises(cran.PackagingError):
+            cran.sanitize_arkode_c("arkode_adapt.c", cont_comment_bad)
+        cont_guard_bad = '#ifn\\\ndef NO_FPRINTF_OUTPUT\n#else\nfprintf(fp, "x");\n#endif\n'
+        with self.assertRaises(cran.PackagingError):
+            cran.sanitize_arkode_c("arkode_adapt.c", cont_guard_bad)
+
+        io_src = "ark_mem->errfp                   = stderr;\n" + "".join(
+            f'sprintf(name,"ARK_E{i}");\n' for i in range(30))
+        io_out = cran.sanitize_arkode_c("arkode_io.c", io_src)
+        self.assertIn("ark_mem->errfp                   = NULL;", io_out)
+        self.assertNotIn('sprintf(name,', io_out)
+        self.assertEqual(io_out.count('snprintf(name, 27, "ARK_E'), 30)
+
+    def test_unstaged_includes_catches_arkode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            (src / "include/stan").mkdir(parents=True)
+            (src / "include/stan/a.hpp").write_text("#include <arkode/arkode.h>\n")
+            found = cran.unstaged_includes(src)
+        self.assertEqual(sorted(found), ["arkode/arkode.h"])
+
+    def test_trace_fails_on_missing_header_stderr_with_zero_exit(self):
+        class FakeToolchain:
+            cc = [sys.executable, "-c",
+                  "import sys; sys.stderr.write('x.cpp:1:10: fatal error: arkode/arkode.h: No such file or directory\\n')"]
+            cxx = cc
+
+            def include_flags(self):
+                return []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(cran.PackagingError):
+                cran.trace(["x.cpp"], pathlib.Path(tmp), [], FakeToolchain(), 1)
+
 if __name__ == "__main__":
     unittest.main()

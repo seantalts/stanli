@@ -1737,8 +1737,11 @@ struct VecGen {
     if (e.L(x) != n) return false;
     if (overlap(e.voff(y), n, e.voff(x), n) && e.voff(x) != e.voff(y))
       return false;
-    if (!lane_op && vmvec::unary_uses_block_math(u, n, e.voff(x) != e.voff(y)))
-      return false;  // route through h_velem -> block_math
+    if (!lane_op &&
+        (vmvec::unary_uses_block_math(u, n, e.voff(x) != e.voff(y)) ||
+         (u == UnaryOp::Lgamma && op.aux == kLgammaSortedRec &&
+          e.voff(x) != e.voff(y))))
+      return false;  // route through h_velem -> block_math / sorted recurrence
     const bool inl_math = Emitter::can_inline_elem_math(u, op.aux);
     const PureUnary f =
         (lane_op || inl_math) ? nullptr : pure_unary(op.sub, op.aux);

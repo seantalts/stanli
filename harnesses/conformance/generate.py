@@ -11,6 +11,7 @@ from .domains import (probability_values, scalar_values,
                       semantic_inapplicability)
 from .signatures import (COMPLEX_ATOMS, ArrayType, AtomicType, Inventory,
                          Signature, StanType, TupleType)
+from .structured import StructuredCaseSpec, structured_case_for
 
 
 POINT_LANES = (
@@ -536,7 +537,8 @@ def _helper_name_for(value: StanType, tag: str = "") -> str:
 
 def _emit_generic_reduce_body(value: StanType, expr: str,
                               indent: str,
-                              seq: Optional[list[int]] = None) \
+                              seq: Optional[list[int]] = None,
+                              *, quadratic: bool = False) \
         -> Tuple[str, ...]:
     if seq is None:
         seq = [0]
@@ -552,7 +554,8 @@ def _emit_generic_reduce_body(value: StanType, expr: str,
             cur = var
             cur_indent += "  "
         lines.extend(_emit_generic_reduce_body(value.element, cur,
-                                               cur_indent, seq))
+                                               cur_indent, seq,
+                                               quadratic=quadratic))
         for dim in range(value.rank - 1, -1, -1):
             lines.append(f"{indent}{'  ' * dim}}}")
         return tuple(lines)
@@ -560,14 +563,15 @@ def _emit_generic_reduce_body(value: StanType, expr: str,
         lines = []
         for idx, element in enumerate(value.elements, 1):
             lines.extend(_emit_generic_reduce_body(
-                element, f"{expr}.{idx}", indent, seq))
+                element, f"{expr}.{idx}", indent, seq, quadratic=quadratic))
         return tuple(lines)
     if not isinstance(value, AtomicType):
         raise ValueError(f"cannot reduce composite {value.canonical()}")
     if value.name in ("real", "int"):
+        term = f"({expr} + 0.25 * square({expr}))" if quadratic else expr
         return (
             f"{indent}idx += 1;",
-            f"{indent}acc += (1.0 + ((idx * idx * 3 + idx * 5) % 17) / 32.0) * {expr};",
+            f"{indent}acc += (1.0 + ((idx * idx * 3 + idx * 5) % 17) / 32.0) * {term};",
         )
     if value.name == "complex":
         return (
@@ -579,10 +583,12 @@ def _emit_generic_reduce_body(value: StanType, expr: str,
     if value.name in ("vector", "row_vector"):
         size_fn = "rows" if value.name == "vector" else "cols"
         v = f"k_{uid}"
+        elem = f"{expr}[{v}]"
+        term = f"({elem} + 0.25 * square({elem}))" if quadratic else elem
         return (
             f"{indent}for ({v} in 1:{size_fn}({expr})) {{",
             f"{indent}  idx += 1;",
-            f"{indent}  acc += (1.0 + ((idx * idx * 3 + idx * 5) % 17) / 32.0) * {expr}[{v}];",
+            f"{indent}  acc += (1.0 + ((idx * idx * 3 + idx * 5) % 17) / 32.0) * {term};",
             f"{indent}}}",
         )
     if value.name in ("complex_vector", "complex_row_vector"):
@@ -599,11 +605,13 @@ def _emit_generic_reduce_body(value: StanType, expr: str,
     if value.name == "matrix":
         r = f"r_{uid}"
         c = f"c_{uid}"
+        elem = f"{expr}[{r}, {c}]"
+        term = f"({elem} + 0.25 * square({elem}))" if quadratic else elem
         return (
             f"{indent}for ({r} in 1:rows({expr})) {{",
             f"{indent}  for ({c} in 1:cols({expr})) {{",
             f"{indent}    idx += 1;",
-            f"{indent}    acc += (1.0 + ((idx * idx * 3 + idx * 5) % 17) / 32.0) * {expr}[{r}, {c}];",
+            f"{indent}    acc += (1.0 + ((idx * idx * 3 + idx * 5) % 17) / 32.0) * {term};",
             f"{indent}  }}",
             f"{indent}}}",
         )
@@ -1115,7 +1123,8 @@ class CompositeCaseSpec:
         return tuple(declarations)
 
 
-GeneratedSpec = Union[ScalarCaseSpec, VectorizedCaseSpec, CompositeCaseSpec]
+GeneratedSpec = Union[ScalarCaseSpec, VectorizedCaseSpec, CompositeCaseSpec,
+                      StructuredCaseSpec]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1283,6 +1292,12 @@ def generated_inventory(inventory: Inventory) -> Tuple[GeneratedSpec, ...]:
         case for signature in inventory.signatures
         for case in [composite_case_for(signature)]
         if case is not None)
+    claimed = {case.inventory_id for case in cases}
+    cases.extend(
+        case for signature in inventory.signatures
+        if signature.canonical_id not in claimed
+        for case in [structured_case_for(signature)]
+        if case is not None)
     ids = [case.inventory_id for case in cases]
     if len(ids) != len(set(ids)):
         raise ValueError("type-directed generators produced duplicate cases")
@@ -1300,7 +1315,8 @@ def _point(width: int, offset: int, lanes: int,
 def _case_points(spec: GeneratedSpec, width: int, offset: int) \
         -> Tuple[Tuple[float, ...], ...]:
     patterns = (spec.point_patterns()
-                if isinstance(spec, VectorizedCaseSpec) else None)
+                if isinstance(spec, (VectorizedCaseSpec, StructuredCaseSpec))
+                else None)
     return tuple(_point(width, offset, spec.parameter_count, pattern)
                  for pattern in (patterns or POINT_LANES))
 
@@ -1312,7 +1328,7 @@ def _source(specs: Sequence[GeneratedSpec], offsets: Sequence[int],
     branches = []
     for index, (spec, offset, weight) in enumerate(
             zip(specs, offsets, weights), 1):
-        if isinstance(spec, CompositeCaseSpec):
+        if isinstance(spec, (CompositeCaseSpec, StructuredCaseSpec)):
             for h_name, h_src in spec.helper_definitions():
                 if h_name not in helpers:
                     helpers[h_name] = h_src
@@ -1370,13 +1386,25 @@ def make_scalar_shards(specs: Sequence[GeneratedSpec], shard_size: int = 128) \
         -> Tuple[GeneratedShard, ...]:
     if shard_size < 1:
         raise ValueError("generated shard size must be positive")
-    ordered = tuple(sorted(specs, key=lambda case: case.inventory_id))
-    ids = [case.case_id for case in ordered]
-    if len(ids) != len(set(ids)):
+    all_ids = [case.case_id for case in specs]
+    if len(all_ids) != len(set(all_ids)):
         raise ValueError("scalar generator received duplicate case IDs")
+    # Partition legacy (scalar/vectorized/composite) and structured specs into
+    # disjoint shard sequences so adding structured coverage never perturbs any
+    # existing verified shard's boundaries, offsets, or content hash.
+    legacy = tuple(sorted(
+        (case for case in specs if not isinstance(case, StructuredCaseSpec)),
+        key=lambda case: case.inventory_id))
+    structured = tuple(sorted(
+        (case for case in specs if isinstance(case, StructuredCaseSpec)),
+        key=lambda case: case.inventory_id))
+    chunks = [
+        group[start:start + shard_size]
+        for group in (legacy, structured)
+        for start in range(0, len(group), shard_size)
+    ]
     shards = []
-    for shard_index, start in enumerate(range(0, len(ordered), shard_size)):
-        chunk = ordered[start:start + shard_size]
+    for shard_index, chunk in enumerate(chunks):
         offsets = []
         parameter_count = 0
         for spec in chunk:

@@ -16,8 +16,9 @@ runs every model. This script stages that package and builds its tarball:
   * src/include/: only the pinned Stan Math, Stan and RapidJSON headers that
     those sources include, found by running the compiler with -MM on every
     source;
-  * src/sundials/: SUNDIALS' nvector_serial.c, which the fixed-length vector
-    sources compile again. The rest of SUNDIALS comes from StanHeaders'
+  * src/sundials/: SUNDIALS' nvector_serial.c (for the fixed-length vector
+    sources) and the minimal ARKODE ERKStep headers and sources (StanHeaders
+    does not ship arkode/). The rest of SUNDIALS comes from StanHeaders'
     libStanHeaders.a; Boost, Eigen and TBB come from BH, RcppEigen and
     RcppParallel.
 
@@ -174,7 +175,175 @@ DEFINES = [
 TRACE_DEFINES = DEFINES + ["-DSTANLI_FP_CONTRACT_OFF"]
 # Include directories inside the staged src/, in search order.
 STAGED_INCLUDES = ["include", "runtime/include", "runtime/ext", "sundials",
+                   "sundials/sundials_src", "sundials/arkode_src",
                    "veclift/include"]
+
+# Minimal SUNDIALS ARKODE ERKStep subset staged because StanHeaders does not
+# ship arkode/ headers or ERKStep* symbols. Headers live under sundials/arkode/
+# (resolved via -Isundials before StanHeaders), private impl headers and C
+# sources live under sundials/arkode_src/ and sundials/sundials_src/.
+ARKODE_C_FILES = (
+    "arkode.c",
+    "arkode_adapt.c",
+    "arkode_butcher.c",
+    "arkode_butcher_erk.c",
+    "arkode_erkstep.c",
+    "arkode_erkstep_io.c",
+    "arkode_interp.c",
+    "arkode_io.c",
+    "arkode_root.c",
+)
+ARKODE_IMPL_HEADERS = (
+    "arkode_adapt_impl.h",
+    "arkode_erkstep_impl.h",
+    "arkode_impl.h",
+    "arkode_interp_impl.h",
+    "arkode_root_impl.h",
+)
+ARKODE_STDIO_PREAMBLE = (
+    "/* STANLI CRAN: disable SUNDIALS logging macros without -include. */\n"
+    "#ifndef SUNDIALS_STATIC_DEFINE\n"
+    "#define SUNDIALS_STATIC_DEFINE 1\n"
+    "#endif\n"
+    "#include <sundials/sundials_config.h>\n"
+    "#if SUNDIALS_VERSION_MAJOR != 6 || SUNDIALS_VERSION_MINOR != 1\n"
+    "#error \"staged ARKODE sources expect SUNDIALS 6.1.x headers\"\n"
+    "#endif\n"
+    "#ifndef STAN_SUNDIALS_PRINTF\n"
+    "#define STAN_SUNDIALS_PRINTF(...) ((void)0)\n"
+    "#endif\n"
+    "#ifndef STAN_SUNDIALS_FPRINTF\n"
+    "#define STAN_SUNDIALS_FPRINTF(...) ((void)0)\n"
+    "#endif\n"
+    "#ifndef NO_FPRINTF_OUTPUT\n"
+    "#define NO_FPRINTF_OUTPUT 1\n"
+    "#endif\n"
+)
+
+
+def _strip_c_for_stdio_audit(text: str) -> str:
+    """Strip C line continuations, comments, string/char literal bodies, and
+    inactive ``#ifndef NO_FPRINTF_OUTPUT`` branches while conservatively
+    checking every ``#else``/``#elif`` branch and nested preprocessor block."""
+    # Join C backslash-newline continuations before lexing comments/tokens.
+    text = re.sub(r"\\\r?\n", "", text)
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if c == "/" and nxt == "*":
+            i += 2
+            while i < n and not (text[i] == "*" and i + 1 < n and text[i + 1] == "/"):
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i += 2
+            out.append(" ")
+        elif c == "/" and nxt == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+        elif c in ('"', "'"):
+            quote = c
+            i += 1
+            while i < n:
+                ch = text[i]
+                if ch == "\\":
+                    if i + 1 < n and text[i + 1] == "\n":
+                        out.append("\n")
+                    i += 2
+                    continue
+                if ch == quote:
+                    i += 1
+                    break
+                if ch == "\n":
+                    out.append("\n")
+                i += 1
+            out.append(" ")
+        else:
+            out.append(c)
+            i += 1
+
+    # Filter inactive `#ifndef NO_FPRINTF_OUTPUT` arms while checking `#else`.
+    kept: list[str] = []
+    # Stack entries: (is_no_fprintf_guard, suppressing_current_arm)
+    stack: list[tuple[bool, bool]] = []
+    for line in "".join(out).splitlines(keepends=True):
+        s = line.lstrip()
+        if s.startswith("#"):
+            m = re.match(r"#\s*(ifndef|ifdef|if|elif|else|endif)\b(.*)", s)
+            if m:
+                kw, rest = m.group(1), m.group(2).strip()
+                if kw == "ifndef":
+                    is_guard = re.match(r"^NO_FPRINTF_OUTPUT\b", rest) is not None
+                    stack.append((is_guard, is_guard))
+                    continue
+                if kw in ("ifdef", "if"):
+                    stack.append((False, False))
+                    continue
+                if kw in ("else", "elif"):
+                    if stack and stack[-1][0]:
+                        # Conservatively audit every #elif/#else arm.
+                        stack[-1] = (True, False)
+                    continue
+                if kw == "endif":
+                    if stack:
+                        stack.pop()
+                    continue
+        if not any(sup for _, sup in stack):
+            kept.append(line)
+    return "".join(kept)
+
+
+FORBIDDEN_ARKODE_C_TOKENS = re.compile(
+    r"\b(?:sprintf|vsprintf|stderr|stdout|printf|vprintf|fprintf|vfprintf|"
+    r"puts|putchar|exit|_exit|_Exit|abort|rand|srand|random|srandom|"
+    r"__sprintf_chk|__vsprintf_chk|__printf_chk|__vprintf_chk|"
+    r"__fprintf_chk|__vfprintf_chk)\b"
+)
+
+
+def sanitize_arkode_c(name: str, text: str) -> str:
+    """Neutralize CRAN-forbidden stdio calls on staged ARKODE C copies."""
+    if name == "arkode.c":
+        for old, new in (
+            ('sprintf(err_type,"WARNING");',
+             'snprintf(err_type, sizeof(err_type), "WARNING");'),
+            ('sprintf(err_type,"ERROR");',
+             'snprintf(err_type, sizeof(err_type), "ERROR");'),
+            ('vsprintf(msg, msgfmt, ap);',
+             'vsnprintf(msg, sizeof(msg), msgfmt, ap);'),
+        ):
+            if old not in text:
+                raise PackagingError(
+                    f"expected {old!r} in staged {name} (SUNDIALS changed?)")
+            text = text.replace(old, new)
+    elif name == "arkode_io.c":
+        errfp_old = "ark_mem->errfp                   = stderr;"
+        if errfp_old not in text:
+            raise PackagingError(
+                f"expected errfp stderr assignment in staged {name} "
+                "(SUNDIALS changed?)")
+        text = text.replace(errfp_old,
+                            "ark_mem->errfp                   = NULL;")
+        text, n_sub = re.subn(
+            r'sprintf\(name,"([^"]+)"\);',
+            r'snprintf(name, 27, "\1");',
+            text)
+        if n_sub < 30:
+            raise PackagingError(
+                f"expected >=30 sprintf(name,...) calls in staged {name}, "
+                f"found {n_sub}")
+    # Fail loudly if any unguarded forbidden C token remains in code.
+    stripped = _strip_c_for_stdio_audit(text)
+    bad = FORBIDDEN_ARKODE_C_TOKENS.findall(stripped)
+    if bad:
+        raise PackagingError(
+            f"staged {name} still contains CRAN-forbidden stdio tokens: "
+            f"{sorted(set(bad))}")
+    return ARKODE_STDIO_PREAMBLE + text
 
 # The JIT's code generator, a library of its own in the repository. The
 # package compiles the sources that libs/veclift/CMakeLists.txt lists, and
@@ -406,6 +575,9 @@ def stage_map(repo: pathlib.Path) -> list[tuple[pathlib.Path, str]]:
         (repo / "deps/stan/src/stan", "include/stan"),
         (rapidjson / "rapidjson", "include/rapidjson"),
         (sundials / "src/nvector", "sundials/nvector"),
+        (sundials / "include/arkode", "sundials/arkode"),
+        (sundials / "src/arkode", "sundials/arkode_src"),
+        (sundials / "src/sundials", "sundials/sundials_src"),
         (repo / "runtime", "runtime"),
         (repo / VECLIFT, "veclift"),
     ]]
@@ -434,6 +606,18 @@ def repo_include_flags(repo: pathlib.Path) -> list[str]:
         "-I" + str(repo / "runtime/ext"),
         "-I" + str(pinned_dir(repo, "deps/math/lib/sundials_*") / "src"),
         "-I" + str(repo / VECLIFT / "include"),
+    ]
+
+
+def repo_fallback_include_flags(repo: pathlib.Path) -> list[str]:
+    """Include flags placed AFTER LinkingTo during staging trace so pinned
+    deps/math supplies arkode/ and impl headers without shadowing StanHeaders'
+    cvodes/idas/kinsol/sundials headers."""
+    sundials = pinned_dir(repo, "deps/math/lib/sundials_*")
+    return [
+        "-I" + str(sundials / "include"),
+        "-I" + str(sundials / "src/sundials"),
+        "-I" + str(sundials / "src/arkode"),
     ]
 
 
@@ -482,14 +666,18 @@ def is_sdk_metadata(path: pathlib.Path) -> bool:
 
 
 def trace(sources: list[str], cwd: pathlib.Path, include_flags: list[str],
-          toolchain: RToolchain, jobs: int) -> dict[str, list[str]]:
+          toolchain: RToolchain, jobs: int,
+          fallback_flags: list[str] = ()) -> dict[str, list[str]]:
     """Runs -MM on each source and returns its dependencies (absolute)."""
     def one(source: str) -> tuple[str, list[str]]:
         compiler = toolchain.cc if source.endswith(".c") else toolchain.cxx
         cmd = compiler + include_flags + toolchain.include_flags() + \
-            TRACE_DEFINES + ["-MM", source]
-        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
-        if proc.returncode != 0:
+            list(fallback_flags) + TRACE_DEFINES + ["-MM", source]
+        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
+                              env=dict(os.environ, LC_ALL="C"))
+        if proc.returncode != 0 or re.search(
+                r"(?:fatal error:|No such file or directory|file not found)",
+                proc.stderr):
             raise PackagingError(f"-MM failed for {source}:\n{proc.stderr}")
         deps = []
         for d in parse_depfile(proc.stdout):
@@ -552,8 +740,8 @@ COPYRIGHT_HOLDERS = [
     ('"THL A29 Limited, a Tencent company"', "RapidJSON headers"),
     ('"Milo Yip"', "RapidJSON headers"),
     ('"Walnutpie Developers"', "walnutpie headers"),
-    ('"Lawrence Livermore National Security"', "SUNDIALS N_Vector source"),
-    ('"Southern Methodist University"', "SUNDIALS N_Vector source"),
+    ('"Lawrence Livermore National Security"', "SUNDIALS N_Vector and ARKODE sources"),
+    ('"Southern Methodist University"', "SUNDIALS N_Vector and ARKODE sources"),
     ('"Sun Microsystems, Inc."', "FDLIBM-derived special-function coefficients"),
 ]
 
@@ -703,7 +891,7 @@ def stage(repo: pathlib.Path, pkg: pathlib.Path, toolchain: RToolchain,
 
     mapping = stage_map(repo)
     cxx += veclift
-    deps = trace(cxx + c, repo, repo_include_flags(repo), toolchain, jobs)
+    deps = trace(cxx + c, repo, repo_include_flags(repo), toolchain, jobs, repo_fallback_include_flags(repo))
     staged: dict[str, pathlib.Path] = {}
     for source, paths in deps.items():
         for dep in [str((repo / source).resolve())] + paths:
@@ -727,6 +915,31 @@ def stage(repo: pathlib.Path, pkg: pathlib.Path, toolchain: RToolchain,
         if not path.is_file():
             raise PackagingError(f"missing file to stage: {rel}")
         staged[staged_path(path, mapping)] = path
+
+    sundials_dir = pinned_dir(repo, "deps/math/lib/sundials_*").resolve()
+    for hdr_name in ("arkode.h", "arkode_butcher.h", "arkode_butcher_erk.h",
+                     "arkode_erkstep.h"):
+        hdr = sundials_dir / "include/arkode" / hdr_name
+        if not hdr.is_file():
+            raise PackagingError(f"missing ARKODE header: {hdr}")
+        staged[f"sundials/arkode/{hdr_name}"] = hdr
+    for hdr_name in ARKODE_IMPL_HEADERS:
+        hdr = sundials_dir / "src/arkode" / hdr_name
+        if not hdr.is_file():
+            raise PackagingError(f"missing ARKODE impl header: {hdr}")
+        staged[f"sundials/arkode_src/{hdr_name}"] = hdr
+    ctx_hdr = sundials_dir / "src/sundials/sundials_context_impl.h"
+    if not ctx_hdr.is_file():
+        raise PackagingError(f"missing SUNDIALS header: {ctx_hdr}")
+    staged["sundials/sundials_src/sundials_context_impl.h"] = ctx_hdr
+    arkode_c_staged = []
+    for c_name in ARKODE_C_FILES:
+        c_src = sundials_dir / "src/arkode" / c_name
+        if not c_src.is_file():
+            raise PackagingError(f"missing ARKODE source: {c_src}")
+        dest = f"sundials/arkode_src/{c_name}"
+        staged[dest] = c_src
+        arkode_c_staged.append(dest)
 
     # The R package as tracked in git.
     configure = None
@@ -756,16 +969,23 @@ def stage(repo: pathlib.Path, pkg: pathlib.Path, toolchain: RToolchain,
             continue
         shutil.copy2(src, out)
         text = out.read_text(errors="surrogateescape")
+        changed = False
+        if dest.startswith("sundials/arkode_src/") and dest.endswith(".c"):
+            text = sanitize_arkode_c(pathlib.Path(dest).name, text)
+            changed = True
         if SUPPRESSING_PRAGMA.search(text):
-            out.write_text(SUPPRESSING_PRAGMA.sub(r"// \1", text),
-                           errors="surrogateescape")
+            text = SUPPRESSING_PRAGMA.sub(r"// \1", text)
+            changed = True
+        if changed:
+            out.write_text(text, errors="surrogateescape")
 
     values = {
         "STANLI_CPPFLAGS": " ".join(f"-I{d}" for d in STAGED_INCLUDES) +
         " \\\n  " + " ".join(DEFINES),
         "STANLI_OBJECTS": objects_value(
             [staged_path((repo / s).resolve(), mapping) for s in cxx],
-            [staged_path((repo / s).resolve(), mapping) for s in c]),
+            [staged_path((repo / s).resolve(), mapping) for s in c] +
+            arkode_c_staged),
     }
     (pkg / "src/Makevars.in").write_text(
         fill((CRAN_TEMPLATES / "Makevars.in").read_text(), values))
@@ -863,7 +1083,7 @@ def unstaged_includes(src: pathlib.Path) -> dict[str, list[str]]:
         for kind, name in INCLUDE_LINE.findall(
                 path.read_text(errors="replace")):
             if kind == "<" and not name.startswith(
-                    ("stan/", "stanli/", "rapidjson/", "veclift/")):
+                    ("stan/", "stanli/", "rapidjson/", "veclift/", "arkode/")):
                 continue
             candidates = [r / name for r in roots]
             if kind == '"':

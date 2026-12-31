@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 
 import yaml
@@ -81,7 +82,7 @@ class Context(dict):
 
 def enabled(item, event, heavy="true", ref="refs/heads/main",
             mac_replay="false", san_pr="false", r_changed="false",
-            build="success"):
+            cran_check="false", build="success"):
     return expression(item.get("if", "true"), Context({
         "github.event_name": event,
         "github.ref": ref,
@@ -90,6 +91,7 @@ def enabled(item, event, heavy="true", ref="refs/heads/main",
         "needs.changes.outputs.mac_replay": mac_replay,
         "needs.changes.outputs.san_pr": san_pr,
         "needs.changes.outputs.r_changed": r_changed,
+        "needs.changes.outputs.cran_check": cran_check,
         "matrix.runtime": "linux-x86_64",
         "matrix.plat": "manylinux_2_28_x86_64",
         "steps.bs-models.outputs.cache-hit": "true",
@@ -730,6 +732,7 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                       "needs.changes.outputs.artifact_run": "",
                       "needs.changes.outputs.mac_replay": "true",
                       "needs.changes.outputs.san_pr": "true",
+                      "needs.changes.outputs.cran_check": "true",
                       "matrix.plat": "manylinux_2_28_x86_64"})
         for name, job in self.jobs.items():
             if not expression(job.get("if", "true"), pr):
@@ -1019,20 +1022,32 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
         from corpus_inventory import LOCAL_COLLECTIONS
         for collection in LOCAL_COLLECTIONS + ("educational", "regressions"):
             cases.append(([f"tests/{collection}/model.stan"], "true", "true", "false"))
+        def wants_cran(path):
+            return (path.startswith(("tools/cran/", "r/")) or
+                    path in ("tools/build_cran_tarball.py", "deps/pins.env",
+                             "deps/fetch.sh", "cmake/StanliSources.cmake",
+                             "CMakeLists.txt",
+                             ".github/workflows/wheels.yml") or
+                    (path.startswith("runtime/kernels/ode") and
+                     path.endswith(".cpp")))
         for paths, heavy, mac_replay, san_pr in cases:
             r_changed = "true" if any(p.startswith("r/") for p in paths) else "false"
+            cran_check = "true" if any(wants_cran(p) for p in paths) else "false"
             with self.subTest(paths=paths):
                 self.assertEqual(self.scope(paths, main_diff=paths),
                                  {"heavy": heavy, "artifact_run": "",
                                   "mac_replay": mac_replay,
                                   "san_pr": san_pr,
-                                  "r_changed": r_changed})
+                                  "r_changed": r_changed,
+                                  "cran_check": cran_check})
 
     def test_r_only_changes_reuse_a_matching_main_run(self):
         reuse = {"heavy": "false", "artifact_run": "101",
-                 "mac_replay": "false", "san_pr": "false", "r_changed": "true"}
+                 "mac_replay": "false", "san_pr": "false", "r_changed": "true",
+                 "cran_check": "true"}
         full = {"heavy": "true", "artifact_run": "",
-                "mac_replay": "false", "san_pr": "false", "r_changed": "true"}
+                "mac_replay": "false", "san_pr": "false", "r_changed": "true",
+                "cran_check": "true"}
         for paths in (["r/R/fit.R"], ["r/R/fit.R", "README.md", "r/tests/t.R"]):
             with self.subTest(paths=paths):
                 self.assertEqual(self.scope(paths, main_diff=paths + ["docs/x.md"]),
@@ -1067,7 +1082,7 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                     "needs.browser-compiler.result": build}), expected)
 
     def gate(self, heavy, results, artifact_run="", mac_replay="false",
-             san_pr="false", probe_hit="false"):
+             san_pr="false", cran_check="false", probe_hit="false"):
         job = self.jobs["pr-gate"]
         # Every dependency belongs to this required status, including Windows,
         # R, and producer parity; a failed prerequisite still schedules it.
@@ -1078,6 +1093,7 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                    "needs.changes.outputs.artifact_run": artifact_run,
                    "needs.changes.outputs.mac_replay": mac_replay,
                    "needs.changes.outputs.san_pr": san_pr,
+                   "needs.changes.outputs.cran_check": cran_check,
                    "needs.embed-probe.outputs.hit": probe_hit}
         context.update({"needs." + key + ".result": value
                         for key, value in results.items()})
@@ -1097,6 +1113,7 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                         "browser-compiler": "success" if heavy == "true" else "skipped",
                         "wasm": "success" if heavy == "true" else "skipped",
                         "r-tests": "success" if heavy == "true" else "skipped",
+                        "cran-check": "skipped",
                         "stanc-embed-windows": "success" if heavy == "true" else "skipped",
                         "embed-probe": "success" if heavy == "true" else "skipped"}
             self.assertEqual(self.gate(heavy, expected), 0)
@@ -1115,7 +1132,7 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                  "mac-replay": "skipped", "san-pr-asan": "skipped",
                  "san-pr-tsan": "skipped", "windows": "success",
                  "browser-compiler": "success", "wasm": "success",
-                 "r-tests": "success",
+                 "r-tests": "success", "cran-check": "skipped",
                  "stanc-embed-windows": "skipped", "embed-probe": "success"}
         self.assertEqual(self.gate("true", heavy, probe_hit="true"), 0)
         for hit in ("false", ""):
@@ -1138,7 +1155,7 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                  "san-pr-tsan": "skipped",
                  "windows": "success",
                  "browser-compiler": "success", "wasm": "success",
-                 "r-tests": "success",
+                 "r-tests": "success", "cran-check": "skipped",
                  "stanc-embed-windows": "success", "embed-probe": "success"}
         self.assertEqual(self.gate("true", heavy, mac_replay="true"), 0)
         for result in ("failure", "cancelled", "skipped", ""):
@@ -1162,7 +1179,7 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                  "san-pr-tsan": "success",
                  "windows": "success",
                  "browser-compiler": "success", "wasm": "success",
-                 "r-tests": "success",
+                 "r-tests": "success", "cran-check": "skipped",
                  "stanc-embed-windows": "success", "embed-probe": "success"}
         self.assertEqual(self.gate("true", heavy, san_pr="true"), 0)
         for leg in ("san-pr-asan", "san-pr-tsan"):
@@ -1177,6 +1194,34 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
         docs = dict({name: "skipped" for name in heavy},
                     changes="success", static_checks="success")
         self.assertNotEqual(self.gate("false", docs, san_pr="true"), 0)
+
+    def test_required_gate_needs_cran_check_when_selected(self):
+        heavy = {"changes": "success", "static_checks": "success",
+                 "build": "success", "oracle": "success",
+                 "mac-replay": "skipped", "san-pr-asan": "skipped",
+                 "san-pr-tsan": "skipped", "windows": "success",
+                 "browser-compiler": "success", "wasm": "success",
+                 "r-tests": "success", "cran-check": "success",
+                 "stanc-embed-windows": "success", "embed-probe": "success"}
+        self.assertEqual(self.gate("true", heavy, cran_check="true"), 0)
+        for result in ("failure", "cancelled", "skipped", ""):
+            with self.subTest(result=result):
+                self.assertNotEqual(self.gate(
+                    "true", dict(heavy, **{"cran-check": result}),
+                    cran_check="true"), 0)
+        self.assertNotEqual(self.gate("true", heavy, cran_check="false"), 0)
+        for invalid in ("", "unknown"):
+            self.assertNotEqual(self.gate("true", heavy, cran_check=invalid), 0)
+        # R-only PRs select cran_check without a heavy build.
+        r_only = dict({name: "skipped" for name in heavy},
+                      changes="success", static_checks="success",
+                      **{"r-tests": "success", "cran-check": "success"})
+        self.assertEqual(self.gate("false", r_only, "101", cran_check="true"), 0)
+        for result in ("failure", "cancelled", "skipped", ""):
+            with self.subTest(r_only_result=result):
+                self.assertNotEqual(self.gate(
+                    "false", dict(r_only, **{"cran-check": result}), "101",
+                    cran_check="true"), 0)
 
     def test_mac_replay_runs_on_selected_pull_requests_only(self):
         job = self.jobs["mac-replay"]
@@ -1270,7 +1315,7 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                     "san-pr-tsan": "skipped",
                     "windows": "skipped",
                     "browser-compiler": "skipped", "wasm": "skipped",
-                    "r-tests": "success",
+                    "r-tests": "success", "cran-check": "skipped",
                     "stanc-embed-windows": "skipped", "embed-probe": "skipped"}
         self.assertEqual(self.gate("false", expected, "101"), 0)
         self.assertNotEqual(self.gate("true", expected, "101"), 0)
@@ -1776,6 +1821,7 @@ class ReleasePromotionTest(unittest.TestCase):
                         "needs.changes.outputs.artifact_run": "",
                         "needs.changes.outputs.mac_replay": "false",
                         "needs.changes.outputs.san_pr": "false",
+                        "needs.changes.outputs.cran_check": "false",
                         "needs.build.result": "skipped",
                         "needs.browser-compiler.result": "skipped",
                         "needs.release-source.result": "success",
@@ -2652,6 +2698,122 @@ class SilentFailureGuardTest(unittest.TestCase):
             ):
                 orphans.append(path.name)
         self.assertEqual(orphans, [], f"unwired Python tests: {orphans}")
+
+
+class ReleaseNotesTest(unittest.TestCase):
+    """Verify changelog extraction and predecessor tag selection in both
+    runtime-release and r-release workflows."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.jobs = workflow("wheels.yml")["jobs"]
+
+    def _run_extractor(self, job_name, step_match, ver, tag, changelog, tags):
+        job = self.jobs[job_name]
+        checkout = next(
+            s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")
+        )
+        self.assertEqual(
+            str(checkout.get("with", {}).get("fetch-depth")),
+            "0",
+            f"{job_name} checkout must fetch full tag history",
+        )
+        step = next(
+            s for s in job["steps"] if step_match in s.get("run", "")
+        )
+        m = re.search(
+            r"python3 - \"\$ver\" \"\$GITHUB_REF_NAME\" > \"\$notes_file\" <<'PY'\n(.*?)\nPY",
+            step["run"],
+            re.S,
+        )
+        self.assertIsNotNone(m, f"release-notes python block not found in {job_name}")
+        script = textwrap.dedent(m.group(1))
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=tmp, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=tmp, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp, check=True)
+            (tmp / "CHANGELOG.md").write_text(changelog, encoding="utf-8")
+            subprocess.run(["git", "add", "CHANGELOG.md"], cwd=tmp, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=tmp, check=True)
+            for t in tags:
+                subprocess.run(["git", "tag", t], cwd=tmp, check=True)
+            return subprocess.run(
+                [sys.executable, "-c", script, ver, tag],
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+            )
+
+    def test_runtime_release_extraction_and_predecessor_policy(self):
+        cl = (
+            "# Changelog\n\n"
+            "## 0.48.0\n\n- Fixed bug A.\n\n"
+            "## 0.47.1\n\n- Maintenance fix.\n\n"
+            "## 0.48.0-rc.2\n\n- RC2 note.\n"
+        )
+        # First release on stream omits compare link.
+        r_first = self._run_extractor(
+            "runtime-release", "release-notes.md", "0.48.0", "v0.48.0", cl, ["v0.48.0", "r-v0.47.0.1"]
+        )
+        self.assertEqual(r_first.returncode, 0, r_first.stderr)
+        self.assertEqual(r_first.stdout.strip(), "- Fixed bug A.")
+
+        # Stable release skips prerelease tags and picks previous stable tag.
+        r_stable = self._run_extractor(
+            "runtime-release",
+            "release-notes.md",
+            "0.48.0",
+            "v0.48.0",
+            cl,
+            ["v0.47.0", "v0.48.0-rc.1", "v0.48.0-rc.2", "v0.48.0", "r-v0.47.9.1"],
+        )
+        self.assertEqual(r_stable.returncode, 0, r_stable.stderr)
+        self.assertIn("compare/v0.47.0...v0.48.0", r_stable.stdout)
+
+        # Maintenance release ignores higher v0.48.0 tag and picks v0.47.0.
+        r_maint = self._run_extractor(
+            "runtime-release",
+            "release-notes.md",
+            "0.47.1",
+            "v0.47.1",
+            cl,
+            ["v0.47.0", "v0.47.1", "v0.48.0"],
+        )
+        self.assertEqual(r_maint.returncode, 0, r_maint.stderr)
+        self.assertIn("compare/v0.47.0...v0.47.1", r_maint.stdout)
+
+        # Prerelease compares against previous prerelease < current.
+        r_pre = self._run_extractor(
+            "runtime-release",
+            "release-notes.md",
+            "0.48.0-rc.2",
+            "v0.48.0-rc.2",
+            cl,
+            ["v0.47.0", "v0.48.0-rc.1", "v0.48.0-rc.2", "v0.48.0"],
+        )
+        self.assertEqual(r_pre.returncode, 0, r_pre.stderr)
+        self.assertIn("compare/v0.48.0-rc.1...v0.48.0-rc.2", r_pre.stdout)
+
+        # Missing section exits nonzero so the step falls back to --generate-notes.
+        r_miss = self._run_extractor(
+            "runtime-release", "release-notes.md", "0.99.0", "v0.99.0", cl, ["v0.48.0"]
+        )
+        self.assertNotEqual(r_miss.returncode, 0)
+
+    def test_r_release_uses_r_tag_stream_and_ignores_runtime_tags(self):
+        cl = "## 0.48.0.2\n\n- R wrapper fix.\n"
+        r_res = self._run_extractor(
+            "r-release",
+            "r-release-notes.md",
+            "0.48.0.2",
+            "r-v0.48.0.2",
+            cl,
+            ["v0.48.0", "v0.49.0", "r-v0.48.0.1", "r-v0.48.0.2", "r-v0.49.0.1"],
+        )
+        self.assertEqual(r_res.returncode, 0, r_res.stderr)
+        self.assertIn("- R wrapper fix.", r_res.stdout)
+        self.assertIn("compare/r-v0.48.0.1...r-v0.48.0.2", r_res.stdout)
 
 
 if __name__ == "__main__":

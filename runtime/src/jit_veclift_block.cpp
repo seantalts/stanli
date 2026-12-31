@@ -249,6 +249,11 @@ struct BlockGen {
   bool use_guards_ = false;
   std::vector<Run> runs;
   std::vector<int> run_of;  // per instruction
+  // Per tile: smallest static upper bound `blen` already proven (exact int in
+  // [0, blen)) for all lanes 0..n by an earlier unconditional, unguarded run in
+  // the current emit_tiles() call.
+  DenseTileMap<int64_t> validated_idx_limit;
+
   // Per tile: whether code outside a run (or the commit) reads it.
   std::vector<DenseTileSet> reader_runs;
   std::vector<uint8_t> always_store;
@@ -642,6 +647,7 @@ struct BlockGen {
     // The step's checks, when they wait (see Pend); null: each branches.
     Pend* pend = nullptr;
     // Active-If arm mask for the step's W lanes (invalid outside active If).
+    DenseTileMap<int64_t> checked_idx;
     Value active_mask;
     int32_t cell0 = -1;
     // Active lanes in this step (0 means full W; 4 for AVX-512 partial tail).
@@ -875,6 +881,22 @@ struct BlockGen {
     else if (is_add && it.aff.count(I.b) && int_const(I.a, &c))
       it.aff[I.y] = it.aff[I.b] + c;
   }
+  // Whether tile `t` is already proven to hold exact integers in [0, bound).
+  bool idx_proven(const Iter& it, int32_t t, int64_t bound) const {
+    if (it.active_mask.valid()) return false;
+    if (const int64_t* lim = validated_idx_limit.get(t); lim && *lim <= bound)
+      return true;
+    if (const int64_t* lim = it.checked_idx.get(t); lim && *lim <= bound)
+      return true;
+    return false;
+  }
+  void record_idx_proven(DenseTileMap<int64_t>& m, int32_t t, int64_t bound) {
+    if (int64_t* lim = m.get(t)) {
+      if (bound < *lim) *lim = bound;
+    } else {
+      m[t] = bound;
+    }
+  }
   // The interpreter's index_in_bounds for each lane of raw: an exact int in
   // [0, size); the i64 index of lane j.
   Value lane_index(Iter& it, Value raw_v, int j, int64_t size) {
@@ -1048,7 +1070,12 @@ struct BlockGen {
       for (int j = 0; j < sl; ++j) idx.push_back(lane_index_v(it, ix, j, dlen));
     } else {
       const int64_t blen = e.L(base);
-      for (int j = 0; j < sl; ++j) idx.push_back(lane_index(it, ix, j, blen));
+      const bool proven = idx_proven(it, I.a, blen);
+      for (int j = 0; j < sl; ++j)
+        idx.push_back(proven ? b().f64_to_i64(b().extract(ix, j))
+                             : lane_index(it, ix, j, blen));
+      if (!proven && !it.active_mask.valid())
+        record_idx_proven(it.checked_idx, I.a, blen);
     }
     Value y = b().splat(b().load_idx(Type::F64, bp, idx[0], 3, tag));
     for (int j = 1; j < sl; ++j)
@@ -1396,7 +1423,12 @@ struct BlockGen {
               lane_index_v(it, ix, j, dlen);
           } else {
             const int64_t dlen = e.L(ValueId{I.v});
-            for (int j = 0; j < lanes_of(it); ++j) lane_index(it, ix, j, dlen);
+            if (!idx_proven(it, I.b, dlen)) {
+              for (int j = 0; j < lanes_of(it); ++j)
+                lane_index(it, ix, j, dlen);
+              if (!it.active_mask.valid())
+                record_idx_proven(it.checked_idx, I.b, dlen);
+            }
           }
         }
         return;
@@ -3456,6 +3488,7 @@ struct BlockGen {
   }
   // run_tiles(s, n, true): the shadows' start, then each run.
   void emit_tiles(Value s, Value n, mj::Block fail) {
+    validated_idx_limit = {};
     emit_iv_tile(s, n);
     if (!single_run_commit) init_shadow_tiles(n, [](int32_t) { return false; });
     if (p.has_if_mask) {
@@ -3506,6 +3539,19 @@ struct BlockGen {
       if (!use_guards || R.guards == 0) {
         run_one_run(r, s, n, fail);
         if (!e.err_.empty()) return;
+        for (size_t k = R.first; k < R.last; ++k) {
+          const Instr& I = p.code[k];
+          if (R.fused && !I.flag && !I.law &&
+              (I.k == K::Extract || I.k == K::AccIndex)) {
+            const int32_t idx_t = I.k == K::Extract ? I.a : I.b;
+            const int64_t blen = e.L(ValueId{I.v});
+            if (blen > 0) record_idx_proven(validated_idx_limit, idx_t, blen);
+          }
+          if (I.y >= 0) validated_idx_limit.erase(I.y);
+          if (I.da >= 0 && I.da != p.sink) validated_idx_limit.erase(I.da);
+          if (I.db >= 0 && I.db != p.sink) validated_idx_limit.erase(I.db);
+          if (I.dc >= 0 && I.dc != p.sink) validated_idx_limit.erase(I.dc);
+        }
         continue;
       }
       // Lazily evaluate any unknown guards in R.guards & guards_ok_.

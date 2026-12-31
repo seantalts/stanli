@@ -1,5 +1,5 @@
 schema_version = 1
-policy_version = "2026-12-31.2"
+policy_version = "2026-12-31.3"
 
 # Two correct adaptive integrators at rtol 1e-6 each carry their own
 # O(rtol) discretization error, so their answers may legitimately differ
@@ -253,17 +253,17 @@ names = [
 max_ulp = 10
 abs_tol = 1e-15
 
-# Analytical reverse-mode VJPs for spectral, SVD, and complex Schur
-# decompositions match CmdStan to 0 ULP on log density (with gauge-invariant
-# column-projector reductions) and <= 4.5e-16 absolute on every gradient lane,
-# but term-ordering differences between Stanli's analytical pullback and Stan
-# Math's tape move near-zero gradient entries by tens to ~1000 ULP at
-# ~1e-17..4.5e-16 absolute. max_ulp keeps the default 10-ULP gate on larger
-# magnitudes; abs_tol = 1e-14 covers near-zero gradient cancellation with
-# two orders of headroom.
+# Analytical reverse-mode VJPs for spectral, SVD, QR (`qr_Q`, `qr_thin_Q`), and
+# complex Schur decompositions match CmdStan to 0 ULP on log density (with
+# gauge-invariant column-projector reductions for spectral/SVD/Schur) and
+# <= 4.5e-16 absolute on every gradient lane, but term-ordering differences
+# between Stanli's analytical pullback and Stan Math's tape move near-zero
+# gradient entries by tens to ~1000 ULP at ~1e-17..4.5e-16 absolute. max_ulp
+# keeps the default 10-ULP gate on larger magnitudes; abs_tol = 1e-14 covers
+# near-zero gradient cancellation with two orders of headroom.
 [[numeric_gate]]
 id = "matrix-decomp-vjp-order"
-reason = "Analytical spectral/SVD/Schur reverse-mode VJPs match CmdStan to <= 4.5e-16 absolute; term ordering shifts near-zero gradient lanes beyond 10 ULP."
+reason = "Analytical spectral/SVD/QR/Schur reverse-mode VJPs match CmdStan to <= 4.5e-16 absolute; term ordering shifts near-zero gradient lanes beyond 10 ULP."
 names = [
   "complex_schur_decompose",
   "complex_schur_decompose_t",
@@ -274,6 +274,8 @@ names = [
   "eigenvalues_sym",
   "eigenvectors",
   "eigenvectors_sym",
+  "qr_Q",
+  "qr_thin_Q",
   "singular_values",
   "svd",
   "svd_U",
@@ -305,3 +307,48 @@ reason = "Analytical complex Schur Bartels-Stewart Lyapunov pullback matches Cmd
 name = "solve_lyapunov"
 abs_tol = 1e-13
 rel_tol = 1e-12
+
+# Structured multivariate/GLM stdlib densities, GP covariance kernels, and
+# analytical Jacobian transforms evaluate partials in a different summation
+# order than Stan Math's templates. Measured against live CmdStan across all
+# 912 structured probes (2,736 points): every entry matches to <= 3.11e-15
+# absolute and <= 6.00e-14 relative. max_ulp = 10 keeps the strict 10-ULP
+# gate on larger magnitudes while abs_tol = 1e-14 covers near-zero gradient
+# cancellation with ~3x headroom (matching matrix-decomp-vjp-order).
+[[numeric_gate]]
+id = "structured-stdlib-and-vjp-order"
+reason = "Multivariate/GLM stdlib densities, GP kernels, and analytical Jacobian transforms match CmdStan to <= 3.11e-15 abs / <= 6.00e-14 rel; summation order shifts near-zero gradient lanes beyond 10 ULP."
+names = [
+  "binomial_logit_glm_lpmf",
+  "cholesky_factor_corr_jacobian",
+  "dirichlet_lpdf",
+  "dirichlet_multinomial_lpmf",
+  "gaussian_dlm_obs_lpdf",
+  "gp_matern32_cov",
+  "gp_matern52_cov",
+  "lkj_corr_cholesky_lpdf",
+  "lkj_corr_lpdf",
+  "log_softmax",
+  "multi_normal_prec_lpdf",
+  "multi_student_t_cholesky_lpdf",
+  "multi_student_t_lpdf",
+  "neg_binomial_2_log_glm_lpmf",
+  "ordered_logistic_glm_lpmf",
+  "ordered_probit_lpmf",
+  "poisson_binomial_lpmf",
+  "unit_vector_jacobian",
+]
+max_ulp = 10
+abs_tol = 1e-14
+
+# Container log_mix(simplex, ...) overloads (arity 2) evaluate partials in a
+# different summation order than Stan Math's templates (<= 3.11e-15 abs).
+# Scoping to max_arity = 2 keeps the legacy 3-argument scalar
+# log_mix(real, real, real) strict at abs_tol = 0.0.
+[[numeric_gate]]
+id = "structured-log-mix-vjp-order"
+reason = "Container 2-arg log_mix overloads match CmdStan to <= 3.11e-15 abs; scoping max_arity = 2 keeps scalar 3-arg log_mix strict."
+name = "log_mix"
+max_arity = 2
+max_ulp = 10
+abs_tol = 1e-14

@@ -783,7 +783,10 @@ bool Emitter::lower_unary(const Op& op) {
       const int64_t xi = (int64_t)voff(in(op, 0));
       const int64_t yi = (int64_t)voff(out(op));
       const bool disjoint = xi + L(in(op, 0)) <= yi || yi + n <= xi;
-      const bool block_math = vmvec::unary_uses_block_math(u, n, disjoint);
+      const bool sorted_rec = u == UnaryOp::Lgamma &&
+                              op.aux == kLgammaSortedRec && disjoint && n >= 4;
+      const bool block_math =
+          sorted_rec || vmvec::unary_uses_block_math(u, n, disjoint);
       if (can_inline_elem_math(u, op.aux) && !block_math && n <= 4 &&
           (n == 1 || disjoint || xi >= yi)) {
         for (int64_t k = 0; k < n; ++k)

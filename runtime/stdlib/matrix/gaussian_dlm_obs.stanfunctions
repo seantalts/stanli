@@ -93,29 +93,59 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, matrix V, matrix W,
     real V1 = V[1, 1];
     real W1 = W[1, 1];
     real acc = 0;
-    for (t in 1:T) {
-      real a = G1 * m;
-      real R = G1 * C * G1 + W1;
-      real f = F1 * a;
-      real p = R * F1;
-      real Q = F1 * p + V1;
-      if (!(Q > 0.0)) {
-        if (Q < 0.0)
-          reject("invese_spd: matrix not positive definite");
-        reject("inverse_spd: matrix not positive definite[1] is ", Q,
-               ", but must be positive!");
+    // Fast subtraction-free Joseph form C = R * (V1 * Q_inv) is exact when
+    // V1 > 0 bounds Q away from zero and V1 * Q_inv cannot underflow to
+    // subnormal/zero; fall back to explicit Joseph outside that range.
+    int safe_scalar = (abs(G1) <= 1.0 && C <= 1e100 && W1 <= 1e100 &&
+                       C + T * W1 <= 1e120 && F1 * F1 <= 1e40 &&
+                       V1 >= 1e-100 && V1 <= 1e150);
+    if (safe_scalar) {
+      for (t in 1:T) {
+        real a = G1 * m;
+        real R = G1 * C * G1 + W1;
+        real f = F1 * a;
+        real p = R * F1;
+        real Q = F1 * p + V1;
+        if (!(Q > 0.0)) {
+          if (Q < 0.0)
+            reject("invese_spd: matrix not positive definite");
+          reject("inverse_spd: matrix not positive definite[1] is ", Q,
+                 ", but must be positive!");
+        }
+        if (Q <= 1e-16)
+          reject("log_determinant_spd: matrix argument is 0, ",
+                 "matrix is negative definite");
+        real Q_inv = 1.0 / Q;
+        real e = y[1, t] - f;
+        real A = p * Q_inv;
+        m = a + A * e;
+        C = R * (V1 * Q_inv);
+        acc += log(Q) + e * e * Q_inv;
       }
-      if (Q <= 1e-16)
-        reject("log_determinant_spd: matrix argument is 0, ",
-               "matrix is negative definite");
-      real Q_inv = 1.0 / Q;
-      real e = y[1, t] - f;
-      real A = p * Q_inv;
-      m = a + A * e;
-      // Joseph form: avoids catastrophic cancellation when R >> V.
-      real k = 1.0 - A * F1;
-      C = k * R * k + A * V1 * A;
-      acc += log(Q) + e * e * Q_inv;
+    } else {
+      for (t in 1:T) {
+        real a = G1 * m;
+        real R = G1 * C * G1 + W1;
+        real f = F1 * a;
+        real p = R * F1;
+        real Q = F1 * p + V1;
+        if (!(Q > 0.0)) {
+          if (Q < 0.0)
+            reject("invese_spd: matrix not positive definite");
+          reject("inverse_spd: matrix not positive definite[1] is ", Q,
+                 ", but must be positive!");
+        }
+        if (Q <= 1e-16)
+          reject("log_determinant_spd: matrix argument is 0, ",
+                 "matrix is negative definite");
+        real Q_inv = 1.0 / Q;
+        real e = y[1, t] - f;
+        real A = p * Q_inv;
+        m = a + A * e;
+        real k = 1.0 - A * F1;
+        C = k * R * k + (A * V1) * A;
+        acc += log(Q) + e * e * Q_inv;
+      }
     }
     lp = -0.5 * acc;
   } else if (r == 2 && n == 2) {
@@ -327,7 +357,9 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, matrix V, matrix W,
       m1_s = a1 + u01 * wz0 + u11 * wz1 + u21 * wz2;
       m2_s = a2 + u02 * wz0 + u12 * wz1 + u22 * wz2;
       // Joseph form: A * L = U' * D^{-1}, K = I - A * F', C = K R K' + A V A'.
-      real a02 = u20 * id2; real a12 = u21 * id2; real a22 = u22 * id2;
+      real a02 = u20 * id2;
+      real a12 = u21 * id2;
+      real a22 = u22 * id2;
       real a01 = u10 * id1 - a02 * l21;
       real a11 = u11 * id1 - a12 * l21;
       real a21 = u12 * id1 - a22 * l21;
@@ -490,38 +522,80 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, vector V, matrix W,
     real G1 = G[1, 1];
     real W1 = W[1, 1];
     real acc = 0;
+    int safe_scalar = (abs(G1) <= 1.0 && C <= 1e100 && W1 <= 1e100 &&
+                       C + T * W1 <= 1e120);
+    if (safe_scalar) {
+      for (j in 1:r) {
+        real Fj = F[1, j];
+        real vj = V[j];
+        if (!(Fj * Fj <= 1e40) || !(vj >= 1e-100 && vj <= 1e150))
+          safe_scalar = 0;
+      }
+    }
     // Step t = 1: validate Q0 > 0 once outside the hot loop.
     m = G1 * m;
     C = G1 * C * G1 + W1;
-    for (j in 1:r) {
-      real Fj = F[1, j];
-      real f = Fj * m;
-      real p = C * Fj;
-      real Q = Fj * p + V[j];
-      check_positive("gaussian_dlm_obs_lpdf", "Q0", Q);
-      real Q_inv = 1.0 / Q;
-      real e = y[j, 1] - f;
-      real A = p * Q_inv;
-      m += A * e;
-      real k = 1.0 - A * Fj;
-      C = k * C * k + A * V[j] * A;
-      acc += log(Q) + e * e * Q_inv;
-    }
-    for (t in 2:T) {
-      m = G1 * m;
-      C = G1 * C * G1 + W1;
+    if (safe_scalar) {
       for (j in 1:r) {
         real Fj = F[1, j];
         real f = Fj * m;
         real p = C * Fj;
         real Q = Fj * p + V[j];
+        check_positive("gaussian_dlm_obs_lpdf", "Q0", Q);
         real Q_inv = 1.0 / Q;
-        real e = y[j, t] - f;
+        real e = y[j, 1] - f;
+        real A = p * Q_inv;
+        m += A * e;
+        C = C * (V[j] * Q_inv);
+        acc += log(Q) + e * e * Q_inv;
+      }
+      for (t in 2:T) {
+        m = G1 * m;
+        C = G1 * C * G1 + W1;
+        for (j in 1:r) {
+          real Fj = F[1, j];
+          real f = Fj * m;
+          real p = C * Fj;
+          real Q = Fj * p + V[j];
+          real Q_inv = 1.0 / Q;
+          real e = y[j, t] - f;
+          real A = p * Q_inv;
+          m += A * e;
+          C = C * (V[j] * Q_inv);
+          acc += log(Q) + e * e * Q_inv;
+        }
+      }
+    } else {
+      for (j in 1:r) {
+        real Fj = F[1, j];
+        real f = Fj * m;
+        real p = C * Fj;
+        real Q = Fj * p + V[j];
+        check_positive("gaussian_dlm_obs_lpdf", "Q0", Q);
+        real Q_inv = 1.0 / Q;
+        real e = y[j, 1] - f;
         real A = p * Q_inv;
         m += A * e;
         real k = 1.0 - A * Fj;
-        C = k * C * k + A * V[j] * A;
+        C = k * C * k + (A * V[j]) * A;
         acc += log(Q) + e * e * Q_inv;
+      }
+      for (t in 2:T) {
+        m = G1 * m;
+        C = G1 * C * G1 + W1;
+        for (j in 1:r) {
+          real Fj = F[1, j];
+          real f = Fj * m;
+          real p = C * Fj;
+          real Q = Fj * p + V[j];
+          real Q_inv = 1.0 / Q;
+          real e = y[j, t] - f;
+          real A = p * Q_inv;
+          m += A * e;
+          real k = 1.0 - A * Fj;
+          C = k * C * k + (A * V[j]) * A;
+          acc += log(Q) + e * e * Q_inv;
+        }
       }
     }
     lp = -0.5 * acc;

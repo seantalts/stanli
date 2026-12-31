@@ -495,13 +495,37 @@ void derivative_edges(const Module& m, const FnInfo& info, F&& edge_any) {
     if (info.in_pullback[info.op_region[oi.v].v]) continue;
     const Op op = m.op(oi);
     switch (op.kind) {
-      case OpKind::CustomVjp:
+      case OpKind::CustomVjp: {
         // A derivative reaches the results from the differentiable
         // arguments only, through the pullback; the primal results that
-        // the op passes on carry none.
-        for (int k = 0; k < op.n_out; ++k)
-          for (int j = 0; j < (int)op.aux; ++j) edge(m.in(op, j), m.out(op, k));
+        // the op passes on carry none. Skip inputs whose pullback entry is
+        // provably constant zero in an effect-free pullback (e.g. stop_grad),
+        // so detached values do not pollute activity or reverse-AD tapes.
+        const Region& pr = m.region(op, 0);
+        bool pure_pb = true;
+        for (OpId poi : pr.ops) {
+          const Op pop = m.op(poi);
+          if (op_effects(m, poi) != kEffNone || (pop.flags & kEffect) != 0 ||
+              pop.n_regions != 0) {
+            pure_pb = false;
+            break;
+          }
+        }
+        const std::optional<Op> py = pure_pb ? yield_of(m, pr) : std::nullopt;
+        auto is_const_zero = [&](ValueId v) {
+          if (v.v >= info.def_op.size() || !info.def_op[v.v].valid())
+            return false;
+          const Op d = m.op(info.def_op[v.v]);
+          return d.kind == OpKind::Const && m.type(v).elem == Elem::F64 &&
+                 m.type(v).size() == 1 && m.pool[d.aux] == 0.0 &&
+                 !std::signbit(m.pool[d.aux]);
+        };
+        for (int j = 0; j < (int)op.aux; ++j) {
+          if (py && j < py->n_in && is_const_zero(m.in(*py, j))) continue;
+          for (int k = 0; k < op.n_out; ++k) edge(m.in(op, j), m.out(op, k));
+        }
         break;
+      }
       case OpKind::For: {
         const Region& body = m.region(op, 0);
         const std::optional<Op> y = yield_of(m, body);

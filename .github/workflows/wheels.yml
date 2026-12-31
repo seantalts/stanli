@@ -77,6 +77,7 @@ jobs:
       mac_replay: ${{ steps.scope.outputs.mac_replay }}
       san_pr: ${{ steps.scope.outputs.san_pr }}
       r_changed: ${{ steps.scope.outputs.r_changed }}
+      cran_check: ${{ steps.scope.outputs.cran_check }}
     steps:
       - uses: actions/checkout@v4
       - name: Select the validation scope
@@ -146,11 +147,18 @@ jobs:
               *) echo false ;;
             esac
           }
+          cran_checks() {
+            case "$1" in
+              tools/build_cran_tarball.py|tools/cran/*|r/*|deps/pins.env|deps/fetch.sh|cmake/StanliSources.cmake|CMakeLists.txt|runtime/kernels/ode*.cpp|.github/workflows/wheels.yml) echo true ;;
+              *) echo false ;;
+            esac
+          }
           heavy=true
           artifact_run=
           mac_replay=false
           san_pr=false
           r_changed=false
+          cran_check=false
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             git fetch --no-tags --depth=1 origin "$BASE_SHA"
             changed_files="$RUNNER_TEMP/stanli-changed-files"
@@ -167,6 +175,7 @@ jobs:
               esac
               if [ "$(replays "$path")" = true ]; then mac_replay=true; fi
               if [ "$(sanitizes "$path")" = true ]; then san_pr=true; fi
+              if [ "$(cran_checks "$path")" = true ]; then cran_check=true; fi
             done < "$changed_files"
             if [ "$heavy" = false ] && [ "$r_changed" = true ]; then
               # A failed lookup only means the PR gets the full build.
@@ -208,6 +217,7 @@ jobs:
           echo "mac_replay=$mac_replay" | tee -a "$GITHUB_OUTPUT"
           echo "san_pr=$san_pr" | tee -a "$GITHUB_OUTPUT"
           echo "r_changed=$r_changed" | tee -a "$GITHUB_OUTPUT"
+          echo "cran_check=$cran_check" | tee -a "$GITHUB_OUTPUT"
 
   # This is intentionally independent of the compiled runtime. In particular,
   # generated prose and the web index should not need a 30-minute C++ build to
@@ -3565,7 +3575,7 @@ jobs:
     name: manylinux_2_28_x86_64
     if: always() && github.event_name == 'pull_request'
     needs: [changes, static_checks, build, oracle, mac-replay, san-pr-asan,
-            san-pr-tsan, windows, browser-compiler, wasm, r-tests,
+            san-pr-tsan, windows, browser-compiler, wasm, r-tests, cran-check,
             embed-probe, stanc-embed-windows]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -3587,6 +3597,8 @@ jobs:
           COMPILER_RESULT: ${{ needs.browser-compiler.result }}
           WASM_RESULT: ${{ needs.wasm.result }}
           R_RESULT: ${{ needs.r-tests.result }}
+          CRAN_CHECK: ${{ needs.changes.outputs.cran_check }}
+          CRAN_CHECK_RESULT: ${{ needs.cran-check.result }}
           WINDOWS_EMBED_RESULT: ${{ needs.stanc-embed-windows.result }}
           EMBED_PROBE_RESULT: ${{ needs.embed-probe.result }}
           EMBED_PROBE_HIT: ${{ needs.embed-probe.outputs.hit }}
@@ -3612,6 +3624,12 @@ jobs:
             false)
               test "$SAN_PR_ASAN_RESULT" = skipped
               test "$SAN_PR_TSAN_RESULT" = skipped ;;
+            *) exit 1 ;;
+          esac
+          # The staged CRAN tarball check gates PRs whenever selected.
+          case "$CRAN_CHECK" in
+            true) test "$CRAN_CHECK_RESULT" = success ;;
+            false) test "$CRAN_CHECK_RESULT" = skipped ;;
             *) exit 1 ;;
           esac
           if [ -n "$ARTIFACT_RUN" ]; then
@@ -4093,6 +4111,8 @@ jobs:
       contents: write  # create the release and attach assets to it
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/download-artifact@v4
         with:
@@ -4172,8 +4192,64 @@ jobs:
             exit 0
           fi
           if [ "$draft" = missing ]; then
-            gh release create "$GITHUB_REF_NAME" --draft \
-              --title "stanli ${GITHUB_REF_NAME#v}" --generate-notes
+            ver="${GITHUB_REF_NAME#v}"
+            notes_file="$RUNNER_TEMP/release-notes.md"
+            if python3 - "$ver" "$GITHUB_REF_NAME" > "$notes_file" <<'PY'
+          import re, subprocess, sys
+          ver, cur = sys.argv[1], sys.argv[2]
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          m = re.search(rf"^##\s+{re.escape(ver)}\s*$\n(.*?)(?=^##\s+|\Z)", text, re.M | re.S)
+          if not m or not m.group(1).strip():
+              sys.exit(1)
+          body = m.group(1).strip()
+
+          def parse_ver(tag, prefix):
+              pat = rf"^{re.escape(prefix)}(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?$"
+              hit = re.match(pat, tag)
+              if not hit:
+                  return None
+              nums = tuple(int(p) for p in hit.group(1).split("."))
+              pre = hit.group(2)
+              if pre is None:
+                  return (nums, 1, ())
+              parts = []
+              for p in pre.split("."):
+                  if p.isdigit():
+                      parts.append((0, int(p), ""))
+                  else:
+                      parts.append((1, 0, p))
+              return (nums, 0, tuple(parts))
+
+          prefix = "v"
+          cur_key = parse_ver(cur, prefix)
+          prev = ""
+          if cur_key is not None:
+              cur_is_pre = cur_key[1] == 0
+              tags = subprocess.run(
+                  ["git", "tag", "--list", f"{prefix}*"],
+                  capture_output=True, text=True, check=True,
+              ).stdout.splitlines()
+              candidates = []
+              for t in tags:
+                  key = parse_ver(t, prefix)
+                  if key is None or key >= cur_key:
+                      continue
+                  if not cur_is_pre and key[1] == 0:
+                      continue
+                  candidates.append((key, t))
+              if candidates:
+                  prev = max(candidates, key=lambda item: item[0])[1]
+          if prev:
+              body += f"\n\n**Full Changelog**: https://github.com/seantalts/stanli/compare/{prev}...{cur}"
+          print(body)
+          PY
+            then
+              gh release create "$GITHUB_REF_NAME" --draft \
+                --title "stanli $ver" --notes-file "$notes_file"
+            else
+              gh release create "$GITHUB_REF_NAME" --draft \
+                --title "stanli $ver" --generate-notes
+            fi
           fi
           gh release upload "$GITHUB_REF_NAME" \
             runtime/stanli-runtime-emscripten-wasm32.tar.gz stanli_*.tar.gz \
@@ -4195,6 +4271,8 @@ jobs:
       contents: write  # create the release and attach the package to it
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: The tag matches the R package version
         env:
@@ -4296,8 +4374,64 @@ jobs:
             exit 0
           fi
           if [ "$draft" = missing ]; then
-            gh release create "$GITHUB_REF_NAME" --draft \
-              --title "stanli R ${GITHUB_REF_NAME#r-v}" --generate-notes
+            ver="${GITHUB_REF_NAME#r-v}"
+            notes_file="$RUNNER_TEMP/r-release-notes.md"
+            if python3 - "$ver" "$GITHUB_REF_NAME" > "$notes_file" <<'PY'
+          import re, subprocess, sys
+          ver, cur = sys.argv[1], sys.argv[2]
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          m = re.search(rf"^##\s+{re.escape(ver)}\s*$\n(.*?)(?=^##\s+|\Z)", text, re.M | re.S)
+          if not m or not m.group(1).strip():
+              sys.exit(1)
+          body = m.group(1).strip()
+
+          def parse_ver(tag, prefix):
+              pat = rf"^{re.escape(prefix)}(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?$"
+              hit = re.match(pat, tag)
+              if not hit:
+                  return None
+              nums = tuple(int(p) for p in hit.group(1).split("."))
+              pre = hit.group(2)
+              if pre is None:
+                  return (nums, 1, ())
+              parts = []
+              for p in pre.split("."):
+                  if p.isdigit():
+                      parts.append((0, int(p), ""))
+                  else:
+                      parts.append((1, 0, p))
+              return (nums, 0, tuple(parts))
+
+          prefix = "r-v"
+          cur_key = parse_ver(cur, prefix)
+          prev = ""
+          if cur_key is not None:
+              cur_is_pre = cur_key[1] == 0
+              tags = subprocess.run(
+                  ["git", "tag", "--list", f"{prefix}*"],
+                  capture_output=True, text=True, check=True,
+              ).stdout.splitlines()
+              candidates = []
+              for t in tags:
+                  key = parse_ver(t, prefix)
+                  if key is None or key >= cur_key:
+                      continue
+                  if not cur_is_pre and key[1] == 0:
+                      continue
+                  candidates.append((key, t))
+              if candidates:
+                  prev = max(candidates, key=lambda item: item[0])[1]
+          if prev:
+              body += f"\n\n**Full Changelog**: https://github.com/seantalts/stanli/compare/{prev}...{cur}"
+          print(body)
+          PY
+            then
+              gh release create "$GITHUB_REF_NAME" --draft \
+                --title "stanli R $ver" --notes-file "$notes_file"
+            else
+              gh release create "$GITHUB_REF_NAME" --draft \
+                --title "stanli R $ver" --generate-notes
+            fi
           fi
           # This release becomes the latest, and install.sh and the Windows
           # line in docs/cli.md download the command line from the latest
@@ -4333,6 +4467,126 @@ jobs:
   # Publish the self-contained staged CRAN source tree to an orphan
   # cran-source branch after a verified v* or r-v* release. Pushing to
   # cran-source triggers no workflows because branch pushes only watch main.
+  # Verify the self-contained staged CRAN source tarball builds, installs,
+  # stays free of newly introduced CRAN-forbidden stdio symbols, and evaluates
+  # ode_rk45_tol on PRs touching CRAN/R/ODE/deps/build paths and on every main
+  # push (so packaging regressions like missing ARKODE headers fail before tag).
+  cran-check:
+    name: staged CRAN tarball build check
+    needs: changes
+    if: >-
+      !startsWith(github.ref, 'refs/tags/') &&
+      (github.event_name != 'pull_request' ||
+       needs.changes.outputs.cran_check == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore pinned Stan sources
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            deps/math
+            deps/stan
+          key: deps-${{ runner.os }}-sources3-${{ hashFiles('deps/pins.env', 'deps/fetch.sh') }}
+      - run: ./deps/fetch.sh
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          use-public-rspm: always
+      - uses: r-lib/actions/setup-r-dependencies@v2
+        with:
+          packages: any::BH, any::RcppEigen, any::RcppParallel, any::StanHeaders, any::jsonlite, any::QuickJSR
+      - name: Build and verify the staged CRAN source tarball
+        run: python3 tools/build_cran_tarball.py --out cran --check
+      - name: Install staged CRAN source tarball and check symbols and ODE
+        env:
+          MAKEFLAGS: -j3
+        run: |
+          set -- cran/stanli_*.tar.gz
+          [ "$#" -eq 1 ] && [ -f "$1" ]
+          lib="$RUNNER_TEMP/cran-lib"
+          src_work="$RUNNER_TEMP/cran-src"
+          rm -rf "$lib" "$src_work"
+          mkdir -p "$lib" "$src_work"
+          tar -xzf "$1" -C "$src_work"
+          R CMD INSTALL --no-multiarch -l "$lib" "$src_work/stanli"
+          # Inspect the package's own compiled object files directly before
+          # linking so libStanHeaders.a cannot mask new package references.
+          python3 - "$src_work/stanli/src" <<'PY'
+          import pathlib, re, subprocess, sys
+          forbidden = re.compile(
+              r"^(stdout|stderr|__stdoutp|__stderrp|printf|vprintf|fprintf|"
+              r"vfprintf|puts|putchar|__printf_chk|__vprintf_chk|__fprintf_chk|"
+              r"__vfprintf_chk|sprintf|vsprintf|__sprintf_chk|__vsprintf_chk|"
+              r"abort|exit|_exit|_Exit|__assert_fail|__assert_fail_base|"
+              r"__assert_rtn|__assert|__assert_c99|rand|srand|random|srandom|"
+              r"srandom_r|rand_r|srand48)$"
+          )
+          objs = sorted(pathlib.Path(sys.argv[1]).rglob("*.o"))
+          if not objs:
+              sys.exit("no compiled object files found in staged package")
+          found = {}
+          for obj in objs:
+              proc = subprocess.run(
+                  ["nm", "-u", str(obj)], capture_output=True, text=True
+              )
+              if proc.returncode != 0:
+                  sys.exit(f"nm failed on {obj}: {proc.stderr.strip()}")
+              for line in proc.stdout.splitlines():
+                  parts = line.split()
+                  if not parts:
+                      continue
+                  sym = parts[-1].split("@", 1)[0]
+                  if sym.startswith("__imp_"):
+                      sym = sym[len("__imp_"):]
+                  if forbidden.match(sym):
+                      found.setdefault(sym, []).append(str(obj))
+          if found:
+              print("CRAN-forbidden symbols in package objects:", file=sys.stderr)
+              for sym, files in sorted(found.items()):
+                  print(f"  {sym}: {', '.join(files)}", file=sys.stderr)
+              sys.exit(1)
+          PY
+          R_LIBS="$lib:$R_LIBS_USER" Rscript - <<'EOF'
+          library(stanli)
+          tf <- tempfile(fileext = ".stan")
+          writeLines(c(
+            "functions { vector rhs(real t, vector y, real k) { return k * y; } }",
+            "parameters { real k; }",
+            "model {",
+            "  array[2] vector[1] ys = ode_rk45_tol(rhs, [1.0]', 0.0, {0.5, 1.0}, 1e-8, 1e-8, 10000, k);",
+            "  target += ys[1, 1] + ys[2, 1];",
+            "}"
+          ), tf)
+          m <- stanli_model(tf)
+          want_lp <- exp(0.35) + exp(0.7)
+          want_g <- 0.5 * exp(0.35) + 1.0 * exp(0.7)
+          # Value-only log_prob_batch routes through stan::math::ode_rk45_tol_impl
+          # (ERKStepCreate/ERKStepEvolve), exercising staged arkode_src/*.c.
+          lp_only <- as.numeric(log_prob_batch(m, matrix(0.7, nrow = 1)))
+          stopifnot(length(lp_only) == 1L, abs(lp_only - want_lp) < 1e-7)
+          res <- log_prob_grad(m, c(k = 0.7))
+          lp <- as.numeric(res$lp)
+          g <- as.numeric(res$grad[1])
+          stopifnot(length(lp) == 1L, length(g) == 1L)
+          stopifnot(abs(lp - want_lp) < 1e-7, abs(g - want_g) < 1e-7)
+          # max_steps = 1 exercises the ARKStep error/fallback path cleanly.
+          tf_fail <- tempfile(fileext = ".stan")
+          writeLines(c(
+            "functions { vector rhs(real t, vector y, real k) { return k * y; } }",
+            "parameters { real k; }",
+            "model {",
+            "  array[1] vector[1] ys = ode_rk45_tol(rhs, [1.0]', 0.0, {1.0}, 1e-12, 1e-12, 1, k);",
+            "  target += ys[1, 1];",
+            "}"
+          ), tf_fail)
+          m_fail <- stanli_model(tf_fail)
+          err <- tryCatch({ log_prob_grad(m_fail, c(k = 1.0)); NULL }, error = function(e) e)
+          stopifnot(!is.null(err))
+          EOF
+
   publish-cran-source:
     name: publish staged CRAN source branch
     if: >-

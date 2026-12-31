@@ -857,19 +857,13 @@ LSH_COLD bool Lowering::region_ode(const mir::Expr& e, ir::RegionCalls& c,
       (call->legacy && z0.view.kind != ViewKind::Array))
     c.refuse(e.name + ": initial state has the wrong logical type");
   const int64_t S = z0.view.len;
-  ir::RegionValue t0, ts;
-  if (call->legacy) {
-    spec->t0 = region_scalar_real(c, e.args[2], "ODE initial time");
-    spec->ts = region_vector_real(c, e.args[3], "ODE output times");
-  } else {
-    t0 = c.value(e.args[2]);
-    ts = c.value(e.args[3]);
-    if (!region_scalar(t0)) c.refuse("ODE initial time must be scalar");
-    if (ts.view.kind != ViewKind::Array)
-      c.refuse("ODE output times must be an array");
-    spec->ts.resize((size_t)ts.view.len);
-  }
-  const int64_t N = call->legacy ? (int64_t)spec->ts.size() : ts.view.len;
+  const ir::RegionValue t0 = c.value(e.args[2]);
+  const ir::RegionValue ts = c.value(e.args[3]);
+  if (!region_scalar(t0)) c.refuse("ODE initial time must be scalar");
+  if (ts.view.kind != ViewKind::Array)
+    c.refuse("ODE output times must be an array");
+  spec->ts.resize((size_t)ts.view.len);
+  const int64_t N = ts.view.len;
   if (S < 0 || N < 0 || (N && S > std::numeric_limits<int32_t>::max() / N))
     c.refuse(e.name + ": result is too large");
   if (c.unreachable()) {
@@ -952,11 +946,10 @@ LSH_COLD bool Lowering::region_ode(const mir::Expr& e, ir::RegionCalls& c,
   const uint8_t activity =
       in_write_array
           ? 0u
-          : static_cast<uint8_t>(
-                (c.autodiff(e.args[1]) ? 0x1u : 0u) |
-                (theta_active ? 0x2u : 0u) |
-                (!call->legacy && c.autodiff(e.args[2]) ? 0x4u : 0u) |
-                (!call->legacy && c.autodiff(e.args[3]) ? 0x8u : 0u));
+          : static_cast<uint8_t>((c.autodiff(e.args[1]) ? 0x1u : 0u) |
+                                 (theta_active ? 0x2u : 0u) |
+                                 (c.autodiff(e.args[2]) ? 0x4u : 0u) |
+                                 (c.autodiff(e.args[3]) ? 0x8u : 0u));
   const ActiveCallbackGuard cb_guard(active_callbacks_, rhs,
                                      (int)CallbackFamily::Ode);
   if (!cb_guard.inserted) {
@@ -984,11 +977,7 @@ LSH_COLD bool Lowering::region_ode(const mir::Expr& e, ir::RegionCalls& c,
   result.len = N * S;
   result.dims = {N, S};
   result.leaf = call->legacy ? ViewKind::Flat : ViewKind::Vector;
-  std::vector<ir::RegionValue> inputs{z0, theta};
-  if (!call->legacy) {
-    inputs.push_back(t0);
-    inputs.push_back(ts);
-  }
+  std::vector<ir::RegionValue> inputs{z0, theta, t0, ts};
   if (runtime_controls) inputs.push_back(controls);
   *out = c.kernel(OP_ODE, inputs, result, SolverActivity{activity}.byte(),
                   activity, {(int32_t)N, (int32_t)S}, spec, e.name);

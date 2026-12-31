@@ -14,6 +14,9 @@
     "cholesky_factor_cov_constrain": "callable_transform",
     "cholesky_factor_cov_jacobian": "callable_transform",
     "cholesky_factor_cov_unconstrain": "callable_transform",
+    "complex_schur_decompose": "stanlir_lower_mir",
+    "complex_schur_decompose_t": "stanlir_lower_mir",
+    "complex_schur_decompose_u": "stanlir_lower_mir",
     "conj": "mir_desugar_complex",
     "corr_matrix_constrain": "callable_transform",
     "corr_matrix_jacobian": "callable_transform",
@@ -32,6 +35,11 @@
     "dirichlet_multinomial_rng": "rng_draw",
     "dirichlet_rng": "rng_draw",
     "e": "stanlir_lower_mir",
+    "eigendecompose": "stanlir_lower_mir",
+    "eigenvalues": "stanlir_lower_mir",
+    "eigenvectors": "stanlir_lower_mir",
+    "fft": "stanlir_lower_mir",
+    "fft2": "stanlir_lower_mir",
     "fma": "stanlir_lower_mir",
     "gaussian_dlm_obs_lpdf": "stanlir_lower_mir",
     "generate_laplace_options": "stanlir_lower_mir",
@@ -50,6 +58,8 @@
     "integrate_ode_adams": "runtime_dispatch",
     "integrate_ode_bdf": "runtime_dispatch",
     "integrate_ode_rk45": "runtime_dispatch",
+    "inv_fft": "stanlir_lower_mir",
+    "inv_fft2": "stanlir_lower_mir",
     "inv_wishart_cholesky_rng": "rng_draw",
     "inv_wishart_rng": "rng_draw",
     "lkj_corr_cholesky_rng": "rng_draw",
@@ -98,6 +108,7 @@
     "simplex_constrain": "callable_transform",
     "simplex_jacobian": "callable_transform",
     "simplex_unconstrain": "callable_transform",
+    "solve_sylvester": "stanlir_lower_mir",
     "sqrt2": "stanlir_lower_mir",
     "stochastic_column_constrain": "callable_transform",
     "stochastic_column_jacobian": "callable_transform",
@@ -122,17 +133,5 @@
     "wishart_rng": "rng_draw",
     "zip_index": "stanlir_lower_mir"
   },
-  "unsupported_allowlist": {
-    "complex_schur_decompose": "complex/tuple decomposition not implemented",
-    "complex_schur_decompose_t": "complex decomposition not implemented",
-    "complex_schur_decompose_u": "complex decomposition not implemented",
-    "eigendecompose": "complex/tuple eigendecomposition not implemented",
-    "eigenvalues": "complex eigenvalues not implemented",
-    "eigenvectors": "complex eigenvectors not implemented",
-    "fft": "complex FFT not implemented",
-    "fft2": "complex 2D FFT not implemented",
-    "inv_fft": "complex inverse FFT not implemented",
-    "inv_fft2": "complex inverse 2D FFT not implemented",
-    "solve_sylvester": "complex Sylvester solver not implemented"
-  }
+  "unsupported_allowlist": {}
 }

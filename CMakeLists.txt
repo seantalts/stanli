@@ -407,7 +407,7 @@ target_include_directories(sundials PUBLIC ${_sundials}/include
                            PRIVATE ${_sundials}/src ${_sundials}/src/sundials)
 # stan-math patches sundials' logging through this header, which the
 # upstream C sources expect to be force-included (as CmdStan does).
-target_compile_options(sundials PRIVATE -w
+target_compile_options(sundials PRIVATE -w -ffp-contract=off
   -include ${_sundials}/include/stan_sundials_printf_override.hpp)
 set_target_properties(sundials PROPERTIES POSITION_INDEPENDENT_CODE ON)
 

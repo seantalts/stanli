@@ -10,12 +10,14 @@
 #include <stanli/block_math.hpp>
 #include <stanli/density_registry.hpp>
 #include <stanli/message_sink.hpp>
+#include <stanli/ode_adjoint.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_verify.hpp>
 #include <stanli/stanlir_lower_mir.hpp>
+#include "../runtime/src/stanlir_vm_vec.hpp"
 #include <stanli/stanlir_runner.hpp>
 
 #include <stan/math/prim.hpp>
@@ -1859,6 +1861,139 @@ void test_lgamma_bits() {
     test_setenv("STANLI_JIT_FORCE", saved.c_str());
   else
     test_unsetenv("STANLI_JIT_FORCE");
+  // kLgammaSortedRec must reject duplicates where x + 1.0 == x (e.g. 2^53).
+  {
+    const double big = 9007199254740992.0;  // 2^53
+    const std::vector<std::vector<double>> cases{
+        {big, big, big, big},
+        {big - 1.0, big, big, big, big + 2.0},
+        {2.0, 3.0, 4.0, 5.0, 6.0},
+    };
+    for (size_t ci = 0; ci < cases.size(); ++ci) {
+      const auto& cx = cases[ci];
+      const uint32_t m = (uint32_t)cx.size();
+      std::vector<double> got(m, 0.0), want_c(m, 0.0);
+      vmvec::vm_vunary_disjoint(got.data(), cx.data(), m, UnaryOp::Lgamma,
+                                kLgammaSortedRec);
+      for (uint32_t k = 0; k < m; ++k)
+        want_c[k] = block_math::lgamma_scalar(cx[k]);
+      if (ci < 2) {
+        expect_values("lgamma sorted rec dup case " + std::to_string(ci), cx,
+                      got, want_c);
+      } else {
+        for (uint32_t k = 0; k < m; ++k) {
+          const double rel =
+              std::abs(got[k] - want_c[k]) / std::max(1.0, std::abs(want_c[k]));
+          expect_true("lgamma sorted rec step " + std::to_string(k),
+                      rel < 1e-13);
+        }
+      }
+      // Pullback (digamma) must also reject duplicates at 2^53.
+      std::vector<double> vals(3 * m, 1.0), adj(m, 0.0), dwant_c(m, 0.0);
+      std::copy(cx.begin(), cx.end(), vals.begin());
+      vmvec::VmUnaryVRule rec{};
+      rec.vx = 0;
+      rec.vy = m;
+      rec.vseed = 2 * m;
+      rec.len = m;
+      rec.ow = 1;
+      rec.op_aux =
+          ((uint32_t)kLgammaSortedRec << 16) | (uint32_t)UnaryOp::Lgamma;
+      vmvec::adj_unary_v<static_cast<int>(UnaryOp::Lgamma)>(rec, vals.data(),
+                                                            adj.data());
+      for (uint32_t k = 0; k < m; ++k)
+        dwant_c[k] = (cx[k] > 0.0 && std::isfinite(cx[k]))
+                         ? block_math::digamma_lane(cx[k])
+                         : block_math::digamma_scalar(cx[k]);
+      if (ci < 2) {
+        expect_values("digamma sorted rec dup case " + std::to_string(ci), cx,
+                      adj, dwant_c);
+      } else {
+        for (uint32_t k = 0; k < m; ++k) {
+          const double rel = std::abs(adj[k] - dwant_c[k]) /
+                             std::max(1.0, std::abs(dwant_c[k]));
+          expect_true("digamma sorted rec step " + std::to_string(k),
+                      rel < 1e-13);
+        }
+      }
+    }
+    // Run an explicitly kLgammaSortedRec-flagged vector program through both
+    // the interpreter and forced JIT, asserting native execution and bitwise
+    // forward + pullback parity across boundaries (NaN, +-Inf, negative,
+    // < 2.0, 2^53 duplicates, and the 16-step re-anchor boundary).
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    const double pinf = std::numeric_limits<double>::infinity();
+    const std::vector<std::vector<double>> e2e_cases{
+        {big, big, big, big, big + 2.0, qnan, pinf, -pinf},
+        {-2.0, -1.5, 0.0, 0.5, 1.0, 1.5, 2.0, 3.0},
+        {2.0,  3.0,  4.0,  5.0,  6.0,  7.0,  8.0,  9.0,  10.0, 11.0, 12.0,
+         13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21.0, 22.0},
+    };
+    const char* saved_jf = std::getenv("STANLI_JIT_FORCE");
+    const std::string saved_jf_s = saved_jf ? saved_jf : "";
+    for (size_t ci = 0; ci < e2e_cases.size(); ++ci) {
+      const auto& cx = e2e_cases[ci];
+      const int64_t m = (int64_t)cx.size();
+      Stmt vs_rec = block({assign("r", fun("lgamma", {var("v", kVec)}, kVec))});
+      Island rec_is =
+          lower(vs_rec, {{"v", vector_in(m)}, {"r", vector_in(m)}},
+                {{"v", cx}, {"r", std::vector<double>((size_t)m, 0.0)}}, {"r"});
+      if (!lowered("lgamma sorted rec e2e", rec_is)) continue;
+      Module& mod = const_cast<Module&>(*rec_is.res.program->module);
+      int stamped_fwd = 0, stamped_bwd = 0;
+      for (uint32_t oi = 0; oi < (uint32_t)mod.num_ops(); ++oi) {
+        const OpId id{oi};
+        const Op op = mod.op(id);
+        if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Lgamma) {
+          mod.set_op_aux(id, kLgammaSortedRec);
+          ++stamped_fwd;
+        } else if (op.kind == OpKind::AdjAccum &&
+                   (AdjMode)op.sub == AdjMode::UnaryRule &&
+                   (UnaryOp)(op.aux & 0xFFFFu) == UnaryOp::Lgamma) {
+          mod.set_op_aux(id, ((uint32_t)kLgammaSortedRec << 16) |
+                                 (uint32_t)UnaryOp::Lgamma);
+          ++stamped_bwd;
+        }
+      }
+      expect_true("lgamma sorted rec stamped fwd/bwd",
+                  stamped_fwd > 0 && stamped_bwd > 0);
+      const auto sp = rec_is.param_spans.at("v");
+      std::vector<double> in = rec_is.inputs();
+      for (int64_t k = 0; k < m; ++k)
+        in[(size_t)(sp.first + k)] = cx[(size_t)k];
+      const std::vector<double> seed((size_t)rec_is.seed_len, 1.0);
+      Engine ei = Engine::Interp, ej = Engine::Interp;
+      test_unsetenv("STANLI_JIT_FORCE");
+      const Run ri = run(rec_is, in, seed, false, &ei);
+      if (!jit_available()) continue;
+      test_setenv("STANLI_JIT_FORCE", "1");
+      const Run rj = run(rec_is, in, seed, true, &ej);
+      expect_true("lgamma sorted rec runs native", ej == Engine::Native);
+      auto same_bits = [](double a, double b) {
+        if (std::isnan(a) && std::isnan(b)) return true;
+        uint64_t ba = 0, bb = 0;
+        std::memcpy(&ba, &a, sizeof(ba));
+        std::memcpy(&bb, &b, sizeof(bb));
+        return ba == bb;
+      };
+      bool fwd_ok = ri.out.size() == rj.out.size();
+      for (size_t k = 0; fwd_ok && k < ri.out.size(); ++k)
+        fwd_ok = same_bits(ri.out[k], rj.out[k]);
+      bool bwd_ok = ri.grad.size() == rj.grad.size();
+      for (size_t k = 0; bwd_ok && k < ri.grad.size(); ++k)
+        bwd_ok = same_bits(ri.grad[k], rj.grad[k]);
+      expect_true(
+          "lgamma sorted rec JIT/interp fwd bits case " + std::to_string(ci),
+          fwd_ok);
+      expect_true(
+          "lgamma sorted rec JIT/interp bwd bits case " + std::to_string(ci),
+          bwd_ok);
+    }
+    if (saved_jf)
+      test_setenv("STANLI_JIT_FORCE", saved_jf_s.c_str());
+    else
+      test_unsetenv("STANLI_JIT_FORCE");
+  }
 }
 
 void test_densities() {
@@ -4960,6 +5095,7 @@ void test_dyn_solver_callbacks_source() {
       expect_true(tag + ": ok: " + r.error, r.error.empty());
       if (!r.error.empty()) continue;
       expect_true(tag + ": finite lp", std::isfinite(r.lp));
+      expect_true(tag + ": runs native", !native || r.native);
       for (size_t j = 0; j < q.size(); ++j) {
         std::vector<double> qp = q, qm = q;
         qp[j] += eps;
@@ -5105,6 +5241,399 @@ model {
 }
 )",
            "{}", {0.5, 0.2, -0.4});
+
+  // 6b. Adjoint ODE with active dynamic vector, kMatrixLeaf matrix, and static
+  // scalar callback args (interp + forced JIT + FD + static equivalent).
+  const std::string dyn_adj_src = R"(
+functions {
+  vector rhs(real t, vector y, real s, vector v, matrix M) {
+    real rate = s + sum(v) + M[1, 1] + M[rows(M), cols(M)];
+    return -rate * y;
+  }
+}
+parameters {
+  real s;
+  vector[3] u;
+  matrix[3, 2] A;
+  real y0_val;
+}
+model {
+  int k = u[1] > 0 ? 2 : 1;
+  vector[k] vk = u[1:k];
+  matrix[k, 2] Mk = A[1:k, :];
+  array[2] vector[1] sol = ode_adjoint_tol_ctl(
+      rhs, [y0_val]', 0.0, {0.25, 0.6},
+      1e-8, [1e-8]', 1e-8, [1e-8]', 1e-8, 1e-8,
+      10000, 100, 1, 2, 2,
+      s, vk, Mk);
+  target += sol[1, 1] + 0.5 * sol[2, 1];
+}
+)";
+  const std::vector<double> dyn_adj_q{0.2,  0.3, -0.2, 0.5, 0.1, 0.4,
+                                      -0.1, 0.2, -0.3, 0.6, 1.2};
+  check_fd("dyn_ode_adjoint_vec_mat", dyn_adj_src, "{}", dyn_adj_q, 1e-6, 1e-4);
+  // Compare dynamic k=2 against the exact static equivalent.
+  const std::string static_adj_src = R"(
+functions {
+  vector rhs(real t, vector y, real s, vector v, matrix M) {
+    real rate = s + sum(v) + M[1, 1] + M[rows(M), cols(M)];
+    return -rate * y;
+  }
+}
+parameters {
+  real s;
+  vector[3] u;
+  matrix[3, 2] A;
+  real y0_val;
+}
+model {
+  vector[2] vk = u[1:2];
+  matrix[2, 2] Mk = A[1:2, :];
+  array[2] vector[1] sol = ode_adjoint_tol_ctl(
+      rhs, [y0_val]', 0.0, {0.25, 0.6},
+      1e-8, [1e-8]', 1e-8, [1e-8]', 1e-8, 1e-8,
+      10000, 100, 1, 2, 2,
+      s, vk, Mk);
+  target += sol[1, 1] + 0.5 * sol[2, 1];
+}
+)";
+  {
+    const SourceRun rd = run_source("dyn_ode_adjoint_cmp_dyn", dyn_adj_src,
+                                    "{}", dyn_adj_q, jit_available());
+    const SourceRun rs = run_source("dyn_ode_adjoint_cmp_static",
+                                    static_adj_src, "{}", dyn_adj_q, false);
+    expect_true("dyn_ode_adjoint static cmp ok: " + rd.error + rs.error,
+                rd.error.empty() && rs.error.empty());
+    if (rd.error.empty() && rs.error.empty()) {
+      expect_true("dyn_ode_adjoint lp == static",
+                  std::fabs(rd.lp - rs.lp) <= 1e-9);
+      for (size_t j = 0; j < dyn_adj_q.size(); ++j)
+        expect_true(
+            "dyn_ode_adjoint grad == static [" + std::to_string(j) + "]",
+            std::fabs(rd.grad[j] - rs.grad[j]) <= 1e-8);
+    }
+  }
+
+  // 6c. Adjoint ODE with runtime-sized data-only / integer-only dynamic array
+  // args (constructed from runtime condition so they do not constant-fold).
+  {
+    const std::string dyn_int_data_src = R"(
+functions {
+  vector rhs(real t, vector y, real theta, array[] int idx, array[] real w) {
+    real rate = theta;
+    for (i in 1:size(idx)) rate += w[idx[i]];
+    return -rate * y;
+  }
+}
+data {
+  array[3] int idx_all;
+  array[3] real w_all;
+}
+parameters {
+  real theta;
+  real y0_val;
+}
+model {
+  int k = 1;
+  while (k < 2 && y0_val > 1.0) {
+    k += 1;
+  }
+  array[k] int idx = idx_all[1:k];
+  array[1] vector[1] sol = ode_adjoint_tol_ctl(
+      rhs, [y0_val]', 0.0, {0.5},
+      1e-8, [1e-8]', 1e-8, [1e-8]', 1e-8, 1e-8,
+      10000, 100, 1, 2, 2,
+      theta, idx, w_all[1:(k + 1)]);
+  target += sol[1, 1];
+}
+)";
+    const std::string dyn_int_data_json =
+        R"({"idx_all": [1, 3, 2], "w_all": [0.2, 0.5, 0.3]})";
+    {
+      const StancResult sr = embedded_stanc_compile(
+          dyn_int_data_src.c_str(), "dyn_ode_adjoint_int_data.stan", nullptr, 0,
+          0);
+      expect_true("dyn_ode_adjoint_int_data stanc3: " + sr.error,
+                  sr.mir.has_value());
+      if (sr.mir) {
+        CompiledModel cm =
+            compile_model(*sr.mir, DataMap::from_json(dyn_int_data_json), 1);
+        const KernelSite* site = nullptr;
+        for (const KernelSite& s : cm.program.program->module->sites)
+          if (s.opcode == OP_ODE_ADJOINT) site = &s;
+        expect_true("dyn_ode_adjoint_int_data has OP_ODE_ADJOINT site",
+                    site != nullptr);
+        if (site) {
+          const auto* spec =
+              static_cast<const OdeAdjointSpec*>(site->udata.get());
+          expect_true("dyn_ode_adjoint_int_data has prog",
+                      spec && spec->prog != nullptr);
+          if (spec && spec->prog) {
+            const auto& dargs = spec->prog->callback.dyn_args;
+            expect_true("dyn_ode_adjoint_int_data dyn_args size == 2 (got " +
+                            std::to_string(dargs.size()) + ")",
+                        dargs.size() == 2);
+            if (dargs.size() == 2) {
+              expect_true(
+                  "dyn_ode_adjoint_int_data dyn_args inactive int+real "
+                  "(0: act=" +
+                      std::to_string(dargs[0].active) +
+                      " int=" + std::to_string(dargs[0].is_int) +
+                      ", 1: act=" + std::to_string(dargs[1].active) +
+                      " int=" + std::to_string(dargs[1].is_int) + ")",
+                  !dargs[0].active && dargs[0].is_int && !dargs[1].active &&
+                      !dargs[1].is_int);
+            }
+          }
+        }
+      }
+    }
+    check_fd("dyn_ode_adjoint_int_data_k2", dyn_int_data_src, dyn_int_data_json,
+             {0.4, 1.5}, 1e-6, 1e-4);
+    check_fd("dyn_ode_adjoint_int_data_k1", dyn_int_data_src, dyn_int_data_json,
+             {0.4, 0.5}, 1e-6, 1e-4);
+    // Exact closed-form check confirms runtime-varying idx and w contents.
+    const SourceRun r2 =
+        run_source("dyn_ode_adjoint_int_data_k2_val", dyn_int_data_src,
+                   dyn_int_data_json, {0.4, 1.5}, jit_available());
+    const SourceRun r1 =
+        run_source("dyn_ode_adjoint_int_data_k1_val", dyn_int_data_src,
+                   dyn_int_data_json, {0.4, 0.5}, jit_available());
+    const double exact_k2 = 1.5 * std::exp(-(0.4 + 0.2 + 0.3) * 0.5);
+    const double exact_k1 = 0.5 * std::exp(-(0.4 + 0.2) * 0.5);
+    expect_true("dyn_ode_adjoint_int_data k=2 exact lp",
+                r2.error.empty() && std::fabs(r2.lp - exact_k2) <= 1e-7);
+    expect_true("dyn_ode_adjoint_int_data k=1 exact lp",
+                r1.error.empty() && std::fabs(r1.lp - exact_k1) <= 1e-7);
+  }
+
+  // 6d. Adjoint ODE with empty dynamic vector (0 elements at u[1] > 0).
+  const std::string dyn_adj_empty_src = R"(
+functions {
+  vector rhs(real t, vector y, vector v) {
+    real rate = num_elements(v) == 0 ? 0.5 : sum(v);
+    return -rate * y;
+  }
+}
+parameters {
+  vector[3] u;
+  real y0_val;
+}
+model {
+  int k = u[1] > 0 ? 0 : 2;
+  vector[k] vk = u[1:k];
+  array[1] vector[1] sol = ode_adjoint_tol_ctl(
+      rhs, [y0_val]', 0.0, {0.4},
+      1e-8, [1e-8]', 1e-8, [1e-8]', 1e-8, 1e-8,
+      10000, 100, 1, 2, 2,
+      vk);
+  target += sol[1, 1];
+}
+)";
+  check_fd("dyn_ode_adjoint_empty_0", dyn_adj_empty_src, "{}",
+           {0.5, 0.2, -0.4, 1.1}, 1e-6, 1e-4);
+  check_fd("dyn_ode_adjoint_empty_2", dyn_adj_empty_src, "{}",
+           {-0.5, 0.6, -0.1, 1.1}, 1e-6, 1e-4);
+
+  // 6e. Adjoint ODE with numerically shape-dependent dynamic matrix RHS
+  // (1x2 vs 2x1, identical flat elements) plus a direct-kernel
+  // forward(A) -> forward(B) -> backward(A) test on the same KernelState to
+  // directly exercise the dyn_hdr_ check in DirectAdjoint::holds().
+  {
+    const std::string shape_src = R"(
+functions {
+  vector rhs(real t, vector y, matrix M) {
+    real off = rows(M) == 1 ? 0.7 * M[1, 2] : 1.5 * M[2, 1];
+    real rate = 0.2 * M[1, 1] + off;
+    return -rate * y;
+  }
+}
+parameters {
+  matrix[2, 2] A;
+}
+model {
+  int nr = A[1, 1] > 0.0 ? 1 : 2;
+  int nc = 3 - nr;
+  matrix[nr, nc] M = A[1:nr, 1:nc];
+  array[1] vector[1] sol = ode_adjoint_tol_ctl(
+      rhs, [1.0]', 0.0, {0.4},
+      1e-8, [1e-8]', 1e-8, [1e-8]', 1e-8, 1e-8,
+      10000, 100, 1, 2, 2,
+      M);
+  target += sol[1, 1];
+}
+)";
+    check_fd("dyn_ode_adjoint_shape_1x2", shape_src, "{}", {0.4, 0.2, 0.8, 0.5},
+             1e-6, 1e-4);
+    check_fd("dyn_ode_adjoint_shape_2x1", shape_src, "{}",
+             {-0.4, 0.8, 0.2, 0.5}, 1e-6, 1e-4);
+    const StancResult sr = embedded_stanc_compile(
+        shape_src.c_str(), "dyn_ode_adjoint_shape_direct.stan", nullptr, 0, 0);
+    expect_true("dyn_ode_adjoint_shape_direct stanc3: " + sr.error,
+                sr.mir.has_value());
+    if (sr.mir) {
+      CompiledModel cm = compile_model(*sr.mir, DataMap::from_json("{}"), 1);
+      const KernelSite* site = nullptr;
+      for (const KernelSite& s : cm.program.program->module->sites)
+        if (s.opcode == OP_ODE_ADJOINT) site = &s;
+      const Kernel* k = find_kernel(OP_ODE_ADJOINT);
+      expect_true("dyn_ode_adjoint_shape_direct site & kernel",
+                  site != nullptr && k != nullptr);
+      if (site && k) {
+        const auto* spec =
+            static_cast<const OdeAdjointSpec*>(site->udata.get());
+        expect_true(
+            "dyn_ode_adjoint_shape_direct has dynamic matrix arg",
+            spec && spec->prog && !spec->prog->callback.dyn_args.empty());
+        const KernelShape shape = kernel_shape(*site);
+        auto make_ctx = [&](std::vector<double>& y0, std::vector<double>& t0,
+                            std::vector<double>& ts, std::vector<double>& th,
+                            std::vector<double>& out,
+                            std::vector<double>& out_adj,
+                            std::vector<double>& th_adj, KernelState* st) {
+          KernelCtx ctx;
+          ctx.n_in = 4;
+          ctx.variant = site->variant;
+          ctx.udata = site->udata.get();
+          ctx.state = st;
+          ctx.in[0] = Desc{y0.data(), (int64_t)y0.size()};
+          ctx.in[1] = Desc{t0.data(), (int64_t)t0.size()};
+          ctx.in[2] = Desc{ts.data(), (int64_t)ts.size()};
+          ctx.in[3] = Desc{th.data(), (int64_t)th.size()};
+          ctx.in_adj[3] = Desc{th_adj.data(), (int64_t)th_adj.size()};
+          ctx.out = Desc{out.data(), (int64_t)out.size()};
+          ctx.out_adj_vec = Desc{out_adj.data(), (int64_t)out_adj.size()};
+          return ctx;
+        };
+        std::vector<double> y0{1.0}, t0{0.0}, ts{0.4}, w{1.0};
+        std::vector<double> th_a{1.0, 2.0, 0.4, 0.8};  // 1x2, flat [0.4, 0.8]
+        std::vector<double> th_b{2.0, 1.0, 0.4, 0.8};  // 2x1, flat [0.4, 0.8]
+        std::vector<double> out_a(1), out_b(1), out_ref(1);
+        std::vector<double> adj_a(4, 0.0), adj_ref(4, 0.0), adj_b(4, 0.0);
+        // Reference: clean forward(A) -> backward(A) on its own state.
+        std::unique_ptr<KernelState> st_ref(k->make_state(shape));
+        KernelCtx ctx_ref =
+            make_ctx(y0, t0, ts, th_a, out_ref, w, adj_ref, st_ref.get());
+        k->forward(ctx_ref);
+        k->backward(ctx_ref);
+        // Interleaved: forward(A) -> forward(B) -> backward(A) on one state.
+        std::unique_ptr<KernelState> st(k->make_state(shape));
+        KernelCtx ctx_a = make_ctx(y0, t0, ts, th_a, out_a, w, adj_a, st.get());
+        KernelCtx ctx_b = make_ctx(y0, t0, ts, th_b, out_b, w, adj_b, st.get());
+        k->forward(ctx_a);
+        k->forward(ctx_b);
+        expect_true("dyn_ode_adjoint_shape_direct A != B",
+                    std::fabs(out_a[0] - out_b[0]) > 1e-2);
+        k->backward(ctx_a);
+        expect_true("dyn_ode_adjoint_shape_direct hdr untouched",
+                    adj_a[0] == 0.0 && adj_a[1] == 0.0);
+        expect_true("dyn_ode_adjoint_shape_direct value matches ref",
+                    std::fabs(out_a[0] - out_ref[0]) == 0.0);
+        for (size_t j = 0; j < 4; ++j)
+          expect_true("dyn_ode_adjoint_shape_direct adj[" + std::to_string(j) +
+                          "] matches ref",
+                      adj_a[j] == adj_ref[j]);
+      }
+    }
+  }
+
+  // 6f. Exception unwinding & recovery on the same Executor / KernelState
+  // (callback reject inside CVodeF -> release(), post-forward reject ->
+  // discard_pending(), then clean recovery with matching lp/grad).
+  {
+    const std::string throw_src = R"(
+functions {
+  vector rhs(real t, vector y, vector v) {
+    if (v[1] < 0.0) reject("bad v[1]");
+    return -sum(v) * y;
+  }
+}
+parameters {
+  vector[2] u;
+}
+model {
+  int k = u[2] > 0 ? 2 : 1;
+  vector[k] vk = u[1:k];
+  array[1] vector[1] sol = ode_adjoint_tol_ctl(
+      rhs, [1.0]', 0.0, {0.3},
+      1e-8, [1e-8]', 1e-8, [1e-8]', 1e-8, 1e-8,
+      10000, 100, 1, 2, 2,
+      vk);
+  if (u[1] > 10.0) reject("after forward");
+  target += sol[1, 1];
+}
+)";
+    const SourceRun ref = run_source("dyn_ode_adjoint_throw_ref", throw_src,
+                                     "{}", {0.3, 0.5}, false);
+    expect_true("dyn_ode_adjoint ref ok: " + ref.error,
+                ref.error.empty() && std::isfinite(ref.lp));
+    auto check_same_exec = [&](bool native, const std::string& tag) {
+      const char* keys[] = {"STANLI_DISABLE_JIT", "STANLI_JIT_FORCE",
+                            "STANLI_JIT_SYNC"};
+      std::optional<std::string> saved[3];
+      for (int k = 0; k < 3; ++k)
+        if (const char* v = std::getenv(keys[k])) saved[k] = v;
+      if (native) {
+        test_unsetenv("STANLI_DISABLE_JIT");
+        test_setenv("STANLI_JIT_FORCE", "1");
+        test_setenv("STANLI_JIT_SYNC", "1");
+      } else {
+        test_setenv("STANLI_DISABLE_JIT", "1");
+      }
+      auto restore_env = [&] {
+        for (int k = 0; k < 3; ++k)
+          if (saved[k])
+            test_setenv(keys[k], saved[k]->c_str());
+          else
+            test_unsetenv(keys[k]);
+      };
+      try {
+        const StancResult sr = embedded_stanc_compile(
+            throw_src.c_str(), (tag + ".stan").c_str(), nullptr, 0, 0);
+        if (!sr.mir) throw std::runtime_error(tag + ": stanc3: " + sr.error);
+        CompiledModel cm = compile_model(*sr.mir, DataMap::from_json("{}"), 1);
+        Executor ex(std::move(cm.program));
+        std::vector<double> g(2, 0.0);
+        // 1) Throw inside rhs during forward CVodeF (tests release()).
+        ex.params_data()[0] = -0.5;
+        ex.params_data()[1] = 0.5;
+        bool threw_rhs = false;
+        try {
+          (void)ex.gradient(g.data());
+        } catch (const std::domain_error&) {
+          threw_rhs = true;
+        }
+        expect_true(tag + " rhs reject threw", threw_rhs);
+        // 2) Throw after forward succeeded (tests discard_pending()).
+        ex.params_data()[0] = 11.0;
+        ex.params_data()[1] = -0.5;
+        bool threw_after = false;
+        try {
+          (void)ex.gradient(g.data());
+        } catch (const std::domain_error&) {
+          threw_after = true;
+        }
+        expect_true(tag + " post-forward reject threw", threw_after);
+        // 3) Clean recovery on the exact same Executor/KernelState.
+        ex.params_data()[0] = 0.3;
+        ex.params_data()[1] = 0.5;
+        std::fill(g.begin(), g.end(), 0.0);
+        const double lp = ex.gradient(g.data());
+        expect_true(tag + ": runs native", !native || ex.runs_native());
+        expect_true(tag + " recovery lp matches ref",
+                    std::fabs(lp - ref.lp) <= 1e-9);
+        for (size_t j = 0; j < 2; ++j)
+          expect_true(tag + " recovery grad[" + std::to_string(j) + "] matches",
+                      std::fabs(g[j] - ref.grad[j]) <= 1e-8);
+        restore_env();
+      } catch (...) {
+        restore_env();
+        throw;
+      }
+    };
+    check_same_exec(false, "dyn_ode_adjoint_throw_interp");
+    if (jit_available()) check_same_exec(true, "dyn_ode_adjoint_throw_jit");
+  }
 
   // 7. Laplace marginal with integer-only dynamic argument buffer preserved.
   check_fd("dyn_laplace_int_only_arg",
@@ -6782,6 +7311,94 @@ void test_audit_regressions_source() {
       const SourceRun ok = run_source("b6_dirichlet_tiny_alpha", code, ok_data,
                                       {a, a}, native != 0);
       close("b6 tiny alpha lp", ok.lp, expected, 1e-9);
+    }
+  }
+
+  // Compensated coalesced scalar adjoints inside a retained loop (>= 256
+  // trips): per-trip contributions +1e16, +1.0, -1e16 to the same scalar x
+  // must preserve the +1.0 term via Knuth TwoSum (grad[0] == 300.0, not 0.0).
+  {
+    const int T = 300;
+    const std::string code = R"(
+      data { int T; vector[T] big; vector[T] mid; }
+      parameters { real x; }
+      model {
+        for (t in 1:T) {
+          real a = big[t] * x;
+          real b = mid[t] * x;
+          real c = -big[t] * x;
+          target += a + b + c;
+        }
+      }
+    )";
+    std::string data = "{\"T\": " + std::to_string(T) + ", \"big\": [";
+    for (int i = 0; i < T; ++i) data += (i ? "," : "") + std::string("1e16");
+    data += "], \"mid\": [";
+    for (int i = 0; i < T; ++i) data += (i ? "," : "") + std::string("1.0");
+    data += "]}";
+    for (int native = 0; native <= 1; ++native) {
+      if (native && !jit_available()) break;
+      const std::string tag =
+          native ? "comp_scalar_adj (native)" : "comp_scalar_adj (interp)";
+      const SourceRun r =
+          run_source("comp_scalar_adj", code, data, {0.7}, native != 0);
+      expect_true(tag + " runs: " + r.error, r.error.empty());
+      expect_eq(tag + " engine", r.native, native != 0);
+      expect_true(tag + " retains loop", r.loops >= 1);
+      if (r.error.empty() && !r.grad.empty())
+        close(tag + " grad[0]", r.grad[0], static_cast<double>(T), 1e-10);
+    }
+  }
+
+  // Compensated retained-loop scalar adjoints with near-DBL_MAX cancellation
+  // (a = -0x1.8p971, b = DBL_MAX, c = -fl(a + b)): in reverse order (p3 -> p2
+  // -> p1), a + b is finite (0x1.ffffffffffffep1023) while (s - a) overflows;
+  // sequential two_sum_error_safe must preserve the exact residual -0x1p970
+  // (~-9.9792015476736e291) rather than losing it to overflow.
+  {
+    const int T = 260;
+    const double a_val = -0x1.8p971;
+    const double b_val = std::numeric_limits<double>::max();
+    const double c_val = -(a_val + b_val);
+    const std::string code = R"(
+      data { int T; vector[T] av; vector[T] bv; vector[T] cv; }
+      parameters { real x; }
+      model {
+        for (t in 1:T) {
+          target += cv[t] * x;
+          target += bv[t] * x;
+          target += av[t] * x;
+        }
+      }
+    )";
+    char a_str[64], b_str[64], c_str[64];
+    std::snprintf(a_str, sizeof(a_str), "%.17g", a_val);
+    std::snprintf(b_str, sizeof(b_str), "%.17g", b_val);
+    std::snprintf(c_str, sizeof(c_str), "%.17g", c_val);
+    auto make_vec = [&](const char* last) {
+      std::string out = "[";
+      for (int i = 0; i < T; ++i) {
+        if (i) out += ",";
+        out += (i == T - 1) ? last : "0.0";
+      }
+      out += "]";
+      return out;
+    };
+    const std::string data =
+        "{\"T\": " + std::to_string(T) + ", \"av\": " + make_vec(a_str) +
+        ", \"bv\": " + make_vec(b_str) + ", \"cv\": " + make_vec(c_str) + "}";
+    const double want_grad = a_val + (b_val + c_val);  // -0x1p970
+    for (int native = 0; native <= 1; ++native) {
+      if (native && !jit_available()) break;
+      const std::string tag = native ? "comp_scalar_near_max (native)"
+                                     : "comp_scalar_near_max (interp)";
+      const SourceRun r =
+          run_source("comp_scalar_near_max", code, data, {0.0}, native != 0);
+      expect_true(tag + " runs: " + r.error, r.error.empty());
+      expect_eq(tag + " engine", r.native, native != 0);
+      expect_true(tag + " retains loop", r.loops >= 1);
+      if (r.error.empty() && !r.grad.empty())
+        close(tag + " grad[0]", r.grad[0], want_grad, 1e-12);
     }
   }
 }

@@ -1037,3 +1037,244 @@ test_that("in-session MIR cache reuses compiled MIR, replays warnings, skips inc
 
   restore()
 })
+
+test_that("old V8 failing to parse stanc.js falls back to QuickJSR and caches engine failure", {
+  skip_if_not_installed("V8")
+  skip_if_not_installed("QuickJSR")
+  skip_without_js_compiler()
+
+  state <- stanli:::stanc_js_ctx
+  old_compilers <- state$compilers
+  old_unusable <- state$unusable_engines
+  old_stack_size <- state$stack_size
+  on.exit({
+    state$compilers <- old_compilers
+    state$unusable_engines <- old_unusable
+    state$stack_size <- old_stack_size
+  }, add = TRUE)
+  state$compilers <- list()
+  state$unusable_engines <- NULL
+
+  v8_calls <- 0L
+  local_mocked_bindings(
+    v8 = function(...) {
+      v8_calls <<- v8_calls + 1L
+      list(
+        source = function(path) stop("SyntaxError: Unexpected token '.'"),
+        eval = function(code) "true"
+      )
+    },
+    .package = "V8"
+  )
+
+  model_code <- "parameters { real mu; } model { mu ~ normal(0, 1); }"
+  mir <- stanli:::mir_from_js(model_code)
+  expect_true(startsWith(mir, "STANLI6:"))
+  expect_identical(v8_calls, 1L)
+  expect_true("V8" %in% state$unusable_engines)
+  expect_null(state$compilers$V8)
+  expect_identical(attr(state$compilers$QuickJSR, "engine"), "QuickJSR")
+
+  # Dropping the QuickJSR context must rebuild QuickJSR without re-probing V8.
+  state$compilers$QuickJSR <- NULL
+  mir2 <- stanli:::mir_from_js(model_code)
+  expect_identical(mir2, mir)
+  expect_identical(v8_calls, 1L)
+
+  # mir_from_js() must attribute runtime errors and cache drops to QuickJSR.
+  failing_qjs <- structure(
+    function(request) stop("InternalError: stack overflow"),
+    engine = "QuickJSR"
+  )
+  state$compilers$QuickJSR <- failing_qjs
+  err <- tryCatch(stanli:::mir_from_js("model {}"), error = conditionMessage)
+  expect_match(err, "(QuickJSR)", fixed = TRUE)
+  expect_no_match(err, "(V8)", fixed = TRUE)
+  expect_null(state$compilers$QuickJSR)
+})
+
+test_that("V8 failing the init-time compilation probe falls back to QuickJSR", {
+  skip_if_not_installed("V8")
+  skip_if_not_installed("QuickJSR")
+  skip_without_js_compiler()
+
+  state <- stanli:::stanc_js_ctx
+  old_compilers <- state$compilers
+  old_unusable <- state$unusable_engines
+  old_stack_size <- state$stack_size
+  on.exit({
+    state$compilers <- old_compilers
+    state$unusable_engines <- old_unusable
+    state$stack_size <- old_stack_size
+  }, add = TRUE)
+  state$compilers <- list()
+  state$unusable_engines <- NULL
+
+  v8_calls <- 0L
+  local_mocked_bindings(
+    v8 = function(...) {
+      v8_calls <<- v8_calls + 1L
+      list(
+        source = function(path) invisible(NULL),
+        eval = function(code) "false",
+        call = function(fn, request, src)
+          '{"ok":false,"error":"stanli_compile: TypeError: Object.hasOwn is not a function"}'
+      )
+    },
+    .package = "V8"
+  )
+
+  mir <- stanli:::mir_from_js("parameters { real mu; } model { mu ~ normal(0, 1); }")
+  expect_true(startsWith(mir, "STANLI6:"))
+  expect_identical(v8_calls, 1L)
+  expect_true("V8" %in% state$unusable_engines)
+  expect_null(state$compilers$V8)
+  expect_identical(attr(state$compilers$QuickJSR, "engine"), "QuickJSR")
+
+  # Malformed probe MIR is also treated as a permanent incompatibility.
+  state$compilers <- list()
+  state$unusable_engines <- NULL
+  local_mocked_bindings(
+    v8 = function(...) {
+      list(
+        source = function(path) invisible(NULL),
+        eval = function(code) {
+          if (identical(code, "__stanli_r_take_mir()")) "NOT_MIR" else "true"
+        },
+        call = function(fn, request, src) '{"ok":true,"warnings":[]}'
+      )
+    },
+    .package = "V8"
+  )
+  mir2 <- stanli:::mir_from_js("parameters { real mu; } model { mu ~ normal(0, 1); }")
+  expect_true(startsWith(mir2, "STANLI6:"))
+  expect_true("V8" %in% state$unusable_engines)
+  expect_null(state$compilers$V8)
+
+  # Transient stack/memory errors fall back for this call without blacklisting V8.
+  state$compilers <- list()
+  state$unusable_engines <- NULL
+  transient_calls <- 0L
+  local_mocked_bindings(
+    v8 = function(...) {
+      transient_calls <<- transient_calls + 1L
+      list(
+        source = function(path) stop("RangeError: Maximum call stack size exceeded"),
+        eval = function(code) "true"
+      )
+    },
+    .package = "V8"
+  )
+  mir3 <- stanli:::mir_from_js("parameters { real mu; } model { mu ~ normal(0, 1); }")
+  expect_true(startsWith(mir3, "STANLI6:"))
+  expect_identical(transient_calls, 1L)
+  expect_null(state$unusable_engines)
+  expect_null(state$compilers$V8)
+  state$compilers$QuickJSR <- NULL
+  mir4 <- stanli:::mir_from_js("parameters { real mu; } model { mu ~ normal(0, 1); }")
+  expect_true(startsWith(mir4, "STANLI6:"))
+  expect_identical(transient_calls, 2L)
+})
+
+test_that("explicit engine = 'V8' init failure reports engine, version, and advice without fallback", {
+  skip_if_not_installed("V8")
+  skip_without_js_compiler()
+
+  state <- stanli:::stanc_js_ctx
+  old_compilers <- state$compilers
+  old_unusable <- state$unusable_engines
+  on.exit({
+    state$compilers <- old_compilers
+    state$unusable_engines <- old_unusable
+  }, add = TRUE)
+  state$compilers <- list()
+  state$unusable_engines <- NULL
+
+  local_mocked_bindings(
+    v8 = function(...) list(
+      source = function(path) stop("SyntaxError: Unexpected token '.'"),
+      eval = function(code) "true"
+    ),
+    engine_info = function() list(version = "7.8.279.23"),
+    .package = "V8"
+  )
+
+  err <- tryCatch(
+    stanli:::mir_from_js("model {}", engine = "V8"),
+    error = conditionMessage
+  )
+  expect_match(err, "V8", fixed = TRUE)
+  expect_match(err, "7.8.279.23", fixed = TRUE)
+  expect_match(err, "SyntaxError: Unexpected token '.'", fixed = TRUE)
+  expect_match(err, "QuickJSR", fixed = TRUE)
+  expect_null(state$compilers$V8)
+  expect_null(state$compilers$QuickJSR)
+  expect_null(state$unusable_engines)
+
+  # Missing Object.hasOwn is surfaced as a diagnostic when the probe fails.
+  local_mocked_bindings(
+    v8 = function(...) list(
+      source = function(path) invisible(NULL),
+      eval = function(code) "false",
+      call = function(fn, request, src)
+        '{"ok":false,"error":"stanli_compile: TypeError: undefined is not a function"}'
+    ),
+    engine_info = function() list(version = "8.8.278.14"),
+    .package = "V8"
+  )
+  err_diag <- tryCatch(
+    stanli:::mir_from_js("model {}", engine = "V8"),
+    error = conditionMessage
+  )
+  expect_match(err_diag, "Object.hasOwn", fixed = TRUE)
+  expect_match(err_diag, "8.8.278.14", fixed = TRUE)
+
+  # Even if V8::engine_info() itself fails, the original error stays clear.
+  local_mocked_bindings(
+    v8 = function(...) list(
+      source = function(path) stop("SyntaxError: Unexpected token '.'"),
+      eval = function(code) "true"
+    ),
+    engine_info = function() stop("no engine info"),
+    .package = "V8"
+  )
+  err2 <- tryCatch(
+    stanli:::mir_from_js("model {}", engine = "V8"),
+    error = conditionMessage
+  )
+  expect_match(err2, "V8", fixed = TRUE)
+  expect_match(err2, "SyntaxError: Unexpected token '.'", fixed = TRUE)
+  expect_match(err2, "QuickJSR", fixed = TRUE)
+})
+
+test_that("missing stanc.js fails before any engine fallback", {
+  skip_if_not_installed("V8")
+
+  state <- stanli:::stanc_js_ctx
+  old_compilers <- state$compilers
+  old_unusable <- state$unusable_engines
+  on.exit({
+    state$compilers <- old_compilers
+    state$unusable_engines <- old_unusable
+  }, add = TRUE)
+  state$compilers <- list()
+  state$unusable_engines <- NULL
+
+  v8_calls <- 0L
+  local_mocked_bindings(stanc_js_path = function() "", .package = "stanli")
+  local_mocked_bindings(
+    v8 = function(...) {
+      v8_calls <<- v8_calls + 1L
+      stop("should not probe V8")
+    },
+    .package = "V8"
+  )
+
+  expect_error(stanli:::js_compiler(),
+               "the bundled stanc.js is missing", fixed = TRUE)
+  expect_error(stanli:::mir_from_js("model {}"),
+               "the bundled stanc.js is missing", fixed = TRUE)
+  expect_identical(v8_calls, 0L)
+  expect_null(state$compilers$QuickJSR)
+  expect_null(state$unusable_engines)
+})

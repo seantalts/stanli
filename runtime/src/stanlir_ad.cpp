@@ -470,7 +470,7 @@ std::vector<RegionId> collect_reachable_regions_fma(const Module& m,
 }
 
 void contract_fma_impl(Module& m, const std::vector<uint8_t>* skip_ops,
-                       uint32_t fn_idx = kNone) {
+                       uint32_t fn_idx = kNone, bool scalar_only = false) {
   // m.regions is append-only and can retain unreachable orphan regions that
   // share an OpId moved into a live region. Walk only reachable regions.
   const std::vector<RegionId> reachable =
@@ -487,7 +487,7 @@ void contract_fma_impl(Module& m, const std::vector<uint8_t>* skip_ops,
   } else if (!m.storage_of.empty()) {
     auto check_v = [&](ValueId v) {
       if (v.valid() && v.v < m.storage_of.size() && m.storage_of[v.v] != v.v &&
-          m.type(v).elem == Elem::F64)
+          m.type(v).elem == Elem::F64 && (!scalar_only || m.type(v).rank == 0))
         throw std::logic_error("StanLIR: contract_fma after storage sharing");
     };
     for (RegionId rid : reachable)
@@ -535,7 +535,7 @@ void contract_fma_impl(Module& m, const std::vector<uint8_t>* skip_ops,
       const bool is_add = add.sub == (uint16_t)BinaryOp::Add;
       if (add.kind != OpKind::Binary || add.n_in != 2 || add.n_out != 1 ||
           (!is_add && add.sub != (uint16_t)BinaryOp::Sub) || add.law != 0 ||
-          !real(m.out(add)))
+          !real(m.out(add)) || (scalar_only && m.type(m.out(add)).rank != 0))
         continue;
       // The operand that a single-use multiply of this region defines
       // earlier (the first such for an add, either for a subtract).
@@ -545,7 +545,11 @@ void contract_fma_impl(Module& m, const std::vector<uint8_t>* skip_ops,
         const uint32_t at = def_pos[v.v];
         if (at == kNone || at >= i || fused[at] || uses[v.v] != 1) continue;
         const Op mul = m.op(r.ops[at]);
-        if (mul.law == 0 && real(v) && real(m.in(mul, 0)) && real(m.in(mul, 1)))
+        if (mul.law == 0 && real(v) && real(m.in(mul, 0)) &&
+            real(m.in(mul, 1)) &&
+            (!scalar_only ||
+             (m.type(v).rank == 0 && m.type(m.in(mul, 0)).rank == 0 &&
+              m.type(m.in(mul, 1)).rank == 0)))
           which = k;
       }
       if (which < 0) continue;
@@ -5076,6 +5080,8 @@ AdResult ReverseAd::run() {
     finalize_adj(res.fwdbwd_fn);
     run_post_ad_passes(m_, res.fwdbwd_fn);
     pass_optimize_adj_zeroing(m_, res.fwdbwd_fn, src.params, src.results);
+    if (opt_.contract_fma)
+      contract_fma_impl(m_, nullptr, res.fwdbwd_fn, /*scalar_only=*/true);
     for (uint32_t f : {fn_idx_, res.fwdbwd_fn}) optimize_seq_insert_lse(m_, f);
     layout_values(m_);
     mark_chunk_reduce(res.fwdbwd_fn, res.fwdbwd_fn);
@@ -5101,6 +5107,8 @@ AdResult ReverseAd::run() {
   finalize_adj(res.bwd_fn);
   if (!opt_.multi_sweep)
     pass_optimize_adj_zeroing(m_, res.bwd_fn, src.params, src.results);
+  if (opt_.contract_fma)
+    contract_fma_impl(m_, nullptr, res.bwd_fn, /*scalar_only=*/true);
   for (uint32_t f : {fn_idx_, res.fwd_fn, res.bwd_fn})
     optimize_seq_insert_lse(m_, f);
   copy_adj_meta(m_.functions[res.fwd_fn], m_.functions[res.bwd_fn]);
