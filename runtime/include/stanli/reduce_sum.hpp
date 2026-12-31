@@ -65,9 +65,20 @@ struct ReduceSumSpec {
   using Window = ChildWindow;
   // A child: a StanLIR program whose one output is the partial sum, and
   // the windows of the operands that it reads.
+  // Dynamic operand window marshalled into a child runner private buffers.
+  // Parent adjoints are never written directly from worker threads; per-child
+  // dyn_grads are accumulated in deterministic chunk order after ParFor joins.
+  struct DynWindow {
+    int input = -1;
+    int dyn_slot = -1;
+    int64_t offset = 0;
+    int64_t len = 0;
+    bool active = false;
+  };
   struct Child {
     std::shared_ptr<const ir::StanLirProgram> program;
     std::vector<Window> windows;
+    std::vector<DynWindow> dyn_windows;
   };
   std::vector<Child> children;
 };

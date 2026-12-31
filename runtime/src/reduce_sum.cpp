@@ -71,7 +71,10 @@ struct ReductionState : KernelState {
     std::unique_ptr<ir::StanLirRunner> runner;
     std::vector<double> input;
     std::vector<ChildWindow> windows;
+    std::vector<ReduceSumSpec::DynWindow> dyn_windows;
+    std::vector<std::vector<double>> dyn_inputs;
     std::vector<double> gradient;
+    std::vector<std::vector<double>> dyn_grads;
     double value = 0;
   };
   std::vector<Child> children;
@@ -111,6 +114,9 @@ struct ReductionState : KernelState {
         throw std::logic_error("invalid reduction window");
       child.windows.push_back(w);
     }
+    child.dyn_windows = program.dyn_windows;
+    child.dyn_inputs.resize(program.dyn_windows.size());
+    child.dyn_grads.resize(program.dyn_windows.size());
     return child;
   }
   static void forward_job(void* state, size_t i) {
@@ -119,6 +125,19 @@ struct ReductionState : KernelState {
     for (const auto& w : child.windows)
       std::copy_n(self.context->in[w.input].data + w.offset, w.len,
                   child.input.data() + w.at);
+    for (size_t d = 0; d < child.dyn_windows.size(); ++d) {
+      const auto& dw = child.dyn_windows[d];
+      if (dw.input < 0 || dw.input >= self.context->n_in)
+        throw std::logic_error("invalid dynamic reduction window input");
+      const auto& src = self.context->in[dw.input];
+      if (dw.offset < 0 || dw.len < 0 || dw.offset > src.len ||
+          dw.len > src.len - dw.offset)
+        throw std::out_of_range("dynamic reduction window out of bounds");
+      child.dyn_inputs[d].resize(static_cast<size_t>(dw.len));
+      if (dw.len > 0)
+        std::copy_n(src.data + dw.offset, dw.len, child.dyn_inputs[d].data());
+      child.dyn_grads[d].assign(static_cast<size_t>(dw.len), 0.0);
+    }
     if (self.values_only) {
       child.runner->forward_values(child.input.data(), &child.value);
       return;
@@ -182,6 +201,22 @@ void backward(KernelCtx& c) {
     throw std::logic_error("reduction reverse requires forward");
   state.ready = false;
   state.partials.apply(c, c.out_adj);
+  // Accumulate per-child dynamic adjoints in deterministic chunk order.
+  for (const auto& child : state.children) {
+    for (size_t d = 0; d < child.dyn_windows.size(); ++d) {
+      const auto& dw = child.dyn_windows[d];
+      if (!dw.active || dw.len <= 0 || dw.input < 0 || dw.input >= c.n_in)
+        continue;
+      double* dst = c.in_adj[dw.input].data;
+      if (!dst) continue;
+      if (dw.offset < 0 || dw.offset > c.in_adj[dw.input].len ||
+          dw.len > c.in_adj[dw.input].len - dw.offset)
+        throw std::out_of_range("dynamic reduction adjoint out of bounds");
+      const double* g = child.dyn_grads[d].data();
+      for (int64_t j = 0; j < dw.len; ++j)
+        dst[dw.offset + j] += c.out_adj * g[j];
+    }
+  }
 }
 KernelState* make_state(const KernelShape& shape) {
   if (!shape.udata) throw std::logic_error("missing reduction program");
