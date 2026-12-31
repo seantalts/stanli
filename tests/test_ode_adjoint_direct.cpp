@@ -899,9 +899,11 @@ void check_direct_rk_fast_edges() {
                     fb.domain_err + fb.other_err,
                 fb.domain_err.find("error flag -2") != std::string::npos &&
                     fb.other_err.empty());
-    expect_true("rk45 fallback no double-observe",
-                fb.other_err.find("too many states") == std::string::npos &&
-                    fb.domain_err.find("too many states") == std::string::npos);
+    expect_true(
+        "rk45 fallback no double-observe",
+        fb.other_err.find("too many states") == std::string::npos &&
+            fb.domain_err.find("too many states") == std::string::npos &&
+            !fb.values.empty() && fb.values[0] == 0.0);
   }
 
   // 7. Augmented sensitivities, repeated cache reuse, and recovery after fail.
