@@ -41,16 +41,34 @@ _HELPERS: Dict[str, str] = {
         "    return [[exp(a), 0.0], [b, exp(c)]];",
         "  }",
     )),
-    "conformance_make_corr2": "\n".join((
-        "  matrix conformance_make_corr2(real a) {",
-        "    real r = tanh(a);",
-        "    return [[1.0, r], [r, 1.0]];",
+    "conformance_make_chol_cov32": "\n".join((
+        "  matrix conformance_make_chol_cov32(real a, real b, real c, real d, real e) {",
+        "    return [[exp(a), 0.0], [b, exp(c)], [d, e]];",
         "  }",
     )),
-    "conformance_make_chol_corr2": "\n".join((
-        "  matrix conformance_make_chol_corr2(real a) {",
-        "    real r = tanh(a);",
-        "    return [[1.0, 0.0], [r, sqrt(1.0 - r * r)]];",
+    "conformance_make_corr3": "\n".join((
+        "  matrix conformance_make_corr3(real a, real b, real c) {",
+        "    real r21 = tanh(a);",
+        "    real r22 = sqrt(1.0 - r21 * r21);",
+        "    real r31 = tanh(b);",
+        "    real rem3 = sqrt(1.0 - r31 * r31);",
+        "    real z32 = tanh(c);",
+        "    real r32 = z32 * rem3;",
+        "    real r33 = sqrt(1.0 - z32 * z32) * rem3;",
+        "    matrix[3, 3] L = [[1.0, 0.0, 0.0], [r21, r22, 0.0], [r31, r32, r33]];",
+        "    return multiply_lower_tri_self_transpose(L);",
+        "  }",
+    )),
+    "conformance_make_chol_corr3": "\n".join((
+        "  matrix conformance_make_chol_corr3(real a, real b, real c) {",
+        "    real r21 = tanh(a);",
+        "    real r22 = sqrt(1.0 - r21 * r21);",
+        "    real r31 = tanh(b);",
+        "    real rem3 = sqrt(1.0 - r31 * r31);",
+        "    real z32 = tanh(c);",
+        "    real r32 = z32 * rem3;",
+        "    real r33 = sqrt(1.0 - z32 * z32) * rem3;",
+        "    return [[1.0, 0.0, 0.0], [r21, r22, 0.0], [r31, r32, r33]];",
         "  }",
     )),
     "conformance_make_simplex2": "\n".join((
@@ -124,8 +142,8 @@ _HELPERS: Dict[str, str] = {
         "  vector conformance_alg_sys(vector y, vector theta,",
         "                             data array[] real x_r,",
         "                             data array[] int x_i) {",
-        "    return [y[1] - theta[1] - 0.2 * y[2],",
-        "            y[2] - theta[2] - 0.1 * y[1]]';",
+        "    return [y[1] + 0.25 * y[1] * y[1] - 0.2 * y[2] - theta[1],",
+        "            y[2] + 0.15 * y[1] * y[2] + 0.1 * y[2] * y[2] - theta[2]]';",
         "  }",
     )),
     "conformance_int1d_fn": "\n".join((
@@ -140,8 +158,8 @@ _HELPERS: Dict[str, str] = {
         "                                  array[] real theta,",
         "                                  data array[] real x_r,",
         "                                  data array[] int x_i) {",
-        "    return {-theta[1] * y[1] + 0.1 * y[2],",
-        "            theta[2] * y[1] - 0.2 * y[2]};",
+        "    return {-theta[1] * y[1] + 0.1 * y[2] + x_r[1] * sin(t),",
+        "            theta[2] * y[1] - 0.2 * y[2] + 0.15 * t};",
         "  }",
     )),
     "conformance_map_rect_fn": "\n".join((
@@ -561,9 +579,12 @@ def _plan_transform(sig: Signature) -> Optional[Tuple[Tuple[_ArgPlan, ...], str]
             return (p0,), f"transform:{fam}:{mode}"
         if fam == "sum_to_zero":
             if atom.name == "vector":
-                p0 = _make_plain_real_plan(arg0, vec_len=2, base_center=0.4)
+                p0 = _make_plain_real_plan(arg0, vec_len=2,
+                                           centers_seq=(1.15, -0.85))
             else:
-                p0 = _make_plain_real_plan(arg0, mat_shape=(2, 2), base_center=0.4)
+                p0 = _make_plain_real_plan(
+                    arg0, mat_shape=(2, 2),
+                    centers_seq=(1.25, -0.85, 0.65, -1.35))
             return (p0,), f"transform:{fam}:{mode}"
         if fam in ("stochastic_column", "stochastic_row"):
             p0 = _make_plain_real_plan(arg0, mat_shape=(2, 2), base_center=0.35)
@@ -577,9 +598,9 @@ def _plan_transform(sig: Signature) -> Optional[Tuple[Tuple[_ArgPlan, ...], str]
             p0 = _make_plain_real_plan(arg0, vec_len=3, base_center=0.25)
             return (p0, _inline_literal_plan("2")), f"transform:{fam}:{mode}"
         if fam == "cholesky_factor_cov":
-            # M = 2, N = 2 => 3 unconstrained params
-            p0 = _make_plain_real_plan(arg0, vec_len=3, base_center=0.25)
-            return (p0, _inline_literal_plan("2"),
+            # Rectangular M = 3, N = 2 => N*(N+1)/2 + (M-N)*N = 5 unconstrained params
+            p0 = _make_plain_real_plan(arg0, vec_len=5, base_center=0.25)
+            return (p0, _inline_literal_plan("3"),
                     _inline_literal_plan("2")), f"transform:{fam}:{mode}"
         return None
 
@@ -610,14 +631,15 @@ def _plan_transform(sig: Signature) -> Optional[Tuple[Tuple[_ArgPlan, ...], str]
         p0 = _make_helper_leaf_plan(arg0, "conformance_make_stoch_row",
                                     "matrix[2, 3]", (0.3, -0.4, -0.2, 0.5))
     elif fam == "cholesky_factor_corr":
-        p0 = _make_helper_leaf_plan(arg0, "conformance_make_chol_corr2",
-                                    "matrix[2, 2]", (0.35,))
+        p0 = _make_helper_leaf_plan(arg0, "conformance_make_chol_corr3",
+                                    "matrix[3, 3]", (0.35, -0.25, 0.45))
     elif fam == "cholesky_factor_cov":
-        p0 = _make_helper_leaf_plan(arg0, "conformance_make_chol_cov2",
-                                    "matrix[2, 2]", (0.2, 0.4, 0.55))
+        p0 = _make_helper_leaf_plan(arg0, "conformance_make_chol_cov32",
+                                    "matrix[3, 2]",
+                                    (0.2, 0.4, 0.55, -0.35, 0.65))
     elif fam == "corr_matrix":
-        p0 = _make_helper_leaf_plan(arg0, "conformance_make_corr2",
-                                    "matrix[2, 2]", (0.35,))
+        p0 = _make_helper_leaf_plan(arg0, "conformance_make_corr3",
+                                    "matrix[3, 3]", (0.35, -0.25, 0.45))
     elif fam == "cov_matrix":
         p0 = _make_helper_leaf_plan(arg0, "conformance_make_spd2",
                                     "matrix[2, 2]", (0.2, 0.4, 0.55))
@@ -830,10 +852,11 @@ def _plan_probability(sig: Signature) -> Optional[Tuple[Tuple[_ArgPlan, ...], st
         ), f"probability:{name[:-5]}"
 
     if name in ("lkj_corr_lpdf", "lkj_corr_cholesky_lpdf"):
-        helper = ("conformance_make_chol_corr2"
-                  if "cholesky" in name else "conformance_make_corr2")
+        helper = ("conformance_make_chol_corr3"
+                  if "cholesky" in name else "conformance_make_corr3")
         return (
-            _make_helper_leaf_plan(args[0], helper, "matrix[2, 2]", (0.4,)),
+            _make_helper_leaf_plan(args[0], helper, "matrix[3, 3]",
+                                   (0.35, -0.25, 0.45)),
             _make_plain_real_plan(args[1], centers_seq=(2.2,)),
         ), f"probability:{name[:-5]}"
 
@@ -935,7 +958,7 @@ def _plan_hof(sig: Signature) -> Optional[Tuple[Tuple[_ArgPlan, ...], str]]:
                                   centers_seq=(0.5, 1.1)),
             _make_plain_real_plan(sig.arguments[4], array_dims=(2,),
                                   centers_seq=(0.4, 0.3)),
-            _inline_literal_plan("{0.0}"),
+            _inline_literal_plan("{0.35}"),
             _inline_literal_plan("{1}"),
         ]
         if len(sig.arguments) == 10:
@@ -1115,23 +1138,45 @@ def _plan_container_builtin(
             _inline_literal_plan("2"),
         ), "container:block"
 
-    if name in ("col", "sub_col"):
+    if name == "col":
         z = (1, 3)  # column 2 entries are unused when extracting col 1
-        plans = [_make_plain_real_plan(args[0], mat_shape=(2, 2),
-                                       centers_seq=WELL_COND_2X2, zero_lanes=z),
-                 _inline_literal_plan("1")]
-        if name == "sub_col":
-            plans.extend([_inline_literal_plan("1"), _inline_literal_plan("2")])
-        return tuple(plans), f"container:{name}"
+        return (
+            _make_plain_real_plan(args[0], mat_shape=(2, 2),
+                                  centers_seq=WELL_COND_2X2, zero_lanes=z),
+            _inline_literal_plan("1"),
+        ), "container:col"
 
-    if name in ("row", "sub_row"):
+    if name == "sub_col":
+        # Extract x[2:3, 3] (lanes 5, 8) from a 3x3 matrix: i > 1, j > 1, len < 3.
+        return (
+            _make_plain_real_plan(
+                args[0], mat_shape=(3, 3),
+                centers_seq=(0.4, 1.1, -0.3, 0.8, 2.1, 0.35, -0.6, -0.45, 1.65),
+                zero_lanes=(0, 1, 2, 3, 4, 6, 7)),
+            _inline_literal_plan("2"),
+            _inline_literal_plan("3"),
+            _inline_literal_plan("2"),
+        ), "container:sub_col"
+
+    if name == "row":
         z = (2, 3)  # row 2 entries are unused when extracting row 1
-        plans = [_make_plain_real_plan(args[0], mat_shape=(2, 2),
-                                       centers_seq=WELL_COND_2X2, zero_lanes=z),
-                 _inline_literal_plan("1")]
-        if name == "sub_row":
-            plans.extend([_inline_literal_plan("1"), _inline_literal_plan("2")])
-        return tuple(plans), f"container:{name}"
+        return (
+            _make_plain_real_plan(args[0], mat_shape=(2, 2),
+                                  centers_seq=WELL_COND_2X2, zero_lanes=z),
+            _inline_literal_plan("1"),
+        ), "container:row"
+
+    if name == "sub_row":
+        # Extract x[3, 2:3] (lanes 7, 8) from a 3x3 matrix: i > 1, j > 1, len < 3.
+        return (
+            _make_plain_real_plan(
+                args[0], mat_shape=(3, 3),
+                centers_seq=(0.4, 1.1, -0.3, 0.8, 2.1, 0.35, -0.6, -0.45, 1.65),
+                zero_lanes=(0, 1, 2, 3, 4, 5, 6)),
+            _inline_literal_plan("3"),
+            _inline_literal_plan("2"),
+            _inline_literal_plan("2"),
+        ), "container:sub_row"
 
     if name in ("diagonal", "trace"):
         return (
@@ -1345,14 +1390,7 @@ class StructuredCaseSpec:
             res = self.signature.result
             h_name = _helper_name_for(res, "stz")
             param = _stan_unsized_type(res)
-            body = tuple(
-                line.replace("* x[", "* (x[").replace("];", "] + 0.25 * square(x[" + line.split("* x[", 1)[1].split("];", 1)[0] + "]));")
-                if "* x[" in line and "];" in line else (
-                    line.replace(") * ", ") * (")[:-1] + " + 0.25 * square(" + line.rsplit(") * ", 1)[1][:-1] + "));"
-                    if "acc += " in line and ") * " in line else line
-                )
-                for line in _emit_generic_reduce_body(res, "x", "    ")
-            )
+            body = _emit_generic_reduce_body(res, "x", "    ", quadratic=True)
             h_src = "\n".join((
                 f"  real {h_name}({param} x) {{",
                 "    real acc = 0;",
@@ -1412,6 +1450,19 @@ class StructuredCaseSpec:
         helper_name, _ = self._reduction_helper()
         if helper_name is None:
             declarations.append(f"contribution += {weight:.17g} * {call};")
+        elif (self.signature.name in ("sum_to_zero_constrain",
+                                      "sum_to_zero_jacobian")
+              and isinstance(self.signature.result, AtomicType)
+              and self.signature.result.name in ("vector", "matrix")):
+            # Bind bare vector/matrix sum_to_zero outputs to a local variable
+            # before calling the reduction helper so upstream stanc3 --O1 does
+            # not inline `decltype(auto) x = to_ref(rvalue_eigen_map)` into a
+            # dangling reference to a temporary Eigen::Map header.
+            res_decl = ("vector[3]" if self.signature.result.name == "vector"
+                        else "matrix[3, 3]")
+            declarations.append(f"{res_decl} conformance_res = {call};")
+            declarations.append(
+                f"contribution += {weight:.17g} * {helper_name}(conformance_res);")
         else:
             declarations.append(
                 f"contribution += {weight:.17g} * {helper_name}({call});")

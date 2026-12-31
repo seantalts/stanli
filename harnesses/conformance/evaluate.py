@@ -214,6 +214,7 @@ def evaluate_generated_case(
                 break
             reference_gradients.append(point_result.reference.gradient)
         if status == ResultStatus.VERIFIED:
+            min_grad = 1e4 * gate.abs_tol if gate.abs_tol > 0.0 else 0.0
             missing = []
             for lane in range(case.parameter_count):
                 if lane in case.spec.expected_zero_lanes:
@@ -221,7 +222,7 @@ def evaluate_generated_case(
                 absolute = case.parameter_offset + lane
                 if not any(absolute < len(gradient)
                            and math.isfinite(gradient[absolute])
-                           and gradient[absolute] != 0.0
+                           and abs(gradient[absolute]) > min_grad
                            for gradient in reference_gradients):
                     missing.append(absolute)
             if missing:

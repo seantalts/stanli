@@ -537,7 +537,8 @@ def _helper_name_for(value: StanType, tag: str = "") -> str:
 
 def _emit_generic_reduce_body(value: StanType, expr: str,
                               indent: str,
-                              seq: Optional[list[int]] = None) \
+                              seq: Optional[list[int]] = None,
+                              *, quadratic: bool = False) \
         -> Tuple[str, ...]:
     if seq is None:
         seq = [0]
@@ -553,7 +554,8 @@ def _emit_generic_reduce_body(value: StanType, expr: str,
             cur = var
             cur_indent += "  "
         lines.extend(_emit_generic_reduce_body(value.element, cur,
-                                               cur_indent, seq))
+                                               cur_indent, seq,
+                                               quadratic=quadratic))
         for dim in range(value.rank - 1, -1, -1):
             lines.append(f"{indent}{'  ' * dim}}}")
         return tuple(lines)
@@ -561,14 +563,15 @@ def _emit_generic_reduce_body(value: StanType, expr: str,
         lines = []
         for idx, element in enumerate(value.elements, 1):
             lines.extend(_emit_generic_reduce_body(
-                element, f"{expr}.{idx}", indent, seq))
+                element, f"{expr}.{idx}", indent, seq, quadratic=quadratic))
         return tuple(lines)
     if not isinstance(value, AtomicType):
         raise ValueError(f"cannot reduce composite {value.canonical()}")
     if value.name in ("real", "int"):
+        term = f"({expr} + 0.25 * square({expr}))" if quadratic else expr
         return (
             f"{indent}idx += 1;",
-            f"{indent}acc += (1.0 + ((idx * idx * 3 + idx * 5) % 17) / 32.0) * {expr};",
+            f"{indent}acc += (1.0 + ((idx * idx * 3 + idx * 5) % 17) / 32.0) * {term};",
         )
     if value.name == "complex":
         return (
@@ -580,10 +583,12 @@ def _emit_generic_reduce_body(value: StanType, expr: str,
     if value.name in ("vector", "row_vector"):
         size_fn = "rows" if value.name == "vector" else "cols"
         v = f"k_{uid}"
+        elem = f"{expr}[{v}]"
+        term = f"({elem} + 0.25 * square({elem}))" if quadratic else elem
         return (
             f"{indent}for ({v} in 1:{size_fn}({expr})) {{",
             f"{indent}  idx += 1;",
-            f"{indent}  acc += (1.0 + ((idx * idx * 3 + idx * 5) % 17) / 32.0) * {expr}[{v}];",
+            f"{indent}  acc += (1.0 + ((idx * idx * 3 + idx * 5) % 17) / 32.0) * {term};",
             f"{indent}}}",
         )
     if value.name in ("complex_vector", "complex_row_vector"):
@@ -600,11 +605,13 @@ def _emit_generic_reduce_body(value: StanType, expr: str,
     if value.name == "matrix":
         r = f"r_{uid}"
         c = f"c_{uid}"
+        elem = f"{expr}[{r}, {c}]"
+        term = f"({elem} + 0.25 * square({elem}))" if quadratic else elem
         return (
             f"{indent}for ({r} in 1:rows({expr})) {{",
             f"{indent}  for ({c} in 1:cols({expr})) {{",
             f"{indent}    idx += 1;",
-            f"{indent}    acc += (1.0 + ((idx * idx * 3 + idx * 5) % 17) / 32.0) * {expr}[{r}, {c}];",
+            f"{indent}    acc += (1.0 + ((idx * idx * 3 + idx * 5) % 17) / 32.0) * {term};",
             f"{indent}  }}",
             f"{indent}}}",
         )

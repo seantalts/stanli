@@ -2,20 +2,21 @@
 
 Almost every Stan model works out of the box — **73/73 densities**, **108/108
 CDFs**, **ODEs and DAEs**, **`algebra_solver`**, **`integrate_1d`**,
-**`reduce_sum`**, and **tuples** (in data, parameters, locals, generated
-quantities, and user functions). If a model uses an unsupported construct or
-overload, stanli stops with an explicit error — it never substitutes an
-approximation.
+**`reduce_sum`**, **recursive user functions**, **complex numbers and linear
+algebra**, and **tuples** (in data, parameters, locals, generated quantities,
+and user functions). If a model uses an unsupported construct or overload,
+stanli stops with an explicit error — it never substitutes an approximation.
 
 <a id="known-unsupported-forms"></a>
 
 ## What's not supported yet
 
-| Construct | Status |
-| --- | --- |
-| Complex numbers | Refused by policy; real and integer values only. |
-| Unbounded recursive user functions | Refused with an explicit error (statically bounded recursion unrolls automatically). |
-| Some tuple forms | Parameter `csr_extract` (dynamic sparsity structure), complex decompositions, and `generate_laplace_options` are refused. Tuple-returning `qr`, `qr_thin`, `eigendecompose_sym`, and `svd`, data `csr_extract`, parameter arrays of tuples, and `print`/`reject` of arrays of tuples are supported. |
+There are currently **0 `expected_unsupported`** signatures in the conformance
+policy: complex arithmetic and decompositions, unbounded recursive user
+functions, dynamic containers (ranks 1..12), runtime `csr_extract`, and
+`generate_laplace_options` are all supported. Any remaining unimplemented
+language edge case is refused explicitly at compile time rather than
+approximated.
 
 For whole-model verification, see
 [the table of every model](../TESTING.md#every-model). For language constructs,
@@ -26,13 +27,14 @@ limits and test methodology, see [TESTING.md](../TESTING.md).
 
 The checked-in conformance baseline
 ([`conformance-baseline.json.gz`](internal/artifacts/conformance-baseline.json.gz))
-contains 24,291 Stan Math signatures and 31 language-construct cases (24,322
-items total). Every applicable item is verified against CmdStan: **19,035
-verified**, **0 `unexpected_unsupported`**, **0 `mismatch`**, **0 `crashed`**,
-and **0 `harness_error`** (with 3,665 `inapplicable`, 923 `generator_gap`, and
-699 `expected_unsupported`). A separate generated replay covers 7,487 builtin
-and 12,155 density signatures in 66,891 cases across 74 models, including mixed
-data/parameter argument splits.
+contains 24,306 Stan Math signatures and 31 language-construct cases (24,337
+items total). Every applicable item is verified against CmdStan: **19,748
+verified**, **0 `unexpected_unsupported`**, **0 `expected_unsupported`**,
+**0 `mismatch`**, **0 `crashed`**, and **0 `harness_error`** (with 3,665
+`inapplicable` and 924 `generator_gap` in the checked-in baseline; structured
+probe generation closes the remaining signature `generator_gap` entries). A
+separate generated replay covers 7,487 builtin and 12,155 density signatures in
+66,891 cases across 74 models, including mixed data/parameter argument splits.
 
 | family | name metric | verified | unexpected unsupported | generator gaps | inapplicable |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -74,7 +76,7 @@ directly through StanLIR with automatic `Stage::Data` `propto` pruning:
 | `unexpected_unsupported` | CmdStan accepted the case and stanli rejected it (implementation backlog). |
 | `generator_gap` | The harness cannot yet generate a valid differential case; says nothing about support. |
 | `inapplicable` | No gradient comparison applies (e.g., RNG-only, no real input/result, or zero Stan gradient). |
-| `expected_unsupported` | Unsupported by policy (currently complex values and unsupported tuple-returning builtins). |
+| `expected_unsupported` | Unsupported by policy (currently empty — 0 entries). |
 | `mismatch` | Both answered, and the results failed the numerical or semantic check. |
 | `crashed` | The stanli worker terminated before returning a result. |
 | `harness_error` | The harness could not construct or compare the case. |

@@ -1127,7 +1127,14 @@ class GeneratorTests(unittest.TestCase):
             "integrate_ode_rk45((real, array[] real, array[] real, data array[] real, data array[] int) => array[] real, "
             "array[] real, real, array[] real, array[] real, array[] real, array[] int) => array[,] real\n"
             "block(matrix, int, int, int, int) => matrix\n"
+            "sub_col(matrix, int, int, int) => vector\n"
+            "sub_row(matrix, int, int, int) => row_vector\n"
             "segment(array[] vector, int, int) => array[] vector\n"
+            "lkj_corr_cholesky_lpdf(matrix, real) => real\n"
+            "cholesky_factor_corr_unconstrain(matrix) => vector\n"
+            "corr_matrix_unconstrain(matrix) => vector\n"
+            "cholesky_factor_cov_constrain(vector, int, int) => matrix\n"
+            "cholesky_factor_cov_unconstrain(matrix) => vector\n"
             "quantile(vector, real) => real\n"
             "linspaced_vector(int, real, real) => vector\n"
             "hmm_hidden_state_prob(matrix, matrix, vector) => matrix\n",
@@ -1135,7 +1142,7 @@ class GeneratorTests(unittest.TestCase):
         specs = {spec.inventory_id: spec for spec in generated_inventory(inventory)}
         # Data-only signatures (quantile, linspaced_vector, hmm_hidden_state_prob)
         # are semantically inapplicable and not generated.
-        self.assertEqual(len(specs), 11)
+        self.assertEqual(len(specs), 18)
         for spec in specs.values():
             self.assertIsInstance(spec, StructuredCaseSpec)
         self.assertEqual(specs["qr_Q(matrix)=>matrix"].parameter_count, 6)
@@ -1154,16 +1161,41 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(specs["block(matrix,int,int,int,int)=>matrix"].parameter_count, 9)
         self.assertEqual(specs["block(matrix,int,int,int,int)=>matrix"].expected_zero_lanes,
                          (0, 1, 2, 3, 6))
+        self.assertEqual(specs["sub_col(matrix,int,int,int)=>vector"].parameter_count, 9)
+        self.assertEqual(specs["sub_col(matrix,int,int,int)=>vector"].expected_zero_lanes,
+                         (0, 1, 2, 3, 4, 6, 7))
+        self.assertEqual(specs["sub_row(matrix,int,int,int)=>row_vector"].parameter_count, 9)
+        self.assertEqual(specs["sub_row(matrix,int,int,int)=>row_vector"].expected_zero_lanes,
+                         (0, 1, 2, 3, 4, 5, 6))
         self.assertEqual(specs["segment(array[]vector,int,int)=>array[]vector"].parameter_count, 8)
         self.assertEqual(specs["segment(array[]vector,int,int)=>array[]vector"].expected_zero_lanes,
                          (0, 1, 6, 7))
-        shard = make_scalar_shards(tuple(specs.values()), shard_size=16)[0]
+        # K=3 correlation / LKJ probes and rectangular 3x2 cholesky_factor_cov probes.
+        self.assertEqual(specs["lkj_corr_cholesky_lpdf(matrix,real)=>real"].parameter_count, 4)
+        self.assertEqual(specs["cholesky_factor_corr_unconstrain(matrix)=>vector"].parameter_count, 3)
+        self.assertEqual(specs["corr_matrix_unconstrain(matrix)=>vector"].parameter_count, 3)
+        self.assertEqual(specs["cholesky_factor_cov_constrain(vector,int,int)=>matrix"].parameter_count, 5)
+        self.assertEqual(specs["cholesky_factor_cov_unconstrain(matrix)=>vector"].parameter_count, 5)
+        shard = make_scalar_shards(tuple(specs.values()), shard_size=32)[0]
         self.assertIn("conformance_make_simplex3(", shard.source)
         self.assertIn("conformance_make_sym_spd2(", shard.source)
+        self.assertIn("conformance_make_chol_corr3(", shard.source)
+        self.assertIn("conformance_make_chol_cov32(", shard.source)
         self.assertIn("conformance_alg_sys", shard.source)
+        self.assertIn("sin(t)", shard.source)
         self.assertIn("square(", shard.source)
         sub = make_subshard_source(shard.cases[:2], shard.parameter_count)
         self.assertIn("conformance_", sub)
+        # Policy keeps scalar 3-arg log_mix strict while gating 2-arg container log_mix.
+        policy = load_policy(REPO / "harnesses" / "conformance" / "policy.toml")
+        lm_inv = inventory_from_dump(
+            "log_mix(real, real, real) => real\n"
+            "log_mix(vector, vector) => real\n", "test")
+        lm_by_id = {s.canonical_id: s for s in lm_inv.signatures}
+        self.assertIsNone(policy.numeric_gate_for(lm_by_id["log_mix(real,real,real)=>real"]))
+        self.assertEqual(
+            policy.numeric_gate_for(lm_by_id["log_mix(vector,vector)=>real"]).id,
+            "structured-log-mix-vjp-order")
 
     def test_structured_specs_do_not_alter_legacy_shard_hashes(self):
         base_inv = inventory_from_dump(
@@ -1479,6 +1511,24 @@ class GeneratedEvaluationTests(unittest.TestCase):
                     self.Client(stanli_mutation), Gate())
                 self.assertEqual(result.status, status)
                 self.assertIn(reason, result.reason)
+
+    def test_abs_tol_gate_requires_reference_gradient_above_floor(self):
+        def tiny_second(response):
+            response["gradient"][1] = 1e-12
+
+        def strong_second(response):
+            response["gradient"][1] = 1e-8
+
+        gate = Gate(max_ulp=10, abs_tol=1e-14)
+        weak = evaluate_generated_case(
+            self.case(), self.Client(tiny_second),
+            self.Client(tiny_second), gate)
+        self.assertEqual(weak.status, ResultStatus.GENERATOR_GAP)
+        self.assertIn("uninformative", weak.reason)
+        strong = evaluate_generated_case(
+            self.case(), self.Client(strong_second),
+            self.Client(strong_second), gate)
+        self.assertEqual(strong.status, ResultStatus.VERIFIED)
 
 
 class ReportAndSnapshotTests(unittest.TestCase):
