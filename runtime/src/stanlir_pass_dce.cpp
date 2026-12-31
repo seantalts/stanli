@@ -44,7 +44,7 @@ bool dce_root(const Op& op) {
   if (op.kind == OpKind::CallKernel &&
       static_cast<KernelCall>(op.sub) != KernelCall::Forward)
     return true;
-  return (op_traits(op.kind).traits & (kTraitSideEffect | kTraitMayThrow)) != 0;
+  return op_is_effect_or_throw(op.kind);
 }
 
 // How liveness treats a live control op's results.
@@ -728,7 +728,7 @@ bool value_dependent_pullback(const Module& m, const Op& op) {
 bool value_root(const Op& op) {
   if (op.kind == OpKind::CheckIndex) return false;
   if (op.flags & kEffect) return true;
-  return op_has_trait(op.kind, kTraitSideEffect);
+  return op_has_side_effect(op.kind);
 }
 }  // namespace
 

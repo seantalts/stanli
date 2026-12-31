@@ -9148,8 +9148,7 @@ ValueId prune_additive_terms(Module& m, Builder& b, size_t start_op,
       if (eff) return;
       const Op op = m.op(oi);
       if ((op.flags & (kEffect | kKeepUnread | kMayThrow)) != 0 ||
-          (op_traits(op.kind).traits & (kTraitSideEffect | kTraitMayThrow)) !=
-              0) {
+          op_is_effect_or_throw(op.kind)) {
         eff = true;
         return;
       }

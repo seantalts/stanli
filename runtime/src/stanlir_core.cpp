@@ -236,8 +236,7 @@ void lower_to_core(Module& m) {
         repl.first_out = 0;
         repl.aux = site_id;
         m.replace_op(oi, repl);
-      } else if (op.kind == OpKind::For || op.kind == OpKind::While ||
-                 op.kind == OpKind::If) {
+      } else if (op_is_control(op.kind)) {
         for (int k = 0; k < op.n_regions; ++k) {
           const RegionId child = op.region_id(k);
           if (child.valid() && child.v < m.regions.size())
@@ -549,6 +548,74 @@ AdjOpEffects decode_adj_op_effects(const Module& m, const Function& f,
     return eff;
   }
 
+  return eff;
+}
+
+namespace {
+
+uint16_t static_op_effects(const Op& op) {
+  const uint16_t t = op_traits(op.kind).traits;
+  uint16_t eff = kEffNone;
+  if (t & kTraitSideEffect) eff |= kEffSideEffect;
+  if ((t & kTraitMayThrow) || (op.flags & kMayThrow)) eff |= kEffMayThrow;
+  if (t & kTraitWritesAdj) eff |= kEffWritesAdj;
+  if (t & kTraitReadsTape) eff |= kEffReadsTape;
+  if (t & kTraitNonDet) eff |= kEffNonDet;
+  if (op.kind == OpKind::TargetAdd) eff |= kEffTargetAdd;
+  if (op.kind == OpKind::Rng) eff |= kEffRng;
+  if (op.kind == OpKind::CustomVjp) eff |= kEffCustomVjp;
+  return eff;
+}
+
+bool call_udf_has_callee(const Op& op) {
+  return op.kind == OpKind::CallUdf &&
+         (op.sub == static_cast<uint16_t>(CallUdfMode::Forward) ||
+          op.sub == static_cast<uint16_t>(CallUdfMode::Backward));
+}
+
+uint16_t callee_effects_rec(const Module& m, uint32_t fn_id,
+                            std::vector<uint8_t>& seen_fn,
+                            std::vector<uint8_t>& seen_reg) {
+  if (fn_id >= m.functions.size() || seen_fn[fn_id]) return kEffNone;
+  seen_fn[fn_id] = 1;
+  uint16_t eff = kEffNone;
+  const Function& f = m.functions[fn_id];
+  if (!f.body.valid() || f.body.v >= m.regions.size()) return eff;
+  std::vector<RegionId> stack{f.body};
+  while (!stack.empty()) {
+    const RegionId r = stack.back();
+    stack.pop_back();
+    if (!r.valid() || r.v >= m.regions.size() || seen_reg[r.v]) continue;
+    seen_reg[r.v] = 1;
+    for (OpId oi : m.regions[r.v].ops) {
+      if (!oi.valid() || oi.v >= m.num_ops()) continue;
+      const Op op = m.op(oi);
+      eff |= static_op_effects(op);
+      if (call_udf_has_callee(op))
+        eff |= callee_effects_rec(m, op.aux, seen_fn, seen_reg);
+      for (int k = 0; k < op.n_regions; ++k) {
+        const RegionId child = op.region_id(k);
+        if (child.valid() && child.v < m.regions.size()) stack.push_back(child);
+      }
+    }
+  }
+  return eff;
+}
+
+}  // namespace
+
+uint16_t callee_effects(const Module& m, uint32_t fn_id) {
+  if (fn_id >= m.functions.size()) return kEffNone;
+  std::vector<uint8_t> seen_fn(m.functions.size(), 0);
+  std::vector<uint8_t> seen_reg(m.regions.size(), 0);
+  return callee_effects_rec(m, fn_id, seen_fn, seen_reg);
+}
+
+uint16_t op_effects(const Module& m, OpId oi) {
+  if (!oi.valid() || oi.v >= m.num_ops()) return kEffNone;
+  const Op op = m.op(oi);
+  uint16_t eff = static_op_effects(op);
+  if (call_udf_has_callee(op)) eff |= callee_effects(m, op.aux);
   return eff;
 }
 

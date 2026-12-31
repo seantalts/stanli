@@ -51,6 +51,25 @@ AdjOpEffects decode_adj_op_effects(const Module& m, const Function& f,
                                    const std::vector<int64_t>& cell_len,
                                    const Op& op);
 
+// Semantic and control effect bits derived from op_traits(op.kind), op.kind,
+// op.flags, and (for CallUdf) cycle-safe transitive traversal of the callee.
+// Distinct from AdjOpEffects / decode_adj_op_effects, which decode per-cell
+// adjoint reads/writes and overwrite coverage.
+enum OpEffectBit : uint16_t {
+  kEffNone = 0,
+  kEffSideEffect = 1u << 0,  // kTraitSideEffect
+  kEffMayThrow = 1u << 1,    // kTraitMayThrow or (op.flags & kMayThrow)
+  kEffTargetAdd = 1u << 2,   // OpKind::TargetAdd
+  kEffRng = 1u << 3,         // OpKind::Rng
+  kEffCustomVjp = 1u << 4,   // OpKind::CustomVjp
+  kEffWritesAdj = 1u << 5,   // kTraitWritesAdj
+  kEffReadsTape = 1u << 6,   // kTraitReadsTape
+  kEffNonDet = 1u << 7,      // kTraitNonDet
+};
+
+uint16_t op_effects(const Module& m, OpId oi);
+uint16_t callee_effects(const Module& m, uint32_t fn_id);
+
 // Whether operand k of `op` names a value only to identify its adjoint cell
 // (never as a runtime value, and never to be remapped by CSE/copy-prop).
 inline bool is_cell_operand(const Op& op, int k) {

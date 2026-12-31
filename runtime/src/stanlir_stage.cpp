@@ -39,8 +39,7 @@ bool StageMap::active(ValueId v) const {
 
 bool StageMap::pinned(OpId oi) const {
   const Op o = m_.op(oi);
-  return op_is_pinned(o) ||
-         (op_traits(o.kind).traits & (kTraitSideEffect | kTraitMayThrow)) != 0;
+  return op_is_pinned(o) || op_is_effect_or_throw(o.kind);
 }
 
 // Raises v's stage to at least (kind, loops); true when it grew.
