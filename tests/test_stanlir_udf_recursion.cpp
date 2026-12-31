@@ -1,0 +1,961 @@
+// Tests for the pooled iterative activation/continuation dispatcher
+// (OpKind::CallUdf): direct recursion to depth 10,000 (interp == JIT, zero
+// native stack growth), mutual recursion (f <-> g) with target += and kDyn
+// args, lp_prefix delta-only fold-back, reject() unwind & pool hygiene,
+// multi_sweep dynamic lp_adj propagation, depth/byte/interrupt budgets, and
+// negative verifier checks.
+#include <stanli/stanlir_ad.hpp>
+#include <stanli/stanlir_builder.hpp>
+#include <stanli/stanlir_interp.hpp>
+#include <stanli/stanlir_jit_runner.hpp>
+#include <stanli/stanlir_passes.hpp>
+#include <stanli/stanlir_udf.hpp>
+#include <stanli/stanlir_verify.hpp>
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace stanli::ir;
+
+namespace {
+
+int g_fail = 0;
+
+void check(bool ok, const char* msg) {
+  if (!ok) {
+    std::fprintf(stderr, "FAIL: %s\n", msg);
+    ++g_fail;
+  }
+}
+
+void check_near(double got, double want, double tol, const char* msg) {
+  const double err = std::fabs(got - want);
+  const double lim = tol * std::max(1.0, std::fabs(want));
+  if (!(err <= lim) || !std::isfinite(got)) {
+    std::fprintf(stderr, "FAIL: %s (got=%.15g want=%.15g err=%.3e lim=%.3e)\n",
+                 msg, got, want, err, lim);
+    ++g_fail;
+  }
+}
+
+ValueId emit_call_udf(Builder& b, uint32_t callee_fn,
+                      const std::vector<ValueId>& args,
+                      const std::vector<Type>& out_types, uint8_t law = 0) {
+  std::vector<ValueId> outs;
+  outs.reserve(out_types.size());
+  for (const Type& t : out_types) outs.push_back(b.new_value(t));
+  b.emit(OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::Forward), args,
+         outs, callee_fn, law, kEffect | kMayThrow);
+  return outs.empty() ? ValueId{} : outs[0];
+}
+
+// Builds a direct recursive UDF:
+//   f(n, x) = (n <= 0) ? x : (x + decay * f(n - 1, x))
+// With exact analytical closed form:
+//   f(n, x) = x * sum_{k=0}^{n} decay^k
+// Also builds f's companion bwd_fn and sets f.callable_udf = true,
+// f.udf_bwd_fn = f_ad.bwd_fn.
+struct DirectRecModel {
+  Module m;
+  uint32_t udf_fn = kNone;
+  uint32_t main_fn = kNone;
+  AdResult main_ad;
+  double decay = 0.9999;
+};
+
+DirectRecModel build_direct_rec(bool multi_sweep = false,
+                                bool use_target_add = false,
+                                double decay = 0.9999) {
+  DirectRecModel dm;
+  dm.decay = decay;
+  Builder b(dm.m);
+
+  // Pre-create callable UDF shell so self-call has FuncId.
+  dm.udf_fn = b.begin_function(FunctionRole::LogProb);
+  dm.m.functions[dm.udf_fn].callable_udf = true;
+  const ValueId pn = b.param(Type::scalar(Elem::I32), false, false);
+  const ValueId px = b.param(Type::scalar(Elem::F64), true, true);
+  const ValueId c0 = b.constant_i32(0);
+  const ValueId c1 = b.constant_i32(1);
+  const ValueId cond = b.cmp(CmpOp::Le, pn, c0);
+  const uint8_t law = use_target_add ? kCallUdfLp : 0;
+  auto res = b.if_else(
+      cond,
+      [&]() -> std::vector<ValueId> {
+        if (use_target_add) b.target_add(px);
+        return {px};
+      },
+      [&]() -> std::vector<ValueId> {
+        if (use_target_add) b.target_add(px);
+        const ValueId nm1 = b.binary(BinaryOp::ISub, pn, c1);
+        const ValueId sub =
+            emit_call_udf(b, dm.udf_fn, {nm1, px}, {Type::scalar()}, law);
+        const ValueId scaled = b.binary(BinaryOp::Mul, b.constant(decay), sub);
+        return {b.binary(BinaryOp::Add, px, scaled)};
+      });
+  b.set_results({res[0]});
+
+  // Main LogProb: (n, x) -> target += f(n, x)
+  dm.main_fn = b.begin_function(FunctionRole::LogProb);
+  const ValueId mn = b.param(Type::scalar(Elem::I32), false, false);
+  const ValueId mx = b.param(Type::scalar(Elem::F64), true, true);
+  const ValueId out =
+      emit_call_udf(b, dm.udf_fn, {mn, mx}, {Type::scalar()}, law);
+  if (!use_target_add) b.target_add(out);
+  b.set_results({out});
+
+  // Build reverse AD for UDF (keeping original udf_fn intact as forward body!)
+  AdOptions uopt;
+  uopt.joint = false;
+  uopt.multi_sweep = multi_sweep;
+  uopt.run_cleanup = false;
+  const AdResult udf_ad = build_reverse_ad(dm.m, dm.udf_fn, uopt);
+  // Make sure the forward UDF entry points to the tape-pushing fwd_fn.
+  dm.m.functions[udf_ad.fwd_fn].callable_udf = true;
+  dm.m.functions[udf_ad.fwd_fn].udf_bwd_fn = udf_ad.bwd_fn;
+  // Re-point self-calls & main calls to udf_ad.fwd_fn so forward pushes tape!
+  for (uint32_t i = 0; i < static_cast<uint32_t>(dm.m.num_ops()); ++i) {
+    const Op& op = dm.m.op(OpId{i});
+    if (op.kind == OpKind::CallUdf && op.aux == dm.udf_fn)
+      dm.m.set_op_aux(OpId{i}, udf_ad.fwd_fn);
+  }
+  dm.udf_fn = udf_ad.fwd_fn;
+
+  AdOptions mopt;
+  mopt.joint = false;
+  mopt.multi_sweep = multi_sweep;
+  mopt.run_cleanup = false;
+  dm.main_ad = build_reverse_ad(dm.m, dm.main_fn, mopt);
+  layout_values(dm.m);
+  return dm;
+}
+
+double geom_sum(int depth, double decay) {
+  double s = 0.0;
+  double p = 1.0;
+  for (int i = 0; i <= depth; ++i) {
+    s += p;
+    p *= decay;
+  }
+  return s;
+}
+
+void test_direct_depths_and_jit() {
+  DirectRecModel dm = build_direct_rec(false, false, 0.9999);
+  VerifyError err;
+  check(verify_module(dm.m, IrStage::Core, &err),
+        ("direct rec verify failed: " + err.message).c_str());
+
+  InterpRunner interp(dm.m, dm.main_ad, dm.main_fn);
+  InterpRunner jitted(dm.m, dm.main_ad, dm.main_fn);
+
+  JitEntries entries;
+  entries.fwd = dm.main_ad.fwd_fn;
+  entries.bwd = dm.main_ad.bwd_fn;
+  entries.plain = dm.main_fn;
+  JitPolicy policy;
+  policy.mode = JitMode::Force;
+  auto jit = JitRunner::compile(dm.m, entries, policy, "p4_direct_rec");
+  check(jit && jit->compiled(), "direct rec JIT compile succeeded");
+  if (jit && jit->compiled()) jitted.set_jit(jit);
+
+  for (int depth : {1, 100, 1000, 10000}) {
+    const double x = 1.25;
+    const double params[2] = {static_cast<double>(depth), x};
+    double gi[2] = {}, gj[2] = {};
+    const double lpi = interp.gradient(params, 1.0, gi);
+    const double lpj = jitted.gradient(params, 1.0, gj);
+    const double want_g = geom_sum(depth, dm.decay);
+    const double want_lp = x * want_g;
+    check_near(lpi, want_lp, 1e-9, "direct rec interp lp");
+    check_near(gi[1], want_g, 1e-9, "direct rec interp grad");
+    check(lpi == lpj, "direct rec interp == JIT lp bit-exact");
+    check(gi[1] == gj[1], "direct rec interp == JIT grad bit-exact");
+    const auto* pool =
+        static_cast<const UdfActivationPool*>(interp.frame().udf_ctx);
+    check(pool && pool->retained_count() == 0 &&
+              pool->live_bytes == pool->free_list_bytes() &&
+              pool->live_bytes <= pool->byte_limit,
+          "direct rec single-sweep recycles all activations");
+  }
+  std::printf("PASS test_direct_depths_and_jit (depths 1,100,1000,10000)\n");
+}
+
+void test_mutual_recursion_lp_and_dyn() {
+  // f(n, v) -> if n <= 0: target += sum_dyn(v); return v[0]
+  //            else:      target += v[0]; return g(n - 1, v) + v[0]
+  // g(n, v) -> if n <= 0: target += 2*v[0]; return 2*v[0]
+  //            else:      target += 2*v[0]; return f(n - 1, v) + 2*v[0]
+  Module m;
+  Builder b(m);
+  const Type dyn_t = Type::dyn(1, Elem::F64);
+
+  const uint32_t f_fn = b.begin_function(FunctionRole::LogProb);
+  m.functions[f_fn].callable_udf = true;
+  const ValueId fn_n = b.param(Type::scalar(Elem::I32), false, false);
+  const ValueId fn_v = b.param(dyn_t, true, true);
+
+  const uint32_t g_fn = b.begin_function(FunctionRole::LogProb);
+  m.functions[g_fn].callable_udf = true;
+  const ValueId gn_n = b.param(Type::scalar(Elem::I32), false, false);
+  const ValueId gn_v = b.param(dyn_t, true, true);
+
+  // Build f body.
+  b.set_region(m.functions[f_fn].body);
+  {
+    const ValueId c0 = b.constant_i32(0);
+    const ValueId c1 = b.constant_i32(1);
+    const ValueId e0 = b.dyn_load(fn_v, {c0});
+    b.target_add(e0);
+    auto r = b.if_else(
+        b.cmp(CmpOp::Le, fn_n, c0),
+        [&]() -> std::vector<ValueId> { return {e0}; },
+        [&]() -> std::vector<ValueId> {
+          const ValueId sub =
+              emit_call_udf(b, g_fn, {b.binary(BinaryOp::ISub, fn_n, c1), fn_v},
+                            {Type::scalar()}, kCallUdfLp);
+          return {b.binary(BinaryOp::Add, e0, sub)};
+        });
+    m.functions[f_fn].results = {r[0]};
+  }
+  // Build g body.
+  b.set_region(m.functions[g_fn].body);
+  {
+    const ValueId c0 = b.constant_i32(0);
+    const ValueId c1 = b.constant_i32(1);
+    const ValueId e0 = b.dyn_load(gn_v, {c0});
+    const ValueId two_e0 = b.binary(BinaryOp::Mul, b.constant(2.0), e0);
+    b.target_add(two_e0);
+    auto r = b.if_else(
+        b.cmp(CmpOp::Le, gn_n, c0),
+        [&]() -> std::vector<ValueId> { return {two_e0}; },
+        [&]() -> std::vector<ValueId> {
+          const ValueId sub =
+              emit_call_udf(b, f_fn, {b.binary(BinaryOp::ISub, gn_n, c1), gn_v},
+                            {Type::scalar()}, kCallUdfLp);
+          return {b.binary(BinaryOp::Add, two_e0, sub)};
+        });
+    m.functions[g_fn].results = {r[0]};
+  }
+
+  // Main: allocate dyn vector [x, x+1, x+2], add 10.0 to target first to verify
+  // lp_prefix is never double-counted, then call f(n, dv), then target += out.
+  const uint32_t main_fn = b.begin_function(FunctionRole::LogProb);
+  const ValueId mn = b.param(Type::scalar(Elem::I32), false, false);
+  const ValueId mx = b.param(Type::scalar(Elem::F64), true, true);
+  b.target_add(b.constant(10.0));
+  const ValueId dv = b.dyn_alloc({b.constant_i32(3)}, Elem::F64,
+                                 DynInitKind::ScalarFill, mx, false);
+  const ValueId out =
+      emit_call_udf(b, f_fn, {mn, dv}, {Type::scalar()}, kCallUdfLp);
+  b.target_add(out);
+  b.set_results({out});
+
+  AdOptions uopt;
+  uopt.joint = false;
+  uopt.run_cleanup = false;
+  const AdResult f_ad = build_reverse_ad(m, f_fn, uopt);
+  const AdResult g_ad = build_reverse_ad(m, g_fn, uopt);
+  m.functions[f_ad.fwd_fn].callable_udf = true;
+  m.functions[f_ad.fwd_fn].udf_bwd_fn = f_ad.bwd_fn;
+  m.functions[g_ad.fwd_fn].callable_udf = true;
+  m.functions[g_ad.fwd_fn].udf_bwd_fn = g_ad.bwd_fn;
+  for (uint32_t i = 0; i < static_cast<uint32_t>(m.num_ops()); ++i) {
+    const Op& op = m.op(OpId{i});
+    if (op.kind == OpKind::CallUdf) {
+      if (op.aux == f_fn)
+        m.set_op_aux(OpId{i}, f_ad.fwd_fn);
+      else if (op.aux == g_fn)
+        m.set_op_aux(OpId{i}, g_ad.fwd_fn);
+    }
+  }
+  AdOptions mopt;
+  mopt.joint = false;
+  mopt.run_cleanup = false;
+  const AdResult main_ad = build_reverse_ad(m, main_fn, mopt);
+  layout_values(m);
+
+  VerifyError err;
+  check(verify_module(m, IrStage::Core, &err),
+        ("mutual rec verify failed: " + err.message).c_str());
+
+  InterpRunner runner(m, main_ad, main_fn);
+  const int depth = 200;
+  const double x = 1.5;
+  const double params[2] = {static_cast<double>(depth), x};
+  double g[2] = {};
+  const double lp = runner.gradient(params, 1.0, g);
+  // Count weight coeff: even indices (0,2,...,200) -> 101 f-calls (w=1),
+  // odd indices (1,3,...,199) -> 100 g-calls (w=2). Total coeff = 301.
+  // Both target_add inside UDFs AND returned sum contribute 301*x each ->
+  // 602*x.
+  const double want_coeff = 2.0 * (101.0 * 1.0 + 100.0 * 2.0);
+  const double want_lp = 10.0 + want_coeff * x;
+  check_near(lp, want_lp, 1e-10, "mutual rec lp (no lp_prefix double-count)");
+  check_near(g[1], want_coeff, 1e-10, "mutual rec grad through kDyn args");
+  std::printf("PASS test_mutual_recursion_lp_and_dyn (depth=%d)\n", depth);
+}
+
+void test_reject_unwind_and_budgets() {
+  Module m;
+  Builder b(m);
+  const uint32_t udf_fn = b.begin_function(FunctionRole::LogProb);
+  m.functions[udf_fn].callable_udf = true;
+  const ValueId pn = b.param(Type::scalar(Elem::I32), false, false);
+  const ValueId px = b.param(Type::scalar(Elem::F64), true, true);
+  const ValueId r = b.if_else(
+      b.cmp(CmpOp::Le, pn, b.constant_i32(0)),
+      [&]() -> std::vector<ValueId> {
+        b.if_else(
+            b.cmp(CmpOp::Lt, px, b.constant(0.0)),
+            [&]() -> std::vector<ValueId> {
+              b.reject("negative x at base");
+              return {};
+            },
+            [&]() -> std::vector<ValueId> { return {}; });
+        return {px};
+      },
+      [&]() -> std::vector<ValueId> {
+        const ValueId sub = emit_call_udf(
+            b, udf_fn, {b.binary(BinaryOp::ISub, pn, b.constant_i32(1)), px},
+            {Type::scalar()});
+        return {b.binary(BinaryOp::Add, px, sub)};
+      })[0];
+  b.set_results({r});
+
+  const uint32_t main_fn = b.begin_function(FunctionRole::LogProb);
+  const ValueId mn = b.param(Type::scalar(Elem::I32), false, false);
+  const ValueId mx = b.param(Type::scalar(Elem::F64), true, true);
+  const ValueId out = emit_call_udf(b, udf_fn, {mn, mx}, {Type::scalar()});
+  b.target_add(out);
+  b.set_results({out});
+
+  AdOptions uopt;
+  uopt.joint = false;
+  uopt.run_cleanup = false;
+  const AdResult udf_ad = build_reverse_ad(m, udf_fn, uopt);
+  m.functions[udf_ad.fwd_fn].callable_udf = true;
+  m.functions[udf_ad.fwd_fn].udf_bwd_fn = udf_ad.bwd_fn;
+  for (uint32_t i = 0; i < static_cast<uint32_t>(m.num_ops()); ++i) {
+    const Op& op = m.op(OpId{i});
+    if (op.kind == OpKind::CallUdf && op.aux == udf_fn)
+      m.set_op_aux(OpId{i}, udf_ad.fwd_fn);
+  }
+  AdOptions mopt;
+  mopt.joint = false;
+  mopt.run_cleanup = false;
+  const AdResult main_ad = build_reverse_ad(m, main_fn, mopt);
+  layout_values(m);
+
+  InterpRunner runner(m, main_ad, main_fn);
+  auto* pool = static_cast<UdfActivationPool*>(runner.frame().udf_ctx);
+
+  // 1. reject() at depth 500 -> clean unwind, zero retained/live bytes.
+  bool threw_reject = false;
+  try {
+    const double bad[2] = {500.0, -1.0};
+    double g[2] = {};
+    (void)runner.gradient(bad, 1.0, g);
+  } catch (const std::exception& e) {
+    threw_reject =
+        std::string(e.what()).find("negative x at base") != std::string::npos;
+  }
+  check(threw_reject, "reject() at depth 500 threw expected message");
+  check(pool->retained_count() == 0 &&
+            pool->live_bytes == pool->free_list_bytes(),
+        "reject() left zero retained activations and accurate cache bytes");
+  pool->release_free_list();
+  check(pool->live_bytes == 0, "release_free_list clears live_bytes");
+
+  // Subsequent eval on same runner succeeds cleanly!
+  {
+    const double ok[2] = {10.0, 2.0};
+    double g[2] = {};
+    const double lp = runner.gradient(ok, 1.0, g);
+    check_near(lp, 22.0, 1e-12, "post-reject eval lp exact");
+    check_near(g[1], 11.0, 1e-12, "post-reject eval grad exact");
+  }
+
+  // 2. Depth limit refusal.
+  pool->depth_limit = 50;
+  bool threw_depth = false;
+  try {
+    const double p[2] = {100.0, 1.0};
+    double g[2] = {};
+    (void)runner.gradient(p, 1.0, g);
+  } catch (const std::runtime_error& e) {
+    threw_depth =
+        std::string(e.what()).find("depth limit") != std::string::npos;
+  }
+  pool->depth_limit = kMaxUdfDepth;
+  check(threw_depth, "depth_limit refused cleanly");
+  check(pool->retained_count() == 0 &&
+            pool->live_bytes == pool->free_list_bytes(),
+        "depth_limit left zero retained activations");
+
+  // 3. Memory budget refusal.
+  pool->byte_limit = 4096;
+  bool threw_mem = false;
+  try {
+    const double p[2] = {50.0, 1.0};
+    double g[2] = {};
+    (void)runner.gradient(p, 1.0, g);
+  } catch (const std::runtime_error& e) {
+    threw_mem =
+        std::string(e.what()).find("memory budget") != std::string::npos;
+  }
+  pool->byte_limit = kMaxActivationBytes;
+  check(threw_mem, "byte_limit refused cleanly");
+  check(pool->retained_count() == 0 &&
+            pool->live_bytes == pool->free_list_bytes() &&
+            pool->live_bytes <= pool->byte_limit,
+        "byte_limit left zero retained activations and stayed within budget");
+
+  // 4. Cooperative interruption refusal.
+  int ticks = 0;
+  pool->interrupt_check = [&]() { return ++ticks >= 25; };
+  bool threw_int = false;
+  try {
+    const double p[2] = {100.0, 1.0};
+    double g[2] = {};
+    (void)runner.gradient(p, 1.0, g);
+  } catch (const std::runtime_error& e) {
+    threw_int = std::string(e.what()).find("interrupted") != std::string::npos;
+  }
+  pool->interrupt_check = nullptr;
+  check(threw_int, "interrupt_check refused cleanly");
+  check(pool->retained_count() == 0 &&
+            pool->live_bytes == pool->free_list_bytes(),
+        "interrupt_check left zero retained activations");
+
+  std::printf("PASS test_reject_unwind_and_budgets\n");
+}
+
+void test_multi_sweep_dynamic_lp_adj() {
+  DirectRecModel dm = build_direct_rec(/*multi_sweep=*/true,
+                                       /*use_target_add=*/true, 0.999);
+  InterpRunner runner(dm.m, dm.main_ad, dm.main_fn);
+  auto* pool = static_cast<UdfActivationPool*>(runner.frame().udf_ctx);
+
+  const int depth = 80;
+  const double x = 1.5;
+  const double params[2] = {static_cast<double>(depth), x};
+  (void)runner.forward(params);
+  const size_t retained_after_fwd = pool->retained_count();
+  check(retained_after_fwd == static_cast<size_t>(depth + 1),
+        "multi_sweep retained all depth+1 activations after forward");
+
+  // Sweep 1: lp_adj = 1.0, result seed = 0.0
+  double g1[2] = {};
+  runner.reverse(nullptr, 1.0, g1);
+  check(pool->retained_count() == retained_after_fwd,
+        "multi_sweep did not recycle retained activations after sweep 1");
+
+  // Sweep 2: lp_adj = 3.5, result seed = 0.0
+  double g2[2] = {};
+  runner.reverse(nullptr, 3.5, g2);
+  check(pool->retained_count() == retained_after_fwd,
+        "multi_sweep did not recycle retained activations after sweep 2");
+
+  // Sweep 3: lp_adj = 0.0, result seed = 2.0
+  const double seed3[1] = {2.0};
+  double g3[2] = {};
+  runner.reverse(seed3, 0.0, g3);
+
+  check_near(g2[1], 3.5 * g1[1], 1e-10,
+             "multi_sweep 2nd sweep scales with dynamic caller.lp_adj=3.5");
+  const double want_g3 = 2.0 * geom_sum(depth, dm.decay);
+  check_near(g3[1], want_g3, 1e-9,
+             "multi_sweep 3rd sweep uses result seed with lp_adj=0");
+  std::printf("PASS test_multi_sweep_dynamic_lp_adj\n");
+}
+
+void test_verifier_negative() {
+  auto check_rejected = [](Module& m, const char* label) {
+    VerifyError err;
+    check(!verify_module(m, IrStage::High, &err), label);
+  };
+
+  // 1. Target not marked callable_udf.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t target = b.begin_function(FunctionRole::LogProb);
+    const ValueId tx = b.param(Type::scalar());
+    b.set_results({tx});
+    b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar());
+    const ValueId y = emit_call_udf(b, target, {x}, {Type::scalar()});
+    b.set_results({y});
+    check_rejected(m, "verifier rejects !callable_udf target");
+  }
+  // 2. Forward arity mismatch.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t target = b.begin_function(FunctionRole::LogProb);
+    m.functions[target].callable_udf = true;
+    const ValueId tx = b.param(Type::scalar());
+    b.set_results({tx});
+    b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar());
+    const ValueId y = emit_call_udf(b, target, {x, x}, {Type::scalar()});
+    b.set_results({y});
+    check_rejected(m, "verifier rejects forward arity mismatch");
+  }
+  // 3. Forward type mismatch.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t target = b.begin_function(FunctionRole::LogProb);
+    m.functions[target].callable_udf = true;
+    const ValueId tx = b.param(Type::scalar(Elem::I32));
+    b.set_results({tx});
+    b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar(Elem::F64));
+    const ValueId y = emit_call_udf(b, target, {x}, {Type::scalar(Elem::I32)});
+    b.set_results({y});
+    check_rejected(m, "verifier rejects forward type mismatch");
+  }
+  // 4. Invalid sub mode.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t target = b.begin_function(FunctionRole::LogProb);
+    m.functions[target].callable_udf = true;
+    const ValueId tx = b.param(Type::scalar());
+    b.set_results({tx});
+    b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar());
+    const ValueId y = b.new_value(Type::scalar());
+    b.emit(OpKind::CallUdf, 99, {x}, {y}, target);
+    b.set_results({y});
+    check_rejected(m, "verifier rejects invalid CallUdf sub mode");
+  }
+  // 5. Backward non-zero n_out.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t target = b.begin_function(FunctionRole::LogProb);
+    m.functions[target].callable_udf = true;
+    const ValueId tx = b.param(Type::scalar());
+    b.set_results({tx});
+    b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar());
+    const ValueId y = b.new_value(Type::scalar());
+    b.emit(OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::Backward),
+           {x, x}, {y}, target);
+    b.set_results({y});
+    check_rejected(m, "verifier rejects backward CallUdf with n_out != 0");
+  }
+  std::printf("PASS test_verifier_negative\n");
+}
+
+}  // namespace
+
+void test_r1_regressions() {
+  // 1. P1 #2: decode_adj_op_effects for backward CallUdf.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t ufn = b.begin_function(FunctionRole::LogProb);
+    m.functions[ufn].callable_udf = true;
+    const ValueId up = b.param(Type::scalar());
+    const ValueId ur = b.binary(BinaryOp::Mul, up, up);
+    b.set_results({ur});
+    const AdResult uad = build_reverse_ad(m, ufn, AdOptions{false, false});
+    m.functions[uad.fwd_fn].callable_udf = true;
+    m.functions[uad.fwd_fn].udf_bwd_fn = uad.bwd_fn;
+
+    const uint32_t mfn = b.begin_function(FunctionRole::LogProb);
+    const ValueId mp = b.param(Type::scalar());
+    const ValueId my = emit_call_udf(b, uad.fwd_fn, {mp}, {Type::scalar()});
+    b.target_add(my);
+    b.set_results({my});
+    const AdResult mad = build_reverse_ad(m, mfn, AdOptions{false, false});
+    const Function& bfn = m.functions[mad.bwd_fn];
+    bool saw_bwd_call = false;
+    std::vector<int64_t> cell_len(bfn.n_adj_cells, 1);
+    for (OpId oi : m.region(bfn.body).ops) {
+      const Op& op = m.op(oi);
+      if (op.kind == OpKind::CallUdf &&
+          op.sub == static_cast<uint16_t>(CallUdfMode::Backward)) {
+        saw_bwd_call = true;
+        const AdjOpEffects eff = decode_adj_op_effects(m, bfn, cell_len, op);
+        check(!eff.can_overwrite, "CallUdf(Backward) cannot overwrite");
+        check(!eff.reads.empty(), "CallUdf(Backward) reports result read");
+        check(!eff.writes.empty() && eff.writes[0].written_len == 0,
+              "CallUdf(Backward) reports additive param write");
+      }
+    }
+    check(saw_bwd_call, "found CallUdf(Backward) in main bwd_fn");
+  }
+
+  // 2. P1 #4 + kCallUdfCompensated: IrFrame::effective_lp() and delta-only
+  // fold.
+  {
+    IrFrame fr{};
+    fr.lp_prefix = 10.0;
+    fr.lp = 2.0;
+    fr.lp_comp = 0.5;
+    check_near(fr.effective_lp(), 12.5, 1e-15, "IrFrame::effective_lp exact");
+  }
+
+  // 3. P2 #5: empty [0, 3] DynBuf dims preserved across CallUdf!
+  {
+    Module m;
+    Builder b(m);
+    const Type dt = Type::dyn(2, Elem::F64);
+    const uint32_t ufn = b.begin_function(FunctionRole::LogProb);
+    m.functions[ufn].callable_udf = true;
+    const ValueId up = b.param(dt, false, false);
+    const ValueId d0 = b.dyn_dim(up, 0);
+    const ValueId d1 = b.dyn_dim(up, 1);
+    const ValueId enc = b.binary(
+        BinaryOp::IAdd, b.binary(BinaryOp::IMul, d0, b.constant_i32(100)), d1);
+    b.set_results({b.cast(CastOp::ToF64, enc)});
+
+    const uint32_t mfn = b.begin_function(FunctionRole::LogProb);
+    const ValueId mp = b.param(Type::scalar(), false, false);
+    const ValueId empty_mat = b.dyn_alloc(
+        {b.constant_i32(0), b.constant_i32(3)}, Elem::F64, DynInitKind::Zero);
+    const ValueId out = emit_call_udf(b, ufn, {empty_mat}, {Type::scalar()});
+    b.target_add(b.binary(BinaryOp::Add, out,
+                          b.binary(BinaryOp::Mul, mp, b.constant(0.0))));
+    b.set_results({out});
+    layout_values(m);
+
+    AdResult ad;
+    ad.fwd_fn = mfn;
+    InterpRunner runner(m, ad, mfn);
+    const double p[1] = {0.0};
+    const double lp = runner.forward_double(p);
+    check_near(lp, 3.0, 1e-12,
+               "empty [0, 3] DynBuf dims preserved across CallUdf");
+  }
+
+  // 4. P2 #6 + P2 #7: verifier rejects kMatrixLeaf mismatch, bad law bits,
+  // missing udf_bwd_fn, bad role.
+  {
+    auto expect_bad = [](Module& m, const char* label) {
+      VerifyError err;
+      check(!verify_module(m, IrStage::High, &err), label);
+    };
+    // 4a. DynStore kMatrixLeaf mismatch
+    {
+      Module m;
+      Builder b(m);
+      b.begin_function(FunctionRole::LogProb);
+      Type tm = Type::dyn_mat(Elem::F64);
+      Type ta = Type::dyn(2, Elem::F64);
+      const ValueId base = b.param(tm, false, false);
+      const ValueId y = b.new_value(ta);
+      b.emit(OpKind::DynStore, 0,
+             {base, b.constant_i32(0), b.constant_i32(0), b.constant(1.0)},
+             {y});
+      b.set_results({y});
+      expect_bad(m, "verifier rejects DynStore kMatrixLeaf mismatch");
+    }
+    // 4b. CallUdf invalid law bits
+    {
+      Module m;
+      Builder b(m);
+      const uint32_t target = b.begin_function(FunctionRole::LogProb);
+      m.functions[target].callable_udf = true;
+      const ValueId tx = b.param(Type::scalar());
+      b.set_results({tx});
+      b.begin_function(FunctionRole::LogProb);
+      const ValueId x = b.param(Type::scalar());
+      const ValueId y = emit_call_udf(b, target, {x}, {Type::scalar()}, 0x80u);
+      b.set_results({y});
+      expect_bad(m, "verifier rejects CallUdf invalid law bits");
+    }
+    // 4c. CallUdf kCallUdfCompensated without kCallUdfLp
+    {
+      Module m;
+      Builder b(m);
+      const uint32_t target = b.begin_function(FunctionRole::LogProb);
+      m.functions[target].callable_udf = true;
+      const ValueId tx = b.param(Type::scalar());
+      b.set_results({tx});
+      b.begin_function(FunctionRole::LogProb);
+      const ValueId x = b.param(Type::scalar());
+      const ValueId y =
+          emit_call_udf(b, target, {x}, {Type::scalar()}, kCallUdfCompensated);
+      b.set_results({y});
+      expect_bad(m, "verifier rejects CallUdf Compensated without Lp");
+    }
+    // 4d. CallUdf(Backward) in LogProb role / missing udf_bwd_fn
+    {
+      Module m;
+      Builder b(m);
+      const uint32_t target = b.begin_function(FunctionRole::LogProb);
+      m.functions[target].callable_udf = true;
+      const ValueId tx = b.param(Type::scalar());
+      b.set_results({tx});
+      b.begin_function(FunctionRole::LogProb);
+      const ValueId x = b.param(Type::scalar());
+      b.emit(OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::Backward),
+             {x, x}, {}, target);
+      b.set_results({x});
+      expect_bad(
+          m,
+          "verifier rejects CallUdf(Backward) in LogProb / missing udf_bwd_fn");
+    }
+  }
+
+  // 5. P2 #8: interrupt polled inside a single activation's loop body!
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t ufn = b.begin_function(FunctionRole::LogProb);
+    m.functions[ufn].callable_udf = true;
+    const ValueId pn = b.param(Type::scalar(Elem::I32), false, false);
+    const ValueId px = b.param(Type::scalar(Elem::F64), false, false);
+    auto acc = b.for_loop(b.constant_i32(1), pn, {px},
+                          [&](ValueId, const std::vector<ValueId>& c) {
+                            return std::vector<ValueId>{
+                                b.binary(BinaryOp::Add, c[0], b.constant(1.0))};
+                          });
+    b.set_results({acc[0]});
+    const uint32_t mfn = b.begin_function(FunctionRole::LogProb);
+    const ValueId mn = b.param(Type::scalar(Elem::I32), false, false);
+    const ValueId mx = b.param(Type::scalar(Elem::F64), false, false);
+    const ValueId out = emit_call_udf(b, ufn, {mn, mx}, {Type::scalar()});
+    b.target_add(out);
+    b.set_results({out});
+    layout_values(m);
+    AdResult ad;
+    ad.fwd_fn = mfn;
+    InterpRunner runner(m, ad, mfn);
+    auto* pool = static_cast<UdfActivationPool*>(runner.frame().udf_ctx);
+    int ticks = 0;
+    pool->interrupt_check = [&]() { return ++ticks >= 20; };
+    bool threw = false;
+    try {
+      const double p[2] = {500.0, 0.0};
+      (void)runner.forward_double(p);
+    } catch (const std::runtime_error& e) {
+      threw = std::string(e.what()).find("interrupted") != std::string::npos;
+    }
+    pool->interrupt_check = nullptr;
+    check(threw, "interrupt_check fired inside single activation's loop");
+  }
+  std::printf("PASS test_r1_regressions\n");
+}
+
+void test_r2_regressions() {
+  // 1. P1 #1: CallUdfMode::ReadTarget reads cumulative lp_prefix + lp + lp_comp
+  //    inside recursive _lp activations without double-counting!
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t ufn = b.begin_function(FunctionRole::LogProb);
+    m.functions[ufn].callable_udf = true;
+    const ValueId pn = b.param(Type::scalar(Elem::I32), false, false);
+    const ValueId px = b.param(Type::scalar(Elem::F64), true, true);
+    b.target_add(px);
+    const ValueId cur_t = b.new_value(Type::scalar(Elem::F64));
+    b.emit(OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::ReadTarget), {},
+           {cur_t}, 0, 0, kEffect);
+    const ValueId out = b.if_else(
+        b.cmp(CmpOp::Le, pn, b.constant_i32(0)),
+        [&]() -> std::vector<ValueId> { return {cur_t}; },
+        [&]() -> std::vector<ValueId> {
+          return {emit_call_udf(
+              b, ufn, {b.binary(BinaryOp::ISub, pn, b.constant_i32(1)), px},
+              {Type::scalar()}, kCallUdfLp)};
+        })[0];
+    b.set_results({out});
+
+    const uint32_t mfn = b.begin_function(FunctionRole::LogProb);
+    const ValueId mn = b.param(Type::scalar(Elem::I32), false, false);
+    const ValueId mx = b.param(Type::scalar(Elem::F64), true, true);
+    b.target_add(b.constant(10.0));  // caller prefix
+    const ValueId observed =
+        emit_call_udf(b, ufn, {mn, mx}, {Type::scalar()}, kCallUdfLp);
+    b.set_results({observed});
+
+    AdOptions opt;
+    opt.joint = false;
+    opt.run_cleanup = false;
+    const AdResult uad = build_reverse_ad(m, ufn, opt);
+    m.functions[uad.fwd_fn].callable_udf = true;
+    m.functions[uad.fwd_fn].udf_bwd_fn = uad.bwd_fn;
+    for (uint32_t i = 0; i < static_cast<uint32_t>(m.num_ops()); ++i) {
+      const Op& op = m.op(OpId{i});
+      if (op.kind == OpKind::CallUdf && op.aux == ufn &&
+          (op.sub == static_cast<uint16_t>(CallUdfMode::Forward) ||
+           op.sub == static_cast<uint16_t>(CallUdfMode::Backward)))
+        m.set_op_aux(OpId{i}, uad.fwd_fn);
+    }
+    const AdResult mad = build_reverse_ad(m, mfn, opt);
+    layout_values(m);
+    VerifyError verr;
+    check(verify_module(m, IrStage::Core, &verr),
+          ("ReadTarget verify failed: " + verr.message).c_str());
+
+    InterpRunner runner(m, mad, mfn);
+    const double p[2] = {5.0, 2.0};  // caller prefix 10 + 6 calls * 2.0 = 22.0
+    const double lp = runner.forward(p);
+    double observed_target = 0.0;
+    runner.read_results(mad.fwd_fn, &observed_target);
+    check_near(lp, 22.0, 1e-12, "ReadTarget recursive lp exact");
+    check_near(
+        observed_target, 22.0, 1e-12,
+        "ReadTarget inside base activation observes exact cumulative target()");
+  }
+
+  // 2. P1 #2: mid-dispatch byte_limit enforced during a tape-growing loop in
+  // ONE activation.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t ufn = b.begin_function(FunctionRole::LogProb);
+    m.functions[ufn].callable_udf = true;
+    const ValueId pn = b.param(Type::scalar(Elem::I32), false, false);
+    const ValueId px = b.param(Type::scalar(Elem::F64), false, false);
+    auto acc = b.for_loop(
+        b.constant_i32(1), pn, {px},
+        [&](ValueId, const std::vector<ValueId>& c) {
+          const ValueId v = b.binary(BinaryOp::Add, c[0], b.constant(1.0));
+          b.emit(OpKind::TapePushF64, 0, {v}, {}, 0, 0, kEffect);
+          return std::vector<ValueId>{v};
+        });
+    b.set_results({acc[0]});
+    const uint32_t mfn = b.begin_function(FunctionRole::LogProb);
+    const ValueId mn = b.param(Type::scalar(Elem::I32), false, false);
+    const ValueId mx = b.param(Type::scalar(Elem::F64), false, false);
+    const ValueId out = emit_call_udf(b, ufn, {mn, mx}, {Type::scalar()});
+    b.target_add(out);
+    b.set_results({out});
+    layout_values(m);
+    AdResult ad;
+    ad.fwd_fn = mfn;
+    InterpRunner runner(m, ad, mfn);
+    auto* pool = static_cast<UdfActivationPool*>(runner.frame().udf_ctx);
+    pool->byte_limit = 8192;
+    bool threw = false;
+    try {
+      const double p[2] = {5000.0, 0.0};
+      (void)runner.forward_double(p);
+    } catch (const std::runtime_error& e) {
+      threw = std::string(e.what()).find("memory budget") != std::string::npos;
+    }
+    pool->byte_limit = kMaxActivationBytes;
+    check(threw, "mid-loop tape growth refused cleanly by byte_limit");
+  }
+
+  // 3. P2 #4: bit_cap charged in bytes ((bit_cap + 7) / 8), not raw bits.
+  {
+    UdfActivation a;
+    const size_t base = a.approx_bytes();
+    a.frame.tape.bit_cap = 8000;
+    const size_t with_bits = a.approx_bytes();
+    check(with_bits - base == 1000,
+          "bit_cap=8000 charges exactly 1000 bytes (not 8000)");
+  }
+  std::printf("PASS test_r2_regressions\n");
+}
+
+void test_r3_read_target_grad() {
+  // 1. Standalone: target += x; t = ReadTarget(); target += t  =>  val=2*x,
+  // dx=2.0
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar(Elem::F64), true, true);
+    b.target_add(x);
+    const ValueId t_val = b.new_value(Type::scalar(Elem::F64));
+    b.emit(OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::ReadTarget), {},
+           {t_val}, 0, 0, kEffect);
+    b.target_add(t_val);
+    b.set_results({t_val});
+    const AdResult ad = build_reverse_ad(m, fn, AdOptions{false, false});
+    layout_values(m);
+    VerifyError verr;
+    check(verify_module(m, IrStage::Core, &verr),
+          ("ReadTarget standalone verify failed: " + verr.message).c_str());
+    InterpRunner runner(m, ad, fn);
+    const double p[1] = {3.25};
+    double g[1] = {};
+    const double lp = runner.gradient(p, 1.0, g);
+    check_near(lp, 6.5, 1e-12, "ReadTarget standalone lp == 2*x");
+    check_near(g[0], 2.0, 1e-12, "ReadTarget standalone grad dx == 2.0");
+  }
+
+  // 2. Through recursive _lp UDF:
+  //    caller: target += x; s = f_lp(x); target += s;
+  //    f_lp:   target += x; return ReadTarget();
+  //    => val = 4*x, dx = 4.0!
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t ufn = b.begin_function(FunctionRole::LogProb);
+    m.functions[ufn].callable_udf = true;
+    const ValueId ux = b.param(Type::scalar(Elem::F64), true, true);
+    b.target_add(ux);
+    const ValueId ut = b.new_value(Type::scalar(Elem::F64));
+    b.emit(OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::ReadTarget), {},
+           {ut}, 0, 0, kEffect);
+    b.set_results({ut});
+
+    const uint32_t mfn = b.begin_function(FunctionRole::LogProb);
+    const ValueId mx = b.param(Type::scalar(Elem::F64), true, true);
+    b.target_add(mx);
+    const ValueId s = emit_call_udf(b, ufn, {mx}, {Type::scalar()}, kCallUdfLp);
+    b.target_add(s);
+    b.set_results({s});
+
+    AdOptions opt;
+    opt.joint = false;
+    opt.run_cleanup = false;
+    const AdResult uad = build_reverse_ad(m, ufn, opt);
+    m.functions[uad.fwd_fn].callable_udf = true;
+    m.functions[uad.fwd_fn].udf_bwd_fn = uad.bwd_fn;
+    for (uint32_t i = 0; i < static_cast<uint32_t>(m.num_ops()); ++i) {
+      const Op& op = m.op(OpId{i});
+      if (op.kind == OpKind::CallUdf &&
+          (op.sub == static_cast<uint16_t>(CallUdfMode::Forward) ||
+           op.sub == static_cast<uint16_t>(CallUdfMode::Backward)) &&
+          op.aux == ufn)
+        m.set_op_aux(OpId{i}, uad.fwd_fn);
+    }
+    const AdResult mad = build_reverse_ad(m, mfn, opt);
+    layout_values(m);
+    VerifyError verr;
+    check(verify_module(m, IrStage::Core, &verr),
+          ("ReadTarget recursive grad verify failed: " + verr.message).c_str());
+    InterpRunner runner(m, mad, mfn);
+    const double p[1] = {2.5};
+    double g[1] = {};
+    const double lp = runner.gradient(p, 1.0, g);
+    check_near(lp, 10.0, 1e-12, "ReadTarget recursive lp == 4*x");
+    check_near(g[0], 4.0, 1e-12, "ReadTarget recursive grad dx == 4.0");
+  }
+  std::printf("PASS test_r3_read_target_grad\n");
+}
+
+int main() {
+  test_verifier_negative();
+  test_direct_depths_and_jit();
+  test_mutual_recursion_lp_and_dyn();
+  test_reject_unwind_and_budgets();
+  test_multi_sweep_dynamic_lp_adj();
+  test_r1_regressions();
+  test_r2_regressions();
+  test_r3_read_target_grad();
+  if (g_fail != 0) {
+    std::fprintf(stderr, "FAILED: %d checks\n", g_fail);
+    return 1;
+  }
+  std::printf("ALL test_stanlir_udf_recursion CHECKS PASSED!\n");
+  return 0;
+}

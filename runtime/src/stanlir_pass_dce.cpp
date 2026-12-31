@@ -638,6 +638,7 @@ bool calls_checked_math(const Op& op) {
     case OpKind::DynScatterAssign:
     case OpKind::DynMaterialize:
     case OpKind::DynNarrowToStatic:
+    case OpKind::CallUdf:
     case OpKind::Count_:
       return false;
   }
@@ -713,6 +714,7 @@ bool value_dependent_pullback(const Module& m, const Op& op) {
     case OpKind::DynScatterAssign:
     case OpKind::DynMaterialize:
     case OpKind::DynNarrowToStatic:
+    case OpKind::CallUdf:
     case OpKind::Count_:
       return false;
   }

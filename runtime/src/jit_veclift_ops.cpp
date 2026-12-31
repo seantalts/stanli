@@ -516,6 +516,7 @@ bool Emitter::lower(OpId oi, const Op& op, int depth) {
     case OpKind::DynScatterAssign:
     case OpKind::DynMaterialize:
     case OpKind::DynNarrowToStatic:
+    case OpKind::CallUdf:
       return emit_dyn_helper(oi);
     case OpKind::Insert:
       return lower_insert(op);
@@ -1465,7 +1466,7 @@ bool Emitter::lower_adj_accum(const Op& op) {
     case AdjMode::Lp: {
       const ValueId d = in(op, 0);
       if (!has_cell(d) || L(d) != 1) return false;
-      const Value lpa = b().load(Type::F64, F_, fo::lp_adj, kFramePtrTag);
+      const Value lpa = b().load(Type::F64, F_, fo::lp_adj, kFrameTag);
       acc_adj(coff(d) * 8, lpa, ow, false);
       return true;
     }

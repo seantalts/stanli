@@ -26,6 +26,10 @@
    "4": "mismatch"
   }
  },
+ "code-gen/recursive-slicing.stan": {
+  "cause": "Model defines foo calling ode_rk45(foo, ...) recursively; CmdStan only passes because line 76 throws a runtime vector size mismatch before line 77 executes, whereas stanli lowers test2 via CallUdf and reaches line 77 where ode_rk45 hits solver callback nesting exceeds limit.",
+  "status": "unsupported"
+ },
  "compiler-optimizations/mem_patterns/reductions_allowed.stan": {
   "cause": "tp_matrix_aos_from_mix takes a branch on sum(soa_x) > 0 for a matrix of 50 values. At point 1 the values cancel exactly: their exact sum is 0, CmdStan's in-order sum is 6.9e-18, and stanli's compensated sum is 0, so CmdStan takes the first branch (aos_x + aos_y) and stanli the second (aos_y), which is the branch of the exact sum.",
   "points": {

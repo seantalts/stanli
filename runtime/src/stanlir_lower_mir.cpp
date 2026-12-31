@@ -1934,6 +1934,169 @@ struct Frame {
   bool probing_results = false;
 };
 
+// ---------------------------------------------------------------------------
+// Tarjan SCC discovery for recursive UDFs (OpKind::CallUdf).
+// Acyclic UDFs stay 100% inlined; only self- or mutually-recursive SCCs
+// reserve Function identities (callable_udf = true) and dispatch via CallUdf.
+
+struct RecUdfState {
+  std::set<const mir::FunDef*> rec_fns;
+  std::set<const mir::FunDef*> lp_fns;
+  std::map<std::string, uint32_t> fn_map;
+};
+
+static bool fun_name_is_lp(const std::string& name) {
+  auto ends = [&](const char* suf) {
+    const size_t n = std::strlen(suf);
+    return name.size() >= n && name.compare(name.size() - n, n, suf) == 0;
+  };
+  return ends("_lp") || ends("_jacobian");
+}
+
+static void collect_udf_calls_expr(
+    const Expr& e,
+    const std::function<void(const std::string&, size_t, const std::string&)>&
+        cb,
+    bool* has_solver) {
+  if (has_solver && mir::higher_order_call(e)) *has_solver = true;
+  if (e.kind == Expr::FunApp && e.fn_lib == Expr::Lib::UserDefined)
+    cb(e.name, e.args.size(), mir::function_key(e));
+  for (const Expr& a : e.args) collect_udf_calls_expr(a, cb, has_solver);
+}
+
+static void collect_udf_calls_stmt(
+    const Stmt& s,
+    const std::function<void(const std::string&, size_t, const std::string&)>&
+        cb,
+    bool* has_target, bool* has_solver) {
+  if (s.kind == Stmt::TargetPE && has_target) *has_target = true;
+  if (s.has_init) collect_udf_calls_expr(s.init, cb, has_solver);
+  for (const Expr& d : s.read_dims) collect_udf_calls_expr(d, cb, has_solver);
+  for (const Expr& i : s.lhs_idx) collect_udf_calls_expr(i, cb, has_solver);
+  collect_udf_calls_expr(s.rhs, cb, has_solver);
+  collect_udf_calls_expr(s.target, cb, has_solver);
+  for (const Expr& a : s.fn_args) collect_udf_calls_expr(a, cb, has_solver);
+  collect_udf_calls_expr(s.lower, cb, has_solver);
+  collect_udf_calls_expr(s.upper, cb, has_solver);
+  collect_udf_calls_expr(s.cond, cb, has_solver);
+  if (auto call = mir::user_defined_statement_call(s))
+    collect_udf_calls_expr(*call, cb, has_solver);
+  for (const Stmt& c : s.body)
+    collect_udf_calls_stmt(c, cb, has_target, has_solver);
+}
+
+static std::shared_ptr<RecUdfState> compute_recursive_udf_sccs(
+    const FunMap* funs) {
+  if (!funs || funs->empty()) return nullptr;
+  std::vector<const mir::FunDef*> nodes;
+  std::map<std::string, size_t> by_key;
+  std::map<std::pair<std::string, size_t>, std::vector<size_t>> by_name_arity;
+  std::set<const mir::FunDef*> seen_ptrs;
+  for (const auto& kv : *funs) {
+    const mir::FunDef* fp = kv.second;
+    if (!fp || !seen_ptrs.insert(fp).second) continue;
+    const size_t idx = nodes.size();
+    nodes.push_back(fp);
+    by_key[mir::function_key(*fp)] = idx;
+    by_name_arity[{fp->name, fp->arg_names.size()}].push_back(idx);
+  }
+  const size_t N = nodes.size();
+  std::vector<std::vector<size_t>> adj(N);
+  std::vector<bool> node_lp(N, false), node_solver(N, false);
+  for (size_t u = 0; u < N; ++u) {
+    const mir::FunDef* fp = nodes[u];
+    bool has_target = fun_name_is_lp(fp->name);
+    bool has_solver = false;
+    auto add_edge = [&](const std::string& name, size_t arity,
+                        const std::string& key) {
+      auto it = by_key.find(key);
+      if (it != by_key.end()) {
+        adj[u].push_back(it->second);
+        return;
+      }
+      auto nit = by_name_arity.find({name, arity});
+      if (nit != by_name_arity.end())
+        for (size_t v : nit->second) adj[u].push_back(v);
+    };
+    for (const Stmt& st : fp->body)
+      collect_udf_calls_stmt(st, add_edge, &has_target, &has_solver);
+    node_lp[u] = has_target;
+    node_solver[u] = has_solver;
+  }
+
+  std::vector<int> index(N, -1), lowlink(N, 0), on_stack(N, 0);
+  std::vector<size_t> st;
+  int next_idx = 0;
+  auto state = std::make_shared<RecUdfState>();
+  std::function<void(size_t)> dfs = [&](size_t u) {
+    index[u] = lowlink[u] = next_idx++;
+    st.push_back(u);
+    on_stack[u] = 1;
+    for (size_t v : adj[u]) {
+      if (index[v] == -1) {
+        dfs(v);
+        lowlink[u] = std::min(lowlink[u], lowlink[v]);
+      } else if (on_stack[v]) {
+        lowlink[u] = std::min(lowlink[u], index[v]);
+      }
+    }
+    if (lowlink[u] == index[u]) {
+      std::vector<size_t> scc;
+      while (true) {
+        const size_t w = st.back();
+        st.pop_back();
+        on_stack[w] = 0;
+        scc.push_back(w);
+        if (w == u) break;
+      }
+      bool is_rec = scc.size() > 1;
+      if (!is_rec) {
+        for (size_t v : adj[u])
+          if (v == u) {
+            is_rec = true;
+            break;
+          }
+      }
+      if (is_rec) {
+        bool any_lp = false;
+        bool any_solver = false;
+        for (size_t w : scc) {
+          any_lp = any_lp || node_lp[w];
+          any_solver = any_solver || node_solver[w];
+        }
+        // Higher-order solver callbacks (ODE/quadrature/algebraic) require
+        // static container shapes; leave SCCs containing them on the existing
+        // compile-time specialization/inlining path.
+        if (!any_solver) {
+          for (size_t w : scc) {
+            state->rec_fns.insert(nodes[w]);
+            if (any_lp) state->lp_fns.insert(nodes[w]);
+          }
+        }
+      }
+    }
+  };
+  for (size_t u = 0; u < N; ++u)
+    if (index[u] == -1) dfs(u);
+  if (state->rec_fns.empty()) return nullptr;
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (size_t u = 0; u < N; ++u) {
+      if (state->lp_fns.count(nodes[u]) || !state->rec_fns.count(nodes[u]))
+        continue;
+      for (size_t v : adj[u]) {
+        if (state->lp_fns.count(nodes[v])) {
+          state->lp_fns.insert(nodes[u]);
+          changed = true;
+          break;
+        }
+      }
+    }
+  }
+  return state;
+}
+
 class Lowerer {
  public:
   Lowerer(Module& m, const FunMap* funs) : m_(m), b_(m), funs_(funs) {}
@@ -2512,6 +2675,11 @@ class Lowerer {
   Val call_binary_op(const Expr& e);
   Val call_unary_op(const Expr& e);
   Val user_call(const Expr& e, const mir::FunDef& f, bool void_call);
+  optional<Val> try_recursive_udf_call(const Expr& e, const mir::FunDef& f,
+                                       bool void_call);
+  Type canonical_rec_view_type(const mir::UnsizedView& view) const;
+  Val make_rec_param_val(ValueId dv, const Type& t,
+                         const mir::UnsizedView& view);
   // A call of a function with `@vjp(g)`: the primal's values, and a
   // CustomVjp whose pullback is g's body. Null when f has no pullback here
   // (no differentiable argument is a var, or write_array).
@@ -2756,6 +2924,8 @@ class Lowerer {
   string reduce_sum_notice_;
   // user_call's formal_exprs for the next function_body.
   std::map<string, Expr> pending_formal_exprs_;
+  std::shared_ptr<RecUdfState> rec_udfs_;
+  bool rec_udfs_checked_ = false;
   // The constrained parameters in read order (log_prob's results).
   vector<Val> param_vals_;
   // The sum of the Jacobian terms so far, in read order (CmdStan's lp__).
@@ -4141,6 +4311,14 @@ void Lowerer::restore_snapshot(const LoopSnapshot& at) {
   for (size_t k = origin_log_.size(); k-- > at.origin_log;)
     origin_.erase(origin_log_[k]);
   origin_log_.resize(at.origin_log);
+  if (rec_udfs_) {
+    for (auto it = rec_udfs_->fn_map.begin(); it != rec_udfs_->fn_map.end();) {
+      if (it->second >= m_.functions.size())
+        it = rec_udfs_->fn_map.erase(it);
+      else
+        ++it;
+    }
+  }
   sync_snapshot(const_cast<LoopSnapshot&>(at), true);
 }
 
@@ -10057,7 +10235,180 @@ Val Lowerer::complex_scalar(const Expr& e) {
   return kernel(OP_COMPLEX_SCALAR, ins, out, 0, adj_mask, {sub_op}, e.name);
 }
 
+Type Lowerer::canonical_rec_view_type(const mir::UnsizedView& view) const {
+  const bool is_int = view.leaf == UnsizedLeaf::Int;
+  const Elem elem = is_int ? Elem::I32 : Elem::F64;
+  if (view.depth == 0) {
+    if (view.leaf == UnsizedLeaf::Real || view.leaf == UnsizedLeaf::Int)
+      return Type::scalar(elem);
+    if (view.leaf == UnsizedLeaf::Matrix) {
+      Type t = Type::dyn(2, elem);
+      t.flags |= kMatrixLeaf;
+      return t;
+    }
+    return Type::dyn(1, elem);
+  }
+  uint8_t extra = 0;
+  bool mat_leaf = false;
+  if (view.leaf == UnsizedLeaf::Matrix) {
+    extra = 2;
+    mat_leaf = true;
+  } else if (view.leaf == UnsizedLeaf::Vector ||
+             view.leaf == UnsizedLeaf::RowVector) {
+    extra = 1;
+  }
+  const int rank = view.depth + extra;
+  if (rank < 1 || rank > 4)
+    refuse("recursive UDF dynamic container rank > 4 is not supported");
+  Type t = Type::dyn(static_cast<uint8_t>(rank), elem);
+  if (mat_leaf) t.flags |= kMatrixLeaf;
+  return t;
+}
+
+Val Lowerer::make_rec_param_val(ValueId dv, const Type& t,
+                                const mir::UnsizedView& view) {
+  if (!t.is_dyn()) return make_val(dv, t.elem == Elem::I32);
+  ViewKind ekind = ViewKind::Array;
+  ViewKind eleaf = ViewKind::Flat;
+  if (view.depth == 0) {
+    ekind = view.leaf == UnsizedLeaf::Matrix      ? ViewKind::Matrix
+            : view.leaf == UnsizedLeaf::RowVector ? ViewKind::RowVector
+                                                  : ViewKind::Vector;
+  } else {
+    eleaf = view.leaf == UnsizedLeaf::Matrix      ? ViewKind::Matrix
+            : view.leaf == UnsizedLeaf::RowVector ? ViewKind::RowVector
+            : view.leaf == UnsizedLeaf::Vector    ? ViewKind::Vector
+                                                  : ViewKind::Flat;
+  }
+  return make_dyn_val(dv, ekind, eleaf, t.rank, t.elem == Elem::I32,
+                      ekind == ViewKind::Array ? t.rank : 0);
+}
+
+optional<Val> Lowerer::try_recursive_udf_call(const Expr& e,
+                                              const mir::FunDef& f,
+                                              bool void_call) {
+  if (in_prepare_data_) return nullopt;
+  if (!rec_udfs_checked_) {
+    rec_udfs_checked_ = true;
+    if (!rec_udfs_) rec_udfs_ = compute_recursive_udf_sccs(funs_);
+  }
+  if (!rec_udfs_ || !rec_udfs_->rec_fns.count(&f)) return nullopt;
+  if (f.vjp_fn() || f.grad_fn())
+    refuse_cat(f.name, ": @vjp/@grad is unsupported on recursive UDFs");
+  if (f.results.size() > 1)
+    refuse_cat(f.name, ": tuple return is unsupported on recursive UDFs");
+  if (f.arg_names.size() != e.args.size())
+    refuse_cat("call of ", f.name, " with the wrong number of arguments");
+
+  const bool propto = frame().propto && mir::inherits_propto(e);
+  vector<Type> param_types;
+  vector<ValueId> arg_ids;
+  vector<bool> vars;
+  param_types.reserve(e.args.size());
+  arg_ids.reserve(e.args.size());
+  vars.reserve(e.args.size());
+  std::string sig_key = mir::function_key(f);
+  sig_key += propto ? "|p1|" : "|p0|";
+
+  for (size_t k = 0; k < e.args.size(); ++k) {
+    const Expr& a = e.args[k];
+    Val av = expr(a);
+    const mir::UnsizedView& view = f.arg_views[k];
+    const Type pt = canonical_rec_view_type(view);
+    const bool act = pt.elem != Elem::I32 && autodiff(a);
+    ValueId aid;
+    if (pt.is_dyn()) {
+      Val dv = to_dyn(av, pt.rank, pt.elem);
+      aid = dv.v;
+    } else if (pt.elem == Elem::I32) {
+      aid = av.known ? b_.constant_i32(static_cast<int32_t>(av.kv[0]))
+                     : materialize(av);
+    } else {
+      av = to_real(av);
+      aid = av.known ? b_.constant(av.kv[0]) : materialize(av);
+    }
+    param_types.push_back(pt);
+    arg_ids.push_back(aid);
+    vars.push_back(act);
+    sig_key += (act ? '1' : '0');
+    sig_key += ':';
+    sig_key += std::to_string(static_cast<int>(pt.elem));
+    sig_key += ':';
+    sig_key += std::to_string(pt.rank);
+    sig_key += ':';
+    sig_key += std::to_string(pt.has(kMatrixLeaf) ? 1 : 0);
+    sig_key += ';';
+  }
+
+  vector<Type> out_types;
+  if (!f.results.empty())
+    out_types.push_back(canonical_rec_view_type(f.results[0]));
+
+  uint32_t ufn = kNone;
+  auto it = rec_udfs_->fn_map.find(sig_key);
+  if (it != rec_udfs_->fn_map.end() && it->second < m_.functions.size() &&
+      m_.functions[it->second].callable_udf) {
+    ufn = it->second;
+  } else {
+    Lowerer sub(m_, funs_);
+    sub.opts = opts;
+    sub.rec_udfs_ = rec_udfs_;
+    sub.rec_udfs_checked_ = true;
+    sub.whole_model_ = false;
+    sub.begin(FunctionRole::LogProb);
+    ufn = sub.fn_;
+    m_.functions[ufn].callable_udf = true;
+    rec_udfs_->fn_map[sig_key] = ufn;
+
+    try {
+      vector<Val> pvals;
+      pvals.reserve(param_types.size());
+      for (size_t k = 0; k < param_types.size(); ++k) {
+        const Type& pt = param_types[k];
+        const bool act = vars[k];
+        const ValueId pv = sub.b_.param(pt, act, act);
+        pvals.push_back(sub.make_rec_param_val(pv, pt, f.arg_views[k]));
+      }
+      optional<Val> out = sub.function_body(f, pvals, vars, propto);
+      if (!out_types.empty()) {
+        if (!out) refuse_cat(f.name, " returned no value");
+        const Type& rt = out_types[0];
+        ValueId rv;
+        if (rt.is_dyn()) {
+          rv = sub.to_dyn(rt.elem == Elem::I32 ? *out : sub.to_real(*out),
+                          rt.rank, rt.elem)
+                   .v;
+        } else if (rt.elem == Elem::I32) {
+          rv = out->known
+                   ? sub.b_.constant_i32(static_cast<int32_t>(out->kv[0]))
+                   : sub.materialize(*out);
+        } else {
+          Val rr = sub.to_real(*out);
+          rv = rr.known ? sub.b_.constant(rr.kv[0]) : sub.materialize(rr);
+        }
+        sub.b_.set_results({rv});
+      } else {
+        sub.b_.set_results({});
+      }
+    } catch (...) {
+      rec_udfs_->fn_map.erase(sig_key);
+      throw;
+    }
+  }
+
+  vector<ValueId> outs;
+  outs.reserve(out_types.size());
+  for (const Type& rt : out_types) outs.push_back(b_.new_value(rt));
+  const bool is_lp = rec_udfs_->lp_fns.count(&f) != 0;
+  const uint8_t law = is_lp ? kCallUdfLp : 0;
+  b_.emit(OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::Forward), arg_ids,
+          outs, ufn, law, kEffect | kMayThrow);
+  if (void_call || outs.empty()) return known_scalar(0, true);
+  return make_rec_param_val(outs[0], out_types[0], f.results[0]);
+}
+
 Val Lowerer::user_call(const Expr& e, const mir::FunDef& f, bool void_call) {
+  if (optional<Val> rec = try_recursive_udf_call(e, f, void_call)) return *rec;
   if (f.arg_names.size() != e.args.size())
     refuse_cat("call of ", f.name, " with the wrong number of arguments");
   check_inline_depth();
@@ -11522,6 +11873,12 @@ vector<Val> Lowerer::laplace_solve_multi(const Expr& call) {
 
 Val Lowerer::call(const Expr& e) {
   if (mir::stateful_intrinsic_kind(e)) {
+    if (!whole_model_ && m_.functions[fn_].callable_udf) {
+      const ValueId tv = b_.emit1(
+          OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::ReadTarget), {},
+          Type::scalar(Elem::F64), 0, 0, kEffect);
+      return with_value(known_scalar(0.0, false), tv);
+    }
     if (!track_target_) refuse("target() in this context");
     ValueId base_v;
     if (whole_model_) {
@@ -12745,6 +13102,41 @@ std::shared_ptr<StanLirProgram> finish_program(
   p->plain_fn = fn;
   p->multi_sweep = multi_sweep;
   if (gradient) {
+    std::vector<uint32_t> rec_fns;
+    for (uint32_t fi = 0; fi < static_cast<uint32_t>(m->functions.size());
+         ++fi) {
+      const Function& f = m->functions[fi];
+      if (fi != fn && f.callable_udf && f.role == FunctionRole::LogProb &&
+          f.udf_bwd_fn == kNone)
+        rec_fns.push_back(fi);
+    }
+    if (!rec_fns.empty()) {
+      std::map<uint32_t, uint32_t> remap;
+      for (uint32_t fi : rec_fns)
+        pass_inline_stdlib_densities(*m, fi, PassOptions{});
+      for (uint32_t fi : rec_fns) {
+        AdOptions uopt;
+        uopt.multi_sweep = multi_sweep;
+        uopt.contract_fma = fma;
+        uopt.joint = false;
+        uopt.enable_remat = enable_remat;
+        uopt.run_cleanup = false;
+        const AdResult uad = build_reverse_ad(*m, fi, uopt);
+        m->functions[uad.fwd_fn].callable_udf = true;
+        m->functions[uad.fwd_fn].udf_bwd_fn = uad.bwd_fn;
+        remap[fi] = uad.fwd_fn;
+      }
+      for (uint32_t oi = 0; oi < static_cast<uint32_t>(m->num_ops()); ++oi) {
+        const Op& op = m->op(OpId{oi});
+        if (op.kind == OpKind::CallUdf &&
+            (op.sub == static_cast<uint16_t>(CallUdfMode::Forward) ||
+             op.sub == static_cast<uint16_t>(CallUdfMode::Backward))) {
+          auto it = remap.find(op.aux);
+          if (it != remap.end()) m->set_op_aux(OpId{oi}, it->second);
+        }
+      }
+      for (uint32_t fi : rec_fns) m->functions[fi].callable_udf = false;
+    }
     AdOptions opt;
     opt.multi_sweep = multi_sweep;
     opt.contract_fma = fma;

@@ -7,6 +7,7 @@
 #include <stanli/stanlir_ad.hpp>
 #include <stanli/stanlir_frame.hpp>
 #include <stanli/stanlir_module.hpp>
+#include <stanli/stanlir_udf.hpp>
 
 #include <cstdint>
 #include <cstdlib>
@@ -360,6 +361,7 @@ class InterpRunner {
   std::vector<CellAt> plain_param_vals_, plain_result_vals_;
   SiteStorage sites_;
   EvalState eval_;
+  UdfActivationPool udf_pool_;
   IrFrame frame_;
   std::shared_ptr<const JitRunner> jit_;
   std::shared_ptr<const JitRunner> values_jit_;
