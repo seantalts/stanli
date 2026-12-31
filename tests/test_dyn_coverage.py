@@ -14,6 +14,10 @@ REPO = pathlib.Path(__file__).resolve().parents[1]
 MANIFEST = REPO / "tests" / "dyn_cases.json"
 CHECKER = REPO / "tests" / "check_dyn_coverage.py"
 BEGIN_CASE_RE = re.compile(r'\.begin_case\(\s*"([^"]+)"\s*,\s*"([^"]+)"')
+RUN_WORKERS_RE = re.compile(r'\brun_workers\([^;]+?"([^"]+)"(?:\s*,\s*(true|false))?\s*\)')
+ALLOWED_BACKENDS = {
+    "interp", "interp-fuzz", "interp-jit-fuzz", "interp-mt", "jit", "jit-mt", "selftest",
+}
 
 
 def _make_record(spec: dict, backend: str, run_id: str, **overrides) -> dict:
@@ -57,6 +61,8 @@ class DynCoverageTests(unittest.TestCase):
         for c in self.cases:
             self.assertIn(int(c["phase"]), (1, 2, 3, 4))
             self.assertTrue(c.get("backends"), f"{c['id']} has empty backends")
+            for b in c["backends"]:
+                self.assertIn(b, ALLOWED_BACKENDS, f"{c['id']}: unknown backend {b!r}")
             self.assertGreaterEqual(int(c.get("min_oracle_checks", 0)), 1)
 
     def test_every_emitted_cpp_case_is_registered(self) -> None:
@@ -68,6 +74,9 @@ class DynCoverageTests(unittest.TestCase):
             for cid, backend in BEGIN_CASE_RE.findall(text):
                 if cid.startswith(("p1.", "p2.", "p3.", "p4.")):
                     emitted[cid] = backend
+            for cid, use_jit in RUN_WORKERS_RE.findall(text):
+                if cid.startswith(("p1.", "p2.", "p3.", "p4.")):
+                    emitted[cid] = "jit-mt" if use_jit == "true" else "interp-mt"
         corpus = "\n".join(all_cpp)
         by_id = {c["id"]: c for c in self.cases}
         missing = sorted(set(emitted) - set(by_id))

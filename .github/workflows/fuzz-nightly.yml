@@ -295,8 +295,8 @@ jobs:
           build-diff-fuzz/test_stanlir_fuzzer --jit-only \
             --seed "$seed" --cases 500 --max-ops 32 \
             > fuzz-out/stanlir-diff/log.txt 2>&1 || rc=$?
-          tail -n 80 fuzz-out/stanlir-diff/log.txt
-          exit "$rc"
+          tail -n 80 fuzz-out/stanlir-diff/log.txt || true
+          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
           build-diff-fuzz/test_stanlir_dyn_fuzzer \
             >> fuzz-out/stanlir-diff/log.txt 2>&1
           build-diff-fuzz/test_stanlir_fuzzer \
