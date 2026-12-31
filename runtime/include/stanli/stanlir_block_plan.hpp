@@ -37,6 +37,7 @@ struct BlockLoopPlan {
     uint32_t base = 0;
     int32_t off = 0;
     bool wrapped = false;
+    bool is_dyn = false;
   };
   struct RejectIf {
     uint32_t op_idx = 0;
@@ -140,6 +141,11 @@ FnConsts collect_fn_consts(const Module& m, const Function& fn);
 // (vectorize_loops) asks both.
 bool block_lane_call(const Op& op);
 bool block_pullback_lane_call(const Op& op);
+
+// True when a forward For op's only dynamic accesses are 1D OpKind::DynLoad
+// (or AdjMode::DynLoadPull) over outer 1D kDyn buffers with scalar i32 indices
+// and scalar outputs. All other dynamic ops/types are rejected.
+bool for_only_1d_dyn_loads(const Module& m, const Op& loop);
 
 // Analyze a single forward kForBlock body region. Returns true (and populates
 // *out if non-null) iff the body is eligible for 64-lane SIMD execution.

@@ -199,7 +199,7 @@ int64_t fn_adj_offset(const Module& m, const Function& fn, ValueId v) {
   const uint32_t c = fn.val_to_adj_cell[v.v];
   if (c >= fn.adj_cell_offset.size()) return kNo;
   const int64_t at = fn.adj_cell_offset[c];
-  if (at < 0 || at + (int64_t)m.types[v.v].size() > fn.n_adj) return kNo;
+  if (at < 0 || at + m.types[v.v].storage_doubles() > fn.n_adj) return kNo;
   return at;
 }
 
@@ -229,6 +229,48 @@ FnConsts collect_fn_consts(const Module& m, const Function& fn) {
       c.runtime_for_bodies.insert(fb.body_reg);
   }
   return c;
+}
+
+bool for_only_1d_dyn_loads(const Module& m, const Op& loop) {
+  if (loop.kind != OpKind::For || loop.n_regions != 1) return false;
+  if (op_has_dyn(m, loop)) return false;
+  std::vector<RegionId> stack{loop.region_id(0)};
+  while (!stack.empty()) {
+    const Region& r = m.region(stack.back());
+    stack.pop_back();
+    for (ValueId a : r.args)
+      if (m.type(a).is_dyn()) return false;
+    for (OpId oi : r.ops) {
+      const Op& op = m.op(oi);
+      if (op.kind == OpKind::DynLoad) {
+        if (op.n_in != 2 || op.n_out != 1) return false;
+        const Type& bt = m.type(m.in(op, 0));
+        const Type& it = m.type(m.in(op, 1));
+        const Type& ot = m.type(m.out(op, 0));
+        if (!bt.is_dyn() || bt.rank != 1 || it.is_dyn() || it.size() != 1 ||
+            it.elem != Elem::I32 || ot.is_dyn() || ot.size() != 1)
+          return false;
+      } else if (op.kind == OpKind::AdjAccum &&
+                 static_cast<AdjMode>(op.sub) == AdjMode::DynLoadPull) {
+        if (op.n_in != 4 || op.n_out != 0) return false;
+        const Type& bvt = m.type(m.in(op, 0));
+        const Type& bpt = m.type(m.in(op, 1));
+        const Type& dt = m.type(m.in(op, 2));
+        const Type& it = m.type(m.in(op, 3));
+        if (!bvt.is_dyn() || bvt.rank != 1 || !bpt.is_dyn() || bpt.rank != 1 ||
+            dt.is_dyn() || dt.size() != 1 || it.is_dyn() || it.size() != 1 ||
+            it.elem != Elem::I32)
+          return false;
+      } else if (op_has_dyn(m, op)) {
+        return false;
+      }
+      for (int k = 0; k < op.n_regions; ++k) {
+        const RegionId sub = op.region_id(k);
+        if (sub.valid()) stack.push_back(sub);
+      }
+    }
+  }
+  return true;
 }
 
 bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
@@ -517,6 +559,20 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
         emit_val(m.out(x, 0));
         break;
       }
+      case OpKind::DynLoad: {
+        if (x.n_in != 2 || x.n_out != 1) return false;
+        const ValueId base = m.in(x, 0), idx = m.in(x, 1);
+        const Type& bt = m.type(base);
+        if (!bt.is_dyn() || bt.rank != 1 || body_vals[base.v] ||
+            len(idx) != 1 || m.type(idx).elem != Elem::I32)
+          return false;
+        if (in_active_if && aff[idx.v] == kNo) return false;
+        if (aff[idx.v] != kNo && out)
+          plan.contig_checks.push_back(
+              {base.v, (int32_t)aff[idx.v], aff_wrapped[idx.v] != 0, true});
+        emit_val(m.out(x, 0));
+        break;
+      }
       case OpKind::CheckIndex:
         if (in_active_if || !scalar_io(x, 1)) return false;
         emit_val(m.out(x, 0), false);
@@ -643,6 +699,25 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
             }
             index_ranges.push_back({d_off, len(d)});
             if (comp) index_ranges.push_back({c_off, len(d)});
+            break;
+          }
+          case AdjMode::DynLoadPull: {
+            // Read-only 1D dynamic pullback: (base_v, base_p, dy, idx).
+            // Always routed via deferred trip-order commit to remain sound
+            // when dynamic views alias.
+            if (in_active_if || comp || x.n_in != 4) return false;
+            const ValueId bv = m.in(x, 0), bp = m.in(x, 1), dy = m.in(x, 2),
+                          idx = m.in(x, 3);
+            const Type& bvt = m.type(bv);
+            const Type& bpt = m.type(bp);
+            if (!bvt.is_dyn() || bvt.rank != 1 || !bpt.is_dyn() ||
+                bpt.rank != 1 || body_vals[bp.v] || len(dy) != 1 ||
+                len(idx) != 1 || m.type(idx).elem != Elem::I32 ||
+                adj_offset(bv) == kNo)
+              return false;
+            if (aff[idx.v] != kNo && out)
+              plan.contig_checks.push_back(
+                  {bp.v, (int32_t)aff[idx.v], aff_wrapped[idx.v] != 0, true});
             break;
           }
           case AdjMode::UnaryRule: {

@@ -5,6 +5,8 @@
 #include "dyn_test_support.hpp"
 
 #include <stanli/optable.hpp>
+#include <stanli/stanlir_block_plan.hpp>
+#include "../runtime/src/stanlir_passes_internal.hpp"
 #include <stanli/stanlir_jit_runner.hpp>
 
 #include <cmath>
@@ -797,6 +799,238 @@ void suite_reject_oob(EvidenceReporter& rep) {
   rep.end_case();
 }
 
+// ---------------------------------------------------------------------------
+// Suite 5: block_dyn (1D kDyn DynLoad + DynLoadPull in kForBlock SIMD)
+// ---------------------------------------------------------------------------
+void suite_block_dyn(EvidenceReporter& rep) {
+  rep.begin_case("p2.jit.block_dyn_1d_load_and_pull", "jit");
+
+  auto check_block_planned = [&](const Module& m, const std::string& label) {
+    const auto entries = plan_module_block_loops(m);
+    rep.record_check(!entries.empty(), label + " plan_module_block_loops > 0",
+                     "count=" + std::to_string(entries.size()));
+    return !entries.empty();
+  };
+
+  // 1. Dynamic 1D vector read inside a kForBlock loop (affine index i),
+  //    sweeping lengths across SIMD tile boundaries including 0 and 130.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId n_d = b.param(Type::scalar());
+    const ValueId a = b.param(Type::scalar());
+    const ValueId c = b.param(Type::scalar());
+    const ValueId n = b.cast(CastOp::ToI32, n_d);
+    const ValueId v = b.dyn_alloc({n}, Elem::F64, DynInitKind::ScalarFill, a);
+    const ValueId hi = b.binary(BinaryOp::ISub, n, b.constant_i32(1));
+    b.for_loop(
+        b.constant_i32(0), hi, {}, [&](ValueId i, const std::vector<ValueId>&) {
+          const ValueId xi = b.dyn_load(v, {i});
+          const ValueId t =
+              b.binary(BinaryOp::Add, b.binary(BinaryOp::Mul, xi, xi),
+                       b.binary(BinaryOp::Mul, c, b.unary(UnaryOp::Exp, xi)));
+          b.target_add(t);
+          return std::vector<ValueId>{};
+        });
+    const int marked = pass_detail_mark_block_loops(m, fn);
+    rep.record_check(marked >= 1, "dyn_1d_affine mark_block_loops >= 1",
+                     "marked=" + std::to_string(marked));
+    AdOptions opt;
+    opt.joint = true;
+    const AdResult ad = prepare_ad(rep, m, fn, opt);
+    check_block_planned(m, "dyn_1d_affine");
+    const std::vector<std::vector<double>> xs = {
+        {130.0, 0.25, -0.5}, {3.0, -0.75, 1.25}, {0.0, 0.5, 2.0},
+        {65.0, 0.125, 0.75}, {7.0, 0.4, -1.1},   {17.0, -0.2, 0.9},
+        {1.0, 1.1, -0.3},    {64.0, -0.35, 0.6}, {4.0, 0.8, 0.2},
+        {8.0, -0.6, -0.8},   {9.0, 0.3, 1.5},    {5.0, -0.1, 0.4},
+    };
+    check_grad_exact(rep, m, ad, fn, xs, "dyn_1d_affine");
+  }
+  // 1b. Same 1D dynamic kForBlock loop with non-joint multi_sweep reverse.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId n_d = b.param(Type::scalar());
+    const ValueId a = b.param(Type::scalar());
+    const ValueId c = b.param(Type::scalar());
+    const ValueId n = b.cast(CastOp::ToI32, n_d);
+    const ValueId v = b.dyn_alloc({n}, Elem::F64, DynInitKind::ScalarFill, a);
+    const ValueId hi = b.binary(BinaryOp::ISub, n, b.constant_i32(1));
+    b.for_loop(
+        b.constant_i32(0), hi, {}, [&](ValueId i, const std::vector<ValueId>&) {
+          const ValueId xi = b.dyn_load(v, {i});
+          const ValueId t =
+              b.binary(BinaryOp::Add, b.binary(BinaryOp::Mul, xi, xi),
+                       b.binary(BinaryOp::Mul, c, b.unary(UnaryOp::Exp, xi)));
+          b.target_add(t);
+          return std::vector<ValueId>{};
+        });
+    rep.record_check(pass_detail_mark_block_loops(m, fn) >= 1,
+                     "dyn_1d_affine_ms mark_block_loops >= 1");
+    AdOptions opt;
+    opt.joint = false;
+    opt.multi_sweep = true;
+    const AdResult ad = prepare_ad(rep, m, fn, opt);
+    check_grad_exact(rep, m, ad, fn,
+                     {{65.0, 0.2, -0.7}, {0.0, 0.5, 1.0}, {130.0, -0.15, 0.8}},
+                     "dyn_1d_affine_ms", /*multi_sweep=*/true);
+  }
+
+  // 2. Two overlapping DynViews read & pulled back inside the same kForBlock
+  //    loop (both affine index i and colliding non-affine select index).
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId n_d = b.param(Type::scalar());
+    const ValueId a = b.param(Type::scalar());
+    const ValueId d = b.param(Type::scalar());
+    const ValueId n = b.cast(CastOp::ToI32, n_d);
+    const ValueId base =
+        b.dyn_alloc({n}, Elem::F64, DynInitKind::ScalarFill, a);
+    const ValueId mlen = b.binary(BinaryOp::ISub, n, b.constant_i32(1));
+    const ValueId v1 = b.dyn_view(base, b.constant_i32(0), mlen);
+    const ValueId v2 = b.dyn_view(base, b.constant_i32(1), mlen);
+    const ValueId hi = b.binary(BinaryOp::ISub, mlen, b.constant_i32(1));
+    const ValueId half = b.select(
+        b.cmp(CmpOp::Gt, mlen, b.constant_i32(1)),
+        b.binary(BinaryOp::ISub, mlen, b.constant_i32(2)), b.constant_i32(0));
+    b.for_loop(
+        b.constant_i32(0), hi, {}, [&](ValueId i, const std::vector<ValueId>&) {
+          const ValueId x1 = b.dyn_load(v1, {i});
+          const ValueId x2 = b.dyn_load(v2, {i});
+          // Colliding non-affine index into v1 (forces I.flag == 0).
+          const ValueId j = b.select(b.cmp(CmpOp::Lt, i, half), i, half);
+          const ValueId x1j = b.dyn_load(v1, {j});
+          const ValueId s1 =
+              b.binary(BinaryOp::Mul, x1, b.unary(UnaryOp::Sin, x2));
+          const ValueId s2 =
+              b.binary(BinaryOp::Add, s1, b.binary(BinaryOp::Mul, d, x1j));
+          b.target_add(s2);
+          return std::vector<ValueId>{};
+        });
+    const int marked = pass_detail_mark_block_loops(m, fn);
+    rep.record_check(marked >= 1, "dyn_views_overlap mark_block_loops >= 1",
+                     "marked=" + std::to_string(marked));
+    AdOptions opt;
+    opt.joint = true;
+    const AdResult ad = prepare_ad(rep, m, fn, opt);
+    check_block_planned(m, "dyn_views_overlap");
+    const std::vector<std::vector<double>> xs = {
+        {130.0, 0.3, -0.4}, {2.0, 0.7, 1.1},  {1.0, -0.5, 0.2},
+        {65.0, 0.15, 0.9},  {7.0, -0.8, 0.5}, {17.0, 0.4, -1.2},
+        {64.0, -0.2, 0.6},  {4.0, 0.9, -0.3}, {8.0, -0.1, 0.8},
+        {9.0, 0.25, -0.6},  {5.0, -0.7, 1.4}, {3.0, 0.6, 0.3},
+    };
+    check_grad_exact(rep, m, ad, fn, xs, "dyn_views_overlap");
+  }
+
+  // 3. Affine offset / short-DynView OOB rejection parity (interp == JIT).
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId n_d = b.param(Type::scalar());
+    const ValueId trip_d = b.param(Type::scalar());
+    const ValueId a = b.param(Type::scalar());
+    const ValueId n = b.cast(CastOp::ToI32, n_d);
+    const ValueId trips = b.cast(CastOp::ToI32, trip_d);
+    const ValueId base =
+        b.dyn_alloc({n}, Elem::F64, DynInitKind::ScalarFill, a);
+    const ValueId hi = b.binary(BinaryOp::ISub, trips, b.constant_i32(1));
+    b.for_loop(b.constant_i32(0), hi, {},
+               [&](ValueId i, const std::vector<ValueId>&) {
+                 const ValueId xi = b.dyn_load(
+                     base, {b.binary(BinaryOp::IAdd, i, b.constant_i32(1))});
+                 b.target_add(b.binary(BinaryOp::Mul, xi, a));
+                 return std::vector<ValueId>{};
+               });
+    const int marked = pass_detail_mark_block_loops(m, fn);
+    rep.record_check(marked >= 1, "dyn_block_oob mark_block_loops >= 1",
+                     "marked=" + std::to_string(marked));
+    AdOptions opt;
+    opt.joint = true;
+    const AdResult ad = prepare_ad(rep, m, fn, opt);
+    check_block_planned(m, "dyn_block_oob");
+    auto jit = compile_dyn_jit(rep, m, ad, fn, "dyn_block_oob", true);
+    InterpRunner r_i(m, ad, fn);
+    InterpRunner r_j(m, ad, fn);
+    r_j.set_jit(jit);
+    const int64_t np = r_i.n_params();
+    std::vector<double> gi(np, 0.0), gj(np, 0.0);
+
+    auto check_ok = [&](double nv, double tv, double av,
+                        const std::string& tag) {
+      const double x[3] = {nv, tv, av};
+      const double lpi = r_i.gradient(x, 1.0, gi.data());
+      const double lpj = r_j.gradient(x, 1.0, gj.data());
+      check_bits(rep, lpj, lpi, tag + " lp");
+      for (int64_t k = 0; k < np; ++k)
+        check_bits(rep, gj[k], gi[k], tag + " g[" + std::to_string(k) + "]");
+    };
+    auto check_fail = [&](double nv, double tv, double av,
+                          const std::string& tag) {
+      const double x[3] = {nv, tv, av};
+      bool threw_i = false, threw_j = false;
+      try {
+        (void)r_i.gradient(x, 1.0, gi.data());
+      } catch (const std::exception&) {
+        threw_i = true;
+      }
+      try {
+        (void)r_j.gradient(x, 1.0, gj.data());
+      } catch (const std::exception&) {
+        threw_j = true;
+      }
+      rep.record_check(threw_i && threw_j, tag + " both threw");
+    };
+    check_ok(66.0, 65.0, 1.25, "oob_ok_65");
+    check_fail(65.0, 65.0, 1.25, "oob_fail_short_by_1");
+    check_fail(0.0, 1.0, 1.25, "oob_fail_empty");
+    check_ok(0.0, 0.0, 1.25, "oob_ok_zero_trips");
+    check_ok(131.0, 130.0, -0.5, "oob_ok_130");
+  }
+
+  // 4. Negative checks: DynStore and rank-2 DynLoad loops must stay unmarked.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId n = b.cast(CastOp::ToI32, b.param(Type::scalar()));
+    const ValueId s = b.param(Type::scalar());
+    const ValueId v2 =
+        b.dyn_alloc({n, n}, Elem::F64, DynInitKind::ScalarFill, s);
+    b.for_loop(b.constant_i32(0),
+               b.binary(BinaryOp::ISub, n, b.constant_i32(1)), {},
+               [&](ValueId i, const std::vector<ValueId>&) {
+                 b.target_add(b.dyn_load(v2, {i, i}));
+                 return std::vector<ValueId>{};
+               });
+    rep.record_check(pass_detail_mark_block_loops(m, fn) == 0,
+                     "rank2_dyn_load not marked kForBlock");
+  }
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId n = b.cast(CastOp::ToI32, b.param(Type::scalar()));
+    const ValueId s = b.param(Type::scalar());
+    const ValueId v = b.dyn_alloc({n}, Elem::F64, DynInitKind::ScalarFill, s);
+    b.for_loop(b.constant_i32(0),
+               b.binary(BinaryOp::ISub, n, b.constant_i32(1)), {},
+               [&](ValueId i, const std::vector<ValueId>&) {
+                 b.dyn_store(v, {i}, s);
+                 return std::vector<ValueId>{};
+               });
+    rep.record_check(pass_detail_mark_block_loops(m, fn) == 0,
+                     "dyn_store not marked kForBlock");
+  }
+  rep.end_case();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -828,6 +1062,10 @@ int main(int argc, char** argv) {
   }
   if (want("reject_oob")) {
     suite_reject_oob(rep);
+    ran = true;
+  }
+  if (want("block_dyn")) {
+    suite_block_dyn(rep);
     ran = true;
   }
   if (!ran) {

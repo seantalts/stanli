@@ -760,6 +760,32 @@ void log_mix_pb_loop(const double* a, const double* b, const double* c,
 
 }  // namespace blk
 
+namespace blk {
+double* ensure_block_dyn_adj(IrFrame* f, int64_t primal_byte_off,
+                             int64_t adj_byte_off, uint32_t home_id) noexcept {
+  if (!f || !f->dyn_pool || !f->vals || !f->adj) return nullptr;
+  try {
+    const DynBuf pb = load_dyn_buf(f->vals + primal_byte_off / 8);
+    if (pb.rank() != 1) return nullptr;
+    const int64_t need = pb.len();
+    if (need <= 0) return nullptr;
+    double* slot = f->adj + adj_byte_off / 8;
+    DynBuf b = load_dyn_buf(slot);
+    if (b.is_empty() && !b.home().valid()) {
+      const HomeId h{home_id};
+      double* ptr = f->dyn_pool->resize_zero(h.id, need);
+      b = DynBuf::owned(ptr, h, 1, pb.dims_ptr());
+      store_dyn_buf(slot, b);
+      return ptr;
+    }
+    if (b.len() != need) return nullptr;
+    return b.data();
+  } catch (...) {
+    return nullptr;
+  }
+}
+}  // namespace blk
+
 // Plans block loop `oi` into its slot of `cache`, the first time it runs.
 [[gnu::noinline]] const CachedBlockPlan& plan_block_loop_into(
     const Module& m, const Function& fn, OpId oi, const Op& op,
@@ -893,6 +919,17 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
   };
   size_t sw = 0;
   bool ok = true;
+  const auto add_dyn_base = [&](uint32_t v, uint32_t pv,
+                                bool is_adj) -> int32_t {
+    for (size_t i = 0; i < p.dyn_bases.size(); ++i) {
+      const auto& d = p.dyn_bases[i];
+      if (d.v == v && d.primal_v == pv && d.is_adj == (uint8_t)is_adj)
+        return (int32_t)i;
+    }
+    const int32_t idx = (int32_t)p.dyn_bases.size();
+    p.dyn_bases.push_back({v, pv, (uint8_t)is_adj});
+    return idx;
+  };
   // A destination: the local cell's tile, or the next shadow write's.
   const auto dst = [&](ValueId v, bool partial) -> int32_t {
     const int32_t t = local_cell(v);
@@ -1022,6 +1059,16 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
         I.y = out(0);
         I.flag = is_affine_iv(in(1));
         break;
+      case OpKind::DynLoad:
+        if (pure) return (void)(ok = false);
+        I.k = K::Extract;
+        I.law = 1;
+        I.v = in(0).v;
+        I.a = operand(in(1));
+        I.c = add_dyn_base(in(0).v, kNone, false);
+        I.y = out(0);
+        I.flag = is_affine_iv(in(1));
+        break;
       case OpKind::CheckIndex:
         if (pure) return (void)(ok = false);
         I.k = K::CheckIndex;
@@ -1138,6 +1185,18 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
             I.b = operand(in(2));
             I.aux = (x.flags & kCompensated) ? 1u : 0u;
             I.flag = is_affine_iv(in(2));
+            p.has_index = true;
+            break;
+          case AdjMode::DynLoadPull:
+            if (pure) return (void)(ok = false);
+            I.k = K::AccIndex;
+            I.law = 1;
+            I.v = in(0).v;
+            I.a = operand(in(2));
+            I.b = operand(in(3));
+            I.c = add_dyn_base(in(0).v, in(1).v, true);
+            I.aux = 0u;
+            I.flag = is_affine_iv(in(3));
             p.has_index = true;
             break;
           case AdjMode::UnaryRule: {
@@ -2775,6 +2834,41 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
   double** const P = sc.ptr.data();
   for (int32_t t = 0; t < p.ntiles; ++t) P[t] = T + (size_t)t * kTile;
   const auto tile = [P](int32_t t) { return P[t]; };
+  std::vector<double*> dyn_ptr;
+  std::vector<int64_t> dyn_len;
+  if (!p.dyn_bases.empty()) {
+    dyn_ptr.assign(p.dyn_bases.size(), nullptr);
+    dyn_len.assign(p.dyn_bases.size(), 0);
+    for (size_t k = 0; k < p.dyn_bases.size(); ++k) {
+      const auto& db = p.dyn_bases[k];
+      if (!db.is_adj) {
+        const DynBuf b = load_dyn_buf(V(ValueId{db.v}));
+        if (b.rank() != 1 || (trip > 0 && b.cdata() == nullptr)) return -1;
+        dyn_ptr[k] = const_cast<double*>(b.cdata());
+        dyn_len[k] = b.len();
+      } else {
+        const DynBuf pb = load_dyn_buf(V(ValueId{db.primal_v}));
+        if (pb.rank() != 1) return -1;
+        const int64_t plen = pb.len();
+        if (plen == 0) {
+          if (trip > 0) return -1;
+          continue;
+        }
+        const ValueId dv{db.v};
+        if (dv.v >= fn_.val_to_adj_cell.size() ||
+            fn_.val_to_adj_cell[dv.v] == kNone)
+          return -1;
+        const uint32_t cell = fn_.val_to_adj_cell[dv.v];
+        const uint32_t hid = static_cast<uint32_t>(m_.types.size()) + 1u + cell;
+        double* ap = blk::ensure_block_dyn_adj(
+            &f_, (int64_t)m_.val_offset[db.primal_v] * 8,
+            (int64_t)fn_.adj_cell_offset[cell] * 8, hid);
+        if (!ap) return -1;
+        dyn_ptr[k] = ap;
+        dyn_len[k] = plen;
+      }
+    }
+  }
   const size_t n_sh = plan.shadow_writes.size();
   sc.smask.resize(n_sh * (size_t)kTile);
 
@@ -2961,8 +3055,8 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
       }
       case K::Extract: {
         const ValueId base{I.v};
-        const double* bp = V(base);
-        const int64_t blen = L(base);
+        const double* bp = I.law ? dyn_ptr[(size_t)I.c] : V(base);
+        const int64_t blen = I.law ? dyn_len[(size_t)I.c] : L(base);
         const double* ix = tile(I.a);
         double* y = tile(I.y);
         if (I.flag) {
@@ -3063,7 +3157,7 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
       }
       case K::AccIndex: {
         const ValueId dv{I.v};
-        const int64_t dlen = L(dv);
+        const int64_t dlen = I.law ? dyn_len[(size_t)I.c] : L(dv);
         const double* ix = tile(I.b);
         if (I.flag) {
           if (!(ix[0] >= 0.0 && ix[0] + (double)n <= (double)dlen))
@@ -3072,9 +3166,9 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
           for (int64_t l = 0; l < n; ++l)
             if (!index_in_bounds(ix[l], dlen)) return false;
         }
-        sc.deferred.push_back({real_cell(dv), I.aux ? comp_of(dv) : nullptr,
-                               dlen, I.flag ? (int64_t)ix[0] : -1, tile(I.a),
-                               ix});
+        double* dst_p = I.law ? dyn_ptr[(size_t)I.c] : real_cell(dv);
+        sc.deferred.push_back({dst_p, I.aux ? comp_of(dv) : nullptr, dlen,
+                               I.flag ? (int64_t)ix[0] : -1, tile(I.a), ix});
         break;
       }
       case K::AccUnary:
@@ -3431,7 +3525,17 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
   if (!cp.eligible) return -1;
   bool contig_ok = true;
   for (const auto& cc : cp.plan.contig_checks) {
-    const int64_t size = m.types[cc.base].size();
+    int64_t size = 0;
+    if (cc.is_dyn) {
+      const DynBuf db = load_dyn_buf(f.vals + m.val_offset[cc.base]);
+      if (db.rank() != 1) {
+        contig_ok = false;
+        break;
+      }
+      size = db.len();
+    } else {
+      size = m.types[cc.base].size();
+    }
     const int64_t first =
         cc.wrapped
             ? (int64_t)(int32_t)((uint32_t)(int32_t)lo + (uint32_t)cc.off)
@@ -3442,6 +3546,7 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
     }
   }
   if (!contig_ok) {
+    if (!cp.prog.dyn_bases.empty()) return -1;
     if ((op.law & kForChunkReduce) != 0 && trip >= 64 && cp.prog.has_if_mask)
       return vm_run_chunk_reduce_scalar(m, fn_idx, f, skips, sc, block_plans,
                                         op, cp, lo, trip);
