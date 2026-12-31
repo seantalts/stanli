@@ -2773,6 +2773,9 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME test_dyn_retirement
            COMMAND ${Python3_EXECUTABLE} tests/test_dyn_retirement.py
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  add_test(NAME test_dyn_coverage
+           COMMAND ${Python3_EXECUTABLE} tests/test_dyn_coverage.py
+           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   # Friendly local entry points. These deliberately invoke CTest rather than
   # duplicating discovery in a shell script, so a developer runs exactly the
   # same per-file tests and labels as CI. STANLI_LIT_JOBS is a cache setting

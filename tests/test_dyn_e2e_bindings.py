@@ -132,7 +132,8 @@ def run_python_binding(models: tuple[str, ...], strict: bool) -> tuple[int, int,
         if strict:
             print("  FAIL python:stanli not importable (STANLI_REQUIRE_E2E_BINDINGS=1)")
             return 0, 1, 0
-        print("  SKIP python:stanli not installed")
+        print("  SKIP python:stanli not installed "
+              "(set STANLI_REQUIRE_E2E_BINDINGS=1 to require it)")
         return 0, 0, 1
     passed = failed = 0
     for name in models:
@@ -162,6 +163,9 @@ def main(argv: list[str] | None = None) -> int:
 
     strict = os.environ.get("STANLI_REQUIRE_E2E_BINDINGS", "") == "1"
     models = tuple(args.models)
+    if not models:
+        print("  FAIL no models selected (--models must be non-empty)")
+        return 1
     passed = failed = skipped = 0
 
     if args.stanli_check.is_file():
@@ -185,7 +189,11 @@ def main(argv: list[str] | None = None) -> int:
     failed += f
     skipped += s
 
-    print(f"test_dyn_e2e_bindings: {passed} PASS, {failed} FAIL, {skipped} SKIP")
+    print(f"test_dyn_e2e_bindings: {passed} PASS, {failed} FAIL, {skipped} SKIP"
+          + (" (strict: STANLI_REQUIRE_E2E_BINDINGS=1)" if strict else ""))
+    if strict and skipped:
+        print("  FAIL unexpected SKIP under STANLI_REQUIRE_E2E_BINDINGS=1")
+        return 1
     return 1 if failed else 0
 
 
