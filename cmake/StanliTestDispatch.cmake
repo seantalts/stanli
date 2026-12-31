@@ -10,7 +10,7 @@ function(stanli_maybe_split_mingw_debug TARGET)
   endif()
 endfunction()
 
-# Consolidates C++ unit test executables into 6 bucketed dispatcher binaries
+# Consolidates C++ unit test executables into 7 bucketed dispatcher binaries
 # while keeping every CTest entry, flag, timeout, environment, and label
 # unchanged (each CTest invocation spawns a fresh process running
 # `stanli_tests_<bucket> --suite <name> ...`).
@@ -21,7 +21,12 @@ set(STANLI_TEST_STANDALONE
 set(STANLI_TEST_BUCKET_TSAN
   test_dyn_threaded test_multichain test_stanlir_background_jit
   test_row_kernel test_bridgestan test_parfor_loops test_pool
-  test_reduce_sum test_stanlir_fuse_glm test_wa_parallel)
+  test_reduce_sum test_stanlir_fuse_glm test_wa_parallel
+  test_stanlir_lower test_init_interp test_odevariadic
+  test_glm test_densities test_walnuts)
+
+set(STANLI_TEST_BUCKET_REPLAY_NUMERICS
+  test_stanlir_program_conformance test_block_math_ulp)
 
 set(STANLI_TEST_BUCKET_MATH_CORE
   test_stanlir test_stanlir_passes_inline test_stanli_jit
@@ -33,7 +38,7 @@ set(STANLI_TEST_BUCKET_EMBED_STANC
   test_ablate_pass test_bounded_metamorphic test_complex
   test_constrain_constant_bounds test_custom_vjp test_dlm_obs
   test_grad_annotation test_hmm_marginal test_sparse_indicator_mv
-  test_stanlir_lower test_stanlir_passes_stanc test_stanlir_small_matrix
+  test_stanlir_passes_stanc test_stanlir_small_matrix
   test_stanlir_unique_row test_stateful_loops test_stdlib_custom_vjp
   test_stdlib_gp test_vectorize_annotation)
 
@@ -49,6 +54,8 @@ function(stanli_test_bucket NAME OUT_VAR)
     set(${OUT_VAR} "capi" PARENT_SCOPE)
   elseif(NAME IN_LIST STANLI_TEST_BUCKET_TSAN)
     set(${OUT_VAR} "tsan" PARENT_SCOPE)
+  elseif(NAME IN_LIST STANLI_TEST_BUCKET_REPLAY_NUMERICS)
+    set(${OUT_VAR} "replay_numerics" PARENT_SCOPE)
   elseif(NAME IN_LIST STANLI_TEST_BUCKET_MATH_CORE)
     set(${OUT_VAR} "math_core" PARENT_SCOPE)
   elseif(NAME IN_LIST STANLI_TEST_BUCKET_EMBED_STANC)

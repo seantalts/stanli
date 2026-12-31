@@ -534,7 +534,6 @@ void accelerated_kernels_agree() {
     actx.in[1] = {const_cast<double*>(sq_b.data()), sq_b.size()};
     actx.out = {aliased.data(), aliased.size()};
     const Kernel* gk = find_kernel(OP_GEMM);
-    const uint64_t b_alias = blas::call_count();
     gk->forward(actx);
     // Aliased gemm writes into non-overlapping scratch before copying back, so
     // it may safely dispatch BLAS without corrupting inputs.

@@ -698,7 +698,8 @@ def run_check(cmd, timeout=None):
 SINGLE_POINT_ENV = "STANLI_VERIFY_SINGLE_POINT"
 
 
-def batch_points(stan, dj, check_bin, wanted, timeout, args=(), no_wa=False):
+def batch_points(stan, dj, check_bin, wanted, timeout, args=(), no_wa=False,
+                 failure=None):
     """{point: (process, CheckStatus)} from ONE `stanli_check --points` run.
 
     wanted maps each point to the reference recorded there, and args and
@@ -710,8 +711,10 @@ def batch_points(stan, dj, check_bin, wanted, timeout, args=(), no_wa=False):
     A point missing from the result runs alone through check_point, which
     is what keeps a failure's detail -- its exit status, signal and last
     line of stderr -- the same as before. A run that times out, exits
-    nonzero, failed to compile, or left a torn/incomplete status file falls
-    back to running every point alone.
+    nonzero, fails with a torn/incomplete status file, or drops points
+    still runs points alone for diagnostic attribution, while recording
+    the batch failure in `failure` (when supplied) so check_model never
+    silently erases a batch-only crash or timeout.
     """
     want_wa = {k: "values" in pt and not no_wa for k, pt in wanted.items()}
     points = list(wanted)
@@ -721,11 +724,34 @@ def batch_points(stan, dj, check_bin, wanted, timeout, args=(), no_wa=False):
            + (["--wa-values"] if any(want_wa.values()) else []))
     try:
         proc, status = run_check(cmd, timeout)
-    except (subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+    except subprocess.TimeoutExpired:
+        if failure is not None:
+            failure.append(("TIMEOUT", "batch run timed out"))
         return {}
-    if (proc.returncode != 0 or status.torn
-            or not (status.compile or {}).get("ok")
+    except (ValueError, KeyError, TypeError) as exc:
+        if failure is not None:
+            failure.append(("CRASH", f"batch status error: {exc}"))
+        return {}
+    compile_ok = bool((status.compile or {}).get("ok"))
+    if (proc.returncode != 0 or status.torn or not compile_ok
             or set(status.points) != set(points)):
+        if failure is not None:
+            if proc.returncode < 0:
+                detail = f"batch killed by signal {-proc.returncode}"
+            elif status.torn:
+                detail = f"batch left torn status record (exit {proc.returncode})"
+            elif status.compile is not None and not compile_ok:
+                msg = (status.compile.get("message") or "").splitlines()[:1]
+                why = f": {msg[0]}" if msg and msg[0] else ""
+                detail = f"batch compile failed (exit {proc.returncode}){why}"
+            elif proc.returncode != 0:
+                detail = f"batch exited {proc.returncode}"
+            elif not compile_ok:
+                detail = "batch missing compile record"
+            else:
+                missing = sorted(set(points) - set(status.points))
+                detail = f"batch missing point records {missing}"
+            failure.append(("CRASH", detail))
         return {}
     ran = {}
     for k in points:
@@ -1250,14 +1276,18 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
         return (model, status, worst, worst_ulp, total, detail, notes)
 
     # Every referenced point is evaluated by one stanli_check run, which
-    # compiles the model once (batch_points). A point that run cannot
-    # settle runs alone below, exactly as it did before batching.
+    # compiles the model once (batch_points). If the batch fails (crash,
+    # signal, torn status, nonzero exit, missing points, or timeout), points
+    # still run alone below for diagnostic attribution, but the batch failure
+    # remains blocking evidence even if isolated retries succeed.
     referenced = {point: ref["points"][str(point)] for point in POINTS
                   if str(point) in ref["points"]}
     batched = {}
+    batch_failure = []
     if referenced and not os.environ.get(SINGLE_POINT_ENV, "").strip("0"):
         batched = batch_points(stan, dj, check_bin, referenced, timeout,
-                               opts.args if opts else (), no_wa)
+                               opts.args if opts else (), no_wa,
+                               failure=batch_failure)
     done = {}
     if opts:
         # One dict per point: the workers would race on a shared one.
@@ -1372,6 +1402,10 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
     if failures:
         return (model, gate_status(failures), worst, worst_ulp, total,
                 gate_detail(failures), notes)
+    if batch_failure:
+        b_status, b_detail = batch_failure[0]
+        return stop(b_status,
+                    f"{b_detail} (isolated single-point retries succeeded)")
     return (model, "OK", worst, worst_ulp, total, "", notes)
 
 

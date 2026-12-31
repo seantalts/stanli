@@ -82,6 +82,20 @@ def check_parity(
         raise AssertionError(
             f"{name}: interp != JIT\n  interp: {ok_i}\n  jit:    {ok_j}"
         )
+    if wa_values:
+        wa_i = [
+            l for l in out_i.splitlines()
+            if l.startswith("WANAMES ") or l.startswith("WAVALS ")
+        ]
+        wa_j = [
+            l for l in out_j.splitlines()
+            if l.startswith("WANAMES ") or l.startswith("WAVALS ")
+        ]
+        if not wa_i or wa_i != wa_j:
+            raise AssertionError(
+                f"{name}: write_array interp != JIT\n"
+                f"  interp: {wa_i}\n  jit:    {wa_j}"
+            )
     print(f"PASS {name} ({len(ok_i)} pts, interp==jit)")
     return ok_i, out_i
 

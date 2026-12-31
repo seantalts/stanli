@@ -164,7 +164,7 @@ POINTS = "0,1,2,3,4"
 SWITCHES = ("STANLI_DISABLE_JIT", "STANLI_JIT_FORCE", "STANLI_JIT_STATS",
             "STANLI_JIT_SYNC")
 SUMMARY = re.compile(r"stanli_jit summary: compiled=(\d+) fallback=(\d+) "
-                     r"jit_runs=\d+ interp_runs=(\d+)")
+                     r"jit_runs=(\d+) interp_runs=(\d+)")
 FALLBACK = re.compile(r"stanli_jit: stanlir island fallback=(\w+)")
 TIMEOUT = 900
 
@@ -257,6 +257,10 @@ def compare_pair(case, expected, jit, jit_status, interp, interp_status):
                 f"(exit {jit.returncode} vs {interp.returncode}):\n"
                 f"  jit:    {json.dumps(jit_norm, sort_keys=True)[:320]}\n"
                 f"  interp: {json.dumps(interp_norm, sort_keys=True)[:320]}"]
+    if interp.returncode < 0:
+        return [f"{at}: killed by signal {-interp.returncode}"]
+    if interp_status.torn or jit_status.torn:
+        return [f"{at}: torn status record (exit {interp.returncode})"]
     rejected = expected["rejected"].get(case.name)
     compile_rec = interp_status.compile or {}
     fail_msg = (compile_rec.get("message", "").split("\n")[0]
@@ -271,14 +275,18 @@ def compare_pair(case, expected, jit, jit_status, interp, interp_status):
         why = fail_msg if fail_msg is not None else (
             interp.stderr.strip()[-160:] or "-")
         return [f"{at}: exit {interp.returncode}: {why}"]
+    if not (interp_status.compile or {}).get("ok") or not interp_status.points:
+        return [f"{at}: empty or torn status record on exit 0"]
     problems = []
     stats = SUMMARY.search(jit.stderr)
     if not stats:
         return [f"{at}: the forced run printed no JIT summary"]
-    compiled, fallbacks, interp_runs = (int(x) for x in stats.groups())
+    compiled, fallbacks, jit_runs, interp_runs = (int(x) for x in stats.groups())
     reasons = sorted(set(FALLBACK.findall(jit.stderr)))
     if compiled == 0:
         problems.append(f"{at}: nothing compiled, so nothing was compared")
+    if jit_runs <= 0:
+        problems.append(f"{at}: jit_runs={jit_runs}, so no native runs executed")
     if fallbacks:
         problems.append(f"{at}: {fallbacks} programs fell back to the "
                         f"interpreter ({', '.join(reasons)})")
@@ -326,6 +334,13 @@ def check_case_batch(worker, case, data, expected):
     interp_status = check_batch.status_from_text(
         interp_raw.get("status_jsonl", ""))
     return compare_pair(case, expected, jit, jit_status, interp, interp_status)
+
+
+def worker_cpu(cpus, shard_idx, n_workers, worker_idx):
+    """Map (shard, worker) to a pinned CPU without colliding across shards."""
+    if not cpus:
+        return None
+    return cpus[(shard_idx * max(1, n_workers) + worker_idx) % len(cpus)]
 
 
 def check_model(check, case, expected, tmp, cpu):
@@ -391,7 +406,8 @@ def main():
             env = _worker_env()
             pool_workers = [
                 check_batch.BatchWorker(
-                    pinned([a.check, "--batch"], cpus[w % len(cpus)]),
+                    pinned([a.check, "--batch"],
+                           worker_cpu(cpus, i, n_workers, w)),
                     env=env)
                 for w in range(n_workers)
             ]
@@ -411,7 +427,8 @@ def main():
             with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
                 results = list(pool.map(
                     lambda k: check_model(a.check, cases[names[k]], expected,
-                                          tmp, cpus[k % len(cpus)]),
+                                          tmp,
+                                          worker_cpu(cpus, i, a.jobs, k)),
                     range(len(names))))
     problems = [p for r in results for p in r]
     rejected = sum(name in expected["rejected"] for name in names)

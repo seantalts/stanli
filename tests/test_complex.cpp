@@ -8,6 +8,7 @@
 #include <stanli/compile.hpp>
 #include <stanli/data.hpp>
 #include <stanli/message_sink.hpp>
+#include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/stanlir_runner.hpp>
 #include <stanli/stanlir_verify.hpp>
@@ -55,7 +56,8 @@ struct EvalResult {
 };
 
 EvalResult eval_both_engines(const std::string& tag, const CompiledModel& cm,
-                             const std::vector<double>& q) {
+                             const std::vector<double>& q,
+                             bool allow_nan = false) {
   expect_true(tag + ": n_unconstrained",
               cm.n_unconstrained == static_cast<int64_t>(q.size()));
   const auto& prog = cm.program.program;
@@ -75,16 +77,38 @@ EvalResult eval_both_engines(const std::string& tag, const CompiledModel& cm,
                                       out_i.empty() ? nullptr : out_i.data(),
                                       grad_i.empty() ? nullptr : grad_i.data());
 
-  ir::StanLirRunner jit(prog, /*allow_native=*/true);
-  std::vector<double> out_j(static_cast<size_t>(n_out), 0.0);
   std::vector<double> grad_j(q.size(), 0.0);
-  const double lp_j = jit.gradient(nullptr, q.empty() ? nullptr : q.data(),
-                                   out_j.empty() ? nullptr : out_j.data(),
-                                   grad_j.empty() ? nullptr : grad_j.data());
+  double lp_j = lp_i;
+  if (ir::jit_available()) {
+    ir::InterpRunner jit_runner(*prog->module, prog->ad, prog->plain_fn,
+                                prog->wa_fn);
+    ir::JitPolicy policy;
+    policy.mode = ir::JitMode::Force;
+    policy.count_runs = true;
+    ir::JitEntries e;
+    e.fwd =
+        prog->ad.fwdbwd_fn != ir::kNone ? prog->ad.fwdbwd_fn : prog->ad.fwd_fn;
+    e.bwd = prog->ad.fwdbwd_fn != ir::kNone ? ir::kNone : prog->ad.bwd_fn;
+    e.write_array = prog->wa_fn;
+    auto jit_code = ir::JitRunner::compile(*prog->module, e, policy, tag);
+    expect_true(tag + ": grad JIT compiled", jit_code && jit_code->compiled());
+    if (jit_code && jit_code->compiled()) {
+      jit_runner.set_jit(jit_code);
+      lp_j = jit_runner.gradient(q.empty() ? nullptr : q.data(), 1.0,
+                                 grad_j.empty() ? nullptr : grad_j.data());
+      expect_true(tag + ": grad JIT ran native", jit_code->jit_runs() > 0);
+    }
+  } else {
+    ir::StanLirRunner jit(prog, /*allow_native=*/true);
+    std::vector<double> out_j(static_cast<size_t>(n_out), 0.0);
+    lp_j = jit.gradient(nullptr, q.empty() ? nullptr : q.data(),
+                        out_j.empty() ? nullptr : out_j.data(),
+                        grad_j.empty() ? nullptr : grad_j.data());
+  }
 
   expect_near(tag + ": lp interp vs jit", lp_i, lp_j, 1e-13);
   for (size_t k = 0; k < q.size(); ++k) {
-    if (std::isnan(grad_i[k]) && std::isnan(grad_j[k])) continue;
+    if (allow_nan && std::isnan(grad_i[k]) && std::isnan(grad_j[k])) continue;
     if (grad_i[k] == grad_j[k]) continue;
     const double tol = 1e-13 * std::max(1e-300, std::abs(grad_i[k]));
     expect_near(tag + ": grad[" + std::to_string(k) + "] interp vs jit",
@@ -97,27 +121,47 @@ EvalResult eval_both_engines(const std::string& tag, const CompiledModel& cm,
   for (const auto& u : cm.unc_params) u.append_names(out.unc_names);
 
   if (cm.write_array && !cm.write_array->truncated) {
-    if (cm.write_array->program.program->module) {
+    const auto& wa_prog = cm.write_array->program.program;
+    if (wa_prog->module) {
       ir::VerifyError ve;
-      expect_true(
-          tag + ": wa IR valid: " + ve.message,
-          ir::verify_module(*cm.write_array->program.program->module,
-                            ir::IrStage::Core, &ve, (tag + ":wa").c_str()));
+      expect_true(tag + ": wa IR valid: " + ve.message,
+                  ir::verify_module(*wa_prog->module, ir::IrStage::Core, &ve,
+                                    (tag + ":wa").c_str()));
     }
     out.wa_names = CompiledModel::csv_names(cm.write_array->columns);
     int64_t n_cols = 0;
     for (const auto& c : cm.write_array->columns) n_cols += c.len;
     out.write_array.assign(static_cast<size_t>(n_cols), 0.0);
     std::vector<double> wa_jit(static_cast<size_t>(n_cols), 0.0);
-    ir::StanLirRunner wa_i(cm.write_array->program.program, false);
-    ir::StanLirRunner wa_j(cm.write_array->program.program, true);
+    ir::StanLirRunner wa_i(wa_prog, false);
     wa_i.write_array(
         q.empty() ? nullptr : q.data(),
         out.write_array.empty() ? nullptr : out.write_array.data());
-    wa_j.write_array(q.empty() ? nullptr : q.data(),
-                     wa_jit.empty() ? nullptr : wa_jit.data());
+    if (ir::jit_available() && wa_prog->wa_fn != ir::kNone) {
+      ir::InterpRunner wa_runner(*wa_prog->module, wa_prog->ad,
+                                 wa_prog->plain_fn, wa_prog->wa_fn);
+      ir::JitPolicy policy;
+      policy.mode = ir::JitMode::Force;
+      policy.count_runs = true;
+      ir::JitEntries e;
+      e.write_array = wa_prog->wa_fn;
+      auto wa_code =
+          ir::JitRunner::compile(*wa_prog->module, e, policy, tag + ":wa");
+      expect_true(tag + ": wa JIT compiled", wa_code && wa_code->compiled());
+      if (wa_code && wa_code->compiled()) {
+        wa_runner.set_jit(wa_code);
+        wa_runner.write_array(q.empty() ? nullptr : q.data(),
+                              wa_jit.empty() ? nullptr : wa_jit.data());
+        expect_true(tag + ": wa JIT ran native", wa_code->jit_runs() > 0);
+      }
+    } else {
+      ir::StanLirRunner wa_j(wa_prog, true);
+      wa_j.write_array(q.empty() ? nullptr : q.data(),
+                       wa_jit.empty() ? nullptr : wa_jit.data());
+    }
     for (size_t k = 0; k < out.write_array.size(); ++k) {
-      if (std::isnan(out.write_array[k]) && std::isnan(wa_jit[k])) continue;
+      if (allow_nan && std::isnan(out.write_array[k]) && std::isnan(wa_jit[k]))
+        continue;
       if (out.write_array[k] == wa_jit[k]) continue;
       const double tol = 1e-13 * std::max(1e-300, std::abs(out.write_array[k]));
       expect_near(tag + ": wa[" + std::to_string(k) + "] interp vs jit",
@@ -721,7 +765,7 @@ void test_p1_edge_cases() {
       R"({"ai": [2, 5, 7], "rt": [{"1": 1.0, "2": 2}, {"1": 3.0, "2": 4}]})";
   CompiledModel cm = compile_stan_model("p1_edges", code, data);
   const std::vector<double> q = {0.6, -0.8, 0.3, 0.4, -0.5, 1.2};
-  EvalResult res = eval_both_engines("p1_edges", cm, q);
+  EvalResult res = eval_both_engines("p1_edges", cm, q, /*allow_nan=*/true);
 
   const C z(0.6, -0.8), v0(0.3, 0.4), v1(-0.5, 1.2);
   const double ref_lp = -0.25 * std::norm(z) -
@@ -1189,7 +1233,8 @@ void test_c99_kahan_probes() {
       "sin711": [1e-300, 711.0]
     })";
     CompiledModel cm = compile_stan_model("r3_numerics", code, data);
-    EvalResult res = eval_both_engines("r3_numerics", cm, {0.0});
+    EvalResult res =
+        eval_both_engines("r3_numerics", cm, {0.0}, /*allow_nan=*/true);
     // wa: a(0), d_ov(1,2), d_inf(3,4), sq_mix(5,6), ath_p(7,8), at_p(9,10),
     //     ex_hi(11,12), sn_hi(13,14), sq_minf_nan(15,16), asn_pinf(17,18),
     //     asn_minf(19,20).

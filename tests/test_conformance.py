@@ -528,14 +528,25 @@ class ConstructCatalogTests(unittest.TestCase):
                     if case.id == "stanc3.reduction-autodiff-levels")
         self.assertIn("exact sum", case.divergent_points[1])
 
-        def outcome(index, status):
-            return OutcomeComparison(status, status.value,
-                                     {"point_index": index})
+        def outcome(index, status, *, comp=None, reason=None,
+                    stanli_names=("a",), ref_names=("a",)):
+            details = {"point_index": index}
+            if status == ResultStatus.MISMATCH and comp is not None:
+                details["comparison"] = comp
+                details["stanli"] = {"output_names": list(stanli_names)}
+                details["reference"] = {"output_names": list(ref_names)}
+            return OutcomeComparison(status, reason or status.value, details)
 
+        in_scope = {
+            "agrees": False, "compared": 3, "worst_abs": 1.0,
+            "worst_relative": 0.5, "worst_ulp": 100, "worst_path": "outputs[0]",
+            "reason": "outputs[0]: 1 absolute", "failed_paths": ["outputs[0]"],
+            "shape_mismatch": False,
+        }
         applied = _apply_divergent_points(case, [
             outcome(0, ResultStatus.VERIFIED),
-            outcome(1, ResultStatus.MISMATCH),
-            outcome(2, ResultStatus.MISMATCH)])
+            outcome(1, ResultStatus.MISMATCH, comp=in_scope),
+            outcome(2, ResultStatus.MISMATCH, comp=in_scope)])
         self.assertEqual([item.status for item in applied],
                          [ResultStatus.VERIFIED, ResultStatus.VERIFIED,
                           ResultStatus.MISMATCH])
@@ -548,6 +559,102 @@ class ConstructCatalogTests(unittest.TestCase):
         crashed = _apply_divergent_points(case, [
             outcome(1, ResultStatus.CRASHED)])
         self.assertEqual(crashed[0].status, ResultStatus.CRASHED)
+
+    def test_divergent_points_reject_structural_and_unrelated_lane_corruption(self):
+        catalog = load_construct_catalog(DEFAULT_CONSTRUCTS, REPO)
+        grad_case = next(case for case in catalog.cases
+                         if case.id == "stanc3.dynamic-container-sizes")
+        self.assertEqual(grad_case.divergent_lanes[1],
+                         ("gradient[0]", "gradient[1]"))
+
+        # 1. Output names mismatch (no numeric comparison) MUST stay MISMATCH.
+        bad_names = OutcomeComparison(
+            ResultStatus.MISMATCH,
+            "Constrained output names or order disagree.",
+            {"point_index": 1,
+             "stanli": {"output_names": ["x", "y"]},
+             "reference": {"output_names": ["y", "x"]}})
+        self.assertEqual(
+            _apply_divergent_points(grad_case, [bad_names])[0].status,
+            ResultStatus.MISMATCH)
+
+        # 2. Shape mismatch MUST stay MISMATCH.
+        bad_shape = OutcomeComparison(
+            ResultStatus.MISMATCH,
+            "shape mismatch: stanli (2,), reference (3,)",
+            {"point_index": 1,
+             "comparison": {"agrees": False, "compared": 0,
+                            "worst_abs": float("inf"),
+                            "worst_relative": float("inf"),
+                            "worst_ulp": None, "worst_path": "outputs",
+                            "reason": "shape mismatch: stanli (2,), reference (3,)",
+                            "failed_paths": ["outputs"],
+                            "shape_mismatch": True}})
+        self.assertEqual(
+            _apply_divergent_points(grad_case, [bad_shape])[0].status,
+            ResultStatus.MISMATCH)
+
+        # 3. Corrupted unrelated lane (value or gradient[2] or NaN) MUST stay MISMATCH.
+        bad_val = OutcomeComparison(
+            ResultStatus.MISMATCH,
+            "value: 1e90 absolute",
+            {"point_index": 1,
+             "comparison": {"agrees": False, "compared": 4,
+                            "worst_abs": 1e90, "worst_relative": 1e90,
+                            "worst_ulp": 99999, "worst_path": "value",
+                            "reason": "value: 1e90 absolute",
+                            "failed_paths": ["value", "gradient[0]"],
+                            "shape_mismatch": False}})
+        res_val = _apply_divergent_points(grad_case, [bad_val])[0]
+        self.assertEqual(res_val.status, ResultStatus.MISMATCH)
+        self.assertIn("outside cataloged divergent_lanes", res_val.reason)
+
+        bad_nan = OutcomeComparison(
+            ResultStatus.MISMATCH,
+            "gradient[0]: NaN outside an explicit semantic expectation",
+            {"point_index": 1,
+             "comparison": {"agrees": False, "compared": 4,
+                            "worst_abs": float("inf"),
+                            "worst_relative": float("inf"),
+                            "worst_ulp": None, "worst_path": "gradient[0]",
+                            "reason": "gradient[0]: NaN outside an explicit semantic expectation",
+                            "failed_paths": ["gradient[0]"],
+                            "shape_mismatch": False}})
+        self.assertEqual(
+            _apply_divergent_points(grad_case, [bad_nan])[0].status,
+            ResultStatus.MISMATCH)
+
+        # 4. Mixed finite + NaN/Inf failure on allowed lanes MUST stay MISMATCH
+        # even though the first failing lane is finite and worst_ulp is numeric.
+        for bad_val_nonfinite in (float("nan"), float("inf")):
+            with self.subTest(bad_val=bad_val_nonfinite):
+                ref_obs = Observation(True, 0.0, (1.0, 1.0))
+                got_obs = Observation(True, 0.0, (2.0, bad_val_nonfinite))
+                mixed = compare_observations(
+                    got_obs, ref_obs, Expectation(), Gate(max_ulp=10))
+                self.assertEqual(mixed.status, ResultStatus.MISMATCH)
+                self.assertTrue(mixed.details["comparison"]["nonfinite_mismatch"])
+                self.assertIsNotNone(mixed.details["comparison"]["worst_ulp"])
+                mixed = dataclasses.replace(
+                    mixed, details={**mixed.details, "point_index": 1})
+                res_mixed = _apply_divergent_points(grad_case, [mixed])[0]
+                self.assertEqual(res_mixed.status, ResultStatus.MISMATCH)
+                self.assertIn("non-finite", res_mixed.reason)
+
+        # 4. In-scope finite divergence on gradient[0]/gradient[1] passes.
+        ok_grad = OutcomeComparison(
+            ResultStatus.MISMATCH,
+            "gradient[1]: 1e-16 absolute",
+            {"point_index": 1,
+             "comparison": {"agrees": False, "compared": 4,
+                            "worst_abs": 1e-16, "worst_relative": 1e-15,
+                            "worst_ulp": 47, "worst_path": "gradient[1]",
+                            "reason": "gradient[1]: 1e-16 absolute",
+                            "failed_paths": ["gradient[0]", "gradient[1]"],
+                            "shape_mismatch": False}})
+        self.assertEqual(
+            _apply_divergent_points(grad_case, [ok_grad])[0].status,
+            ResultStatus.VERIFIED)
 
     def test_catalog_validates_propto_value_offset(self):
         with tempfile.TemporaryDirectory() as tmp:

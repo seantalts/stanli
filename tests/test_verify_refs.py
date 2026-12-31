@@ -768,15 +768,57 @@ class BatchedPointsTest(unittest.TestCase):
                 'else echo "OK -3.5 1 -2"; fi')
         self.assertEqual(self.assert_lossless(body, ref)[1], "OK")
 
-    def test_missing_point_records_rerun_every_point_alone(self):
-        # Every block printed, but the run stopped before it wrote its point
-        # records: nothing says the values on stdout are the whole story.
+    def test_missing_point_records_rerun_every_point_alone_and_still_fail(self):
+        # Every block printed, but the batch run stopped before writing point 2's
+        # record. Single-point retries run for diagnostic attribution, and the
+        # batch failure remains blocking evidence instead of turning green.
         body = ('echo "OK -3.5 1 -2"\n'
                 'if [ -n "$points" ] && [ "$point" = 2 ]; then exit 0; fi')
         result, runs = self.replay(body)
-        self.assertEqual(result[1], "OK")
+        self.assertEqual(result[1], "CRASH")
+        self.assertIn("batch missing point records [2]", result[5])
         self.assertEqual(self.kinds(runs),
                          ["batch 0,1,2", "point 0", "point 1", "point 2"])
+
+    def test_batch_only_crash_on_second_eval_is_never_erased(self):
+        # Stub crashes (SIGSEGV / exit 3 / torn status) ONLY during --points
+        # multi-eval on the 2nd point, while every isolated --point run succeeds.
+        for kind, fail_snippet, expected in (
+            ("sigsegv", 'kill -SEGV $$', "signal 11"),
+            ("nonzero", 'exit 3', "exited 3"),
+            ("torn", 'printf "{" >> "$status"; exit 0', "torn status"),
+        ):
+            with self.subTest(kind=kind):
+                body = ('if [ -n "$points" ] && [ "$point" = 1 ]; then '
+                        + fail_snippet + '; fi\n'
+                        'echo "OK -3.5 1 -2"')
+                result, runs = self.replay(body)
+                self.assertEqual(result[1], "CRASH")
+                self.assertIn(expected, result[5])
+                self.assertIn("isolated single-point retries succeeded",
+                              result[5])
+                self.assertEqual(
+                    self.kinds(runs),
+                    ["batch 0,1,2", "point 0", "point 1", "point 2"])
+
+    def test_batch_only_compile_failure_is_never_erased(self):
+        # Batch exits 1 with compile.ok=False, while isolated single-point runs
+        # compile and succeed: check_model must surface the batch failure.
+        head = (
+            'if [ -n "$points" ]; then\n'
+            '  printf \'{"record": "compile", "ok": false, "stage": "model", '
+            '"error": "compile_error", "message": "batch-only compile fail"}\\n\' > "$status"\n'
+            '  exit 1\n'
+            'fi\n'
+        )
+        result, runs = self.replay('echo "OK -3.5 1 -2"', head=head)
+        self.assertEqual(result[1], "CRASH")
+        self.assertIn("batch compile failed", result[5])
+        self.assertIn("batch-only compile fail", result[5])
+        self.assertIn("isolated single-point retries succeeded", result[5])
+        self.assertEqual(
+            self.kinds(runs),
+            ["batch 0,1,2", "point 0", "point 1", "point 2"])
 
     def test_a_torn_status_record_reruns_every_point_alone(self):
         # The run dies at point 2 while it writes a status record, and

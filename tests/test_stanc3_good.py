@@ -338,6 +338,129 @@ class ClassifyTest(unittest.TestCase):
                          "cmdstan_timeout")
         self.assertEqual(self.classify(ref_ok(), (-11, "", ""))[0], "crashed")
 
+    def test_crash_or_torn_overrides_compile_failure(self):
+        # A process that wrote a compile_error record and then died with -11
+        # or left a torn status stream MUST classify as crashed, never
+        # unsupported / data_rejected / stanc_rejected.
+        comp_fail = failed("compile_error")
+        self.assertEqual(
+            self.classify(ref_ok(), (-11, "", ""), (), comp_fail)[0],
+            "crashed")
+        self.assertEqual(
+            self.classify({"outcome": "stanc_fail", "message": "x"},
+                          (-11, "", ""), (), comp_fail)[0],
+            "crashed")
+        torn_fail = check_status.CheckStatus(
+            {"record": "compile", "ok": False, "stage": "model",
+             "error": "domain_error", "message": "bad"}, {}, torn=True)
+        self.assertEqual(
+            self.classify({"outcome": "data_fail", "message": "bad"},
+                          (1, "", ""), (), torn_fail)[0],
+            "crashed")
+
+    def test_ok_missing_or_all_nan_does_not_match_named_throw(self):
+        ref = ref_ok()
+        ref["points"]["1"] = {"threw": "Exception: normal_lpdf: Scale is -1"}
+        # ok=True with all-NaN lp_grad must NOT satisfy a named CmdStan throw.
+        pts_nan = all_points("OK -1 0.5")
+        pts_nan[1] = ("OK nan nan", [])
+        status, bad, details = self.classify(ref, stanli(pts_nan))
+        self.assertEqual((status, bad), ("points", {"1": "one_side_threw"}))
+        self.assertTrue(any("all-NaN" in d for d in details), details)
+        # ok=True with missing/empty lp_grad must NOT satisfy a throw or NaN ref.
+        run, st = stanli(all_points("OK -1 0.5"))
+        st.points[1] = {"record": "point", "point": 1, "ok": True}
+        status2, bad2, _ = self.classify(ref, (run, st))
+        self.assertEqual((status2, bad2), ("points", {"1": "one_side_threw"}))
+        ref_nan = ref_ok(lp_grad=("nan", "nan"))
+        run3, st3 = stanli(all_points("OK nan nan"))
+        st3.points[1] = {"record": "point", "point": 1, "ok": True}
+        status3, bad3, _ = self.classify(ref_nan, (run3, st3))
+        self.assertEqual((status3, bad3), ("points", {"1": "one_side_threw"}))
+
+    def test_allowed_mismatches_lp_grad_1_onwards_rejects_corrupted_lp(self):
+        # "lp_grad[1:]" permits gradient mismatches (k >= 1) and rejects lp_grad[0].
+        entry = {
+            "points": {"2": "mismatch"},
+            "allowed_mismatches": ["lp_grad[1:]"],
+            "cause": "nan grad",
+        }
+        self.assertIsNone(g.ledger_verdict(
+            "points", {"2": "mismatch"}, entry,
+            ["point 2: lp_grad[1] stanli=0 CmdStan=nan rel=inf",
+             "point 2: lp_grad[42] stanli=0 CmdStan=nan rel=inf"]))
+        bad_lp = g.ledger_verdict(
+            "points", {"2": "mismatch"}, entry,
+            ["point 2: lp_grad[0] stanli=1e90 CmdStan=0 rel=inf"])
+        self.assertIsNotNone(bad_lp)
+        self.assertIn("REGRESSED", bad_lp)
+        # validate_ledger rejects broad "lp_grad[" prefix.
+        probs = g.validate_ledger(
+            {"m.stan": {"points": {"2": "mismatch"},
+                        "allowed_mismatches": ["lp_grad["],
+                        "cause": "broad"}},
+            {"m.stan"}, g.DIVERGES[1:], g.POINT_VERDICTS[2:])
+        self.assertTrue(any("lp_grad[1:]" in p for p in probs), probs)
+        # Real ledger entries for laplace_functionals and laplace_poisson_log
+        # reject injected lp_grad[0] = 1e90.
+        ledger = json.loads((REPO / "tests/stanc3_good/ledger.json").read_text())
+        for model, pt in (("code-gen/laplace_functionals.stan", "4"),
+                          ("code-gen/laplace_poisson_log.stan", "3")):
+            e = ledger[model]
+            res = g.ledger_verdict(
+                "points", dict(e["points"]), e,
+                [f"point {pt}: lp_grad[0] stanli=1e90 CmdStan=-47 rel=inf"])
+            self.assertIsNotNone(res, model)
+            self.assertIn("REGRESSED", res, model)
+
+    def test_verify_decomp_invariant_rejects_rank_collapsed_eigenbasis(self):
+        # Zero 6x6 complex matrix: 6 copies of e_1 have unit norm and A*V == 0,
+        # but rank 1 < reference rank 6 -> MUST FAIL for both eigen & eigenvectors.
+        n = 6
+
+        def make_wa(mat_prefix, V_cols, include_d=False):
+            names, vals = [], []
+            for c in range(n):
+                for r in range(n):
+                    names += [f"p_cmatrix.{r+1}.{c+1}.real",
+                              f"p_cmatrix.{r+1}.{c+1}.imag"]
+                    vals += ["0", "0"]
+            for c in range(n):
+                for r in range(n):
+                    v = V_cols[c][r]
+                    names += [f"{mat_prefix}.{r+1}.{c+1}.real",
+                              f"{mat_prefix}.{r+1}.{c+1}.imag"]
+                    vals += [repr(v.real), repr(v.imag)]
+            if include_d:
+                for i in range(n):
+                    names += [f"tp_eigendec:2.{i+1}.real",
+                              f"tp_eigendec:2.{i+1}.imag"]
+                    vals += ["0", "0"]
+            return {"names": names, "values": vals}
+
+        eye_cols = [[1.0 + 0j if r == c else 0j for r in range(n)]
+                    for c in range(n)]
+        e1_cols = [[1.0 + 0j if r == 0 else 0j for r in range(n)]
+                   for _ in range(n)]
+        # Valid identity basis passes both eigen and eigenvectors.
+        _, errs_ok_e = g.verify_decomp_invariant(
+            "eigen", make_wa("tp_eigendec:1", eye_cols, True),
+            make_wa("tp_eigendec:1", eye_cols, True))
+        self.assertEqual(errs_ok_e, [])
+        _, errs_ok_v = g.verify_decomp_invariant(
+            "eigenvectors", make_wa("transformed_param_matrix", eye_cols),
+            make_wa("transformed_param_matrix", eye_cols))
+        self.assertEqual(errs_ok_v, [])
+        # Collapsed 6 copies of e_1 MUST FAIL both.
+        _, errs_bad_e = g.verify_decomp_invariant(
+            "eigen", make_wa("tp_eigendec:1", eye_cols, True),
+            make_wa("tp_eigendec:1", e1_cols, True))
+        self.assertTrue(any("rank" in e for e in errs_bad_e), errs_bad_e)
+        _, errs_bad_v = g.verify_decomp_invariant(
+            "eigenvectors", make_wa("transformed_param_matrix", eye_cols),
+            make_wa("transformed_param_matrix", e1_cols))
+        self.assertTrue(any("rank" in e for e in errs_bad_v), errs_bad_v)
+
 
 class LedgerTest(unittest.TestCase):
     def classify(self, ref, pair, unstable=(), status=None,

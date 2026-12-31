@@ -75,6 +75,19 @@ class Pinning(unittest.TestCase):
                  if isinstance(node, ast.Call) for k in node.keywords]
         self.assertNotIn("preexec_fn", names)
 
+    def test_worker_cpu_spreads_shards_across_affinity_mask(self):
+        cpus = [2, 5, 8, 11]
+        # --shard I/4 --jobs 1 should land on 4 distinct CPUs, not all on cpus[0].
+        got_single = [check_jit_bits.worker_cpu(cpus, s, 1, 0) for s in range(4)]
+        self.assertEqual(got_single, [2, 5, 8, 11])
+        # --shard I/2 --jobs 2 should give shard 0 -> [2, 5] and shard 1 -> [8, 11].
+        got_multi = [
+            [check_jit_bits.worker_cpu(cpus, s, 2, w) for w in range(2)]
+            for s in range(2)
+        ]
+        self.assertEqual(got_multi, [[2, 5], [8, 11]])
+        self.assertIsNone(check_jit_bits.worker_cpu([None], 3, 1, 0))
+
 
 class FixtureEligibility(unittest.TestCase):
     def _write_fixture(self, root, name, stan, data=None):
@@ -123,6 +136,71 @@ class EmptySelection(unittest.TestCase):
                 with self.assertRaises(SystemExit) as ctx:
                     check_jit_bits.main()
             self.assertIn("empty model selection", str(ctx.exception))
+
+
+class ComparePair(unittest.TestCase):
+    def test_requires_positive_jit_runs_and_nonempty_status(self):
+        import check_status
+        expected = {"rejected": {}, "drift": {}}
+        ok_status = check_status.CheckStatus(
+            compile={"record": "compile", "ok": True},
+            points={0: {"record": "point", "point": 0, "ok": True, "lp_grad": ["-1", "0"]}},
+        )
+        empty_status = check_status.CheckStatus(compile=None, points={})
+        jit_zero = subprocess.CompletedProcess(
+            [], 0, "", "stanli_jit summary: compiled=1 fallback=0 jit_runs=0 interp_runs=0\n"
+        )
+        jit_ok = subprocess.CompletedProcess(
+            [], 0, "", "stanli_jit summary: compiled=1 fallback=0 jit_runs=5 interp_runs=0\n"
+        )
+        interp = subprocess.CompletedProcess([], 0, "", "")
+
+        probs_zero = check_jit_bits.compare_pair(
+            Case(), expected, jit_zero, ok_status, interp, ok_status
+        )
+        self.assertTrue(any("jit_runs=0" in p for p in probs_zero), probs_zero)
+
+        probs_empty = check_jit_bits.compare_pair(
+            Case(), expected, jit_ok, empty_status, interp, empty_status
+        )
+        self.assertTrue(any("empty or torn" in p for p in probs_empty), probs_empty)
+
+        self.assertEqual(
+            check_jit_bits.compare_pair(Case(), expected, jit_ok, ok_status, interp, ok_status),
+            [],
+        )
+
+    def test_expected_rejection_still_fails_on_signal_or_torn_status(self):
+        import check_status
+        expected = {"rejected": {"m": "unsupported op"}, "drift": {}}
+        fail_status = check_status.CheckStatus(
+            compile={"record": "compile", "ok": False, "message": "unsupported op"},
+            points={},
+        )
+        torn_fail_status = check_status.CheckStatus(
+            compile={"record": "compile", "ok": False, "message": "unsupported op"},
+            points={},
+            torn=True,
+        )
+        sig_proc = subprocess.CompletedProcess([], -11, "", "")
+        exit1_proc = subprocess.CompletedProcess([], 1, "", "")
+
+        probs_sig = check_jit_bits.compare_pair(
+            Case(), expected, sig_proc, fail_status, sig_proc, fail_status
+        )
+        self.assertTrue(any("signal 11" in p for p in probs_sig), probs_sig)
+
+        probs_torn = check_jit_bits.compare_pair(
+            Case(), expected, exit1_proc, torn_fail_status, exit1_proc, torn_fail_status
+        )
+        self.assertTrue(any("torn status" in p for p in probs_torn), probs_torn)
+
+        self.assertEqual(
+            check_jit_bits.compare_pair(
+                Case(), expected, exit1_proc, fail_status, exit1_proc, fail_status
+            ),
+            [],
+        )
 
 
 if __name__ == "__main__":

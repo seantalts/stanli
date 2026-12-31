@@ -1774,12 +1774,13 @@ static void test_ordered_logistic_glm_data_x_edges() {
     for (int i = 0; i < 5; ++i)
       expect_eq_or_both_nan("olglm recover grad", g1[i], g0[i]);
 
+    const Executor& base_ex = ex.executor();
     std::vector<std::thread> threads;
     double tv[4] = {};
     double tg[4][5] = {};
     for (int t = 0; t < 4; ++t) {
       threads.emplace_back([&, t] {
-        Executor copy(ex.executor());
+        Executor copy(base_ex);
         load_base(copy);
         for (int iter = 0; iter < 50; ++iter) tv[t] = copy.gradient(tg[t]);
       });

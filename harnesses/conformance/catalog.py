@@ -27,6 +27,7 @@ CASE_FIELDS = frozenset({
     "census_reason",
     "numeric_policy",
     "divergent_points",
+    "divergent_lanes",
     "expected_refusal",
     "propto_value_offset",
     "propto_value_offset_reason",
@@ -55,6 +56,8 @@ class ConstructCase:
     expected_refusal: Optional[str] = None
     propto_value_offset: Optional[float] = None
     propto_value_offset_reason: Optional[str] = None
+    divergent_lanes: Mapping[int, Tuple[str, ...]] = dataclasses.field(
+        default_factory=dict)
 
     @property
     def case_id(self) -> str:
@@ -88,6 +91,8 @@ class ConstructCase:
             "numeric_policy": self.numeric_policy,
             "divergent_points": {str(index): cause for index, cause
                                  in sorted(self.divergent_points.items())},
+            "divergent_lanes": {str(index): list(lanes) for index, lanes
+                                in sorted(self.divergent_lanes.items())},
             "expected_refusal": self.expected_refusal,
             "propto_value_offset": self.propto_value_offset,
             "propto_value_offset_reason": self.propto_value_offset_reason,
@@ -182,6 +187,33 @@ def _divergent_points(raw: object, label: str) -> Dict[int, str]:
     return divergent
 
 
+def _divergent_lanes(raw: object, divergent_points: Mapping[int, str],
+                     label: str) -> Dict[int, Tuple[str, ...]]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise CatalogError(
+            f"{label}: divergent_lanes must map point indices to lane lists")
+    out: Dict[int, Tuple[str, ...]] = {}
+    for key, lanes in raw.items():
+        if not str(key).isdigit():
+            raise CatalogError(
+                f"{label}: divergent_lanes key {key!r} is not a point index")
+        idx = int(key)
+        if idx not in divergent_points:
+            raise CatalogError(
+                f"{label}: divergent_lanes point {idx} is not in "
+                "divergent_points")
+        if (not isinstance(lanes, list) or not lanes
+                or any(not isinstance(p, str) or not p.strip()
+                       for p in lanes)):
+            raise CatalogError(
+                f"{label}: divergent_lanes point {idx} needs a non-empty list "
+                "of lane prefixes")
+        out[idx] = tuple(p.strip() for p in lanes)
+    return out
+
+
 def load_construct_catalog(path: pathlib.Path,
                            repo: pathlib.Path) -> ConstructCatalog:
     path = pathlib.Path(path)
@@ -270,6 +302,9 @@ def load_construct_catalog(path: pathlib.Path,
             raise CatalogError(
                 f"construct case {case_id}: divergent_points requires a "
                 "numeric or write_array gate")
+        divergent_lanes = _divergent_lanes(row.get("divergent_lanes"),
+                                           divergent,
+                                           f"construct case {case_id}")
         raw_offset = row.get("propto_value_offset")
         propto_value_offset: Optional[float] = None
         if raw_offset is not None:
@@ -360,7 +395,7 @@ def load_construct_catalog(path: pathlib.Path,
             case_id, category, description, source_path, data_path, gate,
             expected_accept, phase, exception, points, profile, census_reason,
             numeric_policy, source_sha, data_sha, divergent, expected_refusal,
-            propto_value_offset, propto_value_offset_reason))
+            propto_value_offset, propto_value_offset_reason, divergent_lanes))
     ids = [case.id for case in cases]
     duplicates = sorted(case_id for case_id in set(ids)
                         if ids.count(case_id) > 1)

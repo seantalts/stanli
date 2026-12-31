@@ -310,7 +310,7 @@ def bundled_sources(repo: pathlib.Path, compiled: list[str]) -> list[str]:
     """
     repo_root = repo.resolve()
     out: list[str] = []
-    seen: set[str] = set()
+    owners: dict[str, str] = {}
     visited: set[str] = set()
     stack = list(reversed(compiled))
     while stack:
@@ -325,10 +325,13 @@ def bundled_sources(repo: pathlib.Path, compiled: list[str]) -> list[str]:
                                  source.read_text(), re.MULTILINE):
             resolved = (source.parent / member).resolve()
             rel = resolved.relative_to(repo_root).as_posix()
-            if rel not in seen:
-                seen.add(rel)
-                out.append(rel)
-                stack.append(rel)
+            if rel in owners:
+                raise PackagingError(
+                    f"duplicate bundled source {rel!r} included by both "
+                    f"{owners[rel]!r} and {path!r}")
+            owners[rel] = path
+            out.append(rel)
+            stack.append(rel)
     return out
 
 

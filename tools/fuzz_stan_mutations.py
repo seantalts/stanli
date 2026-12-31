@@ -2029,26 +2029,27 @@ class StanliLib:
                     continue
                 ad_g = [grad[i] for i in range(p)]
                 for i in range(p):
-                    if not math.isfinite(ad_g[i]):
-                        continue
+                    ad_finite = math.isfinite(ad_g[i])
                     # Skip when |lp| is so large that IEEE-754 double roundoff
                     # overwhelms the O(eps) central-difference numerator.
                     ulp_noise = max(1.0, abs(lp.value)) * 2.220446049250313e-16 / eps
-                    if ulp_noise > 1e-3 * max(1.0, abs(ad_g[i])):
+                    if ad_finite and ulp_noise > 1e-3 * max(1.0, abs(ad_g[i])):
                         continue
                     fd1, fd_err = _central_fd_one(self, m, theta, i, eps)
                     if fd_err is not None:
                         return False, fd_err, checked
                     if fd1 is None or not math.isfinite(fd1):
                         continue
-                    passed, skipped = fd_check_pair(
-                        ad_g[i], fd1, fd1, rel_tol, lp_abs=abs(lp.value), eps=eps
-                    )
-                    if passed and not skipped:
-                        checked += 1
-                        continue
+                    if ad_finite:
+                        passed, skipped = fd_check_pair(
+                            ad_g[i], fd1, fd1, rel_tol, lp_abs=abs(lp.value), eps=eps
+                        )
+                        if passed and not skipped:
+                            checked += 1
+                            continue
                     # Step-halving kink check: if the point straddles a branch
                     # jump (e.g. `if (p > 0)`), fd(eps) and fd(eps/2) disagree.
+                    # Also verifies consistent finite FD when AD is NaN/Inf.
                     fd2, fd_err2 = _central_fd_one(self, m, theta, i, eps * 0.5)
                     if fd_err2 is not None:
                         return False, fd_err2, checked
@@ -2810,6 +2811,16 @@ def fd_check_pair(
 ) -> tuple[bool, bool]:
     """Pure decision helper returning (passed, skipped_for_kink_or_roundoff)."""
     roundoff = max(1.0, lp_abs) * 2.220446049250313e-16 / eps
+    if not math.isfinite(ad_val):
+        if not (math.isfinite(fd_full) and math.isfinite(fd_half)):
+            return True, True
+        fd_scale = max(1.0, abs(fd_full), abs(fd_half))
+        if roundoff > 1e-3 * fd_scale:
+            return True, True
+        if abs(fd_full - fd_half) > 1e-3 * fd_scale:
+            return True, True
+        # Consistent, finite FD derivative contradicts non-finite AD (NaN/Inf).
+        return False, False
     if roundoff > 1e-3 * max(1.0, abs(ad_val)):
         return True, True
     scale = max(1.0, abs(ad_val), abs(fd_full))
@@ -3679,6 +3690,13 @@ def main(argv=None) -> int:
                     )
                 )
                 saved_repro = saved_repro or meta_saved
+            if meta_target > 0 and meta_checked_pairs == 0 and not meta_fails and not compiler_crashes:
+                line = (
+                    f"FAIL_META_EMPTY no metamorphic pairs checked "
+                    f"(target={meta_target}, generated={len(meta_entries)})"
+                )
+                print(line, flush=True)
+                meta_fails.append(line)
             print(
                 f"fuzz_stan_mutations: meta_ops={json.dumps(meta_op_counts, sort_keys=True)}",
                 flush=True,

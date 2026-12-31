@@ -32,19 +32,23 @@ FORBIDDEN=(
 
 EXTRA_FLAGS=()
 if command -v ccache >/dev/null 2>&1; then
-  EXTRA_FLAGS+=(-DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
+  EXTRA_FLAGS+=(-DCMAKE_C_COMPILER_LAUNCHER=ccache
+                -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
 fi
 
 # Building the object libraries compiles everything the shared library
-# links without linking it (and so without the embedded compiler).
+# links without linking it (and so without the embedded compiler). Also
+# build sundials so the STANLI_FIXED_NVECTOR_SOURCES C units compiled
+# inside it are checked under STANLI_NO_STDIO.
 OBJECT_TARGETS=(stanli_ir_objects stanli_runtime_objects stanli_capi_objects
                 stanli_tbb_stub)
 cmake -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+  -DCMAKE_C_FLAGS="-DSTANLI_NO_STDIO -DNDEBUG" \
   -DCMAKE_CXX_FLAGS="-DSTANLI_NO_STDIO -DNDEBUG" \
   ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
 jobs=$(tools/build_jobs.sh)
-cmake --build "$BUILD_DIR" --target "${OBJECT_TARGETS[@]}" veclift veclift_blas \
+cmake --build "$BUILD_DIR" --target "${OBJECT_TARGETS[@]}" sundials veclift veclift_blas \
   --parallel "$jobs"
 
 # A symbol is forbidden if either the raw nm name or that name with one
@@ -85,7 +89,8 @@ check_imports() {
 }
 
 object_dirs=("$BUILD_DIR/libs/veclift/CMakeFiles/veclift.dir"
-             "$BUILD_DIR/libs/veclift/CMakeFiles/veclift_blas.dir")
+             "$BUILD_DIR/libs/veclift/CMakeFiles/veclift_blas.dir"
+             "$BUILD_DIR/CMakeFiles/sundials.dir/runtime/kernels")
 for target in "${OBJECT_TARGETS[@]}"; do
   object_dirs+=("$BUILD_DIR/CMakeFiles/$target.dir")
 done

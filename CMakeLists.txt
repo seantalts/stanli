@@ -487,8 +487,8 @@ target_link_libraries(stanli_ir_objects PRIVATE stanmath)
 # block_math.cpp (not stanmath INTERFACE) so external Stan Math/Services
 # callers keep their default flags. Assumes the standard masked-FP-exception
 # environment; clang already defaults to -fno-trapping-math.
-set_source_files_properties(runtime/src/block_math.cpp PROPERTIES
-                            COMPILE_OPTIONS -fno-trapping-math)
+set_property(SOURCE runtime/src/block_math.cpp APPEND PROPERTY
+             COMPILE_OPTIONS -fno-trapping-math)
 # On Linux x86-64 (GCC/Clang), align functions to 64 bytes and loops to 32
 # bytes across the hot matrix, elementwise, density, GLM, and block_math
 # kernels to reduce front-end fetch/decode stalls from linker placement.
@@ -2106,7 +2106,7 @@ if(STANLI_EMBED_OBJECT OR STANLI_PORTABLE_COMPILER)
   stanli_add_test(test_bounded_containers)
   stanli_test_stanc(test_bounded_containers)
   set_tests_properties(test_bounded_containers PROPERTIES ENVIRONMENT
-                       "STANLI_VERIFY_IR=1;STANLI_POISON_SCRATCH=1")
+                       "STANLI_VERIFY_IR=1;STANLI_POISON_SCRATCH=1;STANLI_REQUIRE_FULL_ACCEPTANCE=1")
   # Runtime solver controls, callback args, DAE times, map_rect int data,
   # nested/standalone/reduce_sum solvers, and @vjp callbacks.
   stanli_add_test(test_solver_runtime)
@@ -2170,7 +2170,7 @@ if(STANLI_EMBED_OBJECT)
   stanli_add_test(test_bounded_metamorphic)
   stanli_embed_stanc(test_bounded_metamorphic)
   set_tests_properties(test_bounded_metamorphic PROPERTIES ENVIRONMENT
-                       "STANLI_VERIFY_IR=1;STANLI_POISON_SCRATCH=1")
+                       "STANLI_VERIFY_IR=1;STANLI_POISON_SCRATCH=1;STANLI_REQUIRE_FULL_ACCEPTANCE=1")
   # First-class --ablate-pass bitmask parsing, pass gating, and gradient parity.
   stanli_add_test(test_ablate_pass)
   stanli_embed_stanc(test_ablate_pass)
@@ -2355,7 +2355,7 @@ stanli_register_dispatch_suite(capi test_function)
 add_test(NAME test_function
          COMMAND stanli_tests_capi --suite test_function
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-foreach(_stanli_disp_bucket runtime tsan math_core math_full embed_stanc portable_stanc capi)
+foreach(_stanli_disp_bucket runtime tsan replay_numerics math_core math_full embed_stanc portable_stanc capi)
   stanli_finalize_test_dispatcher(${_stanli_disp_bucket})
 endforeach()
 # These C ABI tests compile Stan source in the cases that need the embedded
@@ -2972,11 +2972,13 @@ endforeach()
 # tsan_threaded -LE no_tsan). Keeping this list in CMake replaces hardcoded
 # -R regex allowlists in CI so new threaded tests stay covered automatically.
 set(STANLI_TSAN_THREADED_TESTS
-  test_capi test_pool test_multichain
+  test_capi test_capi_algorithms test_pool test_multichain
   test_wa_parallel_0 test_wa_parallel_1 test_wa_parallel_2 test_wa_parallel_3
   test_wa_parallel_switches test_wa_parallel_abi
   test_bridgestan test_stanlir_background_jit test_stanli_jit
   test_row_kernel test_parfor_loops test_reduce_sum test_stanlir_fuse_glm
+  test_stanlir_lower test_init_interp test_odevariadic
+  test_glm test_densities test_walnuts
   test_jit_unload
   # Runs reduce_sum on 2 threads. It exists only with STANLI_EMBED_STANC,
   # which the CI sanitizer jobs do not set, so only a local sanitizer build
@@ -3032,7 +3034,7 @@ set(STANLI_SAN_PR_TESTS
   test_stdlib_gp test_stdlib_gp_jit
   test_cf_matrix test_bounded_containers test_bounded_metamorphic
   test_solver_runtime
-  test_novar_p3 test_quadrature test_jit_unload
+  test_novar_p3 test_quadrature test_quadrature_jit test_jit_unload
   test_lyapunov test_complex_linalg test_ablate_pass)
 foreach(_stanli_san_pr_test IN LISTS STANLI_SAN_PR_TESTS)
   if(TEST ${_stanli_san_pr_test})
@@ -3066,11 +3068,13 @@ endfunction()
 
 set(_stanli_tsan_targets)
 foreach(_stanli_target
-        test_capi test_pool test_multichain
+        test_capi test_capi_algorithms test_pool test_multichain
         test_wa_parallel test_wa_parallel_abi test_bridgestan
         test_stanlir_background_jit test_stanli_jit test_row_kernel
         test_parfor_loops test_reduce_sum
-        test_stanlir_fuse_glm test_jit_unload test_custom_vjp
+        test_stanlir_fuse_glm test_stanlir_lower test_init_interp
+        test_odevariadic test_glm test_densities test_walnuts
+        test_jit_unload test_custom_vjp
         test_dyn_threaded)
   stanli_append_exe_target(_stanli_tsan_targets ${_stanli_target})
 endforeach()
