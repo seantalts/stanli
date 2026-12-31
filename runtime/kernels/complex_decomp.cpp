@@ -1,8 +1,9 @@
 // Pure-double complex decomposition kernels (Families 2, 3, 4, 5):
 //   OP_COMPLEX_SCHUR      complex_schur_decompose / _t / _u
 //   OP_COMPLEX_EIGEN      eigendecompose / eigenvalues / eigenvectors
-//   OP_COMPLEX_EIGEN_SYM  eigendecompose_sym / eigenvalues_sym / eigenvectors_sym
-//   OP_COMPLEX_SVD        svd / svd_U / svd_V / singular_values (thin JacobiSVD)
+//   OP_COMPLEX_EIGEN_SYM  eigendecompose_sym / eigenvalues_sym /
+//   eigenvectors_sym OP_COMPLEX_SVD        svd / svd_U / svd_V /
+//   singular_values (thin JacobiSVD)
 #include <stanli/eigen_instances.hpp>  // first: see the header
 #include "complex_linalg_common.hpp"
 #include "matrix_fns_impl.hpp"
@@ -331,10 +332,9 @@ void complex_svd_fwd(KernelCtx& ctx) {
   const int64_t nk = n * k;
   MatXcd A = unpack_mat(ctx.in[0].data, ctx.in[1].data, m, n);
   const uint8_t mode = ctx.variant & kSvdModeMask;
-  const unsigned int opts =
-      (!values_only(ctx) || mode != kSvdModeValues)
-          ? (Eigen::ComputeThinU | Eigen::ComputeThinV)
-          : 0u;
+  const unsigned int opts = (!values_only(ctx) || mode != kSvdModeValues)
+                                ? (Eigen::ComputeThinU | Eigen::ComputeThinV)
+                                : 0u;
   Eigen::JacobiSVD<MatXcd> svd(A, opts);
   const VecXd d = svd.singularValues();
   const bool have_uv = (opts != 0u);
@@ -371,8 +371,8 @@ void complex_svd_bwd(KernelCtx& ctx) {
   MatXcd U = unpack_mat(ctx.scratch, ctx.scratch + mk, m, k);
   VecXd d(k);
   std::copy_n(ctx.scratch + 2 * mk, k, d.data());
-  MatXcd V = unpack_mat(ctx.scratch + 2 * mk + k,
-                        ctx.scratch + 2 * mk + k + nk, n, k);
+  MatXcd V =
+      unpack_mat(ctx.scratch + 2 * mk + k, ctx.scratch + 2 * mk + k + nk, n, k);
 
   const double* gp = ctx.out_adj_vec.data;
   if (mode == kSvdModeValues) {
@@ -441,17 +441,15 @@ int64_t complex_svd_scratch(const KernelShape& shape) {
 }  // namespace
 
 void register_complex_decomp_kernels() {
-  register_kernel(OP_COMPLEX_SCHUR,
-                  Kernel{complex_schur_fwd, complex_schur_bwd,
-                         complex_schur_scratch});
-  register_kernel(OP_COMPLEX_EIGEN,
-                  Kernel{complex_eigen_fwd, complex_eigen_bwd,
-                         complex_eigen_scratch});
+  register_kernel(OP_COMPLEX_SCHUR, Kernel{complex_schur_fwd, complex_schur_bwd,
+                                           complex_schur_scratch});
+  register_kernel(OP_COMPLEX_EIGEN, Kernel{complex_eigen_fwd, complex_eigen_bwd,
+                                           complex_eigen_scratch});
   register_kernel(OP_COMPLEX_EIGEN_SYM,
                   Kernel{complex_eigen_sym_fwd, complex_eigen_sym_bwd,
                          complex_eigen_sym_scratch});
-  register_kernel(OP_COMPLEX_SVD,
-                  Kernel{complex_svd_fwd, complex_svd_bwd, complex_svd_scratch});
+  register_kernel(OP_COMPLEX_SVD, Kernel{complex_svd_fwd, complex_svd_bwd,
+                                         complex_svd_scratch});
 }
 
 }  // namespace stanli

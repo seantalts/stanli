@@ -118,7 +118,8 @@ void run_kernel(uint16_t op, uint8_t variant, const std::vector<int>& idata,
 
   if (run_bwd) {
     if (in_adjs != nullptr) {
-      for (size_t i = 0; i < in_adjs->size(); ++i) ctx.in_adj[i] = (*in_adjs)[i];
+      for (size_t i = 0; i < in_adjs->size(); ++i)
+        ctx.in_adj[i] = (*in_adjs)[i];
     }
     if (out_adj != nullptr) {
       ctx.out_adj_vec = {const_cast<double*>(out_adj->data()),
@@ -129,11 +130,11 @@ void run_kernel(uint16_t op, uint8_t variant, const std::vector<int>& idata,
 }
 
 // Checks analytic gradient vector against central finite differences.
-void check_fd(const std::string& label,
-              const std::function<double(const std::vector<double>&)>& eval_loss,
-              const std::vector<double>& x0,
-              const std::vector<double>& analytic, double eps = 1e-6,
-              double tol = 1e-5) {
+void check_fd(
+    const std::string& label,
+    const std::function<double(const std::vector<double>&)>& eval_loss,
+    const std::vector<double>& x0, const std::vector<double>& analytic,
+    double eps = 1e-6, double tol = 1e-5) {
   for (size_t i = 0; i < x0.size(); ++i) {
     auto xp = x0;
     auto xm = x0;
@@ -153,8 +154,8 @@ void test_fft() {
     std::vector<double> xi = {0.3, 1.1, -0.9, 0.2, 0.6};
     std::vector<int> idata = {n, 1};
     std::vector<double> y(2 * n), xrec(2 * n), scratch;
-    run_kernel(OP_COMPLEX_FFT, kFft1D, idata,
-               {{xr.data(), n}, {xi.data(), n}}, y, scratch);
+    run_kernel(OP_COMPLEX_FFT, kFft1D, idata, {{xr.data(), n}, {xi.data(), n}},
+               y, scratch);
     run_kernel(OP_COMPLEX_FFT, kInvFft1D, idata,
                {{y.data(), n}, {y.data() + n, n}}, xrec, scratch);
 
@@ -172,8 +173,8 @@ void test_fft() {
     }
 
     // FD check for fft1d and inv_fft1d with non-real complex seed.
-    std::vector<double> g = {0.7, -1.2, 0.5, 0.3, -0.8,
-                             -0.4, 0.9, 1.1, -0.6, 0.2};
+    std::vector<double> g = {0.7,  -1.2, 0.5, 0.3,  -0.8,
+                             -0.4, 0.9,  1.1, -0.6, 0.2};
     for (uint8_t mode : {kFft1D, kInvFft1D}) {
       std::vector<double> x0(xr.begin(), xr.end());
       x0.insert(x0.end(), xi.begin(), xi.end());
@@ -184,18 +185,19 @@ void test_fft() {
                  &g, true);
       std::vector<double> anal = adj_r;
       anal.insert(anal.end(), adj_i.begin(), adj_i.end());
-      check_fd(mode == kFft1D ? "fft1d_fd" : "inv_fft1d_fd",
-               [&](const std::vector<double>& x) {
-                 std::vector<double> o(2 * n), sc;
-                 run_kernel(OP_COMPLEX_FFT, mode, idata,
-                            {{const_cast<double*>(x.data()), n},
-                             {const_cast<double*>(x.data()) + n, n}},
-                            o, sc);
-                 double s = 0.0;
-                 for (int i = 0; i < 2 * n; ++i) s += g[i] * o[i];
-                 return s;
-               },
-               x0, anal, 1e-6, 1e-7);
+      check_fd(
+          mode == kFft1D ? "fft1d_fd" : "inv_fft1d_fd",
+          [&](const std::vector<double>& x) {
+            std::vector<double> o(2 * n), sc;
+            run_kernel(OP_COMPLEX_FFT, mode, idata,
+                       {{const_cast<double*>(x.data()), n},
+                        {const_cast<double*>(x.data()) + n, n}},
+                       o, sc);
+            double s = 0.0;
+            for (int i = 0; i < 2 * n; ++i) s += g[i] * o[i];
+            return s;
+          },
+          x0, anal, 1e-6, 1e-7);
     }
   }
 
@@ -224,18 +226,19 @@ void test_fft() {
                  &inadjs, &g, true);
       std::vector<double> anal = adj_r;
       anal.insert(anal.end(), adj_i.begin(), adj_i.end());
-      check_fd(mode == kFft2D ? "fft2d_fd" : "inv_fft2d_fd",
-               [&](const std::vector<double>& x) {
-                 std::vector<double> o(2 * len), sc;
-                 run_kernel(OP_COMPLEX_FFT, mode, idata,
-                            {{const_cast<double*>(x.data()), len},
-                             {const_cast<double*>(x.data()) + len, len}},
-                            o, sc);
-                 double s = 0.0;
-                 for (int i = 0; i < 2 * len; ++i) s += g[i] * o[i];
-                 return s;
-               },
-               x0, anal, 1e-6, 1e-6);
+      check_fd(
+          mode == kFft2D ? "fft2d_fd" : "inv_fft2d_fd",
+          [&](const std::vector<double>& x) {
+            std::vector<double> o(2 * len), sc;
+            run_kernel(OP_COMPLEX_FFT, mode, idata,
+                       {{const_cast<double*>(x.data()), len},
+                        {const_cast<double*>(x.data()) + len, len}},
+                       o, sc);
+            double s = 0.0;
+            for (int i = 0; i < 2 * len; ++i) s += g[i] * o[i];
+            return s;
+          },
+          x0, anal, 1e-6, 1e-6);
     }
   }
 
@@ -263,23 +266,26 @@ void test_fft() {
 void test_mdivide_right() {
   const int m = 2, n = 3;
   MatXcd B(m, n), A(n, n);
-  B << Cplx(1.0, 0.4), Cplx(-0.5, 1.2), Cplx(0.8, -0.3),
-       Cplx(0.2, -0.9), Cplx(1.5, 0.1), Cplx(-1.1, 0.7);
-  A << Cplx(2.5, 0.3), Cplx(0.4, -0.8), Cplx(-0.3, 0.2),
-       Cplx(0.1, 0.6), Cplx(1.9, -0.5), Cplx(0.7, 0.4),
-       Cplx(-0.6, 0.1), Cplx(0.2, 0.9), Cplx(2.2, 0.2);
+  B << Cplx(1.0, 0.4), Cplx(-0.5, 1.2), Cplx(0.8, -0.3), Cplx(0.2, -0.9),
+      Cplx(1.5, 0.1), Cplx(-1.1, 0.7);
+  A << Cplx(2.5, 0.3), Cplx(0.4, -0.8), Cplx(-0.3, 0.2), Cplx(0.1, 0.6),
+      Cplx(1.9, -0.5), Cplx(0.7, 0.4), Cplx(-0.6, 0.1), Cplx(0.2, 0.9),
+      Cplx(2.2, 0.2);
 
   BufPair bpB = BufPair::from_mat(B), bpA = BufPair::from_mat(A);
   std::vector<int> idata = {m, n, n, n};
   std::vector<double> out(2 * m * n), sc;
   const uint8_t var = kMdivideBComplex | kMdivideAComplex;
   run_kernel(OP_COMPLEX_MDIVIDE_RIGHT, var, idata,
-             {{bpB.re.data(), m * n}, {bpB.im.data(), m * n},
-              {bpA.re.data(), n * n}, {bpA.im.data(), n * n}},
+             {{bpB.re.data(), m * n},
+              {bpB.im.data(), m * n},
+              {bpA.re.data(), n * n},
+              {bpA.im.data(), n * n}},
              out, sc);
   MatXcd X = unpack_mat(out.data(), out.data() + m * n, m, n);
-  MatXcd X_ref =
-      Eigen::PartialPivLU<MatXcd>(A.transpose()).solve(B.transpose()).transpose();
+  MatXcd X_ref = Eigen::PartialPivLU<MatXcd>(A.transpose())
+                     .solve(B.transpose())
+                     .transpose();
   expect("mdivide_right matches Eigen LU(A^T)", (X - X_ref).norm() < 1e-12);
   expect("mdivide_right X*A == B", (X * A - B).norm() < 1e-12);
 
@@ -289,11 +295,15 @@ void test_mdivide_right() {
   BufPair adjB, adjA;
   adjB.resize(m * n);
   adjA.resize(n * n);
-  std::vector<Desc> inadjs = {{adjB.re.data(), m * n}, {adjB.im.data(), m * n},
-                              {adjA.re.data(), n * n}, {adjA.im.data(), n * n}};
+  std::vector<Desc> inadjs = {{adjB.re.data(), m * n},
+                              {adjB.im.data(), m * n},
+                              {adjA.re.data(), n * n},
+                              {adjA.im.data(), n * n}};
   run_kernel(OP_COMPLEX_MDIVIDE_RIGHT, var, idata,
-             {{bpB.re.data(), m * n}, {bpB.im.data(), m * n},
-              {bpA.re.data(), n * n}, {bpA.im.data(), n * n}},
+             {{bpB.re.data(), m * n},
+              {bpB.im.data(), m * n},
+              {bpA.re.data(), n * n},
+              {bpA.im.data(), n * n}},
              out, sc, &inadjs, &g, true);
   std::vector<double> x0;
   x0.insert(x0.end(), bpB.re.begin(), bpB.re.end());
@@ -305,27 +315,30 @@ void test_mdivide_right() {
   anal.insert(anal.end(), adjB.im.begin(), adjB.im.end());
   anal.insert(anal.end(), adjA.re.begin(), adjA.re.end());
   anal.insert(anal.end(), adjA.im.begin(), adjA.im.end());
-  check_fd("mdivide_right_fd",
-           [&](const std::vector<double>& x) {
-             std::vector<double> o(2 * m * n), s;
-             const double* p = x.data();
-             run_kernel(OP_COMPLEX_MDIVIDE_RIGHT, var, idata,
-                        {{const_cast<double*>(p), m * n},
-                         {const_cast<double*>(p) + m * n, m * n},
-                         {const_cast<double*>(p) + 2 * m * n, n * n},
-                         {const_cast<double*>(p) + 2 * m * n + n * n, n * n}},
-                        o, s);
-             double sum = 0.0;
-             for (int i = 0; i < 2 * m * n; ++i) sum += g[i] * o[i];
-             return sum;
-           },
-           x0, anal, 1e-6, 1e-6);
+  check_fd(
+      "mdivide_right_fd",
+      [&](const std::vector<double>& x) {
+        std::vector<double> o(2 * m * n), s;
+        const double* p = x.data();
+        run_kernel(OP_COMPLEX_MDIVIDE_RIGHT, var, idata,
+                   {{const_cast<double*>(p), m * n},
+                    {const_cast<double*>(p) + m * n, m * n},
+                    {const_cast<double*>(p) + 2 * m * n, n * n},
+                    {const_cast<double*>(p) + 2 * m * n + n * n, n * n}},
+                   o, s);
+        double sum = 0.0;
+        for (int i = 0; i < 2 * m * n; ++i) sum += g[i] * o[i];
+        return sum;
+      },
+      x0, anal, 1e-6, 1e-6);
 
   // Mixed real/complex check + error checks.
   std::vector<double> out_mix(2 * m * n);
   run_kernel(OP_COMPLEX_MDIVIDE_RIGHT, kMdivideAComplex, idata,
-             {{bpB.re.data(), m * n}, {nullptr, 0},
-              {bpA.re.data(), n * n}, {bpA.im.data(), n * n}},
+             {{bpB.re.data(), m * n},
+              {nullptr, 0},
+              {bpA.re.data(), n * n},
+              {bpA.im.data(), n * n}},
              out_mix, sc);
   MatXcd X_mix = unpack_mat(out_mix.data(), out_mix.data() + m * n, m, n);
   expect("mdivide_right real B * complex A",
@@ -352,23 +365,24 @@ void test_mdivide_right() {
 void test_sylvester() {
   const int m = 3, n = 2;
   MatXcd A(m, m), B(n, n), C(m, n);
-  A << Cplx(2.1, 0.4), Cplx(-0.5, 0.2), Cplx(0.3, -0.7),
-       Cplx(0.2, -0.3), Cplx(1.7, 0.9), Cplx(0.6, 0.1),
-       Cplx(-0.4, 0.5), Cplx(0.1, -0.2), Cplx(3.0, -0.3);
-  B << Cplx(1.5, -0.2), Cplx(0.4, 0.6),
-       Cplx(-0.3, 0.1), Cplx(2.4, 0.5);
-  C << Cplx(0.8, -0.5), Cplx(1.2, 0.3),
-       Cplx(-0.6, 0.9), Cplx(0.4, -0.2),
-       Cplx(1.1, 0.7), Cplx(-0.9, 0.4);
+  A << Cplx(2.1, 0.4), Cplx(-0.5, 0.2), Cplx(0.3, -0.7), Cplx(0.2, -0.3),
+      Cplx(1.7, 0.9), Cplx(0.6, 0.1), Cplx(-0.4, 0.5), Cplx(0.1, -0.2),
+      Cplx(3.0, -0.3);
+  B << Cplx(1.5, -0.2), Cplx(0.4, 0.6), Cplx(-0.3, 0.1), Cplx(2.4, 0.5);
+  C << Cplx(0.8, -0.5), Cplx(1.2, 0.3), Cplx(-0.6, 0.9), Cplx(0.4, -0.2),
+      Cplx(1.1, 0.7), Cplx(-0.9, 0.4);
 
   BufPair bpA = BufPair::from_mat(A), bpB = BufPair::from_mat(B),
           bpC = BufPair::from_mat(C);
   std::vector<int> idata = {m, m, n, n, m, n};
   std::vector<double> out(2 * m * n), sc;
   run_kernel(OP_SOLVE_SYLVESTER, 0, idata,
-             {{bpA.re.data(), m * m}, {bpA.im.data(), m * m},
-              {bpB.re.data(), n * n}, {bpB.im.data(), n * n},
-              {bpC.re.data(), m * n}, {bpC.im.data(), m * n}},
+             {{bpA.re.data(), m * m},
+              {bpA.im.data(), m * m},
+              {bpB.re.data(), n * n},
+              {bpB.im.data(), n * n},
+              {bpC.re.data(), m * n},
+              {bpC.im.data(), m * n}},
              out, sc);
   MatXcd X = unpack_mat(out.data(), out.data() + m * n, m, n);
   expect("sylvester A*X + X*B == C", (A * X + X * B - C).norm() < 1e-12);
@@ -380,14 +394,16 @@ void test_sylvester() {
   adjA.resize(m * m);
   adjB.resize(n * n);
   adjC.resize(m * n);
-  std::vector<Desc> inadjs = {
-      {adjA.re.data(), m * m}, {adjA.im.data(), m * m},
-      {adjB.re.data(), n * n}, {adjB.im.data(), n * n},
-      {adjC.re.data(), m * n}, {adjC.im.data(), m * n}};
+  std::vector<Desc> inadjs = {{adjA.re.data(), m * m}, {adjA.im.data(), m * m},
+                              {adjB.re.data(), n * n}, {adjB.im.data(), n * n},
+                              {adjC.re.data(), m * n}, {adjC.im.data(), m * n}};
   run_kernel(OP_SOLVE_SYLVESTER, 0, idata,
-             {{bpA.re.data(), m * m}, {bpA.im.data(), m * m},
-              {bpB.re.data(), n * n}, {bpB.im.data(), n * n},
-              {bpC.re.data(), m * n}, {bpC.im.data(), m * n}},
+             {{bpA.re.data(), m * m},
+              {bpA.im.data(), m * m},
+              {bpB.re.data(), n * n},
+              {bpB.im.data(), n * n},
+              {bpC.re.data(), m * n},
+              {bpC.im.data(), m * n}},
              out, sc, &inadjs, &g, true);
   std::vector<double> x0, anal;
   auto push_bp = [](std::vector<double>& v, const BufPair& b) {
@@ -400,32 +416,36 @@ void test_sylvester() {
   push_bp(anal, adjA);
   push_bp(anal, adjB);
   push_bp(anal, adjC);
-  check_fd("sylvester_fd",
-           [&](const std::vector<double>& x) {
-             std::vector<double> o(2 * m * n), s;
-             const double* p = x.data();
-             const int mm = m * m, nn = n * n, mn = m * n;
-             run_kernel(OP_SOLVE_SYLVESTER, 0, idata,
-                        {{const_cast<double*>(p), mm},
-                         {const_cast<double*>(p) + mm, mm},
-                         {const_cast<double*>(p) + 2 * mm, nn},
-                         {const_cast<double*>(p) + 2 * mm + nn, nn},
-                         {const_cast<double*>(p) + 2 * mm + 2 * nn, mn},
-                         {const_cast<double*>(p) + 2 * mm + 2 * nn + mn, mn}},
-                        o, s);
-             double sum = 0.0;
-             for (int i = 0; i < 2 * mn; ++i) sum += g[i] * o[i];
-             return sum;
-           },
-           x0, anal, 1e-6, 1e-6);
+  check_fd(
+      "sylvester_fd",
+      [&](const std::vector<double>& x) {
+        std::vector<double> o(2 * m * n), s;
+        const double* p = x.data();
+        const int mm = m * m, nn = n * n, mn = m * n;
+        run_kernel(OP_SOLVE_SYLVESTER, 0, idata,
+                   {{const_cast<double*>(p), mm},
+                    {const_cast<double*>(p) + mm, mm},
+                    {const_cast<double*>(p) + 2 * mm, nn},
+                    {const_cast<double*>(p) + 2 * mm + nn, nn},
+                    {const_cast<double*>(p) + 2 * mm + 2 * nn, mn},
+                    {const_cast<double*>(p) + 2 * mm + 2 * nn + mn, mn}},
+                   o, s);
+        double sum = 0.0;
+        for (int i = 0; i < 2 * mn; ++i) sum += g[i] * o[i];
+        return sum;
+      },
+      x0, anal, 1e-6, 1e-6);
 
   // Real-only A,B,C combo + error checks + singular check.
   {
     std::vector<double> o(2 * m * n), s;
     run_kernel(OP_SOLVE_SYLVESTER, 0, idata,
-               {{bpA.re.data(), m * m}, {nullptr, 0},
-                {bpB.re.data(), n * n}, {nullptr, 0},
-                {bpC.re.data(), m * n}, {nullptr, 0}},
+               {{bpA.re.data(), m * m},
+                {nullptr, 0},
+                {bpB.re.data(), n * n},
+                {nullptr, 0},
+                {bpC.re.data(), m * n},
+                {nullptr, 0}},
                o, s);
     MatXcd Xr = unpack_mat(o.data(), o.data() + m * n, m, n);
     expect("sylvester real combo",
@@ -441,8 +461,12 @@ void test_sylvester() {
          c = BufPair::from_mat(Cs);
     std::vector<double> o(8), s;
     run_kernel(OP_SOLVE_SYLVESTER, 0, {2, 2, 2, 2, 2, 2},
-               {{a.re.data(), 4}, {a.im.data(), 4}, {b.re.data(), 4},
-                {b.im.data(), 4}, {c.re.data(), 4}, {c.im.data(), 4}},
+               {{a.re.data(), 4},
+                {a.im.data(), 4},
+                {b.re.data(), 4},
+                {b.im.data(), 4},
+                {c.re.data(), 4},
+                {c.im.data(), 4}},
                o, s);
   });
   expect_throws("sylvester non-square A", [&]() {
@@ -464,21 +488,21 @@ void test_sylvester() {
 void test_schur() {
   const int n = 3, nn = n * n;
   MatXcd A(n, n);
-  A << Cplx(1.0, 0.3), Cplx(0.8, -0.4), Cplx(-0.5, 0.2),
-       Cplx(-0.3, 0.6), Cplx(2.7, -0.2), Cplx(0.9, 0.5),
-       Cplx(0.4, -0.1), Cplx(-0.2, 0.7), Cplx(4.3, 0.8);
+  A << Cplx(1.0, 0.3), Cplx(0.8, -0.4), Cplx(-0.5, 0.2), Cplx(-0.3, 0.6),
+      Cplx(2.7, -0.2), Cplx(0.9, 0.5), Cplx(0.4, -0.1), Cplx(-0.2, 0.7),
+      Cplx(4.3, 0.8);
   // Hermitian gauge-invariant probe matrices for U.
   MatXcd B0 = MatXcd::Zero(n, n), B1 = MatXcd::Zero(n, n),
          B2 = MatXcd::Zero(n, n);
-  B0 << Cplx(1.0, 0.0), Cplx(0.3, 0.4), Cplx(-0.2, 0.1),
-        Cplx(0.3, -0.4), Cplx(2.0, 0.0), Cplx(0.5, -0.3),
-        Cplx(-0.2, -0.1), Cplx(0.5, 0.3), Cplx(-1.0, 0.0);
-  B1 << Cplx(-0.5, 0.0), Cplx(0.2, -0.6), Cplx(0.4, 0.3),
-        Cplx(0.2, 0.6), Cplx(1.5, 0.0), Cplx(-0.1, 0.2),
-        Cplx(0.4, -0.3), Cplx(-0.1, -0.2), Cplx(0.8, 0.0);
-  B2 << Cplx(0.7, 0.0), Cplx(-0.4, 0.1), Cplx(0.1, 0.5),
-        Cplx(-0.4, -0.1), Cplx(-1.2, 0.0), Cplx(0.3, 0.4),
-        Cplx(0.1, -0.5), Cplx(0.3, -0.4), Cplx(2.2, 0.0);
+  B0 << Cplx(1.0, 0.0), Cplx(0.3, 0.4), Cplx(-0.2, 0.1), Cplx(0.3, -0.4),
+      Cplx(2.0, 0.0), Cplx(0.5, -0.3), Cplx(-0.2, -0.1), Cplx(0.5, 0.3),
+      Cplx(-1.0, 0.0);
+  B1 << Cplx(-0.5, 0.0), Cplx(0.2, -0.6), Cplx(0.4, 0.3), Cplx(0.2, 0.6),
+      Cplx(1.5, 0.0), Cplx(-0.1, 0.2), Cplx(0.4, -0.3), Cplx(-0.1, -0.2),
+      Cplx(0.8, 0.0);
+  B2 << Cplx(0.7, 0.0), Cplx(-0.4, 0.1), Cplx(0.1, 0.5), Cplx(-0.4, -0.1),
+      Cplx(-1.2, 0.0), Cplx(0.3, 0.4), Cplx(0.1, -0.5), Cplx(0.3, -0.4),
+      Cplx(2.2, 0.0);
   const MatXcd Bs[3] = {B0, B1, B2};
   const Cplx wt[3] = {Cplx(1.1, -0.3), Cplx(-0.6, 0.8), Cplx(0.4, 0.5)};
 
@@ -512,7 +536,8 @@ void test_schur() {
   expect("schur A == U*T*U^H", (A - U * T * U.adjoint()).norm() < 1e-12);
   expect("schur U unitary",
          (U.adjoint() * U - MatXcd::Identity(n, n)).norm() < 1e-12);
-  expect("schur T upper tri", MatXcd(T.triangularView<Eigen::StrictlyLower>()).norm() < 1e-12);
+  expect("schur T upper tri",
+         MatXcd(T.triangularView<Eigen::StrictlyLower>()).norm() < 1e-12);
 
   // FD check on complex full mode (directly tests Astra's G_U sign fix!).
   MatXcd G_U, G_T;
@@ -530,19 +555,20 @@ void test_schur() {
   x0.insert(x0.end(), bpA.im.begin(), bpA.im.end());
   std::vector<double> anal = adjA.re;
   anal.insert(anal.end(), adjA.im.begin(), adjA.im.end());
-  check_fd("schur_full_fd",
-           [&](const std::vector<double>& x) {
-             std::vector<double> o(4 * nn), s;
-             run_kernel(OP_COMPLEX_SCHUR, kDecompFull, {n, n},
-                        {{const_cast<double*>(x.data()), nn},
-                         {const_cast<double*>(x.data()) + nn, nn}},
-                        o, s);
-             MatXcd U2 = unpack_mat(o.data(), o.data() + nn, n, n);
-             MatXcd T2 = unpack_mat(o.data() + 2 * nn, o.data() + 3 * nn, n, n);
-             MatXcd du, dt;
-             return loss_and_seed(U2, T2, du, dt);
-           },
-           x0, anal, 1e-6, 1e-5);
+  check_fd(
+      "schur_full_fd",
+      [&](const std::vector<double>& x) {
+        std::vector<double> o(4 * nn), s;
+        run_kernel(OP_COMPLEX_SCHUR, kDecompFull, {n, n},
+                   {{const_cast<double*>(x.data()), nn},
+                    {const_cast<double*>(x.data()) + nn, nn}},
+                   o, s);
+        MatXcd U2 = unpack_mat(o.data(), o.data() + nn, n, n);
+        MatXcd T2 = unpack_mat(o.data() + 2 * nn, o.data() + 3 * nn, n, n);
+        MatXcd du, dt;
+        return loss_and_seed(U2, T2, du, dt);
+      },
+      x0, anal, 1e-6, 1e-5);
 
   // Real input check (ComplexSchur<MatrixXd>).
   {
@@ -563,20 +589,19 @@ void test_schur() {
     std::vector<Desc> ir = {{adj_r.data(), nn}, {nullptr, 0}};
     run_kernel(OP_COMPLEX_SCHUR, kDecompFull | kDecompInputReal, {n, n},
                {{ar.data(), nn}, {nullptr, 0}}, o, s, &ir, &gr, true);
-    check_fd("schur_real_fd",
-             [&](const std::vector<double>& x) {
-               std::vector<double> oo(4 * nn), ss;
-               run_kernel(OP_COMPLEX_SCHUR, kDecompFull | kDecompInputReal,
-                          {n, n}, {{const_cast<double*>(x.data()), nn},
-                                   {nullptr, 0}},
-                          oo, ss);
-               MatXcd u2 = unpack_mat(oo.data(), oo.data() + nn, n, n);
-               MatXcd t2 = unpack_mat(oo.data() + 2 * nn, oo.data() + 3 * nn,
-                                      n, n);
-               MatXcd du, dt;
-               return loss_and_seed(u2, t2, du, dt);
-             },
-             ar, adj_r, 1e-6, 1e-5);
+    check_fd(
+        "schur_real_fd",
+        [&](const std::vector<double>& x) {
+          std::vector<double> oo(4 * nn), ss;
+          run_kernel(OP_COMPLEX_SCHUR, kDecompFull | kDecompInputReal, {n, n},
+                     {{const_cast<double*>(x.data()), nn}, {nullptr, 0}}, oo,
+                     ss);
+          MatXcd u2 = unpack_mat(oo.data(), oo.data() + nn, n, n);
+          MatXcd t2 = unpack_mat(oo.data() + 2 * nn, oo.data() + 3 * nn, n, n);
+          MatXcd du, dt;
+          return loss_and_seed(u2, t2, du, dt);
+        },
+        ar, adj_r, 1e-6, 1e-5);
   }
 
   // Empty shapes preserved before check_square; non-empty non-square throws.
@@ -596,19 +621,19 @@ void test_schur() {
 void test_eigen() {
   const int n = 3, nn = n * n;
   MatXcd A(n, n);
-  A << Cplx(1.0, 0.2), Cplx(0.7, -0.3), Cplx(-0.4, 0.1),
-       Cplx(0.2, 0.5), Cplx(2.8, -0.4), Cplx(0.6, 0.2),
-       Cplx(-0.3, -0.2), Cplx(0.1, 0.8), Cplx(4.5, 0.6);
+  A << Cplx(1.0, 0.2), Cplx(0.7, -0.3), Cplx(-0.4, 0.1), Cplx(0.2, 0.5),
+      Cplx(2.8, -0.4), Cplx(0.6, 0.2), Cplx(-0.3, -0.2), Cplx(0.1, 0.8),
+      Cplx(4.5, 0.6);
   MatXcd B0(n, n), B1(n, n), B2(n, n);
-  B0 << Cplx(1.2, 0.0), Cplx(0.2, 0.3), Cplx(-0.1, 0.2),
-        Cplx(0.2, -0.3), Cplx(0.8, 0.0), Cplx(0.4, -0.1),
-        Cplx(-0.1, -0.2), Cplx(0.4, 0.1), Cplx(-0.6, 0.0);
-  B1 << Cplx(-0.4, 0.0), Cplx(0.3, -0.5), Cplx(0.2, 0.1),
-        Cplx(0.3, 0.5), Cplx(1.3, 0.0), Cplx(-0.2, 0.3),
-        Cplx(0.2, -0.1), Cplx(-0.2, -0.3), Cplx(0.5, 0.0);
-  B2 << Cplx(0.9, 0.0), Cplx(-0.2, 0.2), Cplx(0.3, -0.4),
-        Cplx(-0.2, -0.2), Cplx(-0.7, 0.0), Cplx(0.1, 0.5),
-        Cplx(0.3, 0.4), Cplx(0.1, -0.5), Cplx(1.6, 0.0);
+  B0 << Cplx(1.2, 0.0), Cplx(0.2, 0.3), Cplx(-0.1, 0.2), Cplx(0.2, -0.3),
+      Cplx(0.8, 0.0), Cplx(0.4, -0.1), Cplx(-0.1, -0.2), Cplx(0.4, 0.1),
+      Cplx(-0.6, 0.0);
+  B1 << Cplx(-0.4, 0.0), Cplx(0.3, -0.5), Cplx(0.2, 0.1), Cplx(0.3, 0.5),
+      Cplx(1.3, 0.0), Cplx(-0.2, 0.3), Cplx(0.2, -0.1), Cplx(-0.2, -0.3),
+      Cplx(0.5, 0.0);
+  B2 << Cplx(0.9, 0.0), Cplx(-0.2, 0.2), Cplx(0.3, -0.4), Cplx(-0.2, -0.2),
+      Cplx(-0.7, 0.0), Cplx(0.1, 0.5), Cplx(0.3, 0.4), Cplx(0.1, -0.5),
+      Cplx(1.6, 0.0);
   const MatXcd Bs[3] = {B0, B1, B2};
   const Cplx wd[3] = {Cplx(0.9, -0.4), Cplx(-0.5, 0.7), Cplx(0.3, 0.6)};
 
@@ -633,8 +658,7 @@ void test_eigen() {
              {{bpA.re.data(), nn}, {bpA.im.data(), nn}}, out, sc);
   MatXcd V = unpack_mat(out.data(), out.data() + nn, n, n);
   VecXcd D = unpack_vec(out.data() + 2 * nn, out.data() + 2 * nn + n, n);
-  expect("eigen A*V == V*diag(D)",
-         (A * V - V * D.asDiagonal()).norm() < 1e-12);
+  expect("eigen A*V == V*diag(D)", (A * V - V * D.asDiagonal()).norm() < 1e-12);
 
   MatXcd G_V;
   VecXcd G_D;
@@ -652,20 +676,21 @@ void test_eigen() {
   x0.insert(x0.end(), bpA.im.begin(), bpA.im.end());
   std::vector<double> anal = adjA.re;
   anal.insert(anal.end(), adjA.im.begin(), adjA.im.end());
-  check_fd("eigen_full_fd",
-           [&](const std::vector<double>& x) {
-             std::vector<double> o(2 * nn + 2 * n), s;
-             run_kernel(OP_COMPLEX_EIGEN, kDecompFull, {n, n},
-                        {{const_cast<double*>(x.data()), nn},
-                         {const_cast<double*>(x.data()) + nn, nn}},
-                        o, s);
-             MatXcd v2 = unpack_mat(o.data(), o.data() + nn, n, n);
-             VecXcd d2 = unpack_vec(o.data() + 2 * nn, o.data() + 2 * nn + n, n);
-             MatXcd dv;
-             VecXcd dd;
-             return loss_and_seed(v2, d2, dv, dd);
-           },
-           x0, anal, 1e-6, 1e-5);
+  check_fd(
+      "eigen_full_fd",
+      [&](const std::vector<double>& x) {
+        std::vector<double> o(2 * nn + 2 * n), s;
+        run_kernel(OP_COMPLEX_EIGEN, kDecompFull, {n, n},
+                   {{const_cast<double*>(x.data()), nn},
+                    {const_cast<double*>(x.data()) + nn, nn}},
+                   o, s);
+        MatXcd v2 = unpack_mat(o.data(), o.data() + nn, n, n);
+        VecXcd d2 = unpack_vec(o.data() + 2 * nn, o.data() + 2 * nn + n, n);
+        MatXcd dv;
+        VecXcd dd;
+        return loss_and_seed(v2, d2, dv, dd);
+      },
+      x0, anal, 1e-6, 1e-5);
 
   // Real dispatch matches EigenSolver<MatrixXd> exactly.
   {
@@ -690,22 +715,22 @@ void test_eigen_sym() {
   const int n = 3, nn = n * n;
   // Complex-symmetric input (passes check_symmetric, NOT Hermitian!).
   MatXcd A(n, n);
-  A << Cplx(1.0, 0.0), Cplx(0.6, 0.4), Cplx(-0.3, 0.2),
-       Cplx(0.6, 0.4), Cplx(3.2, 0.0), Cplx(0.5, -0.3),
-       Cplx(-0.3, 0.2), Cplx(0.5, -0.3), Cplx(5.4, 0.0);
+  A << Cplx(1.0, 0.0), Cplx(0.6, 0.4), Cplx(-0.3, 0.2), Cplx(0.6, 0.4),
+      Cplx(3.2, 0.0), Cplx(0.5, -0.3), Cplx(-0.3, 0.2), Cplx(0.5, -0.3),
+      Cplx(5.4, 0.0);
   // Note: SelfAdjointEigenSolver reads only lower triangle + real diagonal,
   // so check A_herm * V == V * diag(D).
   MatXcd A_herm = A.selfadjointView<Eigen::Lower>();
   MatXcd B0(n, n), B1(n, n), B2(n, n);
-  B0 << Cplx(1.0, 0.0), Cplx(0.2, 0.5), Cplx(-0.3, 0.1),
-        Cplx(0.2, -0.5), Cplx(-0.4, 0.0), Cplx(0.1, -0.2),
-        Cplx(-0.3, -0.1), Cplx(0.1, 0.2), Cplx(0.7, 0.0);
-  B1 << Cplx(-0.5, 0.0), Cplx(0.4, -0.2), Cplx(0.2, 0.3),
-        Cplx(0.4, 0.2), Cplx(1.2, 0.0), Cplx(-0.1, 0.4),
-        Cplx(0.2, -0.3), Cplx(-0.1, -0.4), Cplx(0.3, 0.0);
-  B2 << Cplx(0.6, 0.0), Cplx(-0.1, 0.3), Cplx(0.4, -0.2),
-        Cplx(-0.1, -0.3), Cplx(0.9, 0.0), Cplx(0.2, 0.1),
-        Cplx(0.4, 0.2), Cplx(0.2, -0.1), Cplx(-1.1, 0.0);
+  B0 << Cplx(1.0, 0.0), Cplx(0.2, 0.5), Cplx(-0.3, 0.1), Cplx(0.2, -0.5),
+      Cplx(-0.4, 0.0), Cplx(0.1, -0.2), Cplx(-0.3, -0.1), Cplx(0.1, 0.2),
+      Cplx(0.7, 0.0);
+  B1 << Cplx(-0.5, 0.0), Cplx(0.4, -0.2), Cplx(0.2, 0.3), Cplx(0.4, 0.2),
+      Cplx(1.2, 0.0), Cplx(-0.1, 0.4), Cplx(0.2, -0.3), Cplx(-0.1, -0.4),
+      Cplx(0.3, 0.0);
+  B2 << Cplx(0.6, 0.0), Cplx(-0.1, 0.3), Cplx(0.4, -0.2), Cplx(-0.1, -0.3),
+      Cplx(0.9, 0.0), Cplx(0.2, 0.1), Cplx(0.4, 0.2), Cplx(0.2, -0.1),
+      Cplx(-1.1, 0.0);
   const MatXcd Bs[3] = {B0, B1, B2};
   const double wd[3] = {0.8, -0.5, 1.3};
 
@@ -733,8 +758,8 @@ void test_eigen_sym() {
   expect("eigen_sym A_herm*V == V*diag(D)",
          (A_herm * V - V * D.asDiagonal()).norm() < 1e-12);
   expect("eigen_sym imag(D) == 0", D.imag().norm() == 0.0);
-  expect("eigen_sym ascending", D(0).real() <= D(1).real() &&
-                                    D(1).real() <= D(2).real());
+  expect("eigen_sym ascending",
+         D(0).real() <= D(1).real() && D(1).real() <= D(2).real());
 
   // FD check on symmetric perturbations of lower triangle + real diagonal.
   MatXcd G_V;
@@ -765,30 +790,31 @@ void test_eigen_sym() {
       anal_sym.push_back(adjA.im[j * n + i]);
     }
   }
-  check_fd("eigen_sym_fd",
-           [&](const std::vector<double>& x) {
-             MatXcd At = A;
-             for (size_t idx = 0; idx < coords.size(); ++idx) {
-               auto [i, j, is_im] = coords[idx];
-               if (is_im) {
-                 At(i, j) = Cplx(At(i, j).real(), x[idx]);
-                 At(j, i) = At(i, j);  // keep complex-symmetric
-               } else {
-                 At(i, j) = Cplx(x[idx], At(i, j).imag());
-                 if (i != j) At(j, i) = At(i, j);
-               }
-             }
-             BufPair bp = BufPair::from_mat(At);
-             std::vector<double> o(2 * nn + 2 * n), s;
-             run_kernel(OP_COMPLEX_EIGEN_SYM, kDecompFull, {n, n},
-                        {{bp.re.data(), nn}, {bp.im.data(), nn}}, o, s);
-             MatXcd v2 = unpack_mat(o.data(), o.data() + nn, n, n);
-             VecXcd d2 = unpack_vec(o.data() + 2 * nn, o.data() + 2 * nn + n, n);
-             MatXcd dv;
-             VecXcd dd;
-             return loss_and_seed(v2, d2, dv, dd);
-           },
-           x_sym, anal_sym, 1e-6, 1e-5);
+  check_fd(
+      "eigen_sym_fd",
+      [&](const std::vector<double>& x) {
+        MatXcd At = A;
+        for (size_t idx = 0; idx < coords.size(); ++idx) {
+          auto [i, j, is_im] = coords[idx];
+          if (is_im) {
+            At(i, j) = Cplx(At(i, j).real(), x[idx]);
+            At(j, i) = At(i, j);  // keep complex-symmetric
+          } else {
+            At(i, j) = Cplx(x[idx], At(i, j).imag());
+            if (i != j) At(j, i) = At(i, j);
+          }
+        }
+        BufPair bp = BufPair::from_mat(At);
+        std::vector<double> o(2 * nn + 2 * n), s;
+        run_kernel(OP_COMPLEX_EIGEN_SYM, kDecompFull, {n, n},
+                   {{bp.re.data(), nn}, {bp.im.data(), nn}}, o, s);
+        MatXcd v2 = unpack_mat(o.data(), o.data() + nn, n, n);
+        VecXcd d2 = unpack_vec(o.data() + 2 * nn, o.data() + 2 * nn + n, n);
+        MatXcd dv;
+        VecXcd dd;
+        return loss_and_seed(v2, d2, dv, dd);
+      },
+      x_sym, anal_sym, 1e-6, 1e-5);
 
   // Hermitian-but-not-symmetric MUST fail check_symmetric.
   expect_throws("eigen_sym rejects non-symmetric Hermitian", [&]() {
@@ -815,8 +841,8 @@ void test_svd_case(const std::string& tag, const MatXcd& A) {
              {{bpA.re.data(), mn}, {bpA.im.data(), mn}}, out, sc);
   MatXcd U = unpack_mat(out.data(), out.data() + mk, m, k);
   VecXd d = Eigen::Map<const VecXd>(out.data() + 2 * mk, k);
-  MatXcd V = unpack_mat(out.data() + 2 * mk + k, out.data() + 2 * mk + k + nk,
-                        n, k);
+  MatXcd V =
+      unpack_mat(out.data() + 2 * mk + k, out.data() + 2 * mk + k + nk, n, k);
 
   Eigen::JacobiSVD<MatXcd> ref(A, Eigen::ComputeThinU | Eigen::ComputeThinV);
   expect(tag + " matches JacobiSVD d",
@@ -834,7 +860,8 @@ void test_svd_case(const std::string& tag, const MatXcd& A) {
   // e^{-i theta_i} and b^H v_i gets e^{+i theta_i}, cancelling exactly!
   VecXcd a(m), b(n);
   for (int i = 0; i < m; ++i) a(i) = Cplx(std::sin(i + 0.4), std::cos(i + 0.9));
-  for (int j = 0; j < n; ++j) b(j) = Cplx(std::cos(j + 0.2), -std::sin(j + 0.7));
+  for (int j = 0; j < n; ++j)
+    b(j) = Cplx(std::cos(j + 0.2), -std::sin(j + 0.7));
   auto loss_and_seed = [&](const MatXcd& U2, const VecXd& d2, const MatXcd& V2,
                            MatXcd& G_U, VecXd& g_d, MatXcd& G_V) -> double {
     double L = 0.0;
@@ -845,8 +872,8 @@ void test_svd_case(const std::string& tag, const MatXcd& A) {
       const double w = 0.5 + 0.3 * i;
       L += w * d2(i);
       g_d(i) = w;
-      const Cplx p = U2.col(i).dot(a);   // u_i^H * a
-      const Cplx q = b.dot(V2.col(i));   // b^H * v_i
+      const Cplx p = U2.col(i).dot(a);  // u_i^H * a
+      const Cplx q = b.dot(V2.col(i));  // b^H * v_i
       L += (p * q).real();
       // d Re(u_i^H a * q) = Re(du_i^H * (a * q)) -> G_U = a * q^*
       // Wait: Re(p*q) = Re(conj(q^* * a^H) du)? Check:
@@ -875,36 +902,35 @@ void test_svd_case(const std::string& tag, const MatXcd& A) {
   x0.insert(x0.end(), bpA.im.begin(), bpA.im.end());
   std::vector<double> anal = adjA.re;
   anal.insert(anal.end(), adjA.im.begin(), adjA.im.end());
-  check_fd(tag + "_fd",
-           [&](const std::vector<double>& x) {
-             std::vector<double> o(out_len), s;
-             run_kernel(OP_COMPLEX_SVD, kSvdModeFull, {m, n},
-                        {{const_cast<double*>(x.data()), mn},
-                         {const_cast<double*>(x.data()) + mn, mn}},
-                        o, s);
-             MatXcd u2 = unpack_mat(o.data(), o.data() + mk, m, k);
-             VecXd d2 = Eigen::Map<const VecXd>(o.data() + 2 * mk, k);
-             MatXcd v2 = unpack_mat(o.data() + 2 * mk + k,
-                                    o.data() + 2 * mk + k + nk, n, k);
-             MatXcd du, dv;
-             VecXd dd;
-             return loss_and_seed(u2, d2, v2, du, dd, dv);
-           },
-           x0, anal, 1e-6, 1e-5);
+  check_fd(
+      tag + "_fd",
+      [&](const std::vector<double>& x) {
+        std::vector<double> o(out_len), s;
+        run_kernel(OP_COMPLEX_SVD, kSvdModeFull, {m, n},
+                   {{const_cast<double*>(x.data()), mn},
+                    {const_cast<double*>(x.data()) + mn, mn}},
+                   o, s);
+        MatXcd u2 = unpack_mat(o.data(), o.data() + mk, m, k);
+        VecXd d2 = Eigen::Map<const VecXd>(o.data() + 2 * mk, k);
+        MatXcd v2 =
+            unpack_mat(o.data() + 2 * mk + k, o.data() + 2 * mk + k + nk, n, k);
+        MatXcd du, dv;
+        VecXd dd;
+        return loss_and_seed(u2, d2, v2, du, dd, dv);
+      },
+      x0, anal, 1e-6, 1e-5);
 }
 
 void test_svd() {
   MatXcd A33(3, 3);
-  A33 << Cplx(1.5, 0.3), Cplx(-0.7, 0.8), Cplx(0.4, -0.5),
-         Cplx(0.2, -0.9), Cplx(2.4, 0.1), Cplx(-0.6, 0.7),
-         Cplx(-0.8, 0.2), Cplx(0.5, 0.6), Cplx(1.9, -0.4);
+  A33 << Cplx(1.5, 0.3), Cplx(-0.7, 0.8), Cplx(0.4, -0.5), Cplx(0.2, -0.9),
+      Cplx(2.4, 0.1), Cplx(-0.6, 0.7), Cplx(-0.8, 0.2), Cplx(0.5, 0.6),
+      Cplx(1.9, -0.4);
   test_svd_case("svd_3x3", A33);
 
   MatXcd A42(4, 2);
-  A42 << Cplx(1.2, -0.3), Cplx(0.5, 0.7),
-         Cplx(-0.4, 0.9), Cplx(1.8, -0.2),
-         Cplx(0.7, 0.2), Cplx(-0.9, 0.4),
-         Cplx(-0.6, -0.5), Cplx(0.3, 0.8);
+  A42 << Cplx(1.2, -0.3), Cplx(0.5, 0.7), Cplx(-0.4, 0.9), Cplx(1.8, -0.2),
+      Cplx(0.7, 0.2), Cplx(-0.9, 0.4), Cplx(-0.6, -0.5), Cplx(0.3, 0.8);
   test_svd_case("svd_4x2", A42);
 
   MatXcd A24 = A42.adjoint();
@@ -946,9 +972,9 @@ int main() {
   {
     const int n = 3, nn = n * n;
     MatXcd A(n, n);
-    A << Cplx(1.0, 0.0), Cplx(0.4, 0.2), Cplx(-0.2, 0.1),
-         Cplx(0.4, 0.2), Cplx(2.6, 0.0), Cplx(0.5, -0.3),
-         Cplx(-0.2, 0.1), Cplx(0.5, -0.3), Cplx(4.1, 0.0);
+    A << Cplx(1.0, 0.0), Cplx(0.4, 0.2), Cplx(-0.2, 0.1), Cplx(0.4, 0.2),
+        Cplx(2.6, 0.0), Cplx(0.5, -0.3), Cplx(-0.2, 0.1), Cplx(0.5, -0.3),
+        Cplx(4.1, 0.0);
     BufPair bp = BufPair::from_mat(A);
     // schur T-only & U-only
     for (uint8_t mode : {kDecompFirstOnly, kDecompSecondOnly}) {

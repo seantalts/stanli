@@ -135,7 +135,8 @@ void complex_fft_bwd(KernelCtx& ctx) {
     bar *= scale;
     accum_mat(bar, ctx.in_adj[0].data, ctx.in_adj[1].data);
   } else {
-    VecXcd g = unpack_vec(ctx.out_adj_vec.data, ctx.out_adj_vec.data + len, len);
+    VecXcd g =
+        unpack_vec(ctx.out_adj_vec.data, ctx.out_adj_vec.data + len, len);
     VecXcd bar;
     apply_fft1d(g, bar, !inv);
     bar *= scale;
@@ -156,10 +157,9 @@ void complex_mdivide_right_fwd(KernelCtx& ctx) {
   const int64_t a_cols = ctx.idata[3];
   check_square("mdivide_right", "A", a_rows, a_cols);
   if (b_cols != a_rows) {
-    throw std::invalid_argument("mdivide_right: columns of b (" +
-                                std::to_string(b_cols) +
-                                ") must match rows of A (" +
-                                std::to_string(a_rows) + ")");
+    throw std::invalid_argument(
+        "mdivide_right: columns of b (" + std::to_string(b_cols) +
+        ") must match rows of A (" + std::to_string(a_rows) + ")");
   }
   const int64_t m = b_rows;
   const int64_t n = a_rows;
@@ -289,11 +289,10 @@ void solve_sylvester_fwd(KernelCtx& ctx) {
   check_square("solve_sylvester", "A", a_rows, a_cols);
   check_square("solve_sylvester", "B", b_rows, b_cols);
   if (c_rows != a_rows || c_cols != b_rows) {
-    throw std::invalid_argument("solve_sylvester: C dimensions (" +
-                                std::to_string(c_rows) + "x" +
-                                std::to_string(c_cols) +
-                                ") must match (" + std::to_string(a_rows) +
-                                "x" + std::to_string(b_rows) + ")");
+    throw std::invalid_argument(
+        "solve_sylvester: C dimensions (" + std::to_string(c_rows) + "x" +
+        std::to_string(c_cols) + ") must match (" + std::to_string(a_rows) +
+        "x" + std::to_string(b_rows) + ")");
   }
   const int64_t m = a_rows;
   const int64_t n = b_rows;
@@ -360,8 +359,10 @@ void solve_sylvester_bwd(KernelCtx& ctx) {
   if (want_c) accum_mat(Y, ctx.in_adj[4].data, ctx.in_adj[5].data);
   if (want_a || want_b) {
     MatXcd X = unpack_mat(ctx.out.data, ctx.out.data + mn, m, n);
-    if (want_a) accum_mat(-(Y * X.adjoint()), ctx.in_adj[0].data, ctx.in_adj[1].data);
-    if (want_b) accum_mat(-(X.adjoint() * Y), ctx.in_adj[2].data, ctx.in_adj[3].data);
+    if (want_a)
+      accum_mat(-(Y * X.adjoint()), ctx.in_adj[0].data, ctx.in_adj[1].data);
+    if (want_b)
+      accum_mat(-(X.adjoint() * Y), ctx.in_adj[2].data, ctx.in_adj[3].data);
   }
 }
 
@@ -380,9 +381,9 @@ void register_complex_fft_solve_kernels() {
   register_kernel(OP_COMPLEX_MDIVIDE_RIGHT,
                   Kernel{complex_mdivide_right_fwd, complex_mdivide_right_bwd,
                          complex_mdivide_right_scratch});
-  register_kernel(
-      OP_SOLVE_SYLVESTER,
-      Kernel{solve_sylvester_fwd, solve_sylvester_bwd, solve_sylvester_scratch});
+  register_kernel(OP_SOLVE_SYLVESTER,
+                  Kernel{solve_sylvester_fwd, solve_sylvester_bwd,
+                         solve_sylvester_scratch});
 }
 
 }  // namespace stanli

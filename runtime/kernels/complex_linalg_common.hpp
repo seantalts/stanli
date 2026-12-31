@@ -43,9 +43,9 @@ inline constexpr uint8_t kDecompInputReal = 1u << 2;
 inline void check_square(const char* fn, const char* name, int64_t rows,
                          int64_t cols) {
   if (rows != cols) {
-    throw std::invalid_argument(
-        std::string(fn) + ": " + name + " must be square (" +
-        std::to_string(rows) + "x" + std::to_string(cols) + ")");
+    throw std::invalid_argument(std::string(fn) + ": " + name +
+                                " must be square (" + std::to_string(rows) +
+                                "x" + std::to_string(cols) + ")");
   }
 }
 
