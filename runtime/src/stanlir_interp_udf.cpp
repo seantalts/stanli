@@ -28,10 +28,12 @@ inline void udf_copy_val(const Module& m, const IrFrame& src_f, ValueId src_v,
     const DynBuf sb = load_dyn_buf(src_f.vals + m.val_offset[src_v.v]);
     double* dst_slot = dst_f.vals + m.val_offset[dst_v.v];
     if (sb.is_empty() && !sb.home().valid()) {
-      if (sb.rank() >= 1 && sb.rank() <= 4)
-        store_dyn_buf(dst_slot, DynBuf::empty(sb.rank(), sb.dims_ptr()));
-      else
+      if (sb.rank() >= 1 && sb.rank() <= kMaxDynRank) {
+        const auto sd = sb.dims_array();
+        store_dyn_buf(dst_slot, DynBuf::empty(sb.rank(), sd.data()));
+      } else {
         store_dyn_buf(dst_slot, DynBuf::empty(dt.rank));
+      }
       return;
     }
     if (!dst_f.dyn_pool) throw std::logic_error("StanLIR: missing dyn_pool");
@@ -40,7 +42,8 @@ inline void udf_copy_val(const Module& m, const IrFrame& src_f, ValueId src_v,
     double* p = dst_f.dyn_pool->resize(h.id, len);
     if (len > 0)
       std::memcpy(p, sb.cdata(), static_cast<size_t>(len) * sizeof(double));
-    store_dyn_buf(dst_slot, DynBuf::owned(p, h, sb.rank(), sb.dims_ptr()));
+    const auto sd = sb.dims_array();
+    store_dyn_buf(dst_slot, DynBuf::owned(p, h, sb.rank(), sd.data()));
     return;
   }
   const int64_t len = dt.storage_doubles();
@@ -67,14 +70,15 @@ inline void udf_accum_adj(const Module& m, uint32_t src_fn_idx,
     const DynBuf sb = load_dyn_buf(sslot);
     if (sb.is_empty()) return;
     if (!dst_f.dyn_pool) throw std::logic_error("StanLIR: missing dyn_pool");
-    const int64_t need = checked_dyn_product(sb.rank(), sb.dims_ptr());
+    const auto sd = sb.dims_array();
+    const int64_t need = checked_dyn_product(sb.rank(), sd.data());
     if (need == 0) return;
     DynBuf db = load_dyn_buf(dslot);
     double* dp = nullptr;
     if (db.is_empty() && !db.home().valid()) {
       const HomeId h = udf_adj_home(m, dc);
       dp = dst_f.dyn_pool->resize_zero(h.id, need);
-      db = DynBuf::owned(dp, h, sb.rank(), sb.dims_ptr());
+      db = DynBuf::owned(dp, h, sb.rank(), sd.data());
       store_dyn_buf(dslot, db);
     } else {
       if (db.len() != need)

@@ -361,6 +361,71 @@ void suite_parity(EvidenceReporter& rep) {
     check_wa_exact(rep, m, ad, fn, {1.25}, 8, "matrix_leaf_vs_array_rank2_4");
   }
 
+  // 3c. Rank 5 & 6 dynamic arrays: DynAlloc, DynStore, DynLoad, DynDim (axes
+  //     4..5), empty inner dim, TapePush/Pop, kMatrixLeaf vs row-major, and
+  //     reverse-AD parity (interp == JIT exact bits).
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar());
+    const ValueId d5 =
+        b.dyn_alloc({b.constant_i32(2), b.constant_i32(2), b.constant_i32(2),
+                     b.constant_i32(2), b.constant_i32(3)},
+                    Elem::F64, DynInitKind::ScalarFill, x);
+    const ValueId d5b =
+        b.dyn_store(d5,
+                    {b.constant_i32(1), b.constant_i32(0), b.constant_i32(1),
+                     b.constant_i32(0), b.constant_i32(2)},
+                    b.binary(BinaryOp::Mul, x, b.constant(3.0)));
+    const ValueId d6 =
+        b.dyn_alloc({b.constant_i32(2), b.constant_i32(1), b.constant_i32(2),
+                     b.constant_i32(2), b.constant_i32(2), b.constant_i32(3)},
+                    Elem::F64, DynInitKind::ScalarFill, x, true);
+    const ValueId d6b =
+        b.dyn_store(d6,
+                    {b.constant_i32(1), b.constant_i32(0), b.constant_i32(0),
+                     b.constant_i32(1), b.constant_i32(1), b.constant_i32(2)},
+                    b.binary(BinaryOp::Mul, x, x));
+    const ValueId dim_sum =
+        b.cast(CastOp::ToF64,
+               b.binary(BinaryOp::IAdd, b.dyn_dim(d5b, 4), b.dyn_dim(d6b, 5)));
+    const ValueId v5 = b.dyn_load(
+        d5b, {b.constant_i32(1), b.constant_i32(0), b.constant_i32(1),
+              b.constant_i32(0), b.constant_i32(2)});
+    const ValueId v6 = b.dyn_load(
+        d6b, {b.constant_i32(1), b.constant_i32(0), b.constant_i32(0),
+              b.constant_i32(1), b.constant_i32(1), b.constant_i32(2)});
+    const ValueId v6_other = b.dyn_load(
+        d6b, {b.constant_i32(0), b.constant_i32(0), b.constant_i32(0),
+              b.constant_i32(0), b.constant_i32(0), b.constant_i32(0)});
+    b.target_add(b.binary(BinaryOp::Add, b.binary(BinaryOp::Add, v5, v6),
+                          b.binary(BinaryOp::Add, v6_other, dim_sum)));
+    const AdResult ad = prepare_ad(rep, m, fn);
+    check_grad_exact(rep, m, ad, fn, {{1.5}, {-2.25}, {4.0}},
+                     "ranks_5_6_ad_parity");
+  }
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::WriteArray);
+    const ValueId e6 =
+        b.dyn_alloc({b.constant_i32(2), b.constant_i32(3), b.constant_i32(0),
+                     b.constant_i32(2), b.constant_i32(4), b.constant_i32(5)},
+                    Elem::F64, DynInitKind::Zero);
+    b.emit(OpKind::TapePushF64, 0, {e6}, {}, 0, 0, kEffect);
+    const ValueId p6 = b.new_value(Type::dyn(6));
+    b.emit(OpKind::TapePopF64, 0, {}, {p6}, 0, 0, kEffect);
+    b.set_results({b.cast(CastOp::ToF64, b.dyn_dim(p6, 0)),
+                   b.cast(CastOp::ToF64, b.dyn_dim(p6, 2)),
+                   b.cast(CastOp::ToF64, b.dyn_dim(p6, 4)),
+                   b.cast(CastOp::ToF64, b.dyn_dim(p6, 5))});
+    lower_to_core(m);
+    layout_values(m);
+    AdResult ad;
+    check_wa_exact(rep, m, ad, fn, {}, 4, "rank_6_empty_inner_tape");
+  }
+
   // 4. All 12 whitelisted dynamic CallKernels with alternating shapes.
   {
     const uint16_t kRedOps[] = {stanli::OP_DOT,      stanli::OP_SUM_VEC,

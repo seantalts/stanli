@@ -382,8 +382,9 @@ ValueId Builder::scatter_add(ValueId base, ValueId idx, ValueId v) {
 ValueId Builder::dyn_alloc(const std::vector<ValueId>& dims, Elem e,
                            DynInitKind init, ValueId fill_scalar,
                            bool matrix_leaf) {
-  if (dims.empty() || dims.size() > 4)
-    throw std::invalid_argument("Builder::dyn_alloc: rank must be in 1..4");
+  if (dims.empty() || dims.size() > kMaxDynRank)
+    throw std::invalid_argument("Builder::dyn_alloc: rank must be in 1.." +
+                                std::to_string(kMaxDynRank));
   if (matrix_leaf && dims.size() < 2)
     throw std::invalid_argument(
         "Builder::dyn_alloc: matrix_leaf requires rank >= 2");
@@ -419,8 +420,9 @@ ValueId Builder::dyn_view(ValueId base, ValueId lo0, ValueId len0, Elem e) {
 ValueId Builder::dyn_view_nd(ValueId base, ValueId lo0, ValueId len0,
                              const std::vector<ValueId>& dims, Elem e,
                              bool matrix_leaf) {
-  if (dims.empty() || dims.size() > 4)
-    throw std::invalid_argument("Builder::dyn_view_nd: rank must be in 1..4");
+  if (dims.empty() || dims.size() > kMaxDynRank)
+    throw std::invalid_argument("Builder::dyn_view_nd: rank must be in 1.." +
+                                std::to_string(kMaxDynRank));
   if (matrix_leaf && dims.size() < 2)
     throw std::invalid_argument(
         "Builder::dyn_view_nd: matrix_leaf requires rank >= 2");
@@ -449,7 +451,7 @@ ValueId Builder::dyn_dim(ValueId buf, uint32_t axis) {
 }
 
 ValueId Builder::dyn_load(ValueId buf, const std::vector<ValueId>& idx0) {
-  if (idx0.empty() || idx0.size() > 4)
+  if (idx0.empty() || idx0.size() > kMaxDynRank)
     throw std::invalid_argument("Builder::dyn_load: bad index count");
   std::vector<ValueId> ins;
   ins.reserve(1 + idx0.size());
@@ -462,7 +464,7 @@ ValueId Builder::dyn_load(ValueId buf, const std::vector<ValueId>& idx0) {
 
 ValueId Builder::dyn_store(ValueId buf, const std::vector<ValueId>& idx0,
                            ValueId val) {
-  if (idx0.empty() || idx0.size() > 4)
+  if (idx0.empty() || idx0.size() > kMaxDynRank)
     throw std::invalid_argument("Builder::dyn_store: bad index count");
   std::vector<ValueId> ins;
   ins.reserve(2 + idx0.size());

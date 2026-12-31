@@ -9845,8 +9845,9 @@ Type Lowerer::canonical_rec_view_type(const mir::UnsizedView& view) const {
     extra = 1;
   }
   const int rank = view.depth + extra;
-  if (rank < 1 || rank > 4)
-    refuse("recursive UDF dynamic container rank > 4 is not supported");
+  if (rank < 1 || rank > kMaxDynRank)
+    refuse("recursive UDF dynamic container rank > " + to_string(kMaxDynRank) +
+           " is not supported");
   Type t = Type::dyn(static_cast<uint8_t>(rank), elem);
   if (mat_leaf) t.flags |= kMatrixLeaf;
   return t;

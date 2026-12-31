@@ -91,27 +91,23 @@ Val Lowerer::dyn_convert_elem(const Val& x, bool want_int) {
           return b_.dyn_store(acc, {i, j},
                               want_int ? to_i32(b_, e) : to_f64(b_, e));
         });
-  } else if (rank == 3 || rank == 4) {
-    const ValueId d0 = dims[0], d1 = dims[1], d2 = dims[2];
-    const ValueId d3 = rank == 4 ? dims[3] : c1();
-    out.v = dyn_1d_loop(b_, out.v, d0, [&](ValueId i0, ValueId a0) {
-      return dyn_1d_loop(b_, a0, d1, [&](ValueId i1, ValueId a1) {
-        return dyn_1d_loop(b_, a1, d2, [&](ValueId i2, ValueId a2) {
-          if (rank == 3) {
-            const ValueId e = b_.dyn_load(x.v, {i0, i1, i2});
-            return b_.dyn_store(a2, {i0, i1, i2},
-                                want_int ? to_i32(b_, e) : to_f64(b_, e));
-          }
-          return dyn_1d_loop(b_, a2, d3, [&](ValueId i3, ValueId a3) {
-            const ValueId e = b_.dyn_load(x.v, {i0, i1, i2, i3});
-            return b_.dyn_store(a3, {i0, i1, i2, i3},
-                                want_int ? to_i32(b_, e) : to_f64(b_, e));
-          });
-        });
+  } else if (rank >= 3 && rank <= kMaxDynRank) {
+    vector<ValueId> idxs(rank);
+    auto rec = [&](auto&& self, uint32_t d, ValueId acc) -> ValueId {
+      if (d == rank) {
+        const ValueId e = b_.dyn_load(x.v, idxs);
+        return b_.dyn_store(acc, idxs,
+                            want_int ? to_i32(b_, e) : to_f64(b_, e));
+      }
+      return dyn_1d_loop(b_, acc, dims[d], [&](ValueId t, ValueId cur) {
+        idxs[d] = t;
+        return self(self, d + 1, cur);
       });
-    });
+    };
+    out.v = rec(rec, 0, out.v);
   } else {
-    refuse("dynamic element conversion unsupported for rank > 4");
+    refuse("dynamic element conversion unsupported for rank > " +
+           to_string(kMaxDynRank));
   }
   return out;
 }
@@ -662,9 +658,10 @@ bool Lowerer::try_dyn_declare(const Stmt& s) {
     restore_snapshot(*snap.at);
     return false;
   }
-  if (type.dims.size() > 4) {
+  if (type.dims.size() > kMaxDynRank) {
     restore_snapshot(*snap.at);
-    refuse("dynamic container rank > 4 is not supported");
+    refuse("dynamic container rank > " + to_string(kMaxDynRank) +
+           " is not supported");
   }
   const ViewKind kind = is_mat   ? ViewKind::Matrix
                         : is_arr ? ViewKind::Array
@@ -1277,7 +1274,7 @@ bool Lowerer::try_dyn_assign(const Stmt& s, Binding* target, const Val& base,
 
   // Multi-dim slice / block writes on rank 2..4 dynamic containers
   // (e.g. M[1, 1:nk] += rv, M[1:nk, 1:nk] = B, A[i, 1:nk, j] = v).
-  if (rank >= 2 && rank <= 4 && s.lhs_idx.size() == (size_t)rank) {
+  if (rank >= 2 && rank <= kMaxDynRank && s.lhs_idx.size() == (size_t)rank) {
     vector<bool> axis_single(rank, false);
     vector<ValueId> single_idx0(rank, ValueId{});
     vector<ValueId> slice_idx0(rank, ValueId{});
@@ -1508,7 +1505,7 @@ optional<Val> Lowerer::try_dyn_reduction(const Expr& e,
           elem = b_.dyn_load(v.v, {b_.binary(BinaryOp::IDiv, k, cc),
                                    b_.binary(BinaryOp::IMod, k, cc)});
         }
-      } else if (rk == 3 || rk == 4) {
+      } else if (rk >= 3 && rk <= kMaxDynRank) {
         const bool mat_leaf = m_.type(v.v).has(kMatrixLeaf);
         const uint32_t outer = mat_leaf ? (rk - 2u) : rk;
         vector<ValueId> idxs(rk, c0());
@@ -1529,7 +1526,8 @@ optional<Val> Lowerer::try_dyn_reduction(const Expr& e,
         }
         elem = b_.dyn_load(v.v, idxs);
       } else {
-        refuse("dynamic reduction unsupported for rank > 4");
+        refuse("dynamic reduction unsupported for rank > " +
+               to_string(kMaxDynRank));
       }
     } else {
       elem = b_.extract(materialize(v), {k});
@@ -2467,7 +2465,7 @@ optional<Val> Lowerer::try_dyn_elementwise(const Expr& e) {
         });
     return out;
   }
-  if (rk == 3 || rk == 4) {
+  if (rk >= 3 && rk <= kMaxDynRank) {
     vector<ValueId> idxs(rk);
     auto rec = [&](auto&& self, uint32_t d, ValueId acc) -> ValueId {
       if (d == rk) {
@@ -2484,7 +2482,8 @@ optional<Val> Lowerer::try_dyn_elementwise(const Expr& e) {
     out.v = rec(rec, 0, out.v);
     return out;
   }
-  refuse("dynamic elementwise op unsupported for rank > 4");
+  refuse("dynamic elementwise op unsupported for rank > " +
+         to_string(kMaxDynRank));
 }
 
 optional<Val> Lowerer::try_dyn_density(const Expr& e, const DensitySpec* spec,
