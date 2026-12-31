@@ -452,9 +452,8 @@ struct BlockGen {
       const uint16_t g = use_guards_ ? p.code[i].guards : 0;
       size_t j = i + 1;
       auto is_heavy_inline = [](const Instr& I) {
-        return I.k == K::Unary &&
-               ((UnaryOp)I.sub == UnaryOp::Log1p ||
-                (UnaryOp)I.sub == UnaryOp::Exp);
+        return I.k == K::Unary && ((UnaryOp)I.sub == UnaryOp::Log1p ||
+                                   (UnaryOp)I.sub == UnaryOp::Exp);
       };
       if (f && is_heavy_inline(p.code[i])) {
         // Isolate heavy inline transcendentals into their own fused run so
@@ -1142,8 +1141,7 @@ struct BlockGen {
         const Value tab_ptr = ci(static_cast<int64_t>(
             reinterpret_cast<uintptr_t>(mj::math_tables::kExpTab)));
         const mj::MemTag tag_tab{15, true, true};
-        const auto me =
-            mj::math::MathEmitter::vec(b(), W, e.target_.has_fma);
+        const auto me = mj::math::MathEmitter::vec(b(), W, e.target_.has_fma);
         const Value fast = me.exp_tab_no_tail(xs, tab_ptr, tag_tab);
         const mj::Block cold = e.block({}, true);
         const mj::Block cont = e.block({Type::F64V});
@@ -1153,8 +1151,8 @@ struct BlockGen {
         const int sl = lanes_of(it);
         for (int j = 0; j < sl; ++j) {
           const Value xl = b().extract(x, j);
-          const Value ok_j = b().cmp(Cond::Le, b().abs(xl),
-                                     cf(block_math::kExpNormalMaxAbs));
+          const Value ok_j =
+              b().cmp(Cond::Le, b().abs(xl), cf(block_math::kExpNormalMaxAbs));
           const mj::Block fix = e.block({}, true);
           const mj::Block nxt = e.block({Type::F64V});
           b().br_cond(ok_j, nxt, {cv}, fix, {});
@@ -1955,7 +1953,8 @@ struct BlockGen {
   // Look ahead into the immediately following fused run for `c / (1.0 + u)`
   // (where `u` is the input to Log1p). When found, Log1p and the division run
   // together so u1 = 1 + u is shared and both vdivpd instructions overlap.
-  PairedDiv find_paired_inv1p(size_t next_ri, int32_t u_tile, int32_t l_tile) const {
+  PairedDiv find_paired_inv1p(size_t next_ri, int32_t u_tile,
+                              int32_t l_tile) const {
     PairedDiv res;
     if (next_ri >= runs.size() || !runs[next_ri].fused) return res;
     const Run& NR = runs[next_ri];
@@ -1970,8 +1969,8 @@ struct BlockGen {
       if (I.y == u_tile) return res;  // u overwritten before pattern
       const bool is_bin_like =
           I.k == K::Binary || I.k == K::BinSV || I.k == K::BinVS;
-      if (is_bin_like && (BinaryOp)I.sub == BinaryOp::Add &&
-          I.da < 0 && I.db < 0 && I.dc < 0 &&
+      if (is_bin_like && (BinaryOp)I.sub == BinaryOp::Add && I.da < 0 &&
+          I.db < 0 && I.dc < 0 &&
           ((I.a == u_tile && is_one_tile(I.b)) ||
            (I.b == u_tile && is_one_tile(I.a)))) {
         add_i = k;
@@ -2044,8 +2043,7 @@ struct BlockGen {
     // dual-div overlap (e.g. bernoulli_logit).
     if (is_log1p && !pd.valid) return false;
     if (!e.explicit_fma_ok()) return false;
-    const auto me =
-        mj::math::MathEmitter::vec(b(), W, e.target_.has_fma);
+    const auto me = mj::math::MathEmitter::vec(b(), W, e.target_.has_fma);
     const Value zero = b().splat(cf(0.0));
     const Value one = b().splat(cf(1.0));
     const Value exp_max = b().splat(cf(block_math::kExpNormalMaxAbs));
@@ -2078,9 +2076,8 @@ struct BlockGen {
       const Value k = b().vselect(big, one, zero);
       const Value corr_scale =
           b().splat(cf(mj::math_tables::kLog1pUnitCorrScale));
-      const Value c =
-          b().vselect(big, b().mul(b().sub(xs, b().sub(u1, one)), corr_scale),
-                      zero);
+      const Value c = b().vselect(
+          big, b().mul(b().sub(xs, b().sub(u1, one)), corr_scale), zero);
       const Value ln2_lo = b().splat(cf(mj::math_tables::kLn2Lo));
       const Value kl_lo = b().add(b().mul(k, ln2_lo), c);
       const Value r = me.log1p_fdlibm_poly(f, s, k, kl_lo);
@@ -2139,8 +2136,8 @@ struct BlockGen {
                                          b().cmp(Cond::Le, xl, cf(1.0)));
     b().br_cond(ok_j, cn, {}, cf_blk, {});
     b().set_block(cf_blk);
-    const void* fn_ptr = is_exp ? (const void*)&block_cold_exp
-                                : (const void*)&block_cold_log1p;
+    const void* fn_ptr =
+        is_exp ? (const void*)&block_cold_exp : (const void*)&block_cold_log1p;
     const Value yl = b().call(fn_ptr, mj::sig_of(&block_cold_exp), {xl}, true);
     lane_st(yl, I.y, j);
     if (pd.valid) {
