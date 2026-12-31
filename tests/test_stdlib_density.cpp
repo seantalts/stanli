@@ -1777,8 +1777,8 @@ void test_lpmf_edges() {
       const Call nb_p1e8_y10 =
           run_lpmf_kernel(OP_NEG_BINOMIAL_2_LOG_LPMF, {10}, {{0.0}, {1e8}},
                           DensityMode{3, false, false});
-      double want_y10 = -10.0 * std::log1p(1e-8) - 1e8 * std::log1p(1e-8) -
-                        std::lgamma(11.0);
+      double want_y10 =
+          -10.0 * std::log1p(1e-8) - 1e8 * std::log1p(1e-8) - std::lgamma(11.0);
       for (int k = 0; k < 10; ++k) want_y10 += std::log1p(k / 1e8);
       check(nb_p1e8_y10.error.empty() &&
                 std::fabs(nb_p1e8_y10.lp - want_y10) <= 1e-12 * 16.0,
