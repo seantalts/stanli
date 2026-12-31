@@ -378,6 +378,7 @@ ModeEstimate find_mode(const Eigen::MatrixXd& K, LikelihoodPrimal& lik,
             obj_curr = obj_pol;
           }
         }
+        converged = true;
         break;
       }
       continue;
@@ -388,7 +389,12 @@ ModeEstimate find_mode(const Eigen::MatrixXd& K, LikelihoodPrimal& lik,
       d_a = -d_a;
       dir_deriv = -dir_deriv;
     }
-    if (!(dir_deriv > 0.0) || !std::isfinite(dir_deriv)) break;
+    if (!(dir_deriv > 0.0) || !std::isfinite(dir_deriv)) {
+      if (std::isfinite(dir_deriv) &&
+          grad_a.lpNorm<Eigen::Infinity>() <= opts.tolerance)
+        converged = true;
+      break;
+    }
 
     // Try full Newton step (alpha = 1.0) first, matching Stan Math's cached
     // proposal check (laplace_marginal_density_estimator.hpp:977-1015).
@@ -508,6 +514,9 @@ ModeEstimate find_mode(const Eigen::MatrixXd& K, LikelihoodPrimal& lik,
   if (!std::isfinite(est.lmd))
     throw std::runtime_error(
         "laplace_marginal: mode finding failed to produce a finite objective");
+  if (!est.converged)
+    throw std::runtime_error(
+        "laplace_marginal: mode finding failed to converge");
   return est;
 }
 

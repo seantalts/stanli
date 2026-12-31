@@ -517,11 +517,13 @@ MatD gp_cov_eval_double(GpCov family, bool per_dimension, double sigma,
         if (family == kGpExpQuad) {
           if (std::isfinite(neg_half_inv_l_sq)) {
             v = sigma_sq * std::exp(d2 * neg_half_inv_l_sq);
-          } else if (d2 == 0.0) {
-            v = sigma_sq;
           } else {
-            const double z = std::sqrt(d2) / l;
-            v = sigma_sq * std::exp(-0.5 * z * z);
+            double d2_s = 0.0;
+            for (int64_t k = 0; k < D; ++k) {
+              const double u = (x_raw[i * D + k] - x_raw[j * D + k]) / l;
+              d2_s += u * u;
+            }
+            v = sigma_sq * std::exp(-0.5 * d2_s);
           }
         } else if (family == kGpExponential) {
           v = sigma_sq * std::exp(neg_inv_l * std::sqrt(d2));
@@ -560,6 +562,24 @@ void gp_cov_fwd(KernelCtx& ctx) {
     const bool need_dist = mode.family != kGpExpQuad;
     const double sigma_sq = sigma * sigma;
     const double diag_val = has_jitter ? sigma_sq + jitter : sigma_sq;
+    if (mode.family == kGpExpQuad && !std::isfinite(-0.5 / (rho * rho))) {
+      const double* x_raw = ctx.in[0].data;
+      double* out = ctx.out.data;
+      for (int64_t j = 0; j < N; ++j) {
+        out[j * N + j] = diag_val;
+        for (int64_t i = j + 1; i < N; ++i) {
+          double d2_s = 0.0;
+          for (int64_t k = 0; k < D; ++k) {
+            const double u = (x_raw[i * D + k] - x_raw[j * D + k]) / rho;
+            d2_s += u * u;
+          }
+          const double v = sigma_sq * std::exp(-0.5 * d2_s);
+          out[j * N + i] = v;
+          out[i * N + j] = v;
+        }
+      }
+      return;
+    }
     if (const GpDistTable* table = prep_dist_table(ctx, N, D, need_dist)) {
       eval_iso_gp_cov(mode.family, N, sigma_sq, diag_val, rho, table->d2.data(),
                       need_dist ? table->dist.data() : nullptr,
@@ -682,6 +702,41 @@ void gp_cov_replay_bwd(KernelCtx& ctx) {
     double jitter_adj = 0.0;
     for (int64_t j = N - 1; j >= 0; --j) jitter_adj += adj[j * N + j];
     ctx.in_adj[jitter_input].data[0] += jitter_adj;
+  }
+
+  // Exact scaled-difference path for isotropic exp_quad when rho^2/rho^3
+  // underflows (subnormal/tiny rho): scales (x_i - x_j) / rho before squaring
+  // so distinct tiny points retain full value and x/rho gradients.
+  if (!ard && mode.family == kGpExpQuad && !std::isnormal(rho * rho * rho)) {
+    double s_adj = 0.0;
+    if (sigma_active)
+      for (int64_t j = 0; j < N; ++j) s_adj += adj[j * N + j];
+    for_gp_blocks(N, [&](int64_t i, int64_t j, size_t) {
+      double d2_s = 0.0;
+      for (int64_t k = 0; k < D; ++k) {
+        const double u = (x_raw[i * D + k] - x_raw[j * D + k]) / rho;
+        d2_s += u * u;
+      }
+      const double e = std::exp(-0.5 * d2_s);
+      const double k_adj = (0.0 + adj[j * N + i]) + adj[i * N + j];
+      if (sigma_active) s_adj += e * k_adj;
+      if (!std::isfinite(d2_s) || d2_s == 0.0 || e == 0.0 || k_adj == 0.0)
+        return;
+      const double e_adj = sigma_sq * k_adj;
+      const double factor = e_adj * e;
+      for (int64_t k = 0; k < D; ++k) {
+        const double u = (x_raw[i * D + k] - x_raw[j * D + k]) / rho;
+        const double u_adj = -factor * u;
+        if (x_active) {
+          const double dx = u_adj / rho;
+          ctx.in_adj[0].data[i * D + k] += dx;
+          ctx.in_adj[0].data[j * D + k] -= dx;
+        }
+        if (rho_active) ctx.in_adj[2].data[0] -= (u_adj / rho) * u;
+      }
+    });
+    if (sigma_active) ctx.in_adj[1].data[0] += s_adj * 2.0 * sigma;
+    return;
   }
 
   // Exact rev/fun/gp_exp_quad_cov.hpp callback: inactive x, scalar rho.

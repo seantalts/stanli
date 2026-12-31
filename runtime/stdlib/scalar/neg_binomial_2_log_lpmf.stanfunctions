@@ -57,7 +57,8 @@ real neg_binomial_2_log_lpmf(int y, real eta, real phi) {
   real log_mu_term =
       (d < 0.0 ? (cancel_y1 != zero ? eta : d) : 0.0) - l1pe - e_d;
   real log_phi_term = (d < 0.0 ? 0.0 : neg_d) - l1pe;
-  real phi_term = d < -37.0 ? -e_val : phi * log_phi_term;
+  real phi_term =
+      d < -37.0 ? (0.5 * e_val * e_d - e_val) : phi * log_phi_term;
   real y_term = y * log_mu_term;
   return ((y == zero || cancel_y1 != zero ? zero : phi_c) +
           (y == 0.0 ? 0.0 : y_term) + phi_term) -

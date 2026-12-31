@@ -6640,6 +6640,33 @@ void test_audit_regressions_source() {
         std::printf("FAIL p1_2 grad non-finite native=%d\n", native);
       }
     }
+    // Distinct tiny points with subnormal rho and active x & rho must retain
+    // exact scaled-distance value and gradients (not underflow to 0).
+    const std::string active_x_code = R"(
+      parameters { vector[2] x; real rho; }
+      model {
+        array[2] real xa = {x[1], x[2]};
+        matrix[2, 2] K = gp_exp_quad_cov(xa, 1.0, rho);
+        target += K[1, 2];
+      }
+    )";
+    for (int native = 0; native <= 1; ++native) {
+      const SourceRun r =
+          run_source("p1_2_gp_subnormal_active_x", active_x_code, "{}",
+                     {0.0, 1e-160, 1e-160}, native != 0);
+      const double want_k = std::exp(-0.5);
+      const double want_g = want_k / 1e-160;
+      close("p1_2 active_x K[1,2]", r.lp, want_k, 1e-12);
+      if (r.grad.size() != 3) {
+        ++failures;
+        std::printf("FAIL p1_2 active_x grad size=%zu err=%s\n", r.grad.size(),
+                    r.error.c_str());
+      } else {
+        close("p1_2 active_x d/dx1", r.grad[0], want_g, want_g * 1e-12);
+        close("p1_2 active_x d/dx2", r.grad[1], -want_g, want_g * 1e-12);
+        close("p1_2 active_x d/drho", r.grad[2], want_g, want_g * 1e-12);
+      }
+    }
   }
   // P1.3: dynamic log_softmax shifts before subtracting log_sum_exp.
   {
@@ -6728,6 +6755,23 @@ void test_audit_regressions_source() {
       } else {
         close("p1_12 d/dphi", r.grad[1], expected_dphi, 1e-3);
       }
+    }
+    // Huge phi with y=1 and y=0 in d < -37 tail: exact sign and magnitude.
+    const std::string code_y0 = R"(
+      parameters { real eta; real phi; }
+      model {
+        target += neg_binomial_2_log_lpmf(0 | eta, phi);
+      }
+    )";
+    for (int native = 0; native <= 1; ++native) {
+      const SourceRun r1 = run_source("p1_12_nb2_huge_phi_y1", code, "{}",
+                                      {std::log(10.0), 1e20}, native != 0);
+      if (r1.grad.size() == 2)
+        close("p1_12 huge phi y=1 d/dphi", r1.grad[1], -4e-39, 1e-41);
+      const SourceRun r0 = run_source("p1_12_nb2_huge_phi_y0", code_y0, "{}",
+                                      {std::log(10.0), 1e20}, native != 0);
+      if (r0.grad.size() == 2)
+        close("p1_12 huge phi y=0 d/dphi", r0.grad[1], -5e-39, 1e-41);
     }
   }
 }
