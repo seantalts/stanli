@@ -119,8 +119,7 @@ inline std::pair<RegionId, RegionId> begin_if_regions(Builder& b) {
 
 inline Type merge_if_type(const Module& m, ValueId a, ValueId b) {
   Type t = m.type(a);
-  t.flags = (uint8_t)((t.flags | m.type(b).flags) &
-                      (kStaticVar | kMatrixLeaf));
+  t.flags = (uint8_t)((t.flags | m.type(b).flags) & (kStaticVar | kMatrixLeaf));
   return t;
 }
 

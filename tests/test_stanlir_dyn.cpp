@@ -835,8 +835,9 @@ void suite_verify(EvidenceReporter& rep) {
     Module m;
     Builder b(m);
     (void)b.begin_function(FunctionRole::LogProb);
-    const ValueId a = b.dyn_alloc({b.constant_i32(2), b.constant_i32(2)},
-                                  Elem::F64, DynInitKind::Zero, ValueId{}, true);
+    const ValueId a =
+        b.dyn_alloc({b.constant_i32(2), b.constant_i32(2)}, Elem::F64,
+                    DynInitKind::Zero, ValueId{}, true);
     KernelSite cs;
     if (bind_kernel_site(stanli::OP_CHOLESKY, 0, {4}, 4, {2}, nullptr, &cs)) {
       const uint32_t sid = b.add_site(cs);
@@ -879,8 +880,7 @@ void suite_verify(EvidenceReporter& rep) {
   {
     const int32_t d1[4] = {4, 1, 1, 1};
     const int64_t i1[4] = {3, 0, 0, 0};
-    rep.record_check(dyn_storage_offset(1, d1, i1, false) == 3,
-                     "offset rank1");
+    rep.record_check(dyn_storage_offset(1, d1, i1, false) == 3, "offset rank1");
     const int32_t d2[4] = {2, 3, 1, 1};
     const int64_t i2b[4] = {0, 1, 0, 0};
     rep.record_check(dyn_storage_offset(2, d2, i2b, true) == 2 &&
@@ -908,12 +908,12 @@ void suite_verify(EvidenceReporter& rep) {
     ValueId cp = b.emit1(OpKind::Copy, 0, {mat}, m.type(mat));
     ValueId st = b.dyn_store(cp, {b.constant_i32(0), b.constant_i32(1)},
                              b.constant(1.5));
-    ValueId arr_mat = b.dyn_alloc(
-        {b.constant_i32(2), b.constant_i32(2), b.constant_i32(3)}, Elem::F64,
-        DynInitKind::Zero, ValueId{}, true);
-    ValueId outer_view = b.dyn_view_nd(
-        arr_mat, b.constant_i32(0), b.constant_i32(6),
-        {b.constant_i32(2), b.constant_i32(3)}, Elem::F64, true);
+    ValueId arr_mat =
+        b.dyn_alloc({b.constant_i32(2), b.constant_i32(2), b.constant_i32(3)},
+                    Elem::F64, DynInitKind::Zero, ValueId{}, true);
+    ValueId outer_view =
+        b.dyn_view_nd(arr_mat, b.constant_i32(0), b.constant_i32(6),
+                      {b.constant_i32(2), b.constant_i32(3)}, Elem::F64, true);
     ValueId col_view =
         b.dyn_view(st, b.constant_i32(0), b.constant_i32(2), Elem::F64);
     ValueId gth = b.dyn_gather(col_view, b.constant_ivec({0, 1}));
@@ -1865,9 +1865,9 @@ void suite_kernels(EvidenceReporter& rep) {
       Module m;
       Builder b(m);
       const uint32_t fn = b.begin_function(FunctionRole::WriteArray);
-      ValueId xv = b.dyn_alloc(
-          {b.constant_i32(static_cast<int32_t>(vals.size()))}, Elem::F64,
-          DynInitKind::Zero);
+      ValueId xv =
+          b.dyn_alloc({b.constant_i32(static_cast<int32_t>(vals.size()))},
+                      Elem::F64, DynInitKind::Zero);
       for (size_t i = 0; i < vals.size(); ++i)
         xv = b.dyn_store(xv, {b.constant_i32(static_cast<int32_t>(i))},
                          b.constant(vals[i]));
@@ -1884,8 +1884,8 @@ void suite_kernels(EvidenceReporter& rep) {
       os.adjoint_mask = 0;
       const uint32_t sid = b.add_site(os);
       if (is_rank) {
-        const ValueId rv = b.call_kernel(
-            sid, {xv, b.constant_i32(pos)}, {Type::scalar(Elem::I32)})[0];
+        const ValueId rv = b.call_kernel(sid, {xv, b.constant_i32(pos)},
+                                         {Type::scalar(Elem::I32)})[0];
         b.set_results(std::vector<ValueId>{rv});
         lower_to_core(m);
         layout_values(m);
@@ -1941,16 +1941,15 @@ void suite_kernels(EvidenceReporter& rep) {
     const uint32_t fn = b.begin_function(FunctionRole::LogProb);
     const ValueId emp =
         b.dyn_alloc({b.constant_i32(0), b.constant_i32(3)}, Elem::F64);
-    ValueId r1 =
-        b.dyn_alloc({b.constant_i32(2)}, Elem::F64, DynInitKind::Zero);
+    ValueId r1 = b.dyn_alloc({b.constant_i32(2)}, Elem::F64, DynInitKind::Zero);
     r1 = b.dyn_store(r1, {b.constant_i32(0)}, b.constant(1.5));
     r1 = b.dyn_store(r1, {b.constant_i32(1)}, b.constant(2.5));
-    ValueId r3 = b.dyn_alloc(
-        {b.constant_i32(2), b.constant_i32(1), b.constant_i32(2)}, Elem::F64,
-        DynInitKind::Zero);
-    r3 = b.dyn_store(
-        r3, {b.constant_i32(1), b.constant_i32(0), b.constant_i32(1)},
-        b.constant(7.0));
+    ValueId r3 =
+        b.dyn_alloc({b.constant_i32(2), b.constant_i32(1), b.constant_i32(2)},
+                    Elem::F64, DynInitKind::Zero);
+    r3 = b.dyn_store(r3,
+                     {b.constant_i32(1), b.constant_i32(0), b.constant_i32(1)},
+                     b.constant(7.0));
     stanli::MessageSpec spec;
     spec.chunks = {"e=", " v=", " a=", ""};
     stanli::MessageShape se, sv, sa;
@@ -1975,16 +1974,16 @@ void suite_kernels(EvidenceReporter& rep) {
     Module m;
     Builder b(m);
     const uint32_t fn = b.begin_function(FunctionRole::WriteArray);
-    const ValueId x = b.dyn_alloc(
-        {b.constant_i32(0), b.constant_i32(2), b.constant_i32(3)}, Elem::F64,
-        DynInitKind::Zero, ValueId{}, true);
+    const ValueId x =
+        b.dyn_alloc({b.constant_i32(0), b.constant_i32(2), b.constant_i32(3)},
+                    Elem::F64, DynInitKind::Zero, ValueId{}, true);
     const ValueId v0 =
         b.dyn_view_nd(x, b.constant_i32(0), b.constant_i32(0),
                       {b.constant_i32(0), b.constant_i32(3)}, Elem::F64, true);
-    const ValueId v3 = b.dyn_view_nd(
-        x, b.constant_i32(0), b.constant_i32(0),
-        {b.constant_i32(2), b.constant_i32(0), b.constant_i32(3)}, Elem::F64,
-        true);
+    const ValueId v3 =
+        b.dyn_view_nd(x, b.constant_i32(0), b.constant_i32(0),
+                      {b.constant_i32(2), b.constant_i32(0), b.constant_i32(3)},
+                      Elem::F64, true);
     b.set_results(std::vector<ValueId>{b.dyn_dim(v0, 0), b.dyn_dim(v0, 1),
                                        b.dyn_dim(v3, 0), b.dyn_dim(v3, 1),
                                        b.dyn_dim(v3, 2)});

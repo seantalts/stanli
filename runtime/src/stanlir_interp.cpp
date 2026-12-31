@@ -460,7 +460,8 @@ std::string op_message(const Module& m, uint32_t aux, size_t n,
         if ((k < spec.shapes.size() && spec.shapes[k].is_dyn) || lens[k] < 0) {
           const DynBuf b = load_dyn_buf(values[k]);
           if (b.rank() < 1 || b.rank() > 4)
-            throw std::logic_error("StanLIR: dynamic message rank out of range");
+            throw std::logic_error(
+                "StanLIR: dynamic message rank out of range");
           const int64_t n_el = checked_dyn_product(b.rank(), b.dims_ptr());
           if (n_el != b.len())
             throw std::logic_error("StanLIR: dynamic message length mismatch");
@@ -2217,7 +2218,8 @@ struct ColdCtx {
           m_.type(val).is_dyn() && m_.type(val).rank >= 2 &&
           (!m_.type(val).has(kMatrixLeaf) || !m_.type(orig).has(kMatrixLeaf)))
         throw std::invalid_argument(
-            "StanLIR: dynamic backward CallKernel matrix input requires kMatrixLeaf");
+            "StanLIR: dynamic backward CallKernel matrix input requires "
+            "kMatrixLeaf");
       if (m_.type(val).is_dyn()) {
         const DynBuf vb = load_dyn_buf(K(val));
         ctx.in[k] = Desc{vb.data(), vb.len()};
@@ -2251,7 +2253,8 @@ struct ColdCtx {
         m_.type(val0).rank >= 2 &&
         (!m_.type(val0).has(kMatrixLeaf) || !m_.type(out0).has(kMatrixLeaf)))
       throw std::invalid_argument(
-          "StanLIR: dynamic backward CallKernel matrix output requires kMatrixLeaf");
+          "StanLIR: dynamic backward CallKernel matrix output requires "
+          "kMatrixLeaf");
     if (m_.type(out0).is_dyn()) {
       const DynBuf vb0 = load_dyn_buf(K(val0));
       const int64_t vlen = vb0.is_empty() ? 0 : vb0.len();
@@ -5494,8 +5497,8 @@ const DynKernelSpec* dyn_kernel_spec(uint16_t opcode) noexcept {
       {OP_MEAN, dk_red1_shape, dk_zero_scratch, dk_no_idata, false},
       {OP_SD, dk_red1_shape, dk_lse_scratch, dk_no_idata, true},
       {OP_VARIANCE, dk_red1_shape, dk_lse_scratch, dk_no_idata, true},
-      {OP_CHOLESKY, dk_chol_shape, dk_zero_scratch, dk_chol_idata, false,
-       false, 0u, false, 1u, true},
+      {OP_CHOLESKY, dk_chol_shape, dk_zero_scratch, dk_chol_idata, false, false,
+       0u, false, 1u, true},
       {OP_DETERMINANT, dk_det_shape, dk_zero_scratch, dk_chol_idata, false,
        false, 0u, false, 1u, false},
       {OP_NORM2, dk_red1_shape, dk_zero_scratch, dk_no_idata, false},
@@ -5503,8 +5506,8 @@ const DynKernelSpec* dyn_kernel_spec(uint16_t opcode) noexcept {
        dk_mvn_idata, true, false, 0u, false, 4u, false},
       {OP_MDIVIDE_LEFT_TRI_LOW, dk_tri_low_shape, dk_zero_scratch,
        dk_tri_low_idata, false, false, 0u, false, 3u, true},
-      {OP_QUAD_FORM, dk_qf_shape, dk_zero_scratch, dk_qf_idata, false,
-       false, 0u, false, 3u, true},
+      {OP_QUAD_FORM, dk_qf_shape, dk_zero_scratch, dk_qf_idata, false, false,
+       0u, false, 3u, true},
       {OP_QUAD_FORM_SYM, dk_qf_shape, dk_zero_scratch, dk_qf_idata, false,
        false, 0u, false, 3u, true},
       {OP_ORDERING, dk_ordering_shape, dk_zero_scratch, dk_no_idata, false,

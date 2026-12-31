@@ -105,8 +105,7 @@ bool op_allows_dyn_operand(const Op& op) noexcept {
   const OpKind k = op.kind;
   return k == OpKind::CallKernel || k == OpKind::Copy || k == OpKind::If ||
          k == OpKind::For || k == OpKind::While || k == OpKind::Yield ||
-         k == OpKind::Print || k == OpKind::Reject ||
-         k == OpKind::FatalError ||
+         k == OpKind::Print || k == OpKind::Reject || k == OpKind::FatalError ||
          k == OpKind::TapePushF64 || k == OpKind::TapePopF64 ||
          k == OpKind::TapeReadF64 || k == OpKind::AdjAccum ||
          k == OpKind::AdjZero || k == OpKind::AdjRead;
@@ -620,8 +619,7 @@ struct Verifier {
       };
       auto dyn_out_elem_ok = [&](Elem e) -> bool {
         if (e == Elem::F64) return true;
-        return e == Elem::I32 && dspec->allow_i32_out &&
-               site.adjoint_mask == 0;
+        return e == Elem::I32 && dspec->allow_i32_out && site.adjoint_mask == 0;
       };
       auto dyn_in_layout_ok = [&](int k, const Type& t) -> bool {
         if (k >= 0 && k < 8 && ((dspec->req_matrix_leaf_mask >> k) & 1u) != 0 &&
@@ -666,8 +664,7 @@ struct Verifier {
           const Type& orig_t = m.types[m.in(op, k).v];
           const Type& val_t = m.types[m.in(op, n_fwd_in + k).v];
           if (!dyn_in_elem_ok(k, orig_t.elem) ||
-              !dyn_in_elem_ok(k, val_t.elem) ||
-              !dyn_in_layout_ok(k, orig_t) ||
+              !dyn_in_elem_ok(k, val_t.elem) || !dyn_in_layout_ok(k, orig_t) ||
               !dyn_in_layout_ok(k, val_t) ||
               !dyn_or_static_shape_compat(orig_t, val_t))
             return fail(
@@ -676,8 +673,7 @@ struct Verifier {
         }
         const Type& out_t = m.types[m.in(op, 2 * n_fwd_in).v];
         const Type& val_out_t = m.types[m.in(op, 2 * n_fwd_in + 1).v];
-        if (!dyn_out_elem_ok(out_t.elem) ||
-            !dyn_out_elem_ok(val_out_t.elem) ||
+        if (!dyn_out_elem_ok(out_t.elem) || !dyn_out_elem_ok(val_out_t.elem) ||
             !dyn_out_layout_ok(out_t) || !dyn_out_layout_ok(val_out_t) ||
             !dyn_or_static_shape_compat(out_t, val_out_t))
           return fail(

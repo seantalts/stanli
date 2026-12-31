@@ -101,8 +101,7 @@ inline int64_t checked_dyn_product(uint32_t rank, const int32_t* dims) {
 
 // Checked byte count safe on both 64-bit and WASM32 (32-bit size_t).
 inline size_t checked_dyn_bytes(int64_t n_elems) {
-  if (n_elems < 0)
-    throw std::domain_error("DynBuf: negative element count");
+  if (n_elems < 0) throw std::domain_error("DynBuf: negative element count");
   constexpr uint64_t kMaxBytes =
       sizeof(size_t) < sizeof(int64_t)
           ? static_cast<uint64_t>(std::numeric_limits<size_t>::max())

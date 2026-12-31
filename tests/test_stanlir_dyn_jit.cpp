@@ -241,12 +241,12 @@ void suite_parity(EvidenceReporter& rep) {
     const uint32_t fn = b.begin_function(FunctionRole::WriteArray);
     const ValueId cond =
         b.cmp(CmpOp::Gt, b.param(Type::scalar()), b.constant(0.0));
-    const ValueId m03 = b.dyn_alloc({b.constant_i32(0), b.constant_i32(3)},
-                                    Elem::F64, DynInitKind::Zero, ValueId{},
-                                    true);
-    const ValueId m30 = b.dyn_alloc({b.constant_i32(3), b.constant_i32(0)},
-                                    Elem::F64, DynInitKind::Zero, ValueId{},
-                                    true);
+    const ValueId m03 =
+        b.dyn_alloc({b.constant_i32(0), b.constant_i32(3)}, Elem::F64,
+                    DynInitKind::Zero, ValueId{}, true);
+    const ValueId m30 =
+        b.dyn_alloc({b.constant_i32(3), b.constant_i32(0)}, Elem::F64,
+                    DynInitKind::Zero, ValueId{}, true);
     const auto ci = b.if_else(
         cond, [&]() { return std::vector<ValueId>{m03, m30}; },
         [&]() { return std::vector<ValueId>{m03, m30}; });
@@ -317,18 +317,16 @@ void suite_parity(EvidenceReporter& rep) {
                              DynInitKind::Zero, ValueId{}, false);
     a2 = b.dyn_store(a2, {b.constant_i32(0), b.constant_i32(1)}, v1);
     a2 = b.dyn_store(a2, {b.constant_i32(1), b.constant_i32(0)}, v3);
-    ValueId m3 = b.dyn_alloc(
-        {b.constant_i32(2), b.constant_i32(3), b.constant_i32(4)}, Elem::F64,
-        DynInitKind::Zero, ValueId{}, true);
-    m3 = b.dyn_store(m3,
-                     {b.constant_i32(1), b.constant_i32(1), b.constant_i32(2)},
-                     v2);
-    ValueId a3 = b.dyn_alloc(
-        {b.constant_i32(2), b.constant_i32(3), b.constant_i32(4)}, Elem::F64,
-        DynInitKind::Zero, ValueId{}, false);
-    a3 = b.dyn_store(a3,
-                     {b.constant_i32(1), b.constant_i32(1), b.constant_i32(2)},
-                     v3);
+    ValueId m3 =
+        b.dyn_alloc({b.constant_i32(2), b.constant_i32(3), b.constant_i32(4)},
+                    Elem::F64, DynInitKind::Zero, ValueId{}, true);
+    m3 = b.dyn_store(
+        m3, {b.constant_i32(1), b.constant_i32(1), b.constant_i32(2)}, v2);
+    ValueId a3 =
+        b.dyn_alloc({b.constant_i32(2), b.constant_i32(3), b.constant_i32(4)},
+                    Elem::F64, DynInitKind::Zero, ValueId{}, false);
+    a3 = b.dyn_store(
+        a3, {b.constant_i32(1), b.constant_i32(1), b.constant_i32(2)}, v3);
     ValueId m4 = b.dyn_alloc({b.constant_i32(2), b.constant_i32(3),
                               b.constant_i32(2), b.constant_i32(4)},
                              Elem::F64, DynInitKind::Zero, ValueId{}, true);
@@ -419,8 +417,8 @@ void suite_parity(EvidenceReporter& rep) {
       const ValueId bb = b.param(Type::scalar());
       const ValueId c = b.param(Type::scalar());
       const ValueId d2 = b.constant_i32(2);
-      ValueId M = b.dyn_alloc({d2, d2}, Elem::F64, DynInitKind::Zero,
-                              ValueId{}, true);
+      ValueId M =
+          b.dyn_alloc({d2, d2}, Elem::F64, DynInitKind::Zero, ValueId{}, true);
       M = b.dyn_store(M, {b.constant_i32(0), b.constant_i32(0)}, a);
       M = b.dyn_store(M, {b.constant_i32(1), b.constant_i32(0)}, bb);
       M = b.dyn_store(M, {b.constant_i32(0), b.constant_i32(1)}, bb);

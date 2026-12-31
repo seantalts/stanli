@@ -1965,8 +1965,8 @@ bool Emitter::lower_dyn_load(OpId oi, const Op& op) {
     const Value c = dims[rank_n - 1];
     const Value mat_off =
         b().add(idxs[rank_n - 2], b().mul(idxs[rank_n - 1], r));
-    off = (outer == 0) ? mat_off
-                       : b().add(b().mul(off, b().mul(r, c)), mat_off);
+    off =
+        (outer == 0) ? mat_off : b().add(b().mul(off, b().mul(r, c)), mat_off);
   }
   const Value bits = b().load_idx(Type::I64, data_ptr, off, 3, {});
   forget_value(y);

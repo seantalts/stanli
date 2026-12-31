@@ -147,8 +147,8 @@ uint8_t Builder::static_var_of(std::initializer_list<ValueId> ins) const {
 namespace {
 Type plain(Type t, Elem e, uint8_t flags) {
   t.elem = e;
-  t.flags = static_cast<uint8_t>((t.flags & kMatrixLeaf) |
-                                 (flags & ~kMatrixLeaf));
+  t.flags =
+      static_cast<uint8_t>((t.flags & kMatrixLeaf) | (flags & ~kMatrixLeaf));
   return t;
 }
 Type wider_type(const Type& a, const Type& b) {
@@ -399,11 +399,11 @@ ValueId Builder::dyn_alloc(const std::vector<ValueId>& dims, Elem e,
     ins.push_back(fill_scalar);
   }
   Type out = Type::dyn(static_cast<uint8_t>(dims.size()), e);
-  out.flags = static_cast<uint8_t>(
-      ((e == Elem::F64 && init == DynInitKind::ScalarFill)
-           ? static_var_of({fill_scalar})
-           : uint8_t{0}) |
-      (matrix_leaf ? kMatrixLeaf : uint8_t{0}));
+  out.flags =
+      static_cast<uint8_t>(((e == Elem::F64 && init == DynInitKind::ScalarFill)
+                                ? static_var_of({fill_scalar})
+                                : uint8_t{0}) |
+                           (matrix_leaf ? kMatrixLeaf : uint8_t{0}));
   return emit1(OpKind::DynAlloc, 0, ins, out, static_cast<uint32_t>(init),
                static_cast<uint8_t>(dims.size()), kMayThrow);
 }
