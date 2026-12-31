@@ -1100,9 +1100,8 @@ struct BlockGen {
         // lanes outside [0, 1] (or NaN) call std::log1p per lane instead of
         // replaying the whole 64-lane block (e.g. student_t tails).
         const Value zero = vsplat(0.0);
-        const Value ok =
-            b().band(b().cmp(Cond::Ge, x, zero),
-                     b().cmp(Cond::Le, x, vsplat(1.0)));
+        const Value ok = b().band(b().cmp(Cond::Ge, x, zero),
+                                  b().cmp(Cond::Le, x, vsplat(1.0)));
         const Value xs = b().vselect(ok, x, zero);
         const auto me = mj::math::MathEmitter::vec(b(), W, true);
         const Value r = me.log1p_unit(xs);

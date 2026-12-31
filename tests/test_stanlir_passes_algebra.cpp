@@ -5122,7 +5122,6 @@ void test_scalarize_extracted_ops() {
   }
 }
 
-
 void test_memo_distinct_loop_ops() {
   // Mirror pass_bounds clearing kMayThrow on proven-in-bounds Extract ops.
   auto clear_extract_may_throw = [](Prog& p) {
@@ -5168,17 +5167,17 @@ void test_memo_distinct_loop_ops() {
   const Prog lbeta_before = build([&](Builder& b) {
     const ValueId phi = b.param(Type::scalar());
     const ValueId y = b.constant_vec(y40);
-    b.for_loop(i32(b, 0), i32(b, 39), {},
-               [&](ValueId i, const std::vector<ValueId>&) {
-                 b.target_add(b.binary(BinaryOp::Lbeta, phi, b.extract(y, {i})));
-                 return std::vector<ValueId>{};
-               });
+    b.for_loop(
+        i32(b, 0), i32(b, 39), {}, [&](ValueId i, const std::vector<ValueId>&) {
+          b.target_add(b.binary(BinaryOp::Lbeta, phi, b.extract(y, {i})));
+          return std::vector<ValueId>{};
+        });
   });
   Prog lbeta_after = lbeta_before;
   clear_extract_may_throw(lbeta_after);
-  expect_count("lbeta memo fires",
-               pass_detail::memo_distinct_loop_ops(lbeta_after.m, lbeta_after.fn),
-               1);
+  expect_count(
+      "lbeta memo fires",
+      pass_detail::memo_distinct_loop_ops(lbeta_after.m, lbeta_after.fn), 1);
   pass_dce_and_cleanup(lbeta_after.m, lbeta_after.fn);
   expect_count(
       "lbeta removed from loop",
@@ -5189,19 +5188,21 @@ void test_memo_distinct_loop_ops() {
   const Prog log_before = build([&](Builder& b) {
     const ValueId phi = b.param(Type::scalar());
     const ValueId y = b.constant_vec(y40);
-    b.for_loop(i32(b, 0), i32(b, 39), {},
-               [&](ValueId i, const std::vector<ValueId>&) {
-                 b.target_add(b.unary(UnaryOp::Log, add(b, phi, b.extract(y, {i}))));
-                 return std::vector<ValueId>{};
-               });
+    b.for_loop(
+        i32(b, 0), i32(b, 39), {}, [&](ValueId i, const std::vector<ValueId>&) {
+          b.target_add(b.unary(UnaryOp::Log, add(b, phi, b.extract(y, {i}))));
+          return std::vector<ValueId>{};
+        });
   });
   Prog log_after = log_before;
   clear_extract_may_throw(log_after);
   expect_count("log memo fires",
-               pass_detail::memo_distinct_loop_ops(log_after.m, log_after.fn), 1);
+               pass_detail::memo_distinct_loop_ops(log_after.m, log_after.fn),
+               1);
   pass_dce_and_cleanup(log_after.m, log_after.fn);
   expect_count("log removed from loop",
-               count_kind_in_for(log_after, OpKind::Unary, (int)UnaryOp::Log), 0);
+               count_kind_in_for(log_after, OpKind::Unary, (int)UnaryOp::Log),
+               0);
   check_parity(log_before, log_after, {3.0}, "log_memo");
 
   // (c) All-constant Unary(Lgamma, y[i]) is NOT memoized (avoid indirection).
@@ -5210,7 +5211,8 @@ void test_memo_distinct_loop_ops() {
     const ValueId y = b.constant_vec(y40);
     b.for_loop(i32(b, 0), i32(b, 39), {},
                [&](ValueId i, const std::vector<ValueId>&) {
-                 b.target_add(add(b, phi, b.unary(UnaryOp::Lgamma, b.extract(y, {i}))));
+                 b.target_add(
+                     add(b, phi, b.unary(UnaryOp::Lgamma, b.extract(y, {i}))));
                  return std::vector<ValueId>{};
                });
   });
@@ -5224,11 +5226,11 @@ void test_memo_distinct_loop_ops() {
   const Prog m1_before = build([&](Builder& b) {
     const ValueId phi = b.param(Type::scalar());
     const ValueId y = b.constant_vec(yconst);
-    b.for_loop(i32(b, 0), i32(b, 39), {},
-               [&](ValueId i, const std::vector<ValueId>&) {
-                 b.target_add(b.binary(BinaryOp::Lbeta, phi, b.extract(y, {i})));
-                 return std::vector<ValueId>{};
-               });
+    b.for_loop(
+        i32(b, 0), i32(b, 39), {}, [&](ValueId i, const std::vector<ValueId>&) {
+          b.target_add(b.binary(BinaryOp::Lbeta, phi, b.extract(y, {i})));
+          return std::vector<ValueId>{};
+        });
   });
   Prog m1_after = m1_before;
   clear_extract_may_throw(m1_after);
@@ -5245,11 +5247,11 @@ void test_memo_distinct_loop_ops() {
   const Prog sz_before = build([&](Builder& b) {
     const ValueId phi = b.param(Type::scalar());
     const ValueId y = b.constant_vec(ysz);
-    b.for_loop(i32(b, 0), i32(b, 39), {},
-               [&](ValueId i, const std::vector<ValueId>&) {
-                 b.target_add(b.binary(BinaryOp::Atan2, phi, b.extract(y, {i})));
-                 return std::vector<ValueId>{};
-               });
+    b.for_loop(
+        i32(b, 0), i32(b, 39), {}, [&](ValueId i, const std::vector<ValueId>&) {
+          b.target_add(b.binary(BinaryOp::Atan2, phi, b.extract(y, {i})));
+          return std::vector<ValueId>{};
+        });
   });
   Prog sz_after = sz_before;
   clear_extract_may_throw(sz_after);
@@ -5267,18 +5269,20 @@ void test_memo_distinct_loop_ops() {
     b.if_else(
         cond,
         [&]() {
-          b.for_loop(i32(b, 0), i32(b, 39), {},
-                     [&](ValueId i, const std::vector<ValueId>&) {
-                       b.target_add(b.binary(BinaryOp::Lbeta, phi, b.extract(y, {i})));
-                       return std::vector<ValueId>{};
-                     });
+          b.for_loop(
+              i32(b, 0), i32(b, 39), {},
+              [&](ValueId i, const std::vector<ValueId>&) {
+                b.target_add(b.binary(BinaryOp::Lbeta, phi, b.extract(y, {i})));
+                return std::vector<ValueId>{};
+              });
           return std::vector<ValueId>{};
         },
         [&]() {
           const ValueId nphi = b.unary(UnaryOp::Neg, phi);
           b.for_loop(i32(b, 0), i32(b, 39), {},
                      [&](ValueId i, const std::vector<ValueId>&) {
-                       b.target_add(b.binary(BinaryOp::Lbeta, nphi, b.extract(y, {i})));
+                       b.target_add(
+                           b.binary(BinaryOp::Lbeta, nphi, b.extract(y, {i})));
                        return std::vector<ValueId>{};
                      });
           return std::vector<ValueId>{};
@@ -5287,7 +5291,8 @@ void test_memo_distinct_loop_ops() {
   Prog dom_after = dom_before;
   clear_extract_may_throw(dom_after);
   expect_count("sibling if loops memoized",
-               pass_detail::memo_distinct_loop_ops(dom_after.m, dom_after.fn), 2);
+               pass_detail::memo_distinct_loop_ops(dom_after.m, dom_after.fn),
+               2);
   pass_dce_and_cleanup(dom_after.m, dom_after.fn);
   check_parity(dom_before, dom_after, {2.5}, "dom_memo_then");
   check_parity(dom_before, dom_after, {-2.5}, "dom_memo_else");
@@ -5296,27 +5301,29 @@ void test_memo_distinct_loop_ops() {
   const Prog rej_before = build([&](Builder& b) {
     const ValueId phi = b.param(Type::scalar());
     const ValueId y = b.constant_vec(y40);
-    b.for_loop(i32(b, 0), i32(b, 39), {},
-               [&](ValueId i, const std::vector<ValueId>&) {
-                 b.target_add(b.binary(BinaryOp::Lbeta, phi, b.extract(y, {i})));
-                 b.if_else(
-                     b.cmp(CmpOp::Lt, phi, b.constant(0.0)),
-                     [&]() {
-                       b.reject("bad");
-                       return std::vector<ValueId>{};
-                     },
-                     [&]() { return std::vector<ValueId>{}; });
-                 return std::vector<ValueId>{};
-               });
+    b.for_loop(
+        i32(b, 0), i32(b, 39), {}, [&](ValueId i, const std::vector<ValueId>&) {
+          b.target_add(b.binary(BinaryOp::Lbeta, phi, b.extract(y, {i})));
+          b.if_else(
+              b.cmp(CmpOp::Lt, phi, b.constant(0.0)),
+              [&]() {
+                b.reject("bad");
+                return std::vector<ValueId>{};
+              },
+              [&]() { return std::vector<ValueId>{}; });
+          return std::vector<ValueId>{};
+        });
   });
   Prog rej_after = rej_before;
   clear_extract_may_throw(rej_after);
   // Also verify raw un-proven kMayThrow Extract skips hoisting.
   Prog throw_after = lbeta_before;
-  expect_count("loop with kMayThrow extract skipped",
-               pass_detail::memo_distinct_loop_ops(throw_after.m, throw_after.fn), 0);
+  expect_count(
+      "loop with kMayThrow extract skipped",
+      pass_detail::memo_distinct_loop_ops(throw_after.m, throw_after.fn), 0);
   expect_count("loop with post-op reject skipped",
-               pass_detail::memo_distinct_loop_ops(rej_after.m, rej_after.fn), 0);
+               pass_detail::memo_distinct_loop_ops(rej_after.m, rej_after.fn),
+               0);
 }
 
 }  // namespace

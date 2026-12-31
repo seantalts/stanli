@@ -2406,7 +2406,6 @@ STANLI_ALG_NOINLINE int scalarize_extracted_ops(Module& m, uint32_t fn_idx,
 #undef STANLI_ALG_NOINLINE
 }  // namespace
 
-
 namespace {
 
 uint64_t dbl_bits(double x) {
@@ -2510,14 +2509,29 @@ bool eval_trip_const(const Module& m, const FnInfo& I, RegionId body_r,
     if (!eval_trip_const(m, I, body_r, iv, m.in(op, 0), trip, depth + 1, &x))
       return false;
     switch ((UnaryOp)op.sub) {
-      case UnaryOp::Neg: *out = -x; return true;
-      case UnaryOp::Fabs: *out = std::fabs(x); return true;
-      case UnaryOp::Square: *out = x * x; return true;
-      case UnaryOp::Floor: *out = std::floor(x); return true;
-      case UnaryOp::Ceil: *out = std::ceil(x); return true;
-      case UnaryOp::Trunc: *out = std::trunc(x); return true;
-      case UnaryOp::Round: *out = std::round(x); return true;
-      default: return false;
+      case UnaryOp::Neg:
+        *out = -x;
+        return true;
+      case UnaryOp::Fabs:
+        *out = std::fabs(x);
+        return true;
+      case UnaryOp::Square:
+        *out = x * x;
+        return true;
+      case UnaryOp::Floor:
+        *out = std::floor(x);
+        return true;
+      case UnaryOp::Ceil:
+        *out = std::ceil(x);
+        return true;
+      case UnaryOp::Trunc:
+        *out = std::trunc(x);
+        return true;
+      case UnaryOp::Round:
+        *out = std::round(x);
+        return true;
+      default:
+        return false;
     }
   }
   if (op.kind == OpKind::Cmp && op.n_in == 2) {
@@ -2527,13 +2541,26 @@ bool eval_trip_const(const Module& m, const FnInfo& I, RegionId body_r,
       return false;
     bool r = false;
     switch ((CmpOp)op.sub) {
-      case CmpOp::Lt: r = a < b; break;
-      case CmpOp::Le: r = a <= b; break;
-      case CmpOp::Gt: r = a > b; break;
-      case CmpOp::Ge: r = a >= b; break;
-      case CmpOp::Eq: r = a == b; break;
-      case CmpOp::Ne: r = a != b; break;
-      default: return false;
+      case CmpOp::Lt:
+        r = a < b;
+        break;
+      case CmpOp::Le:
+        r = a <= b;
+        break;
+      case CmpOp::Gt:
+        r = a > b;
+        break;
+      case CmpOp::Ge:
+        r = a >= b;
+        break;
+      case CmpOp::Eq:
+        r = a == b;
+        break;
+      case CmpOp::Ne:
+        r = a != b;
+        break;
+      default:
+        return false;
     }
     *out = r ? 1.0 : 0.0;
     return true;
@@ -2560,16 +2587,32 @@ bool eval_trip_const(const Module& m, const FnInfo& I, RegionId body_r,
       return true;
     };
     switch ((BinaryOp)op.sub) {
-      case BinaryOp::Add: *out = a + b; return true;
-      case BinaryOp::Sub: *out = a - b; return true;
-      case BinaryOp::Mul: *out = a * b; return true;
-      case BinaryOp::IAdd: return i32_checked(a + b);
-      case BinaryOp::ISub: return i32_checked(a - b);
-      case BinaryOp::IMul: return i32_checked(a * b);
-      case BinaryOp::Div: *out = a / b; return true;
-      case BinaryOp::Fmin: *out = std::fmin(a, b); return true;
-      case BinaryOp::Fmax: *out = std::fmax(a, b); return true;
-      default: return false;
+      case BinaryOp::Add:
+        *out = a + b;
+        return true;
+      case BinaryOp::Sub:
+        *out = a - b;
+        return true;
+      case BinaryOp::Mul:
+        *out = a * b;
+        return true;
+      case BinaryOp::IAdd:
+        return i32_checked(a + b);
+      case BinaryOp::ISub:
+        return i32_checked(a - b);
+      case BinaryOp::IMul:
+        return i32_checked(a * b);
+      case BinaryOp::Div:
+        *out = a / b;
+        return true;
+      case BinaryOp::Fmin:
+        *out = std::fmin(a, b);
+        return true;
+      case BinaryOp::Fmax:
+        *out = std::fmax(a, b);
+        return true;
+      default:
+        return false;
     }
   }
   return false;
@@ -2604,8 +2647,7 @@ bool collect_distinct_trip_values(const Module& m, const FnInfo& I,
     }
     out_ranks->push_back(static_cast<double>(r));
   }
-  return !out_vals->empty() &&
-         static_cast<int64_t>(out_vals->size()) * 2 <= n;
+  return !out_vals->empty() && static_cast<int64_t>(out_vals->size()) * 2 <= n;
 }
 
 bool is_loop_invariant_scalar(const Module& m, const FnInfo& I, RegionId body_r,
@@ -2673,9 +2715,8 @@ int memo_distinct_loop_ops(Module& m, uint32_t fn_idx) {
       const auto clo = new_const(m, Type::scalar(Elem::I32), &d_lo);
       before[foi.v].push_back(clo.first);
       trip_idx = add_value(m, Type::scalar(Elem::I32));
-      body_prefix.push_back(
-          add_op(m, OpKind::Binary, (uint16_t)BinaryOp::ISub, {iv, clo.second},
-                 {trip_idx}));
+      body_prefix.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::ISub,
+                                   {iv, clo.second}, {trip_idx}));
       return trip_idx;
     };
 
@@ -2710,9 +2751,9 @@ int memo_distinct_loop_ops(Module& m, uint32_t fn_idx) {
       }
 
       // Match:
-      //  (a) Binary(bop, a, b) where one side is inv scalar, other is const_trip
-      //  (b) Unary(u, x) where x is const_trip
-      //  (c) Unary(u, Binary(ab, a, b)) where ab in {+,-,*,/}, one side inv
+      //  (a) Binary(bop, a, b) where one side is inv scalar, other is
+      //  const_trip (b) Unary(u, x) where x is const_trip (c) Unary(u,
+      //  Binary(ab, a, b)) where ab in {+,-,*,/}, one side inv
       //      scalar, other side const_trip
       bool matched = false;
       bool has_pre_bin = false;
@@ -2746,8 +2787,8 @@ int memo_distinct_loop_ops(Module& m, uint32_t fn_idx) {
         const OpId xd = I.def(x);
         if (xd.valid() && I.op_region[xd.v] == body_r) {
           const Op xop = m.op(xd);
-          if (xop.kind == OpKind::Binary && xop.n_in == 2 &&
-              xop.n_out == 1 && (xop.flags & kMayThrow) == 0 &&
+          if (xop.kind == OpKind::Binary && xop.n_in == 2 && xop.n_out == 1 &&
+              (xop.flags & kMayThrow) == 0 &&
               is_affine_like_binary((BinaryOp)xop.sub)) {
             const ValueId xa = m.in(xop, 0), xb = m.in(xop, 1);
             const bool ia = is_loop_invariant_scalar(m, I, body_r, xa);
@@ -2785,7 +2826,8 @@ int memo_distinct_loop_ops(Module& m, uint32_t fn_idx) {
       }
 
       const int64_t M = static_cast<int64_t>(d_vals.size());
-      const Type vt = (M == 1) ? Type::scalar(Elem::F64) : Type::vec((int32_t)M);
+      const Type vt =
+          (M == 1) ? Type::scalar(Elem::F64) : Type::vec((int32_t)M);
       const auto d_const = new_const(m, vt, d_vals.data());
       before[foi.v].push_back(d_const.first);
 
@@ -2821,8 +2863,8 @@ int memo_distinct_loop_ops(Module& m, uint32_t fn_idx) {
         if (rit != rank_cache.end()) {
           rank_v = rit->second;
         } else {
-          const auto rc =
-              new_const(m, Type::vec((int32_t)n_trips, Elem::I32), d_ranks.data());
+          const auto rc = new_const(m, Type::vec((int32_t)n_trips, Elem::I32),
+                                    d_ranks.data());
           before[foi.v].push_back(rc.first);
           rank_v = rc.second;
           rank_cache.emplace(std::move(rkey), rank_v);
@@ -2875,8 +2917,7 @@ int memo_distinct_loop_ops(Module& m, uint32_t fn_idx) {
     out_ops.reserve(old_ops.size());
     for (OpId oi : old_ops) {
       if (oi.v < before.size() && !before[oi.v].empty()) {
-        out_ops.insert(out_ops.end(), before[oi.v].begin(),
-                       before[oi.v].end());
+        out_ops.insert(out_ops.end(), before[oi.v].begin(), before[oi.v].end());
       }
       out_ops.push_back(oi);
       const Op op = m.op(oi);
