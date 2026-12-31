@@ -23,6 +23,14 @@ namespace {
 
 using namespace cx_linalg;
 
+bool all_zero_adj(const double* data, int64_t len) {
+  if (!data) return true;
+  for (int64_t i = 0; i < len; ++i) {
+    if (data[i] != 0.0) return false;
+  }
+  return true;
+}
+
 // ---- Family 2: OP_COMPLEX_SCHUR ------------------------------------------
 // A = U T U^H. in = {A_re, A_im}, idata = {rows, cols}.
 // variant bits 0..1: kDecompFull (U,T) / kDecompFirstOnly (T) /
@@ -69,6 +77,7 @@ void complex_schur_fwd(KernelCtx& ctx) {
 void complex_schur_bwd(KernelCtx& ctx) {
   const int64_t r = ctx.idata[0], c = ctx.idata[1];
   if (r == 0 || c == 0 || (!ctx.in_adj[0].data && !ctx.in_adj[1].data)) return;
+  if (all_zero_adj(ctx.out_adj_vec.data, ctx.out_adj_vec.len)) return;
   const int64_t n = r;
   const int64_t nn = n * n;
   const uint8_t mode = ctx.variant & kDecompModeMask;
@@ -167,6 +176,7 @@ void complex_eigen_fwd(KernelCtx& ctx) {
 void complex_eigen_bwd(KernelCtx& ctx) {
   const int64_t r = ctx.idata[0], c = ctx.idata[1];
   if (r == 0 || c == 0 || (!ctx.in_adj[0].data && !ctx.in_adj[1].data)) return;
+  if (all_zero_adj(ctx.out_adj_vec.data, ctx.out_adj_vec.len)) return;
   const int64_t n = r;
   const int64_t nn = n * n;
   const uint8_t mode = ctx.variant & kDecompModeMask;
@@ -188,7 +198,7 @@ void complex_eigen_bwd(KernelCtx& ctx) {
   // W = V^{-H}
   MatXcd W = Eigen::PartialPivLU<MatXcd>(V).inverse().adjoint();
   MatXcd core = MatXcd(G_D.asDiagonal());
-  if (mode != kDecompFirstOnly) {
+  if (mode != kDecompFirstOnly && !G_V.isZero(0.0)) {
     // Unit-norm column projection (Eigen normalizes every eigenvector column).
     MatXcd J = V.adjoint() * G_V;
     VecXd diag_re = J.diagonal().real();
@@ -264,6 +274,7 @@ void complex_eigen_sym_fwd(KernelCtx& ctx) {
 void complex_eigen_sym_bwd(KernelCtx& ctx) {
   const int64_t r = ctx.idata[0], c = ctx.idata[1];
   if (r == 0 || c == 0 || (!ctx.in_adj[0].data && !ctx.in_adj[1].data)) return;
+  if (all_zero_adj(ctx.out_adj_vec.data, ctx.out_adj_vec.len)) return;
   const int64_t n = r;
   const int64_t nn = n * n;
   const uint8_t mode = ctx.variant & kDecompModeMask;
@@ -285,7 +296,7 @@ void complex_eigen_sym_bwd(KernelCtx& ctx) {
   }
 
   MatXcd core = MatXcd(g_d.cast<Cplx>().asDiagonal());
-  if (mode != kDecompFirstOnly) {
+  if (mode != kDecompFirstOnly && !G_V.isZero(0.0)) {
     MatXcd J = V.adjoint() * G_V;
     MatXcd skew = 0.5 * (J - J.adjoint());
     for (Eigen::Index j = 0; j < n; ++j) {
@@ -366,6 +377,7 @@ void complex_svd_fwd(KernelCtx& ctx) {
 void complex_svd_bwd(KernelCtx& ctx) {
   const int64_t m = ctx.idata[0], n = ctx.idata[1];
   if (m == 0 || n == 0 || (!ctx.in_adj[0].data && !ctx.in_adj[1].data)) return;
+  if (all_zero_adj(ctx.out_adj_vec.data, ctx.out_adj_vec.len)) return;
   const int64_t k = std::min(m, n);
   const int64_t mk = m * k;
   const int64_t nk = n * k;

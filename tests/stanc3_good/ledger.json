@@ -76,12 +76,6 @@
   "cause": "generate_laplace_options, which returns a tuple, is not supported yet | in: (UTuple (UVector UReal UInt UInt UInt UInt))",
   "status": "unsupported"
  },
- "function-signatures/math/matrix/complex_schur_decompose.stan": {
-  "cause": "At point 2 (all-zero input matrix, repeated zero eigenvalues), complex_schur_bwd divides by T_jj* - T_ii* = 0 even with zero adjoints, producing NaN on unused transformed parameters while CmdStan produces 0; points 0, 1, 3, and 4 agree.",
-  "points": {
-   "2": "mismatch"
-  }
- },
  "function-signatures/math/matrix/csr_extract_v.stan": {
   "cause": "unsupported function csr_extract_v",
   "status": "unsupported"
@@ -91,7 +85,7 @@
   "status": "unsupported"
  },
  "function-signatures/math/matrix/eigendecompose.stan": {
-  "cause": "At point 2 (all-zero input matrix, repeated zero eigenvalues), complex_eigen_bwd divides by D_j - D_i = 0 even with zero adjoints, producing NaN on unused transformed parameters while CmdStan produces 0 (CmdStan itself produces 42 NaNs at point 2); points 0, 1, 3, and 4 agree.",
+  "cause": "At point 2 (all-zero input matrix, repeated zero eigenvalues), CmdStan produces 42 NaN gradients on unused transformed parameters while stanli produces finite 0; points 0, 1, 3, and 4 agree.",
   "points": {
    "2": "mismatch"
   }
@@ -115,7 +109,7 @@
   }
  },
  "function-signatures/math/matrix/eigenvectors.stan": {
-  "cause": "At point 2 (all-zero input matrix, repeated zero eigenvalues), complex_eigen_bwd divides by D_j - D_i = 0 even with zero adjoints, producing NaN on unused transformed parameters while CmdStan produces 0 (CmdStan itself produces 42 NaNs at point 2); points 0, 1, 3, and 4 agree.",
+  "cause": "At point 2 (all-zero input matrix, repeated zero eigenvalues), CmdStan produces 42 NaN gradients on unused transformed parameters while stanli produces finite 0; points 0, 1, 3, and 4 agree.",
   "points": {
    "2": "mismatch"
   }

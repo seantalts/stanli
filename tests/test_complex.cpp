@@ -1955,20 +1955,31 @@ void test_p1b_complex_linalg_dispatch() {
     return res;
   };
 
-  auto expect_eval_throws =
-      [](const std::string& label, const std::string& code,
-         const std::string& data_json, const std::vector<double>& q) {
-        bool threw = false;
-        try {
-          CompiledModel cm = compile_stan_model(label, code, data_json);
-          ir::StanLirRunner runner(cm.program.program, /*allow_native=*/false);
-          std::vector<double> g(q.size(), 0.0);
-          (void)runner.gradient(nullptr, q.data(), nullptr, g.data());
-        } catch (const std::exception&) {
-          threw = true;
-        }
-        expect_true(label + ": throws", threw);
-      };
+  auto expect_eval_throws = [](const std::string& label,
+                               const std::string& code,
+                               const std::string& data_json,
+                               const std::vector<double>& q,
+                               const std::string& want_substr) {
+    CompiledModel cm = compile_stan_model(label, code, data_json);
+    for (bool allow_native : {false, true}) {
+      bool threw = false;
+      std::string msg;
+      try {
+        ir::StanLirRunner runner(cm.program.program, allow_native);
+        std::vector<double> g(q.size(), 0.0);
+        (void)runner.gradient(nullptr, q.data(), nullptr, g.data());
+      } catch (const std::exception& e) {
+        threw = true;
+        msg = e.what();
+      }
+      const std::string tag = label + (allow_native ? " (jit)" : " (interp)");
+      expect_true(tag + ": throws", threw);
+      if (threw)
+        expect_true(
+            tag + ": message contains '" + want_substr + "', got '" + msg + "'",
+            msg.find(want_substr) != std::string::npos);
+    }
+  };
 
   // 1. fft / inv_fft / fft2 / inv_fft2: round-trip, empty shapes, active FD.
   {
@@ -2087,7 +2098,7 @@ void test_p1b_complex_linalg_dispatch() {
             target += a + get_real(X[1, 1]);
           }
         )",
-                       "{}", {0.0});
+                       "{}", {0.0}, "singular");
   }
 
   // 4. complex_schur_decompose / _t / _u: real & complex, identity, FD, empty.
@@ -2205,7 +2216,7 @@ void test_p1b_complex_linalg_dispatch() {
             target += a + get_real(l[1]);
           }
         )",
-                       "{}", {0.0});
+                       "{}", {0.0}, "not symmetric");
   }
 
   // 7. svd / svd_U / svd_V / singular_values: rectangular 3x2, REAL d, FD.
@@ -2236,6 +2247,40 @@ void test_p1b_complex_linalg_dispatch() {
     for (std::size_t i = 0; i < 12; ++i)
       expect_near("p1b_svd_e2e residual", res.write_array[off_resid + i], 0.0,
                   1e-11);
+  }
+
+  // 8. P1-B R1 regressions: zero-cotangent repeated-eigenvalue / zero-matrix
+  //    backward guards (no 0/0 NaN contamination) and both 0xm / mx0 empty
+  //    eigenvalues / eigenvalues_sym shapes.
+  {
+    const std::string code = R"(
+      parameters {
+        complex_matrix[2, 2] A;
+        matrix[2, 2] Ar;
+      }
+      transformed parameters {
+        tuple(complex_matrix[2, 2], complex_matrix[2, 2]) sc = complex_schur_decompose(A);
+        tuple(complex_matrix[2, 2], complex_vector[2]) ec = eigendecompose(A);
+        complex_matrix[2, 2] vc = eigenvectors(Ar);
+        tuple(complex_matrix[2, 2], complex_vector[2]) es = eigendecompose_sym(A);
+        tuple(complex_matrix[3, 2], vector[2], complex_matrix[2, 2]) sv =
+            svd(rep_matrix(to_complex(0.0, 0.0), 3, 2));
+        complex_vector[0] e02 = eigenvalues(rep_matrix(0.0, 0, 2));
+        complex_vector[0] e20 = eigenvalues(rep_matrix(0.0, 2, 0));
+        complex_vector[0] es02 = eigenvalues_sym(rep_matrix(to_complex(0.0, 0.0), 0, 2));
+        complex_vector[0] es20 = eigenvalues_sym(rep_matrix(to_complex(0.0, 0.0), 2, 0));
+      }
+      model {
+        // Unused transformed parameters at all-zero repeated eigenvalues.
+      }
+    )";
+    CompiledModel cm = compile_stan_model("p1b_zero_adj_and_rect_empty", code);
+    const std::vector<double> q(12, 0.0);
+    EvalResult res = eval_both_engines("p1b_zero_adj_and_rect_empty", cm, q);
+    expect_near("p1b_zero_adj lp", res.lp, 0.0, 1e-15);
+    for (std::size_t i = 0; i < q.size(); ++i)
+      expect_near("p1b_zero_adj grad[" + std::to_string(i) + "]", res.grad[i],
+                  0.0, 1e-15);
   }
 }
 
