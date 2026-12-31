@@ -543,10 +543,35 @@ inline void run_block_unary_chunked(const double* xv, double* yv, uint32_t len,
       for (uint32_t n = 0; n < len; ++n)
         yv[n] = unary_value_of<UnaryOp::Erfc>(0, xv[n]);
       break;
-    case UnaryOp::Lgamma:
+    case UnaryOp::Lgamma: {
+      // Consecutive unit-step recurrence (re-anchored every 16 steps) only
+      // when explicitly flagged by memo_distinct_loop_ops (preserves bit-exact
+      // parity with lgamma_scalar for general UnaryOp::Lgamma).
+      if (uaux == kLgammaSortedRec && len >= 4 && xv[1] == xv[0] + 1.0 &&
+          std::isfinite(xv[0])) {
+        uint32_t consec = 0;
+        double prev_x = 0.0, prev_y = 0.0;
+        for (uint32_t n = 0; n < len; ++n) {
+          const double x = xv[n];
+          double y;
+          if (n > 0 && consec < 16 && x == prev_x + 1.0 && prev_x >= 2.0 &&
+              std::isfinite(prev_x)) {
+            y = prev_y + std::log(prev_x);
+            ++consec;
+          } else {
+            y = unary_value_of<UnaryOp::Lgamma>(0, x);
+            consec = 0;
+          }
+          yv[n] = y;
+          prev_x = x;
+          prev_y = y;
+        }
+        break;
+      }
       for (uint32_t n = 0; n < len; ++n)
         yv[n] = unary_value_of<UnaryOp::Lgamma>(0, xv[n]);
       break;
+    }
     case UnaryOp::Digamma:
       if (use_block) {
         run_block_unary_chunked(xv, yv, len, stanli::block_math::block_digamma);
@@ -1147,6 +1172,37 @@ template <int OP>
       OP == kAnyOp ? (UnaryOp)(r.op_aux & 0xFFFFu) : (UnaryOp)OP;
   const AdjUnaryBlockFn block_fn =
       OP == kAnyOp ? adj_unary_block_fn(uop) : adj_unary_block_fn((UnaryOp)OP);
+  if (uop == UnaryOp::Lgamma && (r.op_aux >> 16) == kLgammaSortedRec &&
+      r.len >= 4 && xv[1] == xv[0] + 1.0 && std::isfinite(xv[0])) {
+    // Consecutive unit-step recurrence (re-anchored every 16 steps) avoids
+    // repeated digamma evaluations on sorted distinct integer-offset inputs.
+    uint32_t consec = 0;
+    double prev_x = 0.0, prev_g = 0.0;
+    for (uint32_t n = 0; n < r.len; ++n) {
+      const double x = xv[n];
+      double g;
+      if (n > 0 && consec < 16 && x == prev_x + 1.0 && prev_x >= 2.0 &&
+          std::isfinite(prev_x)) {
+        g = prev_g + (1.0 / prev_x);
+        ++consec;
+      } else {
+        g = (x > 0.0 && std::isfinite(x))
+                ? stanli::block_math::digamma_lane(x)
+                : stanli::block_math::digamma_scalar(x);
+        consec = 0;
+      }
+      if (r.ow) {
+        double acc = 0.0;
+        acc += sv[n] * g;
+        c[n] = acc;
+      } else {
+        c[n] += sv[n] * g;
+      }
+      prev_x = x;
+      prev_g = g;
+    }
+    return;
+  }
   if (block_fn != nullptr && (uop == UnaryOp::Log1pExp || r.len >= 16)) {
     // Log1pExp uses block_inv_logit unconditionally (matching the scalar
     // inv_logit_lane bits); the other transcendental slopes dispatch for

@@ -48,6 +48,7 @@ inline constexpr uint8_t kDynStoreInPlace = 1u << 0;
 inline constexpr uint8_t kDynStoreSaveOld = 1u << 1;
 
 inline constexpr uint32_t kLog1pChecked = 1;
+inline constexpr uint32_t kLgammaSortedRec = 1;
 inline constexpr uint32_t kFmaContracted = 1;
 inline constexpr uint32_t kFmaNegProduct = 2;
 inline constexpr uint32_t kFmaNegAddend = 4;

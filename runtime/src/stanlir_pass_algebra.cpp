@@ -2838,6 +2838,33 @@ int memo_distinct_loop_ops(Module& m, uint32_t fn_idx) {
         continue;
       }
 
+      // Sort distinct values (when all are finite) so downstream unit-step
+      // recurrences (e.g. lgamma/digamma) see consecutive runs in order.
+      bool lgamma_sorted_rec = false;
+      if (!is_bin && (UnaryOp)op.sub == UnaryOp::Lgamma && d_vals.size() > 1) {
+        bool all_fin = true;
+        for (double v : d_vals)
+          if (!std::isfinite(v)) {
+            all_fin = false;
+            break;
+          }
+        if (all_fin) {
+          std::vector<size_t> order(d_vals.size());
+          for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+          std::sort(order.begin(), order.end(),
+                    [&](size_t a, size_t b) { return d_vals[a] < d_vals[b]; });
+          std::vector<double> sorted_vals(d_vals.size());
+          std::vector<double> inv_perm(d_vals.size());
+          for (size_t i = 0; i < order.size(); ++i) {
+            sorted_vals[i] = d_vals[order[i]];
+            inv_perm[order[i]] = static_cast<double>(i);
+          }
+          d_vals.swap(sorted_vals);
+          for (double& r : d_ranks) r = inv_perm[static_cast<size_t>(r)];
+          lgamma_sorted_rec = d_vals.size() >= 4;
+        }
+      }
+
       const int64_t M = static_cast<int64_t>(d_vals.size());
       const Type vt =
           (M == 1) ? Type::scalar(Elem::F64) : Type::vec((int32_t)M);
@@ -2875,8 +2902,9 @@ int memo_distinct_loop_ops(Module& m, uint32_t fn_idx) {
           before[foi.v].push_back(pop);
         }
         tbl = add_value(m, vt);
+        const uint32_t u_aux = lgamma_sorted_rec ? kLgammaSortedRec : op.aux;
         const OpId top =
-            add_op(m, OpKind::Unary, op.sub, {ux}, {tbl}, op.aux, op.law);
+            add_op(m, OpKind::Unary, op.sub, {ux}, {tbl}, u_aux, op.law);
         m.set_op_flags(top, hoist_flags);
         before[foi.v].push_back(top);
       }
