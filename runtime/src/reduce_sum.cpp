@@ -134,8 +134,16 @@ struct ReductionState : KernelState {
           dw.len > src.len - dw.offset)
         throw std::out_of_range("dynamic reduction window out of bounds");
       child.dyn_inputs[d].resize(static_cast<size_t>(dw.len));
-      if (dw.len > 0)
+      if (dw.dyn_slot < 0 ||
+          static_cast<size_t>(dw.dyn_slot) > child.input.size() ||
+          static_cast<size_t>(dw.len) >
+              child.input.size() - static_cast<size_t>(dw.dyn_slot))
+        throw std::out_of_range("dynamic reduction window slot out of bounds");
+      if (dw.len > 0) {
         std::copy_n(src.data + dw.offset, dw.len, child.dyn_inputs[d].data());
+        std::copy_n(child.dyn_inputs[d].data(), dw.len,
+                    child.input.data() + dw.dyn_slot);
+      }
       child.dyn_grads[d].assign(static_cast<size_t>(dw.len), 0.0);
     }
     if (self.values_only) {
@@ -149,6 +157,16 @@ struct ReductionState : KernelState {
     child.runner->forward(child.input.data(), &child.value);
     const double one = 1.0;
     child.runner->reverse(&one, 0.0, child.gradient.data());
+    for (size_t d = 0; d < child.dyn_windows.size(); ++d) {
+      const auto& dw = child.dyn_windows[d];
+      if (!dw.active || dw.len <= 0) continue;
+      if (static_cast<size_t>(dw.dyn_slot) > child.gradient.size() ||
+          static_cast<size_t>(dw.len) >
+              child.gradient.size() - static_cast<size_t>(dw.dyn_slot))
+        throw std::out_of_range("dynamic reduction gradient slot out of bounds");
+      std::copy_n(child.gradient.data() + dw.dyn_slot, dw.len,
+                  child.dyn_grads[d].data());
+    }
   }
   // Adds the children's gradients for elements [begin, end) of operand k,
   // in chunk order.

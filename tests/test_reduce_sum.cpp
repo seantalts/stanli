@@ -28,6 +28,11 @@
 #include <stanli/optable.hpp>
 #include <stanli/reduce_sum.hpp>
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_builder.hpp>
+#include <stanli/stanlir_core.hpp>
+#include <stanli/stanlir_kernels.hpp>
+
+#include <stanli/stanlir.hpp>
 #include <stanli/nuts.hpp>
 #include <thread>
 #include <atomic>
@@ -1104,6 +1109,74 @@ int main() {
   const double normalizer = 5.0 * (log_sqrt_2pi + std::log(sigma));
   expect_true("the two propto spellings differ by a nonzero constant",
               std::fabs(normalizer) > 1.0);
+
+  // P3-B/C: 4-thread ReduceSumSpec::DynWindow per-child dyn_slot isolation
+  //         and deterministic chunk-order adjoint merge.
+  {
+    using namespace stanli::ir;
+    Module cm;
+    Builder cb(cm);
+    const uint32_t cfn = cb.begin_function(FunctionRole::Callback);
+    const ValueId cx = cb.param(Type::vec(2), true, true);
+    const ValueId c0 = cb.extract(cx, {cb.constant_i32(0)});
+    const ValueId c1 = cb.extract(cx, {cb.constant_i32(1)});
+    cb.set_results(std::vector<ValueId>{
+        cb.binary(BinaryOp::Add, cb.binary(BinaryOp::Mul, c0, c0),
+                  cb.binary(BinaryOp::Mul, cb.constant(3.0), c1))});
+    lower_to_core(cm);
+    auto prog = std::make_shared<StanLirProgram>();
+    prog->module = std::make_shared<Module>(std::move(cm));
+    prog->ad = build_reverse_ad(*const_cast<Module*>(prog->module.get()), cfn);
+    prog->kind = ProgramKind::Callback;
+    prog->ins = {LiveIn{"x", 2, true, true}};
+    prog->outs = {LiveOut{"y", 1, false}};
+
+    auto spec = std::make_shared<ReduceSumSpec>();
+    for (int ch = 0; ch < 4; ++ch) {
+      ReduceSumSpec::Child child;
+      child.program = prog;
+      ReduceSumSpec::DynWindow dw;
+      dw.input = 0;
+      dw.dyn_slot = 0;
+      dw.offset = ch * 2;
+      dw.len = 2;
+      dw.active = true;
+      child.dyn_windows.push_back(dw);
+      spec->children.push_back(std::move(child));
+    }
+
+    Module pm;
+    Builder pb(pm);
+    const uint32_t pfn = pb.begin_function(FunctionRole::LogProb);
+    const ValueId px = pb.param(Type::vec(8), true, true);
+    KernelSite rs;
+    const bool bound = bind_kernel_site(stanli::OP_REDUCE_SUM, 0, {8}, 1, {},
+                                        spec, &rs);
+    expect_true("DynWindow bind OP_REDUCE_SUM", bound);
+    if (bound) {
+      rs.adjoint_mask = 1u;
+      const uint32_t sid = pb.add_site(rs);
+      pb.target_add(pb.call_kernel(sid, {px}, {Type::scalar()})[0]);
+      const AdResult pad = build_reverse_ad(pm, pfn);
+      InterpRunner runner(pm, pad, pfn);
+      ReduceExecutionContext ctx(4);
+      runner.set_reduce_context(&ctx);
+      const double xv[8] = {1.0, 2.0, -1.0, 0.5, 3.0, -2.0, 0.25, 4.0};
+      double gv[8] = {};
+      const double lp = runner.gradient(xv, 1.0, gv);
+      double want_lp = 0.0;
+      for (int ch = 0; ch < 4; ++ch)
+        want_lp += xv[ch * 2] * xv[ch * 2] + 3.0 * xv[ch * 2 + 1];
+      expect_true("DynWindow 4-thread lp exact",
+                  std::fabs(lp - want_lp) < 1e-12);
+      for (int ch = 0; ch < 4; ++ch) {
+        expect_true("DynWindow 4-thread grad even",
+                    std::fabs(gv[ch * 2] - 2.0 * xv[ch * 2]) < 1e-12);
+        expect_true("DynWindow 4-thread grad odd",
+                    std::fabs(gv[ch * 2 + 1] - 3.0) < 1e-12);
+      }
+    }
+  }
 
   return finish("test_reduce_sum");
 }
