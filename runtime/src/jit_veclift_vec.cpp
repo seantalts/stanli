@@ -624,8 +624,7 @@ struct VecGen {
     const Value cb = aaddr(e.coff(d));
     if (mode == AdjMode::Lp) {
       bcast(cb, ct(d, ld),
-            b().load(Type::F64, e.F_, fo::lp_adj, Emitter::kFramePtrTag), ld,
-            ow);
+            b().load(Type::F64, e.F_, fo::lp_adj, Emitter::kFrameTag), ld, ow);
       wrote_adj();
       return true;
     }
@@ -1344,7 +1343,7 @@ struct VecGen {
     if (mode == AdjMode::Lp) {
       if (ld <= 0) return true;
       const Value lpa =
-          b().load(Type::F64, e.F_, fo::lp_adj, Emitter::kFramePtrTag);
+          b().load(Type::F64, e.F_, fo::lp_adj, Emitter::kFrameTag);
       const Value cb = aaddr(e.coff(d)), eb = ebase();
       const mj::MemTag et = eoff >= 0 ? e.arun(eoff / 8, ld) : mj::MemTag{};
       loop(ld, [&](Value k) { fold_at(cb, ct(d, ld), eb, et, k, lpa); });
