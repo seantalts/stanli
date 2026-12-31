@@ -1292,6 +1292,7 @@ function(stanli_add_test NAME)
     elseif(STANLI_FAST_TEST_TUS_O0)
       target_compile_options(${NAME} PRIVATE -O0)
     endif()
+    stanli_maybe_split_mingw_debug(${NAME})
     if(NOT _test_NO_REGISTER AND NOT (_test_DEBUG_SWITCHES_ONLY AND NOT STANLI_DEBUG_SWITCHES))
       add_test(NAME ${NAME} COMMAND ${NAME} ${_test_ARGS}
                WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

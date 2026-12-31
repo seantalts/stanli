@@ -1,3 +1,15 @@
+function(stanli_maybe_split_mingw_debug TARGET)
+  if(MINGW AND CMAKE_BUILD_TYPE MATCHES "^(Debug|RelWithDebInfo)$")
+    add_custom_command(TARGET ${TARGET} POST_BUILD
+      COMMAND "${CMAKE_OBJCOPY}" --only-keep-debug
+              "$<TARGET_FILE:${TARGET}>" "$<TARGET_FILE:${TARGET}>.debug"
+      COMMAND "${CMAKE_OBJCOPY}" --strip-debug
+              "--add-gnu-debuglink=$<TARGET_FILE:${TARGET}>.debug"
+              "$<TARGET_FILE:${TARGET}>"
+      VERBATIM)
+  endif()
+endfunction()
+
 # Consolidates C++ unit test executables into 6 bucketed dispatcher binaries
 # while keeping every CTest entry, flag, timeout, environment, and label
 # unchanged (each CTest invocation spawns a fresh process running
@@ -66,6 +78,7 @@ function(stanli_detect_test_main_sig NAME OUT_TWO_ARG)
       set(_full "${CMAKE_CURRENT_SOURCE_DIR}/${_src}")
     endif()
     if(EXISTS "${_full}")
+      set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_full}")
       file(READ "${_full}" _txt)
       if(_txt MATCHES "int[ \t\r\n]+main[ \t\r\n]*\\([^\\)]*argc[^\\)]*argv")
         set(_two_arg TRUE)
@@ -166,13 +179,5 @@ function(stanli_finalize_test_dispatcher BUCKET)
       stanli_test_stanc(${_exe})
     endif()
   endif()
-  if(MINGW AND CMAKE_BUILD_TYPE MATCHES "^(Debug|RelWithDebInfo)$")
-    add_custom_command(TARGET ${_exe} POST_BUILD
-      COMMAND "${CMAKE_OBJCOPY}" --only-keep-debug
-              "$<TARGET_FILE:${_exe}>" "$<TARGET_FILE:${_exe}>.debug"
-      COMMAND "${CMAKE_OBJCOPY}" --strip-debug
-              "--add-gnu-debuglink=$<TARGET_FILE:${_exe}>.debug"
-              "$<TARGET_FILE:${_exe}>"
-      VERBATIM)
-  endif()
+  stanli_maybe_split_mingw_debug(${_exe})
 endfunction()
