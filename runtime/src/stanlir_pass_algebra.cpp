@@ -2406,6 +2406,490 @@ STANLI_ALG_NOINLINE int scalarize_extracted_ops(Module& m, uint32_t fn_idx,
 #undef STANLI_ALG_NOINLINE
 }  // namespace
 
+
+namespace {
+
+uint64_t dbl_bits(double x) {
+  uint64_t b = 0;
+  std::memcpy(&b, &x, sizeof(b));
+  return b;
+}
+
+bool is_expensive_memo_unary(UnaryOp u) {
+  switch (u) {
+    case UnaryOp::Lgamma:
+    case UnaryOp::Digamma:
+    case UnaryOp::Log:
+    case UnaryOp::Log1p:
+    case UnaryOp::Log1m:
+    case UnaryOp::Exp:
+    case UnaryOp::Expm1:
+    case UnaryOp::Erf:
+    case UnaryOp::Erfc:
+    case UnaryOp::InvLogit:
+    case UnaryOp::Log1pExp:
+    case UnaryOp::Tanh:
+    case UnaryOp::Sin:
+    case UnaryOp::Cos:
+    case UnaryOp::Tan:
+    case UnaryOp::Atan:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool is_expensive_memo_binary(BinaryOp b) {
+  switch (b) {
+    case BinaryOp::Lbeta:
+    case BinaryOp::Pow:
+    case BinaryOp::Atan2:
+    case BinaryOp::Hypot:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool is_affine_like_binary(BinaryOp b) {
+  return b == BinaryOp::Add || b == BinaryOp::Sub || b == BinaryOp::Mul ||
+         b == BinaryOp::Div;
+}
+
+// Evaluate a pure scalar expression on a single trip of a static For loop.
+// Returns false if any operand depends on a runtime/active value or throws.
+bool eval_trip_const(const Module& m, const FnInfo& I, RegionId body_r,
+                     ValueId iv, ValueId v, int64_t trip, int depth,
+                     double* out) {
+  if (depth > 12) return false;
+  if (v == iv) {
+    *out = static_cast<double>(trip);
+    return true;
+  }
+  if (const double* p = const_data(m, I, v)) {
+    if (m.type(v).size() != 1) return false;
+    *out = *p;
+    return true;
+  }
+  const OpId d = I.def(v);
+  if (!d.valid() || I.op_region[d.v] != body_r) return false;
+  const Op op = m.op(d);
+  if (op.n_regions != 0 || op.n_out != 1 || (op.flags & kMayThrow) != 0)
+    return false;
+  if (op.kind == OpKind::Extract && op.n_in == 2) {
+    const ValueId base = m.in(op, 0);
+    const double* bp = const_data(m, I, base);
+    if (!bp) return false;
+    double ix = 0.0;
+    if (!eval_trip_const(m, I, body_r, iv, m.in(op, 1), trip, depth + 1, &ix))
+      return false;
+    if (!(ix >= 0.0 && ix < static_cast<double>(m.type(base).size())) ||
+        ix != std::trunc(ix))
+      return false;
+    *out = bp[static_cast<size_t>(static_cast<int64_t>(ix))];
+    return true;
+  }
+  if (op.kind == OpKind::Cast && op.n_in == 1) {
+    const CastOp co = (CastOp)op.sub;
+    if (co != CastOp::ToF64 && co != CastOp::ToI32) return false;
+    double x = 0.0;
+    if (!eval_trip_const(m, I, body_r, iv, m.in(op, 0), trip, depth + 1, &x))
+      return false;
+    if (co == CastOp::ToI32) {
+      if (!(x >= static_cast<double>(INT_MIN) &&
+            x <= static_cast<double>(INT_MAX)) ||
+          x != std::trunc(x))
+        return false;
+      if (x == 0.0) x = 0.0;
+    }
+    *out = x;
+    return true;
+  }
+  if (op.kind == OpKind::Unary && op.n_in == 1) {
+    double x = 0.0;
+    if (!eval_trip_const(m, I, body_r, iv, m.in(op, 0), trip, depth + 1, &x))
+      return false;
+    switch ((UnaryOp)op.sub) {
+      case UnaryOp::Neg: *out = -x; return true;
+      case UnaryOp::Fabs: *out = std::fabs(x); return true;
+      case UnaryOp::Square: *out = x * x; return true;
+      case UnaryOp::Floor: *out = std::floor(x); return true;
+      case UnaryOp::Ceil: *out = std::ceil(x); return true;
+      case UnaryOp::Trunc: *out = std::trunc(x); return true;
+      case UnaryOp::Round: *out = std::round(x); return true;
+      default: return false;
+    }
+  }
+  if (op.kind == OpKind::Cmp && op.n_in == 2) {
+    double a = 0.0, b = 0.0;
+    if (!eval_trip_const(m, I, body_r, iv, m.in(op, 0), trip, depth + 1, &a) ||
+        !eval_trip_const(m, I, body_r, iv, m.in(op, 1), trip, depth + 1, &b))
+      return false;
+    bool r = false;
+    switch ((CmpOp)op.sub) {
+      case CmpOp::Lt: r = a < b; break;
+      case CmpOp::Le: r = a <= b; break;
+      case CmpOp::Gt: r = a > b; break;
+      case CmpOp::Ge: r = a >= b; break;
+      case CmpOp::Eq: r = a == b; break;
+      case CmpOp::Ne: r = a != b; break;
+      default: return false;
+    }
+    *out = r ? 1.0 : 0.0;
+    return true;
+  }
+  if (op.kind == OpKind::Select && op.n_in == 3) {
+    double c = 0.0;
+    if (!eval_trip_const(m, I, body_r, iv, m.in(op, 0), trip, depth + 1, &c) ||
+        std::isnan(c))
+      return false;
+    const ValueId pick = (c != 0.0) ? m.in(op, 1) : m.in(op, 2);
+    return eval_trip_const(m, I, body_r, iv, pick, trip, depth + 1, out);
+  }
+  if (op.kind == OpKind::Binary && op.n_in == 2) {
+    double a = 0.0, b = 0.0;
+    if (!eval_trip_const(m, I, body_r, iv, m.in(op, 0), trip, depth + 1, &a) ||
+        !eval_trip_const(m, I, body_r, iv, m.in(op, 1), trip, depth + 1, &b))
+      return false;
+    auto i32_checked = [&](double r) -> bool {
+      if (!(r >= static_cast<double>(INT_MIN) &&
+            r <= static_cast<double>(INT_MAX)) ||
+          r != std::trunc(r))
+        return false;
+      *out = (r == 0.0) ? 0.0 : r;
+      return true;
+    };
+    switch ((BinaryOp)op.sub) {
+      case BinaryOp::Add: *out = a + b; return true;
+      case BinaryOp::Sub: *out = a - b; return true;
+      case BinaryOp::Mul: *out = a * b; return true;
+      case BinaryOp::IAdd: return i32_checked(a + b);
+      case BinaryOp::ISub: return i32_checked(a - b);
+      case BinaryOp::IMul: return i32_checked(a * b);
+      case BinaryOp::Div: *out = a / b; return true;
+      case BinaryOp::Fmin: *out = std::fmin(a, b); return true;
+      case BinaryOp::Fmax: *out = std::fmax(a, b); return true;
+      default: return false;
+    }
+  }
+  return false;
+}
+
+bool collect_distinct_trip_values(const Module& m, const FnInfo& I,
+                                  RegionId body_r, ValueId iv, int64_t lo,
+                                  int64_t hi, ValueId expr,
+                                  std::vector<double>* out_vals,
+                                  std::vector<double>* out_ranks) {
+  const int64_t n = hi - lo + 1;
+  if (n < 32) return false;
+  constexpr int64_t kMaxDistinct = 1024;
+  std::unordered_map<uint64_t, int32_t> seen;
+  out_vals->clear();
+  out_ranks->clear();
+  out_ranks->reserve(static_cast<size_t>(n));
+  for (int64_t t = lo; t <= hi; ++t) {
+    double v = 0.0;
+    if (!eval_trip_const(m, I, body_r, iv, expr, t, 0, &v)) return false;
+    const uint64_t key = dbl_bits(v);
+    auto it = seen.find(key);
+    int32_t r = 0;
+    if (it == seen.end()) {
+      if (static_cast<int64_t>(out_vals->size()) >= kMaxDistinct) return false;
+      if (static_cast<int64_t>(out_vals->size() + 1) * 2 > n) return false;
+      r = static_cast<int32_t>(out_vals->size());
+      seen.emplace(key, r);
+      out_vals->push_back(v);
+    } else {
+      r = it->second;
+    }
+    out_ranks->push_back(static_cast<double>(r));
+  }
+  return !out_vals->empty() &&
+         static_cast<int64_t>(out_vals->size()) * 2 <= n;
+}
+
+bool is_loop_invariant_scalar(const Module& m, const FnInfo& I, RegionId body_r,
+                              ValueId v) {
+  if (m.type(v).elem != Elem::F64 || m.type(v).size() != 1) return false;
+  const RegionId vr = I.region_of(v);
+  if (!vr.valid()) return true;  // arg/param/global
+  return !I.within(vr, body_r);
+}
+
+bool body_has_prior_effect(const Module& m, const Op& op) {
+  return (op.flags & kMayThrow) != 0 || op.kind == OpKind::Reject ||
+         op.kind == OpKind::FatalError || op.kind == OpKind::CheckIndex ||
+         op.kind == OpKind::Print || op.kind == OpKind::Rng ||
+         op.kind == OpKind::If || op.kind == OpKind::While ||
+         op.kind == OpKind::For;
+}
+
+}  // namespace
+
+namespace pass_detail {
+
+// General distinct-value memoization for static For(lo, hi) loops:
+// When an expensive pure Unary or Binary op (e.g. Lbeta, Lgamma, Digamma, Log,
+// Exp, Pow, Atan2) inside an unconditional loop body depends on a per-trip
+// constant-data expression taking M distinct values (M * 2 <= N, M <= 1024)
+// and otherwise only loop-invariant scalars, hoist the op out of the loop as
+// a length-M vector op (computed once in forward AND differentiated only M
+// times in reverse AD via Scatter into d_tbl[0..M-1]) and replace the in-loop
+// op with `Extract(tbl, Extract(rank, iv - lo))`.
+int memo_distinct_loop_ops(Module& m, uint32_t fn_idx) {
+  if (fn_idx >= m.functions.size()) return 0;
+  if (m.functions[fn_idx].role != FunctionRole::LogProb) return 0;
+  const FnInfo I = analyze(m, fn_idx);
+  const size_t n_orig_ops = m.num_ops();
+  std::vector<std::vector<OpId>> before(n_orig_ops);
+  std::vector<ValueId> repl(m.types.size(), ValueId{});
+  std::vector<OpId> erase_ops;
+  int rewritten = 0;
+
+  for (OpId foi : I.ops) {
+    const Op fop = m.op(foi);
+    if (fop.kind != OpKind::For || (fop.law & kForReverse) != 0 ||
+        fop.n_regions != 1)
+      continue;
+    if (op_tree_has_dyn(m, fop, I.region_has_dyn)) continue;
+    int64_t lo = 0, hi = -1;
+    if (!for_bounds(m, I, fop, &lo, &hi)) continue;
+    if (hi < lo || hi - lo >= static_cast<int64_t>(INT32_MAX)) continue;
+    const int64_t n_trips = hi - lo + 1;
+    if (n_trips < 32) continue;
+    const RegionId body_r = fop.region_id(0);
+    if (m.region(body_r).args.empty()) continue;
+    const ValueId iv = m.region(body_r).args[0];
+
+    // Emit index (iv - lo) once if any rewrite fires in this loop.
+    ValueId trip_idx{};
+    auto ensure_trip_idx = [&](std::vector<OpId>& body_prefix) -> ValueId {
+      if (trip_idx.valid()) return trip_idx;
+      if (lo == 0) {
+        trip_idx = iv;
+        return trip_idx;
+      }
+      const double d_lo = static_cast<double>(lo);
+      const auto clo = new_const(m, Type::scalar(Elem::I32), &d_lo);
+      before[foi.v].push_back(clo.first);
+      trip_idx = add_value(m, Type::scalar(Elem::I32));
+      body_prefix.push_back(
+          add_op(m, OpKind::Binary, (uint16_t)BinaryOp::ISub, {iv, clo.second},
+                 {trip_idx}));
+      return trip_idx;
+    };
+
+    std::map<std::vector<uint64_t>, ValueId> rank_cache;
+    std::vector<OpId> body_prefix;
+    std::vector<OpId> new_body_ops;
+    bool body_changed = false;
+    const std::vector<OpId> orig_body = m.region(body_r).ops;
+    // Skip any loop whose body contains throwing, rejecting, printing, RNG,
+    // or nested control-flow ops: a post-op Reject on an earlier trip prevents
+    // later trips from running, so hoisting later-trip values outside the loop
+    // could evaluate out-of-domain pullbacks (0 * inf = NaN).
+    bool body_has_effect = false;
+    for (OpId oi : orig_body) {
+      if (body_has_prior_effect(m, m.op(oi))) {
+        body_has_effect = true;
+        break;
+      }
+    }
+    if (body_has_effect) continue;
+
+    for (OpId oi : orig_body) {
+      const Op op = m.op(oi);
+      if (op.n_regions != 0 || op.n_out != 1 || (op.flags & kMayThrow) != 0) {
+        new_body_ops.push_back(oi);
+        continue;
+      }
+      const ValueId out = m.out(op, 0);
+      if (m.type(out).elem != Elem::F64 || m.type(out).size() != 1) {
+        new_body_ops.push_back(oi);
+        continue;
+      }
+
+      // Match:
+      //  (a) Binary(bop, a, b) where one side is inv scalar, other is const_trip
+      //  (b) Unary(u, x) where x is const_trip
+      //  (c) Unary(u, Binary(ab, a, b)) where ab in {+,-,*,/}, one side inv
+      //      scalar, other side const_trip
+      bool matched = false;
+      bool has_pre_bin = false;
+      BinaryOp pre_bin = BinaryOp::Add;
+      bool pre_inv_left = false;
+      ValueId pre_inv{};
+      bool is_bin = false;
+      bool bin_inv_left = false;
+      ValueId bin_inv{};
+      ValueId data_expr{};
+
+      if (op.kind == OpKind::Binary && op.n_in == 2 &&
+          is_expensive_memo_binary((BinaryOp)op.sub)) {
+        const ValueId a = m.in(op, 0), bv = m.in(op, 1);
+        const bool ia = is_loop_invariant_scalar(m, I, body_r, a);
+        const bool ib = is_loop_invariant_scalar(m, I, body_r, bv);
+        if (ia && !ib && !const_data(m, I, a)) {
+          is_bin = matched = true;
+          bin_inv_left = true;
+          bin_inv = a;
+          data_expr = bv;
+        } else if (ib && !ia && !const_data(m, I, bv)) {
+          is_bin = matched = true;
+          bin_inv_left = false;
+          bin_inv = bv;
+          data_expr = a;
+        }
+      } else if (op.kind == OpKind::Unary && op.n_in == 1 &&
+                 is_expensive_memo_unary((UnaryOp)op.sub)) {
+        const ValueId x = m.in(op, 0);
+        const OpId xd = I.def(x);
+        if (xd.valid() && I.op_region[xd.v] == body_r) {
+          const Op xop = m.op(xd);
+          if (xop.kind == OpKind::Binary && xop.n_in == 2 &&
+              xop.n_out == 1 && (xop.flags & kMayThrow) == 0 &&
+              is_affine_like_binary((BinaryOp)xop.sub)) {
+            const ValueId xa = m.in(xop, 0), xb = m.in(xop, 1);
+            const bool ia = is_loop_invariant_scalar(m, I, body_r, xa);
+            const bool ib = is_loop_invariant_scalar(m, I, body_r, xb);
+            if (ia && !ib && !const_data(m, I, xa)) {
+              matched = has_pre_bin = true;
+              pre_bin = (BinaryOp)xop.sub;
+              pre_inv_left = true;
+              pre_inv = xa;
+              data_expr = xb;
+            } else if (ib && !ia && !const_data(m, I, xb)) {
+              matched = has_pre_bin = true;
+              pre_bin = (BinaryOp)xop.sub;
+              pre_inv_left = false;
+              pre_inv = xb;
+              data_expr = xa;
+            }
+          }
+        }
+        // Only memoize Unary ops when paired with a non-constant loop-invariant
+        // scalar (has_pre_bin); all-constant Unary(data) is already flat-folded
+        // by loop_data_tables without indirection overhead.
+      }
+
+      if (!matched) {
+        new_body_ops.push_back(oi);
+        continue;
+      }
+
+      std::vector<double> d_vals, d_ranks;
+      if (!collect_distinct_trip_values(m, I, body_r, iv, lo, hi, data_expr,
+                                        &d_vals, &d_ranks)) {
+        new_body_ops.push_back(oi);
+        continue;
+      }
+
+      const int64_t M = static_cast<int64_t>(d_vals.size());
+      const Type vt = (M == 1) ? Type::scalar(Elem::F64) : Type::vec((int32_t)M);
+      const auto d_const = new_const(m, vt, d_vals.data());
+      before[foi.v].push_back(d_const.first);
+
+      ValueId tbl{};
+      if (is_bin) {
+        tbl = add_value(m, vt);
+        const ValueId i0 = bin_inv_left ? bin_inv : d_const.second;
+        const ValueId i1 = bin_inv_left ? d_const.second : bin_inv;
+        before[foi.v].push_back(
+            add_op(m, OpKind::Binary, op.sub, {i0, i1}, {tbl}, op.aux, op.law));
+      } else {
+        ValueId ux = d_const.second;
+        if (has_pre_bin) {
+          ux = add_value(m, vt);
+          const ValueId i0 = pre_inv_left ? pre_inv : d_const.second;
+          const ValueId i1 = pre_inv_left ? d_const.second : pre_inv;
+          before[foi.v].push_back(
+              add_op(m, OpKind::Binary, (uint16_t)pre_bin, {i0, i1}, {ux}));
+        }
+        tbl = add_value(m, vt);
+        before[foi.v].push_back(
+            add_op(m, OpKind::Unary, op.sub, {ux}, {tbl}, op.aux, op.law));
+      }
+
+      if (M == 1) {
+        repl[out.v] = tbl;
+      } else {
+        std::vector<uint64_t> rkey(d_ranks.size());
+        for (size_t k = 0; k < d_ranks.size(); ++k)
+          rkey[k] = static_cast<uint64_t>(static_cast<int64_t>(d_ranks[k]));
+        ValueId rank_v{};
+        auto rit = rank_cache.find(rkey);
+        if (rit != rank_cache.end()) {
+          rank_v = rit->second;
+        } else {
+          const auto rc =
+              new_const(m, Type::vec((int32_t)n_trips, Elem::I32), d_ranks.data());
+          before[foi.v].push_back(rc.first);
+          rank_v = rc.second;
+          rank_cache.emplace(std::move(rkey), rank_v);
+        }
+        const ValueId ti = ensure_trip_idx(body_prefix);
+        const ValueId ri = add_value(m, Type::scalar(Elem::I32));
+        new_body_ops.push_back(
+            add_op(m, OpKind::Extract, 0, {rank_v, ti}, {ri}));
+        const ValueId ev = add_value(m, Type::scalar(Elem::F64));
+        new_body_ops.push_back(add_op(m, OpKind::Extract, 0, {tbl, ri}, {ev}));
+        repl[out.v] = ev;
+      }
+      erase_ops.push_back(oi);
+      body_changed = true;
+      ++rewritten;
+    }
+
+    if (body_changed) {
+      std::vector<OpId> merged;
+      merged.reserve(body_prefix.size() + new_body_ops.size());
+      merged.insert(merged.end(), body_prefix.begin(), body_prefix.end());
+      merged.insert(merged.end(), new_body_ops.begin(), new_body_ops.end());
+      m.region(body_r).ops = std::move(merged);
+    }
+  }
+
+  if (rewritten == 0) return 0;
+
+  // Apply replacements across all ops in the function.
+  for (OpId oi : I.ops) {
+    Op op = m.op(oi);
+    bool ch = false;
+    for (int k = 0; k < op.n_in; ++k) {
+      const ValueId iv = m.in(op, k);
+      if (iv.v < repl.size() && repl[iv.v].valid()) {
+        m.operands[op.first_in + (uint32_t)k] = repl[iv.v];
+        ch = true;
+      }
+    }
+    (void)ch;
+  }
+
+  // Also apply replacements inside newly emitted body_prefix/new_body_ops
+  // (none of them reference replaced ops, only pre-existing rank_v/tbl/ti).
+  // Splice hoisted ops immediately before each For op.
+  const Function& fn = m.functions[fn_idx];
+  std::function<void(RegionId)> splice_region = [&](RegionId r) {
+    const auto& old_ops = m.region(r).ops;
+    std::vector<OpId> out_ops;
+    out_ops.reserve(old_ops.size());
+    for (OpId oi : old_ops) {
+      if (oi.v < before.size() && !before[oi.v].empty()) {
+        out_ops.insert(out_ops.end(), before[oi.v].begin(),
+                       before[oi.v].end());
+      }
+      out_ops.push_back(oi);
+      const Op op = m.op(oi);
+      for (int k = 0; k < op.n_regions; ++k) splice_region(op.region_id(k));
+    }
+    m.region(r).ops = std::move(out_ops);
+  };
+  splice_region(fn.body);
+  return rewritten;
+}
+
+}  // namespace pass_detail
+
 namespace pass_detail {
 int forward_stores_and_inplace(Module& m, uint32_t fn_idx, AnalysisCache& C,
                                const PassOptions& opt, PassStats* stats) {

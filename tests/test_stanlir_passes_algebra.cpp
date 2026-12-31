@@ -2,6 +2,14 @@
 // StanLIR pass tests.
 #include "stanlir_pass_test_helpers.hpp"
 
+namespace stanli {
+namespace ir {
+namespace pass_detail {
+int memo_distinct_loop_ops(Module& m, uint32_t fn_idx);
+}  // namespace pass_detail
+}  // namespace ir
+}  // namespace stanli
+
 namespace {
 
 using namespace stanli;
@@ -5114,6 +5122,203 @@ void test_scalarize_extracted_ops() {
   }
 }
 
+
+void test_memo_distinct_loop_ops() {
+  // Mirror pass_bounds clearing kMayThrow on proven-in-bounds Extract ops.
+  auto clear_extract_may_throw = [](Prog& p) {
+    for (uint32_t oi = 0; oi < p.m.num_ops(); ++oi) {
+      if (p.m.op(OpId{oi}).kind == OpKind::Extract)
+        p.m.clear_op_flags(OpId{oi}, kMayThrow);
+    }
+  };
+  auto count_kind_in_for = [](const Prog& p, OpKind kind, int sub) {
+    int count = 0;
+    for (uint32_t oi = 0; oi < p.m.num_ops(); ++oi) {
+      const Op op = p.m.op(OpId{oi});
+      if (op.kind != OpKind::For || op.n_regions != 1) continue;
+      for (OpId boi : p.m.region(op.region_id(0)).ops) {
+        const Op bop = p.m.op(boi);
+        if (bop.kind == kind && (sub < 0 || bop.sub == sub)) ++count;
+      }
+    }
+    return count;
+  };
+  auto check_parity = [&](const Prog& before, const Prog& after,
+                          const std::vector<double>& x, const char* label,
+                          double tol = 1e-12) {
+    for (bool native : {false, true}) {
+      auto c0 = compile(before, native);
+      auto c1 = compile(after, native);
+      const Outcome o0 = evaluate(*c0, x);
+      const Outcome o1 = evaluate(*c1, x);
+      expect_match(std::string(label) + (native ? " jit lp" : " interp lp"),
+                   o1.lp, o0.lp, tol);
+      for (size_t i = 0; i < x.size(); ++i)
+        expect_match(std::string(label) +
+                         (native ? " jit grad[" : " interp grad[") +
+                         std::to_string(i) + "]",
+                     o1.grad.at(i), o0.grad.at(i), tol);
+    }
+  };
+
+  // (a) Lbeta(phi, y[i]) with 40 trips and 4 distinct values -> hoisted.
+  std::vector<double> y40(40);
+  for (int i = 0; i < 40; ++i)
+    y40[(size_t)i] = 1.0 + static_cast<double>(i % 4);
+  const Prog lbeta_before = build([&](Builder& b) {
+    const ValueId phi = b.param(Type::scalar());
+    const ValueId y = b.constant_vec(y40);
+    b.for_loop(i32(b, 0), i32(b, 39), {},
+               [&](ValueId i, const std::vector<ValueId>&) {
+                 b.target_add(b.binary(BinaryOp::Lbeta, phi, b.extract(y, {i})));
+                 return std::vector<ValueId>{};
+               });
+  });
+  Prog lbeta_after = lbeta_before;
+  clear_extract_may_throw(lbeta_after);
+  expect_count("lbeta memo fires",
+               pass_detail::memo_distinct_loop_ops(lbeta_after.m, lbeta_after.fn),
+               1);
+  pass_dce_and_cleanup(lbeta_after.m, lbeta_after.fn);
+  expect_count(
+      "lbeta removed from loop",
+      count_kind_in_for(lbeta_after, OpKind::Binary, (int)BinaryOp::Lbeta), 0);
+  check_parity(lbeta_before, lbeta_after, {2.5}, "lbeta_memo");
+
+  // (b) Log(phi + y[i]) with 40 trips and 4 distinct values -> hoisted.
+  const Prog log_before = build([&](Builder& b) {
+    const ValueId phi = b.param(Type::scalar());
+    const ValueId y = b.constant_vec(y40);
+    b.for_loop(i32(b, 0), i32(b, 39), {},
+               [&](ValueId i, const std::vector<ValueId>&) {
+                 b.target_add(b.unary(UnaryOp::Log, add(b, phi, b.extract(y, {i}))));
+                 return std::vector<ValueId>{};
+               });
+  });
+  Prog log_after = log_before;
+  clear_extract_may_throw(log_after);
+  expect_count("log memo fires",
+               pass_detail::memo_distinct_loop_ops(log_after.m, log_after.fn), 1);
+  pass_dce_and_cleanup(log_after.m, log_after.fn);
+  expect_count("log removed from loop",
+               count_kind_in_for(log_after, OpKind::Unary, (int)UnaryOp::Log), 0);
+  check_parity(log_before, log_after, {3.0}, "log_memo");
+
+  // (c) All-constant Unary(Lgamma, y[i]) is NOT memoized (avoid indirection).
+  const Prog c_before = build([&](Builder& b) {
+    const ValueId phi = b.param(Type::scalar());
+    const ValueId y = b.constant_vec(y40);
+    b.for_loop(i32(b, 0), i32(b, 39), {},
+               [&](ValueId i, const std::vector<ValueId>&) {
+                 b.target_add(add(b, phi, b.unary(UnaryOp::Lgamma, b.extract(y, {i}))));
+                 return std::vector<ValueId>{};
+               });
+  });
+  Prog c_after = c_before;
+  clear_extract_may_throw(c_after);
+  expect_count("all-const unary skipped",
+               pass_detail::memo_distinct_loop_ops(c_after.m, c_after.fn), 0);
+
+  // (d) M == 1 collapses directly to scalar without Extract rank lookup.
+  const std::vector<double> yconst(40, 2.0);
+  const Prog m1_before = build([&](Builder& b) {
+    const ValueId phi = b.param(Type::scalar());
+    const ValueId y = b.constant_vec(yconst);
+    b.for_loop(i32(b, 0), i32(b, 39), {},
+               [&](ValueId i, const std::vector<ValueId>&) {
+                 b.target_add(b.binary(BinaryOp::Lbeta, phi, b.extract(y, {i})));
+                 return std::vector<ValueId>{};
+               });
+  });
+  Prog m1_after = m1_before;
+  clear_extract_may_throw(m1_after);
+  expect_count("m1 memo fires",
+               pass_detail::memo_distinct_loop_ops(m1_after.m, m1_after.fn), 1);
+  pass_dce_and_cleanup(m1_after.m, m1_after.fn);
+  expect_count("m1 has no extract left in loop",
+               count_kind_in_for(m1_after, OpKind::Extract, -1), 0);
+  check_parity(m1_before, m1_after, {2.5}, "m1_memo");
+
+  // (e) Signed zero (-0.0 vs +0.0) stays distinct for Atan2(phi, y[i]).
+  std::vector<double> ysz(40);
+  for (int i = 0; i < 40; ++i) ysz[(size_t)i] = (i % 2 == 0) ? 0.0 : -0.0;
+  const Prog sz_before = build([&](Builder& b) {
+    const ValueId phi = b.param(Type::scalar());
+    const ValueId y = b.constant_vec(ysz);
+    b.for_loop(i32(b, 0), i32(b, 39), {},
+               [&](ValueId i, const std::vector<ValueId>&) {
+                 b.target_add(b.binary(BinaryOp::Atan2, phi, b.extract(y, {i})));
+                 return std::vector<ValueId>{};
+               });
+  });
+  Prog sz_after = sz_before;
+  clear_extract_may_throw(sz_after);
+  expect_count("signed zero memo fires",
+               pass_detail::memo_distinct_loop_ops(sz_after.m, sz_after.fn), 1);
+  pass_dce_and_cleanup(sz_after.m, sz_after.fn);
+  check_parity(sz_before, sz_after, {-1.0}, "signed_zero_memo");
+
+  // (f) Sibling If branches with identical rank patterns must not share
+  // rank vectors across branches (verifier dominance check).
+  const Prog dom_before = build([&](Builder& b) {
+    const ValueId phi = b.param(Type::scalar());
+    const ValueId y = b.constant_vec(y40);
+    const ValueId cond = b.cmp(CmpOp::Gt, phi, b.constant(0.0));
+    b.if_else(
+        cond,
+        [&]() {
+          b.for_loop(i32(b, 0), i32(b, 39), {},
+                     [&](ValueId i, const std::vector<ValueId>&) {
+                       b.target_add(b.binary(BinaryOp::Lbeta, phi, b.extract(y, {i})));
+                       return std::vector<ValueId>{};
+                     });
+          return std::vector<ValueId>{};
+        },
+        [&]() {
+          const ValueId nphi = b.unary(UnaryOp::Neg, phi);
+          b.for_loop(i32(b, 0), i32(b, 39), {},
+                     [&](ValueId i, const std::vector<ValueId>&) {
+                       b.target_add(b.binary(BinaryOp::Lbeta, nphi, b.extract(y, {i})));
+                       return std::vector<ValueId>{};
+                     });
+          return std::vector<ValueId>{};
+        });
+  });
+  Prog dom_after = dom_before;
+  clear_extract_may_throw(dom_after);
+  expect_count("sibling if loops memoized",
+               pass_detail::memo_distinct_loop_ops(dom_after.m, dom_after.fn), 2);
+  pass_dce_and_cleanup(dom_after.m, dom_after.fn);
+  check_parity(dom_before, dom_after, {2.5}, "dom_memo_then");
+  check_parity(dom_before, dom_after, {-2.5}, "dom_memo_else");
+
+  // (g) Loop with a Reject after the candidate op must not hoist.
+  const Prog rej_before = build([&](Builder& b) {
+    const ValueId phi = b.param(Type::scalar());
+    const ValueId y = b.constant_vec(y40);
+    b.for_loop(i32(b, 0), i32(b, 39), {},
+               [&](ValueId i, const std::vector<ValueId>&) {
+                 b.target_add(b.binary(BinaryOp::Lbeta, phi, b.extract(y, {i})));
+                 b.if_else(
+                     b.cmp(CmpOp::Lt, phi, b.constant(0.0)),
+                     [&]() {
+                       b.reject("bad");
+                       return std::vector<ValueId>{};
+                     },
+                     [&]() { return std::vector<ValueId>{}; });
+                 return std::vector<ValueId>{};
+               });
+  });
+  Prog rej_after = rej_before;
+  clear_extract_may_throw(rej_after);
+  // Also verify raw un-proven kMayThrow Extract skips hoisting.
+  Prog throw_after = lbeta_before;
+  expect_count("loop with kMayThrow extract skipped",
+               pass_detail::memo_distinct_loop_ops(throw_after.m, throw_after.fn), 0);
+  expect_count("loop with post-op reject skipped",
+               pass_detail::memo_distinct_loop_ops(rej_after.m, rej_after.fn), 0);
+}
+
 }  // namespace
 
 int main() {
@@ -5160,5 +5365,6 @@ int main() {
           {"logistic_log_identities", test_logistic_log_identities},
           {"scalarize_uniform_vectors", test_scalarize_uniform_vectors},
           {"scalarize_extracted_ops", test_scalarize_extracted_ops},
+          {"memo_distinct_loop_ops", test_memo_distinct_loop_ops},
       });
 }

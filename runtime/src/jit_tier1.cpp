@@ -982,32 +982,21 @@ bool build_block_atan(const Target& t, mj::OwnedExecMem& m) {
   });
 }
 
+Value ok_log1p_unit(Builder& b, Value x) {
+  return b.band(b.cmp(Cond::Ge, x, b.splat(b.cf64(0.0))),
+                b.cmp(Cond::Le, x, b.splat(b.cf64(1.0))));
+}
+
 bool build_block_log1p_unchecked(const Target& target, mj::OwnedExecMem& mem) {
-  return build_block_unary(
-      target, mem, bm::kBlockMathUseFma,
-      [](VecKit& vk, Value out, Value i, Value xv) {
-        auto& b = vk.b;
-        const Value zero = vk.vf(0.0);
-        const Value ok =
-            b.band(b.cmp(Cond::Ge, xv, zero), b.cmp(Cond::Le, xv, vk.vf(1.0)));
-        const Block fast = b.block(), all_cold = b.block(), cont = b.block();
-        b.br_cond(b.any(ok), fast, {}, all_cold, {});
-        b.set_block(fast);
-        const Value r = vk.log1p_unit_v(b.vselect(ok, xv, zero));
-        b.store_idx(b.vselect(b.cmp(Cond::Eq, xv, zero), xv, r), out, i, 3,
-                    kOutTag);
-        emit_cold_lanes_libm(vk, out, i, xv, ok,
-                             reinterpret_cast<const void*>(&cold_log1p));
-        b.br(cont);
-        b.set_block(all_cold);
-        for (int lane = 0; lane < vk.W; ++lane) {
-          const Value yl = b.call(reinterpret_cast<const void*>(&cold_log1p),
-                                  kSigLibmUnary, {b.extract(xv, lane)}, true);
-          b.store_idx(yl, out, b.add(i, b.ci64(lane)), 3, kOutTag);
-        }
-        b.br(cont);
-        b.set_block(cont);
-      });
+  // Use loop-level ok_acc (build_unary_simple) so the hot vector loop has zero
+  // per-vector branches, matching build_block_exp / build_block_log.
+  return build_unary_simple(
+      target, mem, bm::kBlockMathUseFma, false, 0.0, ok_log1p_unit,
+      [](VecKit& vk, Value x) {
+        const Value r = vk.log1p_unit_v(x);
+        return vk.b.vselect(vk.b.cmp(Cond::Eq, x, vk.vf(0.0)), x, r);
+      },
+      reinterpret_cast<const void*>(&cold_log1p));
 }
 
 bool build_block_erfc(const Target& target, mj::OwnedExecMem& mem) {

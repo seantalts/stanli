@@ -46,6 +46,10 @@
 namespace stanli {
 namespace ir {
 
+namespace pass_detail {
+int memo_distinct_loop_ops(Module& m, uint32_t fn_idx);
+}  // namespace pass_detail
+
 namespace {
 
 class ModelPipeline {
@@ -333,6 +337,12 @@ class ModelPipeline {
         pass_hoist_unary_past_gather(m_, fn_) > 0) {
       cache_.invalidate();
       stage("hoist_unary_past_gather");
+    }
+    if (!ablate(AblatePass::LoopDataHoist) &&
+        pass_detail::memo_distinct_loop_ops(m_, fn_) > 0) {
+      cache_.invalidate();
+      pass_detail::dce_and_cleanup(m_, fn_, cache_);
+      stage("memo_distinct_loop_ops");
     }
     if (pass_lower_pow_int(m_, fn_) > 0) {
       cache_.invalidate();
