@@ -240,6 +240,15 @@
       "min_dyn_ops_executed": 1
     },
     {
+      "id": "p2.jit.block_dyn_1d_load_and_pull",
+      "phase": 2,
+      "backends": [
+        "jit"
+      ],
+      "min_oracle_checks": 1,
+      "min_dyn_ops_executed": 1
+    },
+    {
       "id": "p2.threaded.jit.1w",
       "phase": 2,
       "backends": [
