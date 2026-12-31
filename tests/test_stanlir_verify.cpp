@@ -3865,6 +3865,37 @@ void test_op_effects_and_callee_effects() {
                    "CustomVjp pullback calling TargetAdd UDF rejected",
                    "CustomVjp pullback cannot hold CallUdf");
   }
+
+  // CallUdfMode::Backward resolves udf_bwd_fn rather than the pure primal.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fwd = b.begin_function(FunctionRole::LogProb);
+    const ValueId fx = b.param(Type::scalar());
+    m.functions[fwd].callable_udf = true;
+    b.set_results({fx});
+
+    const uint32_t bwd = b.begin_function(FunctionRole::Bwd);
+    const ValueId bx = b.param(Type::scalar());
+    b.emit(OpKind::TapePopF64, 0, {}, {b.new_value(Type::scalar())}, 0, 0,
+           kEffect);
+    b.emit(OpKind::AdjZero, 0, {bx}, {}, 0, 0, kEffect);
+    m.functions[fwd].udf_bwd_fn = bwd;
+
+    const uint32_t root = b.begin_function(FunctionRole::Bwd);
+    const ValueId rx = b.param(Type::scalar());
+    b.emit(OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::Backward), {rx},
+           {}, fwd, 0, kEffect | kMayThrow);
+    const OpId bwd_call = m.region(m.functions[root].body).ops.back();
+    const uint16_t op_eff = op_effects(m, bwd_call);
+    const uint16_t fn_eff = callee_effects(m, root);
+    expect((op_eff & (kEffReadsTape | kEffWritesAdj)) ==
+               (kEffReadsTape | kEffWritesAdj),
+           "op_effects follows udf_bwd_fn for CallUdfMode::Backward");
+    expect((fn_eff & (kEffReadsTape | kEffWritesAdj)) ==
+               (kEffReadsTape | kEffWritesAdj),
+           "callee_effects follows udf_bwd_fn for CallUdfMode::Backward");
+  }
 }
 
 int main() {

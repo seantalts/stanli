@@ -127,6 +127,7 @@ class InventoryTest(unittest.TestCase):
         # twice and define its symbols twice.
         bundled = cran.bundled_sources(REPO, cxx)
         self.assertIn("runtime/kernels/constrain.cpp", bundled)
+        self.assertIn("runtime/src/stanlir_interp_udf.cpp", bundled)
         self.assertEqual(sorted(set(bundled) & set(cxx)), [])
         self.assertEqual(len(bundled), len(set(bundled)))
 
@@ -167,6 +168,23 @@ class InventoryTest(unittest.TestCase):
                              ["runtime/kernels/a.cpp", "runtime/src/b.cpp"])
             self.assertEqual(cran.unaccounted_sources(root, compiled),
                              ["runtime/src/c.cpp"])
+
+    def test_ordinary_tu_nested_cpp_includes_are_accounted_for(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "runtime/src").mkdir(parents=True)
+            for name in ("main.cpp", "part.cpp", "nested.cpp", "orphan.cpp"):
+                (root / "runtime/src" / name).write_text("")
+            (root / "runtime/src/main.cpp").write_text(
+                '#include "part.cpp"  // NOLINT\n')
+            (root / "runtime/src/part.cpp").write_text(
+                '#include "nested.cpp"\n')
+            compiled = ["runtime/src/main.cpp"]
+            self.assertEqual(
+                cran.bundled_sources(root, compiled),
+                ["runtime/src/part.cpp", "runtime/src/nested.cpp"])
+            self.assertEqual(cran.unaccounted_sources(root, compiled),
+                             ["runtime/src/orphan.cpp"])
 
 
 class DepfileTest(unittest.TestCase):

@@ -567,10 +567,16 @@ uint16_t static_op_effects(const Op& op) {
   return eff;
 }
 
-bool call_udf_has_callee(const Op& op) {
-  return op.kind == OpKind::CallUdf &&
-         (op.sub == static_cast<uint16_t>(CallUdfMode::Forward) ||
-          op.sub == static_cast<uint16_t>(CallUdfMode::Backward));
+uint32_t call_udf_target_fn(const Module& m, const Op& op) {
+  if (op.kind != OpKind::CallUdf) return kNone;
+  if (op.sub == static_cast<uint16_t>(CallUdfMode::Forward))
+    return op.aux < m.functions.size() ? op.aux : kNone;
+  if (op.sub == static_cast<uint16_t>(CallUdfMode::Backward)) {
+    if (op.aux >= m.functions.size()) return kNone;
+    const uint32_t bwd = m.functions[op.aux].udf_bwd_fn;
+    return bwd < m.functions.size() ? bwd : kNone;
+  }
+  return kNone;
 }
 
 uint16_t callee_effects_rec(const Module& m, uint32_t fn_id,
@@ -591,8 +597,9 @@ uint16_t callee_effects_rec(const Module& m, uint32_t fn_id,
       if (!oi.valid() || oi.v >= m.num_ops()) continue;
       const Op op = m.op(oi);
       eff |= static_op_effects(op);
-      if (call_udf_has_callee(op))
-        eff |= callee_effects_rec(m, op.aux, seen_fn, seen_reg);
+      const uint32_t target = call_udf_target_fn(m, op);
+      if (target != kNone)
+        eff |= callee_effects_rec(m, target, seen_fn, seen_reg);
       for (int k = 0; k < op.n_regions; ++k) {
         const RegionId child = op.region_id(k);
         if (child.valid() && child.v < m.regions.size()) stack.push_back(child);
@@ -615,7 +622,8 @@ uint16_t op_effects(const Module& m, OpId oi) {
   if (!oi.valid() || oi.v >= m.num_ops()) return kEffNone;
   const Op op = m.op(oi);
   uint16_t eff = static_op_effects(op);
-  if (call_udf_has_callee(op)) eff |= callee_effects(m, op.aux);
+  const uint32_t target = call_udf_target_fn(m, op);
+  if (target != kNone) eff |= callee_effects(m, target);
   return eff;
 }
 
