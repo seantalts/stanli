@@ -1395,6 +1395,83 @@ void test_p2a_laplace_marginal_core() {
     expect_true("solvers 1/2/3 agree on posterior_covariance",
                 (As[i] - As[0]).norm() < 1e-9);
   }
+
+  // 4. max_steps_line_search == 0 preserves finite-eval backoff on overflow
+  //    (Poisson K=[1], y=[2000], mean=[0], theta_0=[0]).
+  {
+    struct PoisLik final : LikelihoodPrimal {
+      double y = 2000.0;
+      double value_and_grad(const Eigen::VectorXd& theta,
+                            Eigen::VectorXd& g_theta) override {
+        const double u = theta[0];
+        const double mu = std::exp(u);
+        g_theta.resize(1);
+        g_theta[0] = y - mu;
+        return y * u - mu - std::lgamma(y + 1.0);
+      }
+      void neg_hessian_diag(const Eigen::VectorXd& theta,
+                            Eigen::VectorXd& W_diag) override {
+        W_diag.resize(1);
+        W_diag[0] = std::exp(theta[0]);
+      }
+      void neg_hessian_blocks(const Eigen::VectorXd& theta, int,
+                              Eigen::SparseMatrix<double>& W_block) override {
+        W_block.resize(1, 1);
+        W_block.insert(0, 0) = std::exp(theta[0]);
+        W_block.makeCompressed();
+      }
+    } plik;
+    Eigen::MatrixXd K1(1, 1);
+    K1(0, 0) = 1.0;
+    Options o0, o_ls;
+    o0.has_init_theta = true;
+    o0.theta_0 = Eigen::VectorXd::Zero(1);
+    o0.tolerance = 1e-10;
+    o0.max_steps_line_search = 0;
+    o_ls = o0;
+    o_ls.max_steps_line_search = 1000;
+    const ModeEstimate e0 = find_mode(K1, plik, o0);
+    const ModeEstimate els = find_mode(K1, plik, o_ls);
+    expect_true("max_steps_line_search=0 backs off on overflowing proposal",
+                std::isfinite(e0.lmd) && std::fabs(e0.lmd - els.lmd) < 1e-8);
+  }
+
+  // 5. Solver 3 LU handles SPD inputs whose partial pivoting produces negative
+  //    U diagonal entries (K=[[1,2],[2,5]], W=diag(10,1), det(B)=26).
+  {
+    struct QuadLik final : LikelihoodPrimal {
+      Eigen::Vector2d w{10.0, 1.0};
+      double value_and_grad(const Eigen::VectorXd& theta,
+                            Eigen::VectorXd& g_theta) override {
+        g_theta = -w.cwiseProduct(theta);
+        return -0.5 * theta.dot(w.cwiseProduct(theta));
+      }
+      void neg_hessian_diag(const Eigen::VectorXd&,
+                            Eigen::VectorXd& W_diag) override {
+        W_diag = w;
+      }
+      void neg_hessian_blocks(const Eigen::VectorXd&, int,
+                              Eigen::SparseMatrix<double>& W_block) override {
+        W_block.resize(2, 2);
+        W_block.insert(0, 0) = w[0];
+        W_block.insert(1, 1) = w[1];
+        W_block.makeCompressed();
+      }
+    } qlik;
+    Eigen::Matrix2d Kp;
+    Kp << 1.0, 2.0, 2.0, 5.0;
+    Options o1, o3;
+    o1.solver = 1;
+    o1.tolerance = 1e-12;
+    o3 = o1;
+    o3.solver = 3;
+    const ModeEstimate e1 = find_mode(Kp, qlik, o1);
+    const ModeEstimate e3 = find_mode(Kp, qlik, o3);
+    const double want = -0.5 * std::log(26.0);
+    expect_true("solver 3 LU pivoting gives log|det(B)| for SPD matrix",
+                std::isfinite(e3.lmd) && std::fabs(e3.lmd - want) < 1e-12 &&
+                    std::fabs(e3.lmd - e1.lmd) < 1e-12);
+  }
 }
 
 }  // namespace

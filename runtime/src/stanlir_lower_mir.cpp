@@ -7642,7 +7642,9 @@ Val Lowerer::kernel(uint16_t opcode, const vector<Val>& args, Val out,
   site.adjoint_mask = adjoint_mask;
   const uint32_t at = b_.add_site(std::move(site));
   const Type t = out.scalar() ? Type::scalar() : Type::vec((int32_t)out_len);
-  ValueId y = b_.call_kernel(at, ins, {t})[0];
+  ValueId y =
+      (opcode == OP_LAPLACE_LATENT_RNG ? b_.rng(at, ins, {t})
+                                       : b_.call_kernel(at, ins, {t}))[0];
   if (integer && out.scalar()) y = to_i32(b_, y);
   out.v = y;
   out.known = false;

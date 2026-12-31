@@ -212,13 +212,29 @@ Factor factorize_one(const Eigen::MatrixXd& K,
     return f;
   }
   // Solver 3: general LU of B = I + K * W.
-  // Match pinned Stan Math's sum(log(U.diagonal())) parity decision.
+  // Track permutation parity and U diagonal signs so SPD matrices whose
+  // partial pivoting produces negative U pivots still yield log(det(B)).
   f.W_r = W;
   Eigen::MatrixXd B = Eigen::MatrixXd::Identity(n, n);
   B.noalias() += K * W.toDense();
   f.LU.compute(B);
   const Eigen::ArrayXd u_diag = f.LU.matrixLU().diagonal().array();
-  f.log_det_B = u_diag.log().sum();
+  int sign = static_cast<int>(f.LU.permutationP().determinant());
+  double log_abs_det = 0.0;
+  for (Eigen::Index i = 0; i < u_diag.size(); ++i) {
+    const double d = u_diag[i];
+    if (d == 0.0) {
+      log_abs_det = -std::numeric_limits<double>::infinity();
+      sign = 0;
+      break;
+    }
+    if (d < 0.0) sign = -sign;
+    log_abs_det += std::log(std::fabs(d));
+  }
+  f.log_det_B = (sign > 0)
+                    ? log_abs_det
+                    : (sign == 0 ? -std::numeric_limits<double>::infinity()
+                                 : std::numeric_limits<double>::quiet_NaN());
   return f;
 }
 
@@ -317,14 +333,30 @@ ModeEstimate find_mode(const Eigen::MatrixXd& K, LikelihoodPrimal& lik,
     double dir_deriv = d_a.dot(grad_a);
 
     if (opts.max_steps_line_search == 0) {
-      Eigen::VectorXd next_theta(n), next_g(n);
+      // Disable Wolfe line search, but preserve finite-evaluation backoff
+      // retries when the raw Newton proposal overflows or fails domain checks
+      // (matching Stan Math's retry_evaluate). When we have to halve alpha,
+      // also require an objective increase so an overflowing step does not
+      // land on a finite but astronomically worse point (e.g. exp(499.75)).
+      double alpha = 1.0;
+      Eigen::VectorXd cand_a, next_theta(n), next_g(n);
       double next_obj = -std::numeric_limits<double>::infinity();
-      if (!eval_obj_safe(K, lik, a_new, next_theta, next_g, next_obj)) break;
+      bool ok = false;
+      while (alpha > 1e-16) {
+        cand_a = a + alpha * d_a;
+        if (eval_obj_safe(K, lik, cand_a, next_theta, next_g, next_obj) &&
+            (alpha == 1.0 || next_obj >= obj_curr)) {
+          ok = true;
+          break;
+        }
+        alpha *= 0.5;
+      }
+      if (!ok) break;
       obj_prev = obj_curr;
       prev_a = a;
       prev_grad_a = grad_a;
       have_prev_step = true;
-      a = a_new;
+      a = std::move(cand_a);
       theta = std::move(next_theta);
       g_theta = std::move(next_g);
       obj_curr = next_obj;
@@ -591,12 +623,26 @@ class BuiltinLikelihood final : public LikelihoodPrimal,
       log_phi_ = std::log(phi_);
       digamma_phi_ = stan::math::digamma(phi_);
       nb_const_ = 0.0;
-      nb_digamma_sum_ = 0.0;
+      nb_digamma_shifted_ = 0.0;
       const double lg_phi = std::lgamma(phi_);
       for (size_t j = 0; j < n_y_; ++j) {
-        const double yj = static_cast<double>(y_[j]);
-        nb_const_ += std::lgamma(yj + phi_) - lg_phi - std::lgamma(yj + 1.0);
-        nb_digamma_sum_ += stan::math::digamma(yj + phi_) - digamma_phi_;
+        const int64_t yi = y_[j];
+        const double yj = static_cast<double>(yi);
+        nb_const_ -= std::lgamma(yj + 1.0);
+        if (yi <= 1024 && phi_ >= 1e3 * std::max(1.0, yj)) {
+          // Exact Pochhammer sums avoid cancellation of
+          // lgamma(y+phi)-lgamma(phi) and digamma(y+phi)-digamma(phi)-y/phi
+          // when phi >> y.
+          for (int64_t k = 0; k < yi; ++k) {
+            const double kd = static_cast<double>(k);
+            nb_const_ += std::log1p(kd / phi_);
+            nb_digamma_shifted_ -= kd / (phi_ * (phi_ + kd));
+          }
+        } else {
+          nb_const_ += (std::lgamma(yj + phi_) - lg_phi) - yj * log_phi_;
+          nb_digamma_shifted_ +=
+              (stan::math::digamma(yj + phi_) - digamma_phi_) - yj / phi_;
+        }
       }
     }
   }
@@ -630,7 +676,9 @@ class BuiltinLikelihood final : public LikelihoodPrimal,
       }
       return ll;
     }
-    // NegBinomial2Log (overflow-safe d/r/q/lse formulation).
+    // NegBinomial2Log (overflow- and cancellation-safe formulation).
+    // Uses nb_const_ shifted by -sum_j y_j * log(phi), and writes
+    // log_phi - lse = -log1p_exp(d) directly so large phi does not cancel.
     ll = nb_const_;
     for (size_t i = 0; i < n_theta_; ++i) {
       const double ni = n_per_grp_[i];
@@ -639,9 +687,9 @@ class BuiltinLikelihood final : public LikelihoodPrimal,
       const double u = theta[(Eigen::Index)i] + mean_[(Eigen::Index)i];
       const double d = u - log_phi_;
       const double r = inv_logit_safe(d);
-      const double lse = log_phi_ + log1p_exp_safe(d);
+      const double neg_l1pe_d = -log1p_exp_safe(d);
       const double M = ci + ni * phi_;
-      ll += ci * (u - lse) + ni * phi_ * (log_phi_ - lse);
+      ll += ci * (u + neg_l1pe_d) + ni * phi_ * neg_l1pe_d;
       g_theta[(Eigen::Index)i] = ci - M * r;
     }
     return ll;
@@ -721,7 +769,8 @@ class BuiltinLikelihood final : public LikelihoodPrimal,
         const double q = inv_logit_safe(-d);
         const double M = ci + ni * phi_;
         l3 = -M * r * q * (1.0 - 2.0 * r);
-        const double W_phi = ni * r * q - M * r * q * (1.0 - 2.0 * r) / phi_;
+        const double W_phi =
+            2.0 * ni * r * r * q - ci * r * q * (1.0 - 2.0 * r) / phi_;
         phi_w_term += -0.5 * aii * W_phi;
       }
       // dW/dtheta_i = -l3 -> s2[i] = -0.5 * A_ii * (-l3) = 0.5 * A_ii * l3.
@@ -743,7 +792,7 @@ class BuiltinLikelihood final : public LikelihoodPrimal,
                                         double* arg_adj_out) override {
     if (arg_adj_out == nullptr) return;
     double ell_phi = (kind_ == mir::LaplaceLikelihood::NegBinomial2Log)
-                         ? nb_digamma_sum_
+                         ? nb_digamma_shifted_
                          : 0.0;
     double v_gphi = 0.0;
     for (size_t i = 0; i < n_theta_; ++i) {
@@ -766,12 +815,20 @@ class BuiltinLikelihood final : public LikelihoodPrimal,
         const double d = u - log_phi_;
         const double r = inv_logit_safe(d);
         const double q = inv_logit_safe(-d);
-        const double lse = log_phi_ + log1p_exp_safe(d);
         const double M = ci + ni * phi_;
         g = ci - M * r;
         w = M * r * q;
-        ell_phi += ni * (log_phi_ - lse + 1.0) - M * q / phi_;
-        const double g_phi = -ni * r + M * r * q / phi_;
+        double r_minus_l1pe = 0.0;
+        if (d < -4.0) {
+          const double x = std::exp(d);
+          const double x2 = x * x;
+          r_minus_l1pe =
+              -x2 * (0.5 - (2.0 / 3.0) * x + 0.75 * x2 - 0.8 * x2 * x);
+        } else {
+          r_minus_l1pe = r - log1p_exp_safe(d);
+        }
+        ell_phi += ni * r_minus_l1pe + ci * r / phi_;
+        const double g_phi = -ni * r * r + ci * r * q / phi_;
         v_gphi += vi * g_phi;
       }
       // d(ll)/dmean_i = g, d(g_i)/dmean_i = -w -> mean_adj += out_adj * (g -
@@ -791,7 +848,7 @@ class BuiltinLikelihood final : public LikelihoodPrimal,
   double digamma_phi_ = 0.0;
   double poisson_const_ = 0.0;
   double nb_const_ = 0.0;
-  double nb_digamma_sum_ = 0.0;
+  double nb_digamma_shifted_ = 0.0;
   Eigen::VectorXd mean_;
   std::vector<double> n_per_grp_;
   std::vector<double> c_per_grp_;

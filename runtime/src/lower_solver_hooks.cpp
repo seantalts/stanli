@@ -456,7 +456,7 @@ LSH_COLD bool Lowering::region_laplace(const mir::Expr& e, ir::RegionCalls& c,
   ir::RegionValue y_packed =
       y.view.len > 0
           ? region_vector(c.builder().concat(y_parts), 2 * y.view.len)
-          : region_vector(ir::ValueId{}, 0);
+          : region_vector(c.builder().constant_vec({}), 0);
   inputs.push_back(y_packed);
   inputs.push_back(as_f64(mean));
   const size_t mean_slot = 1;
