@@ -1412,8 +1412,10 @@ void test_construct_errors() {
     fail("bs_model_from_mir accepted a write_array it cannot lower");
     bs_model_destruct(m);
   } else if (err == nullptr ||
-             std::string(err).find("write_array cannot be compiled: "
-                                   "csr_extract_w") == std::string::npos) {
+             std::string(err).find(
+                 "write_array cannot be compiled: "
+                 "v is given containers of different sizes") ==
+                 std::string::npos) {
     fail(std::string("write_array refusal without its reason: ") +
          (err ? err : "(null)"));
   }

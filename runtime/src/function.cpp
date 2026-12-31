@@ -17,6 +17,7 @@
 #include <stanli/message_sink.hpp>
 
 #include "lower_host.hpp"
+#include "mir_desugar_complex.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -107,27 +108,56 @@ void validate_argument(const std::string& name,
     throw std::runtime_error(*why);
 }
 
-bool named(const stanli::mir::FunDef& f, std::string_view requested) {
-  return f.name == requested || stanli::mir::function_key(f) == requested;
+struct FunctionCandidate {
+  const stanli::mir::FunDef* def = nullptr;
+  std::string original_key;
+  std::vector<std::pair<std::string, std::string>> complex_pairs;
+};
+
+bool named(const FunctionCandidate& c, std::string_view requested) {
+  return c.def->name == requested || c.original_key == requested;
 }
 
-const stanli::mir::FunDef* select_function(
-    const std::vector<const stanli::mir::FunDef*>& candidates,
+std::optional<std::string> extra_argument_error(
+    const stanli::mir::FunDef& f, const stanli::DataMap& arguments) {
+  if (arguments.entries().size() <= f.arg_names.size()) return std::nullopt;
+  for (const auto& [k, _] : arguments.entries()) {
+    if (std::find(f.arg_names.begin(), f.arg_names.end(), k) ==
+        f.arg_names.end())
+      return "unexpected argument '" + k + "'";
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> complex_pair_mismatch(
+    const FunctionCandidate& c, const stanli::DataMap& arguments) {
+  for (const auto& [re_name, im_name] : c.complex_pairs) {
+    if (!arguments.has(re_name) || !arguments.has(im_name)) continue;
+    if (arguments.at(re_name).dims != arguments.at(im_name).dims)
+      return "complex argument halves '" + re_name + "' and '" + im_name +
+             "' must have matching dimensions";
+  }
+  return std::nullopt;
+}
+
+const FunctionCandidate* select_function(
+    const std::vector<FunctionCandidate>& candidates,
     const std::string& requested, const stanli::DataMap* arguments) {
-  // An explicitly resolved signature, e.g. foo(real,vector), selects one
-  // definition without inspecting values.
-  for (const auto* f : candidates)
-    if (stanli::mir::function_key(*f) == requested) return f;
+  // An explicitly resolved signature, e.g. foo(real,vector) or foo(complex),
+  // selects one definition using its pre-desugaring Stan signature.
+  for (const auto& c : candidates)
+    if (c.original_key == requested) return &c;
   if (arguments == nullptr) {
-    if (candidates.size() == 1) return candidates.front();
+    if (candidates.size() == 1) return &candidates.front();
     throw std::runtime_error("Stan function '" + requested +
                              "' is overloaded; use a resolved signature");
   }
 
-  std::vector<const stanli::mir::FunDef*> matches;
+  std::vector<const FunctionCandidate*> matches;
   std::string refusals;
   int best_promotions = std::numeric_limits<int>::max();
-  for (const auto* f : candidates) {
+  for (const auto& c : candidates) {
+    const stanli::mir::FunDef* f = c.def;
     std::optional<std::string> why;
     int promotions = 0;
     for (size_t i = 0; i < f->arg_names.size() && !why; ++i) {
@@ -143,6 +173,8 @@ const stanli::mir::FunDef* select_function(
           f->arg_views[i].leaf == stanli::mir::UnsizedLeaf::Real)
         ++promotions;
     }
+    if (!why) why = extra_argument_error(*f, *arguments);
+    if (!why) why = complex_pair_mismatch(c, *arguments);
     if (why) {
       refusals += "; " + f->name + ": " + *why;
       continue;
@@ -151,7 +183,7 @@ const stanli::mir::FunDef* select_function(
       best_promotions = promotions;
       matches.clear();
     }
-    if (promotions == best_promotions) matches.push_back(f);
+    if (promotions == best_promotions) matches.push_back(&c);
   }
   if (matches.size() == 1) return matches.front();
   if (matches.empty())
@@ -370,7 +402,7 @@ struct stanli_function {
   // definition and outlives these tables. Overload winners are deliberately
   // NOT cached: type/rank/promotion validation still runs on each call.
   std::map<std::string, const stanli::mir::FunDef*> functions;
-  std::vector<const stanli::mir::FunDef*> candidates;
+  std::vector<FunctionCandidate> candidates;
   struct CachedPlan {
     FunctionKey key;
     std::shared_ptr<const FunctionPlan> plan;
@@ -595,11 +627,11 @@ bool expr_has_print(const stanli::mir::Expr& e,
 }
 
 bool function_candidates_have_print(
-    const std::vector<const stanli::mir::FunDef*>& candidates,
+    const std::vector<FunctionCandidate>& candidates,
     const std::vector<stanli::mir::FunDef>& fun_defs) {
   std::set<const stanli::mir::FunDef*> seen;
-  for (const auto* f : candidates)
-    if (body_has_print(*f, fun_defs, &seen)) return true;
+  for (const auto& c : candidates)
+    if (body_has_print(*c.def, fun_defs, &seen)) return true;
   return false;
 }
 
@@ -614,14 +646,33 @@ stanli_function* stanli_function_new_from_mir(const char* mir_text,
     if (mir_text == nullptr || function_name == nullptr)
       throw std::runtime_error("function MIR and name must not be null");
     auto out = std::make_unique<stanli_function>();
-    out->program = std::make_shared<stanli::mir::Program>(
-        stanli::decode_program(mir_text));
+    stanli::mir::Program program = stanli::decode_program(mir_text);
+    // Capture public pre-desugaring signatures and complex (.real, .imag)
+    // argument pairs before desugar_complex rewrites FunDef formals in place.
+    std::vector<std::string> orig_keys;
+    std::vector<std::vector<std::pair<std::string, std::string>>> complex_pairs;
+    orig_keys.reserve(program.fun_defs.size());
+    complex_pairs.reserve(program.fun_defs.size());
+    for (const auto& f : program.fun_defs) {
+      orig_keys.push_back(stanli::mir::function_key(f));
+      std::vector<std::pair<std::string, std::string>> pairs;
+      for (size_t k = 0; k < f.arg_names.size() && k < f.arg_views.size(); ++k)
+        if (stanli::mir::is_complex_leaf(f.arg_views[k].leaf))
+          pairs.emplace_back(f.arg_names[k] + ".real",
+                             f.arg_names[k] + ".imag");
+      complex_pairs.push_back(std::move(pairs));
+    }
+    stanli::mir::desugar_complex(program);
+    out->program = std::make_shared<stanli::mir::Program>(std::move(program));
     out->requested_name = function_name;
     // Fail at construction for a missing name. Overloads are intentionally
     // selected later, when their argument values are present.
-    for (const auto& f : out->program->fun_defs) {
+    for (size_t i = 0; i < out->program->fun_defs.size(); ++i) {
+      const auto& f = out->program->fun_defs[i];
       out->functions.emplace(stanli::mir::function_key(f), &f);
-      if (named(f, function_name)) out->candidates.push_back(&f);
+      FunctionCandidate cand{&f, orig_keys[i], std::move(complex_pairs[i])};
+      if (named(cand, function_name))
+        out->candidates.push_back(std::move(cand));
     }
     if (out->candidates.empty())
       throw std::runtime_error("Stan function not found: " +
@@ -694,8 +745,9 @@ int stanli_function_call(const stanli_function* function,
     if (function == nullptr || arguments == nullptr || write_result == nullptr)
       throw std::runtime_error(
           "function, arguments, and result writer must not be null");
-    const stanli::mir::FunDef* selected = select_function(
+    const FunctionCandidate* cand = select_function(
         function->candidates, function->requested_name, arguments);
+    const stanli::mir::FunDef* selected = cand->def;
 
     std::vector<stanli::DataMap::Entry> values;
     values.reserve(selected->arg_names.size());
@@ -712,6 +764,10 @@ int stanli_function_call(const stanli_function* function,
       }
       values.push_back(std::move(value));
     }
+    if (auto extra = extra_argument_error(*selected, *arguments))
+      throw std::runtime_error(*extra);
+    if (auto cm = complex_pair_mismatch(*cand, *arguments))
+      throw std::runtime_error(*cm);
 
     const PlanResult resolved = resolve_plan(*function, *selected, values);
     const bool ok = resolved.plan && resolved.plan->ok;

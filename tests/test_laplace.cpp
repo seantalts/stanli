@@ -1981,11 +1981,11 @@ void test_p2b_tangent_ir() {
           m->set_op_aux(OpId{oi}, uad.fwd_fn);
       }
       m->functions[helper_fn].callable_udf = false;
+      auto p = make_program(m, r.fn_idx, true, false);
+      p->kind = ProgramKind::Callback;
+      p->ins = {LiveIn{"x", 1, true, true}, LiveIn{"dx", 1, false, false}};
+      p->outs = {LiveOut{"dout", 1}};
       for (bool allow_native : {false, true}) {
-        auto p = make_program(m, r.fn_idx, true, false);
-        p->kind = ProgramKind::Callback;
-        p->ins = {LiveIn{"x", 1, true, true}, LiveIn{"dx", 1, false, false}};
-        p->outs = {LiveOut{"dout", 1}};
         StanLirRunner runner(p, allow_native);
         const double ins[2] = {3.0, 1.0};
         double dout = -1.0;
@@ -1998,10 +1998,11 @@ void test_p2b_tangent_ir() {
     }
   }
   {
-    Module m;
-    Builder b(m);
+    // Active non-recursive CallUdf: f(x) = x * x => f'(x) = 2x, f''(x) = 2.
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
     const uint32_t helper_fn = b.begin_function(FunctionRole::Callback);
-    m.functions[helper_fn].callable_udf = true;
+    m->functions[helper_fn].callable_udf = true;
     const ValueId hp = b.param(Type::scalar(), true, true);
     b.set_results({b.binary(BinaryOp::Mul, hp, hp)});
 
@@ -2013,8 +2014,668 @@ void test_p2b_tangent_ir() {
     b.set_results({y});
     TangentOptions to;
     to.active_params = {0};
-    const TangentResult r = build_tangent_ir(m, fn, to);
-    expect_true("active CallUdf refused in tangent IR", !r.ok);
+    const TangentResult r = build_tangent_ir(*m, fn, to);
+    expect_true("active CallUdf JVP ok: " + r.why, r.ok);
+    if (r.ok) {
+      auto p = make_program(m, r.fn_idx, true, false);
+      p->kind = ProgramKind::Callback;
+      p->ins = {LiveIn{"x", 1, true, true}, LiveIn{"dx", 1, false, false}};
+      p->outs = {LiveOut{"dout", 1}};
+      for (bool allow_native : {false, true}) {
+        StanLirRunner runner(p, allow_native);
+        const double ins[2] = {3.5, 1.0};
+        double dout = -1.0;
+        runner.callback_forward(ins, &dout);
+        expect_true(std::string("active CallUdf JVP (native=") +
+                        (allow_native ? "1" : "0") +
+                        ") d/dx==7 got=" + std::to_string(dout),
+                    std::fabs(dout - 7.0) < 1e-12);
+      }
+    }
+  }
+  {
+    // Second-order tangent (RoFoF): d^2/dx^2 (x^2) == 2.
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t helper_fn = b.begin_function(FunctionRole::Callback);
+    m->functions[helper_fn].callable_udf = true;
+    const ValueId hp = b.param(Type::scalar(), true, true);
+    b.set_results({b.binary(BinaryOp::Mul, hp, hp)});
+
+    const uint32_t fn = b.begin_function(FunctionRole::Callback);
+    const ValueId x = b.param(Type::scalar(), true, true);
+    const ValueId y =
+        b.emit1(OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::Forward),
+                {x}, Type::scalar(), helper_fn);
+    b.set_results({y});
+    TangentOptions to;
+    to.active_params = {0};
+    const TangentResult r = build_tangent_ir(*m, fn, to);
+    expect_true("active CallUdf 1st-order for RoFoF ok: " + r.why, r.ok);
+    if (r.ok) {
+      TangentOptions to2;
+      to2.active_params = {0};
+      const TangentResult r2 = build_tangent_ir(*m, r.fn_idx, to2);
+      expect_true("active CallUdf 2nd-order JVP ok: " + r2.why, r2.ok);
+      if (r2.ok) {
+        auto p2 = make_program(m, r2.fn_idx, true, false);
+        p2->kind = ProgramKind::Callback;
+        p2->ins = {LiveIn{"x", 1, true, true}, LiveIn{"dx1", 1, false, false},
+                   LiveIn{"dx2", 1, false, false}};
+        p2->outs = {LiveOut{"ddout", 1}};
+        for (bool allow_native : {false, true}) {
+          StanLirRunner runner(p2, allow_native);
+          const double ins[3] = {3.5, 1.0, 1.0};
+          double ddout = -1.0;
+          runner.callback_forward(ins, &ddout);
+          expect_true(std::string("active CallUdf 2nd-order (native=") +
+                          (allow_native ? "1" : "0") +
+                          ") d2/dx2==2 got=" + std::to_string(ddout),
+                      std::fabs(ddout - 2.0) < 1e-12);
+        }
+      }
+    }
+  }
+  {
+    // Active recursive CallUdf: pow_rec(x, n) = x^n (n=4) => 4 * x^3.
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t rec_fn = b.begin_function(FunctionRole::LogProb);
+    m->functions[rec_fn].callable_udf = true;
+    const ValueId px = b.param(Type::scalar(), true, true);
+    const ValueId pn = b.param(Type::scalar(Elem::I32), false, false);
+    const auto out = b.if_else(
+        b.cmp(CmpOp::Le, pn, b.constant_i32(0)),
+        [&] { return std::vector<ValueId>{b.constant(1.0)}; },
+        [&] {
+          const ValueId nm1 = b.binary(BinaryOp::ISub, pn, b.constant_i32(1));
+          const ValueId sub = b.emit1(
+              OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::Forward),
+              {px, nm1}, Type::scalar(), rec_fn);
+          return std::vector<ValueId>{b.binary(BinaryOp::Mul, px, sub)};
+        });
+    b.set_results(out);
+
+    const uint32_t fn = b.begin_function(FunctionRole::Callback);
+    const ValueId x = b.param(Type::scalar(), true, true);
+    const ValueId y =
+        b.emit1(OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::Forward),
+                {x, b.constant_i32(4)}, Type::scalar(), rec_fn);
+    b.set_results({y});
+
+    TangentOptions to;
+    to.active_params = {0};
+    const TangentResult r = build_tangent_ir(*m, fn, to);
+    expect_true("active recursive CallUdf JVP ok: " + r.why, r.ok);
+    if (r.ok) {
+      auto p = make_program(m, r.fn_idx, true, false);
+      p->kind = ProgramKind::Callback;
+      p->ins = {LiveIn{"x", 1, true, true}, LiveIn{"dx", 1, false, false}};
+      p->outs = {LiveOut{"dout", 1}};
+      for (bool allow_native : {false, true}) {
+        StanLirRunner runner(p, allow_native);
+        const double xv = 1.5;
+        const double ins[2] = {xv, 1.0};
+        double dout = -1.0;
+        runner.callback_forward(ins, &dout);
+        const double want = 4.0 * xv * xv * xv;
+        expect_true(std::string("active recursive CallUdf (native=") +
+                        (allow_native ? "1" : "0") +
+                        ") d/dx==4x^3 got=" + std::to_string(dout),
+                    std::fabs(dout - want) < 1e-11);
+      }
+    }
+  }
+  {
+    // Active CallKernel tangent rules: dot, dot_self, softmax, log_sum_exp,
+    // matvec, gemm, quad_form (vec + mat), cholesky, mdivide_left (_spd, _tri).
+    auto add_k = [&](Builder& b, uint16_t opcode, uint8_t variant,
+                     const std::vector<ValueId>& ins, Type out_t,
+                     std::vector<int32_t> idata = {}) {
+      std::vector<int64_t> il;
+      for (ValueId v : ins) il.push_back(b.module().type(v).size());
+      KernelSite s;
+      if (!bind_kernel_site(opcode, variant, il, out_t.size(), std::move(idata),
+                            nullptr, &s))
+        throw std::runtime_error("bind failed in test_laplace");
+      s.adjoint_mask = (uint8_t)((1u << ins.size()) - 1);
+      return b.call_kernel(b.add_site(std::move(s)), ins, {out_t})[0];
+    };
+    auto check_fd = [&](const std::string& label, auto build_fn,
+                        const std::vector<double>& x0,
+                        const std::vector<double>& v0) {
+      auto mp = std::make_shared<Module>();
+      Builder bp(*mp);
+      const uint32_t fnp = bp.begin_function(FunctionRole::Callback);
+      const ValueId xp = bp.param(Type::vec((int32_t)x0.size()), true, true);
+      bp.set_results({build_fn(bp, xp)});
+
+      auto mt = std::make_shared<Module>();
+      Builder bt(*mt);
+      const uint32_t fnt = bt.begin_function(FunctionRole::Callback);
+      const ValueId xt = bt.param(Type::vec((int32_t)x0.size()), true, true);
+      bt.set_results({build_fn(bt, xt)});
+      TangentOptions to;
+      to.active_params = {0};
+      const TangentResult tr = build_tangent_ir(*mt, fnt, to);
+      expect_true(label + " tangent ok: " + tr.why, tr.ok);
+      if (!tr.ok) return;
+
+      auto pp = make_program(mp, fnp, true, false);
+      pp->kind = ProgramKind::Callback;
+      pp->ins = {LiveIn{"x", (int64_t)x0.size(), true, true}};
+      pp->outs = {LiveOut{"out", 1}};
+      StanLirRunner rp(pp, false);
+      const double eps = 1e-6;
+      std::vector<double> xp_hi(x0.size()), xp_lo(x0.size());
+      for (size_t i = 0; i < x0.size(); ++i) {
+        xp_hi[i] = x0[i] + eps * v0[i];
+        xp_lo[i] = x0[i] - eps * v0[i];
+      }
+      double y_hi = 0.0, y_lo = 0.0;
+      rp.callback_forward(xp_hi.data(), &y_hi);
+      rp.callback_forward(xp_lo.data(), &y_lo);
+      const double fd = (y_hi - y_lo) / (2.0 * eps);
+
+      auto pt = make_program(mt, tr.fn_idx, true, false);
+      pt->kind = ProgramKind::Callback;
+      pt->ins = {LiveIn{"x", (int64_t)x0.size(), true, true},
+                 LiveIn{"dx", (int64_t)v0.size(), false, false}};
+      pt->outs = {LiveOut{"dout", 1}};
+      for (bool allow_native : {false, true}) {
+        StanLirRunner rt(pt, allow_native);
+        std::vector<double> ins = x0;
+        ins.insert(ins.end(), v0.begin(), v0.end());
+        double got = 0.0;
+        rt.callback_forward(ins.data(), &got);
+        expect_true(label + " (native=" + (allow_native ? "1" : "0") +
+                        ") got=" + std::to_string(got) +
+                        " fd=" + std::to_string(fd),
+                    std::fabs(got - fd) < 1e-7 * (1.0 + std::fabs(fd)));
+      }
+    };
+
+    const std::vector<double> x0 = {0.3, -0.4, 0.5, 0.2};
+    const std::vector<double> v0 = {0.7, -0.2, 0.4, -0.5};
+    check_fd(
+        "tangent dot_self/softmax/log_sum_exp",
+        [&](Builder& b, ValueId x) {
+          const ValueId ds = add_k(b, stanli::OP_DOT, 1, {x}, Type::scalar());
+          const ValueId sm = add_k(b, stanli::OP_SOFTMAX, 0, {x}, Type::vec(4));
+          const ValueId lse =
+              add_k(b, stanli::OP_LOG_SUM_EXP, 0, {x}, Type::scalar());
+          const ValueId dot =
+              add_k(b, stanli::OP_DOT, 0, {sm, x}, Type::scalar());
+          return b.binary(BinaryOp::Add, b.binary(BinaryOp::Add, ds, lse), dot);
+        },
+        x0, v0);
+
+    check_fd(
+        "tangent gemm/matvec/quad_form/chol/mdivide",
+        [&](Builder& b, ValueId x) {
+          // Build SPD 2x2 matrix A = [[2 + x0, 0.3*x1], [0.3*x1, 2 + x2]]
+          const ValueId a00 = b.binary(BinaryOp::Add, b.constant(2.0),
+                                       b.extract(x, {b.constant_i32(0)}));
+          const ValueId a01 = b.binary(BinaryOp::Mul, b.constant(0.3),
+                                       b.extract(x, {b.constant_i32(1)}));
+          const ValueId a11 = b.binary(BinaryOp::Add, b.constant(2.0),
+                                       b.extract(x, {b.constant_i32(2)}));
+          const ValueId A =
+              b.reshape(b.concat({a00, a01, a01, a11}), Type::mat(2, 2));
+          const ValueId bvec = b.concat({b.extract(x, {b.constant_i32(1)}),
+                                         b.extract(x, {b.constant_i32(3)})});
+          const ValueId L =
+              add_k(b, stanli::OP_CHOLESKY, 0, {A}, Type::mat(2, 2), {2});
+          const ValueId y = add_k(b, stanli::OP_MDIVIDE_LEFT_TRI_LOW, 0,
+                                  {L, bvec}, Type::vec(2), {2, 1});
+          const ValueId z = add_k(b, stanli::OP_MDIVIDE_LEFT, 0, {A, bvec},
+                                  Type::vec(2), {2, 1});
+          const ValueId mv =
+              add_k(b, stanli::OP_MATVEC, 0, {A, bvec}, Type::vec(2), {2, 2});
+          const ValueId qf = add_k(b, stanli::OP_QUAD_FORM, 1, {A, bvec},
+                                   Type::scalar(), {2, 1});
+          const ValueId A2 =
+              add_k(b, stanli::OP_GEMM, 0, {L, L}, Type::mat(2, 2), {2, 2, 2});
+          const ValueId s1 =
+              add_k(b, stanli::OP_DOT, 0, {y, z}, Type::scalar());
+          const ValueId s2 =
+              add_k(b, stanli::OP_DOT, 0, {mv, bvec}, Type::scalar());
+          const ValueId s3 = b.reduce(ReduceOp::Sum, A2);
+          return b.binary(BinaryOp::Add, b.binary(BinaryOp::Add, qf, s1),
+                          b.binary(BinaryOp::Add, s2, s3));
+        },
+        x0, v0);
+
+    // Reverse-over-forward (RoF) mixed partials check for OP_MATVEC,
+    // OP_QUAD_FORM (vec + mat), OP_QUAD_FORM_SYM (symmetrization), and vector
+    // OP_MDIVIDE_LEFT: ensures matrix adjoints propagate through tangent ops.
+    {
+      auto check_rof = [&](const std::string& label, auto build_fn,
+                           const std::vector<double>& x,
+                           const std::vector<double>& dx) {
+        auto m = std::make_shared<Module>();
+        Builder b(*m);
+        const uint32_t fn = b.begin_function(FunctionRole::Callback);
+        const ValueId xv = b.param(Type::vec((int32_t)x.size()), true, true);
+        b.set_results({build_fn(b, xv)});
+        TangentOptions to;
+        to.active_params = {0};
+        const TangentResult tr = build_tangent_ir(*m, fn, to);
+        expect_true(label + " tangent ok: " + tr.why, tr.ok);
+        if (!tr.ok) return;
+
+        // Build reverse-mode AD over the tangent function (RoF).
+        auto p_rof = make_program(std::make_shared<Module>(*m), tr.fn_idx,
+                                  /*do_ad=*/true, false);
+        p_rof->kind = ProgramKind::Callback;
+        p_rof->ins = {LiveIn{"x", (int64_t)x.size(), true, true},
+                      LiveIn{"dx", (int64_t)dx.size(), false, false}};
+        p_rof->outs = {LiveOut{"dout", 1}};
+
+        auto p_fwd = make_program(std::make_shared<Module>(*m), tr.fn_idx,
+                                  /*do_ad=*/false, false);
+        p_fwd->kind = ProgramKind::Callback;
+        p_fwd->ins = {LiveIn{"x", (int64_t)x.size(), true, true},
+                      LiveIn{"dx", (int64_t)dx.size(), false, false}};
+        p_fwd->outs = {LiveOut{"dout", 1}};
+        StanLirRunner rfwd(p_fwd, false);
+        const double eps = 1e-6;
+        std::vector<double> fd_grad(x.size(), 0.0);
+        for (size_t i = 0; i < x.size(); ++i) {
+          std::vector<double> hi = x, lo = x;
+          hi[i] += eps;
+          lo[i] -= eps;
+          hi.insert(hi.end(), dx.begin(), dx.end());
+          lo.insert(lo.end(), dx.begin(), dx.end());
+          double yhi = 0.0, ylo = 0.0;
+          rfwd.forward_values(hi.data(), &yhi);
+          rfwd.forward_values(lo.data(), &ylo);
+          fd_grad[i] = (yhi - ylo) / (2.0 * eps);
+        }
+
+        for (bool allow_native : {false, true}) {
+          StanLirRunner rrof(p_rof, allow_native);
+          std::vector<double> ins = x;
+          ins.insert(ins.end(), dx.begin(), dx.end());
+          const double seed = 1.0;
+          std::vector<double> grad(ins.size(), 0.0);
+          double dout = 0.0;
+          rrof.callback_forward(ins.data(), &dout);
+          rrof.callback_backward(&seed, grad.data());
+          for (size_t i = 0; i < x.size(); ++i) {
+            expect_true(label + " RoF[" + std::to_string(i) +
+                            "] (native=" + (allow_native ? "1" : "0") +
+                            ") got=" + std::to_string(grad[i]) +
+                            " fd=" + std::to_string(fd_grad[i]),
+                        std::fabs(grad[i] - fd_grad[i]) <
+                            1e-6 * (1.0 + std::fabs(fd_grad[i])));
+          }
+        }
+      };
+
+      // x = [a00, a10, a01, a11, b0, b1]
+      const std::vector<double> rx = {2.3, 0.25, -0.15, 1.9, 0.7, -0.4};
+      const std::vector<double> rdx = {0.1, -0.2, 0.3, -0.15, 0.5, -0.6};
+      check_rof(
+          "RoF matvec+quad_form(vec)+mdivide_left(vec)",
+          [&](Builder& b, ValueId x) {
+            const ValueId A =
+                b.reshape(b.concat({b.extract(x, {b.constant_i32(0)}),
+                                    b.extract(x, {b.constant_i32(1)}),
+                                    b.extract(x, {b.constant_i32(2)}),
+                                    b.extract(x, {b.constant_i32(3)})}),
+                          Type::mat(2, 2));
+            const ValueId bv = b.concat({b.extract(x, {b.constant_i32(4)}),
+                                         b.extract(x, {b.constant_i32(5)})});
+            const ValueId qf = add_k(b, stanli::OP_QUAD_FORM, 1, {A, bv},
+                                     Type::scalar(), {2, 1});
+            const ValueId mv =
+                add_k(b, stanli::OP_MATVEC, 0, {A, bv}, Type::vec(2), {2, 2});
+            const ValueId sol = add_k(b, stanli::OP_MDIVIDE_LEFT, 0, {A, bv},
+                                      Type::vec(2), {2, 1});
+            return b.binary(BinaryOp::Add, qf,
+                            b.binary(BinaryOp::Add, b.reduce(ReduceOp::Sum, mv),
+                                     add_k(b, stanli::OP_DOT, 0, {bv, sol},
+                                           Type::scalar())));
+          },
+          rx, rdx);
+
+      // Matrix quad_form_sym tangent must be symmetric (dC[0,1] == dC[1,0]).
+      {
+        auto m = std::make_shared<Module>();
+        Builder b(*m);
+        const uint32_t fn = b.begin_function(FunctionRole::Callback);
+        const ValueId xv = b.param(Type::vec(4), true, true);
+        const ValueId A = b.reshape(xv, Type::mat(2, 2));
+        const ValueId B =
+            b.reshape(b.constant_vec({1.0, 0.5, -0.3, 1.2}), Type::mat(2, 2));
+        const ValueId qfs = add_k(b, stanli::OP_QUAD_FORM_SYM, 0, {A, B},
+                                  Type::mat(2, 2), {2, 2});
+        b.set_results({qfs});
+        TangentOptions to;
+        to.active_params = {0};
+        const TangentResult tr = build_tangent_ir(*m, fn, to);
+        expect_true("quad_form_sym matrix tangent ok: " + tr.why, tr.ok);
+        if (tr.ok) {
+          auto pt = make_program(m, tr.fn_idx, false, false);
+          pt->kind = ProgramKind::Callback;
+          pt->ins = {LiveIn{"x", 4, true, true}, LiveIn{"dx", 4, false, false}};
+          pt->outs = {LiveOut{"dout", 4}};
+          StanLirRunner rt(pt, false);
+          const double ins[8] = {2.0, 0.3, 0.3, 2.5, 0.1, 0.7, -0.4, 0.2};
+          double dout[4] = {};
+          rt.forward_values(ins, dout);
+          expect_true("quad_form_sym tangent is symmetric",
+                      std::fabs(dout[1] - dout[2]) < 1e-13);
+        }
+      }
+
+      // 2nd-order RoFoF (nested build_tangent_ir) through OP_CHOLESKY and
+      // matrix OP_QUAD_FORM exercises the OP_TRANSPOSE tangent rule.
+      {
+        auto build_chol_qf = [&](Builder& b, ValueId x) {
+          const ValueId a00 = b.binary(BinaryOp::Add, b.constant(2.5), x);
+          const ValueId a01 = b.binary(BinaryOp::Mul, b.constant(0.2), x);
+          const ValueId a11 = b.binary(BinaryOp::Add, b.constant(2.0),
+                                       b.binary(BinaryOp::Mul, x, x));
+          const ValueId A =
+              b.reshape(b.concat({a00, a01, a01, a11}), Type::mat(2, 2));
+          const ValueId L =
+              add_k(b, stanli::OP_CHOLESKY, 0, {A}, Type::mat(2, 2), {2});
+          const ValueId B =
+              b.reshape(b.constant_vec({1.0, -0.5, 0.4, 0.8}), Type::mat(2, 2));
+          const ValueId Q = add_k(b, stanli::OP_QUAD_FORM, 0, {L, B},
+                                  Type::mat(2, 2), {2, 2});
+          return b.reduce(ReduceOp::Sum, Q);
+        };
+        auto m = std::make_shared<Module>();
+        Builder b(*m);
+        const uint32_t fn = b.begin_function(FunctionRole::Callback);
+        const ValueId xv = b.param(Type::scalar(), true, true);
+        b.set_results({build_chol_qf(b, xv)});
+        TangentOptions to;
+        to.active_params = {0};
+        const TangentResult r1 = build_tangent_ir(*m, fn, to);
+        expect_true("chol+quad_form 1st tangent ok: " + r1.why, r1.ok);
+        if (r1.ok) {
+          TangentOptions to2;
+          to2.active_params = {0};
+          const TangentResult r2 = build_tangent_ir(*m, r1.fn_idx, to2);
+          expect_true("chol+quad_form 2nd tangent (OP_TRANSPOSE) ok: " + r2.why,
+                      r2.ok);
+          if (r2.ok) {
+            auto p1 = make_program(std::make_shared<Module>(*m), r1.fn_idx,
+                                   false, false);
+            p1->kind = ProgramKind::Callback;
+            p1->ins = {LiveIn{"x", 1, true, true},
+                       LiveIn{"dx", 1, false, false}};
+            p1->outs = {LiveOut{"dy", 1}};
+            StanLirRunner run1(p1, false);
+            const double x0s = 0.4, eps = 1e-6;
+            double dhi = 0.0, dlo = 0.0;
+            const double in_hi[2] = {x0s + eps, 1.0};
+            const double in_lo[2] = {x0s - eps, 1.0};
+            run1.forward_values(in_hi, &dhi);
+            run1.forward_values(in_lo, &dlo);
+            const double fd2 = (dhi - dlo) / (2.0 * eps);
+
+            auto p2 = make_program(std::make_shared<Module>(*m), r2.fn_idx,
+                                   false, false);
+            p2->kind = ProgramKind::Callback;
+            p2->ins = {LiveIn{"x", 1, true, true},
+                       LiveIn{"dx1", 1, false, false},
+                       LiveIn{"dx2", 1, false, false}};
+            p2->outs = {LiveOut{"ddy", 1}};
+            for (bool allow_native : {false, true}) {
+              StanLirRunner run2(p2, allow_native);
+              const double ins[3] = {x0s, 1.0, 1.0};
+              double ddy = 0.0;
+              run2.forward_values(ins, &ddy);
+              expect_true(std::string("chol+quad_form 2nd tangent (native=") +
+                              (allow_native ? "1" : "0") +
+                              ") got=" + std::to_string(ddy) +
+                              " fd=" + std::to_string(fd2),
+                          std::fabs(ddy - fd2) < 1e-6 * (1.0 + std::fabs(fd2)));
+            }
+          }
+        }
+      }
+    }
+
+    // Numerical stability of tangent rules: shifted LogSumExp / LogMix at
+    // 1e16, scaled atan2 at 1e±200, scaled hypot at 1e308, and dynamic
+    // kMatrixLeaf tangent allocation layout.
+    {
+      auto run_tan1 = [&](const std::string& label, auto build_fn,
+                          const std::vector<double>& x,
+                          const std::vector<double>& dx, double want,
+                          double tol = 1e-12) {
+        auto m = std::make_shared<Module>();
+        Builder b(*m);
+        const uint32_t fn = b.begin_function(FunctionRole::Callback);
+        const ValueId xv = b.param(Type::vec((int32_t)x.size()), true, true);
+        b.set_results({build_fn(b, xv)});
+        TangentOptions to;
+        to.active_params = {0};
+        const TangentResult tr = build_tangent_ir(*m, fn, to);
+        expect_true(label + " tangent ok: " + tr.why, tr.ok);
+        if (!tr.ok) return;
+        auto pt = make_program(m, tr.fn_idx, false, false);
+        pt->kind = ProgramKind::Callback;
+        pt->ins = {LiveIn{"x", (int64_t)x.size(), true, true},
+                   LiveIn{"dx", (int64_t)dx.size(), false, false}};
+        pt->outs = {LiveOut{"dout", 1}};
+        StanLirRunner rt(pt, false);
+        std::vector<double> ins = x;
+        ins.insert(ins.end(), dx.begin(), dx.end());
+        double got = std::numeric_limits<double>::quiet_NaN();
+        rt.forward_values(ins.data(), &got);
+        expect_true(label + " got=" + std::to_string(got) +
+                        " want=" + std::to_string(want),
+                    std::isfinite(got) &&
+                        std::fabs(got - want) <= tol * (1.0 + std::fabs(want)));
+      };
+
+      run_tan1(
+          "BinaryOp::LogSumExp(1e16, 1e16)",
+          [](Builder& b, ValueId x) {
+            return b.binary(BinaryOp::LogSumExp,
+                            b.extract(x, {b.constant_i32(0)}),
+                            b.extract(x, {b.constant_i32(1)}));
+          },
+          {1e16, 1e16}, {1.0, 1.0}, 1.0);
+      run_tan1(
+          "ReduceOp::LogSumExp([1e16, 1e16])",
+          [](Builder& b, ValueId x) {
+            return b.reduce(ReduceOp::LogSumExp, x);
+          },
+          {1e16, 1e16}, {1.0, 1.0}, 1.0);
+      run_tan1(
+          "TernaryOp::LogMix(0.3, 1e16, 1e16)",
+          [](Builder& b, ValueId x) {
+            return b.emit1(OpKind::Ternary,
+                           static_cast<uint16_t>(TernaryOp::LogMix),
+                           {b.constant(0.3), b.extract(x, {b.constant_i32(0)}),
+                            b.extract(x, {b.constant_i32(1)})},
+                           Type::scalar());
+          },
+          {1e16, 1e16}, {1.0, 2.0}, 1.7);
+      run_tan1(
+          "TernaryOp::LogMix(0.0, 1000, 1) no NaN",
+          [](Builder& b, ValueId x) {
+            return b.emit1(OpKind::Ternary,
+                           static_cast<uint16_t>(TernaryOp::LogMix),
+                           {b.constant(0.0), b.extract(x, {b.constant_i32(0)}),
+                            b.extract(x, {b.constant_i32(1)})},
+                           Type::scalar());
+          },
+          {1000.0, 1.0}, {1.0, 2.0}, 2.0);
+      run_tan1(
+          "BinaryOp::Atan2(1e200, 1e200)",
+          [](Builder& b, ValueId x) {
+            return b.binary(BinaryOp::Atan2, b.extract(x, {b.constant_i32(0)}),
+                            b.extract(x, {b.constant_i32(1)}));
+          },
+          {1e200, 1e200}, {1.0, 0.0}, 5e-201, 1e-12);
+      run_tan1(
+          "BinaryOp::Atan2(1e-200, 1e-200)",
+          [](Builder& b, ValueId x) {
+            return b.binary(BinaryOp::Atan2, b.extract(x, {b.constant_i32(0)}),
+                            b.extract(x, {b.constant_i32(1)}));
+          },
+          {1e-200, 1e-200}, {1.0, 0.0}, 5e199, 1e-12);
+      run_tan1(
+          "BinaryOp::Hypot(1e308, 1e308)",
+          [](Builder& b, ValueId x) {
+            return b.binary(BinaryOp::Hypot, b.extract(x, {b.constant_i32(0)}),
+                            b.extract(x, {b.constant_i32(1)}));
+          },
+          {1e308, 1e308}, {1.0, 1.0}, std::sqrt(2.0), 1e-12);
+      run_tan1(
+          "BinaryOp::Atan2(4e-309, 4e-309) subnormal no overflow",
+          [](Builder& b, ValueId x) {
+            return b.binary(BinaryOp::Atan2, b.extract(x, {b.constant_i32(0)}),
+                            b.extract(x, {b.constant_i32(1)}));
+          },
+          {4e-309, 4e-309}, {1.0, 0.0}, 1.25e308, 1e-12);
+      run_tan1(
+          "BinaryOp::LogSumExp(x, +Inf) inactive Inf yields 0",
+          [](Builder& b, ValueId x) {
+            return b.binary(
+                BinaryOp::LogSumExp, b.extract(x, {b.constant_i32(0)}),
+                b.constant(std::numeric_limits<double>::infinity()));
+          },
+          {1.5}, {1.0}, 0.0, 1e-12);
+      run_tan1(
+          "BinaryOp::Hypot(x, +Inf) inactive Inf yields 0",
+          [](Builder& b, ValueId x) {
+            return b.binary(
+                BinaryOp::Hypot, b.extract(x, {b.constant_i32(0)}),
+                b.constant(std::numeric_limits<double>::infinity()));
+          },
+          {1.5}, {1.0}, 0.0, 1e-12);
+
+      // 2nd-order RoFoF on ReduceOp::LogSumExp and LogMix at p == 0 (no
+      // ReduceOp::Max refusal, exact -(e-1)^2 second derivative at p=0), plus
+      // RoF on LogMix(0.3, 1000, 1) (no eager exp(a-b) Inf poisoning).
+      {
+        // ReduceOp::LogSumExp 2nd-order directional derivative.
+        auto m = std::make_shared<Module>();
+        Builder b(*m);
+        const uint32_t fn = b.begin_function(FunctionRole::Callback);
+        const ValueId xv = b.param(Type::vec(3), true, true);
+        b.set_results({b.reduce(ReduceOp::LogSumExp, xv)});
+        TangentOptions to;
+        to.active_params = {0};
+        const TangentResult r1 = build_tangent_ir(*m, fn, to);
+        expect_true("ReduceOp::LogSumExp 1st tangent ok: " + r1.why, r1.ok);
+        if (r1.ok) {
+          TangentOptions to2;
+          to2.active_params = {0};
+          const TangentResult r2 = build_tangent_ir(*m, r1.fn_idx, to2);
+          expect_true("ReduceOp::LogSumExp 2nd tangent ok: " + r2.why, r2.ok);
+          if (r2.ok) {
+            auto p2 = make_program(m, r2.fn_idx, false, false);
+            p2->kind = ProgramKind::Callback;
+            p2->ins = {LiveIn{"x", 3, true, true},
+                       LiveIn{"dx1", 3, false, false},
+                       LiveIn{"dx2", 3, false, false}};
+            p2->outs = {LiveOut{"ddy", 1}};
+            StanLirRunner run2(p2, false);
+            // At x = [0, 0, 0], softmax p = [1/3, 1/3, 1/3];
+            // d2/dt2 lse(x + t*v) = Var_p(v) = E[v^2] - E[v]^2.
+            const double ins[9] = {0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 1.0, 2.0, 3.0};
+            double ddy = 0.0;
+            run2.forward_values(ins, &ddy);
+            const double want = 2.0 / 3.0;
+            expect_true(
+                "ReduceOp::LogSumExp 2nd tangent got=" + std::to_string(ddy),
+                std::fabs(ddy - want) < 1e-12);
+          }
+        }
+      }
+      {
+        // LogMix(p, 1, 0) 2nd derivative wrt p at p = 0 equals -(e - 1)^2, and
+        // RoF at (0.3, 1000, 1) stays finite (no unselected Inf * 0 NaN).
+        auto m = std::make_shared<Module>();
+        Builder b(*m);
+        const uint32_t fn = b.begin_function(FunctionRole::Callback);
+        const ValueId pv = b.param(Type::vec(3), true, true);
+        const ValueId y =
+            b.emit1(OpKind::Ternary, static_cast<uint16_t>(TernaryOp::LogMix),
+                    {b.extract(pv, {b.constant_i32(0)}),
+                     b.extract(pv, {b.constant_i32(1)}),
+                     b.extract(pv, {b.constant_i32(2)})},
+                    Type::scalar());
+        b.set_results({y});
+        TangentOptions to;
+        to.active_params = {0};
+        const TangentResult r1 = build_tangent_ir(*m, fn, to);
+        expect_true("LogMix 1st tangent ok: " + r1.why, r1.ok);
+        if (r1.ok) {
+          auto p_rof = make_program(m, r1.fn_idx, /*do_ad=*/true, false);
+          p_rof->kind = ProgramKind::Callback;
+          p_rof->ins = {LiveIn{"x", 3, true, true},
+                        LiveIn{"dx", 3, false, false}};
+          p_rof->outs = {LiveOut{"dout", 1}};
+          StanLirRunner rrof(p_rof, false);
+          const double seed = 1.0;
+          // At p = 0, a = 1, b = 0, dx = [1, 0, 0]: d2/dp2 = -(e - 1)^2.
+          {
+            const double ins[6] = {0.0, 1.0, 0.0, 1.0, 0.0, 0.0};
+            double dout = 0.0, grad[6] = {};
+            rrof.callback_forward(ins, &dout);
+            rrof.callback_backward(&seed, grad);
+            const double e_m1 = std::exp(1.0) - 1.0;
+            const double want_d2 = -e_m1 * e_m1;
+            expect_true(
+                "LogMix(0,1,0) RoF d2/dp2 got=" + std::to_string(grad[0]) +
+                    " want=" + std::to_string(want_d2),
+                std::fabs(grad[0] - want_d2) < 1e-11);
+          }
+          // At p = 0.3, a = 1000, b = 1, dx = [1, 0, 0]: finite RoF grad.
+          {
+            const double ins[6] = {0.3, 1000.0, 1.0, 1.0, 0.0, 0.0};
+            double dout = 0.0, grad[6] = {};
+            rrof.callback_forward(ins, &dout);
+            rrof.callback_backward(&seed, grad);
+            expect_true("LogMix(0.3,1000,1) RoF finite d2/dp2 got=" +
+                            std::to_string(grad[0]),
+                        std::isfinite(grad[0]) &&
+                            std::fabs(grad[0] - (-1.0 / (0.3 * 0.3))) < 1e-9);
+          }
+        }
+      }
+
+      // Dynamic kMatrixLeaf flag must be preserved on tangent DynAlloc.
+      {
+        auto m = std::make_shared<Module>();
+        Builder b(*m);
+        const uint32_t fn = b.begin_function(FunctionRole::Callback);
+        const ValueId xv = b.param(Type::scalar(), true, true);
+        const ValueId mat =
+            b.dyn_alloc({b.constant_i32(2), b.constant_i32(3)}, Elem::F64,
+                        DynInitKind::ScalarFill, xv, /*matrix_leaf=*/true);
+        const ValueId elem =
+            b.dyn_load(mat, {b.constant_i32(1), b.constant_i32(2)});
+        b.set_results({elem});
+        TangentOptions to;
+        to.active_params = {0};
+        const TangentResult tr = build_tangent_ir(*m, fn, to);
+        expect_true("dyn kMatrixLeaf tangent ok: " + tr.why, tr.ok);
+        if (tr.ok) {
+          bool saw_mat_leaf_alloc = false;
+          for (OpId oi : m->region(m->functions[tr.fn_idx].body).ops) {
+            const Op op = m->op(oi);
+            if (op.kind == OpKind::DynAlloc &&
+                m->type(m->out(op, 0)).has(kMatrixLeaf))
+              saw_mat_leaf_alloc = true;
+          }
+          expect_true("tangent DynAlloc preserves kMatrixLeaf",
+                      saw_mat_leaf_alloc);
+        }
+      }
+    }
   }
   {
     Module m;

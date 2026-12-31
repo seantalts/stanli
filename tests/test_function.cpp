@@ -773,6 +773,201 @@ int main() {
                 std::fabs(root.r[0] - std::log(2.0)) < 1e-5,
             "standalone solve_newton callback calls ode_rk45 with Jacobian");
     }
+
+    // Complex arguments and results are desugared to (.real, .imag) leaves.
+    {
+      Function cx_scalar(
+          "functions {\n"
+          "  complex cx_mul(complex a, complex b) { return a * b; }\n"
+          "}\n",
+          "cx_mul");
+      DataMap args;
+      args.set_real("a.real", 2.0);
+      args.set_real("a.imag", 3.0);
+      args.set_real("b.real", 4.0);
+      args.set_real("b.imag", -5.0);
+      // (2 + 3i) * (4 - 5i) = (8 + 15) + (-10 + 12)i = 23 + 2i
+      const std::vector<DataMap::Entry> out = cx_scalar.results(args);
+      check(out.size() == 2 && !out[0].is_int && !out[1].is_int &&
+                out[0].r.size() == 1 && out[1].r.size() == 1 &&
+                std::fabs(out[0].r[0] - 23.0) < 1e-12 &&
+                std::fabs(out[1].r[0] - 2.0) < 1e-12,
+            "standalone complex scalar multiply");
+
+      Function cx_vec(
+          "functions {\n"
+          "  complex_vector cx_exp_vec(complex_vector z) {\n"
+          "    complex_vector[num_elements(z)] out;\n"
+          "    for (i in 1:num_elements(z)) out[i] = exp(z[i]);\n"
+          "    return out;\n"
+          "  }\n"
+          "}\n",
+          "cx_exp_vec");
+      DataMap vargs;
+      DataMap::Entry vre;
+      vre.is_int = false;
+      vre.dims = {2};
+      vre.r = {0.0, 1.0};
+      DataMap::Entry vim;
+      vim.is_int = false;
+      vim.dims = {2};
+      vim.r = {0.5, -0.25};
+      vargs.set("z.real", vre);
+      vargs.set("z.imag", vim);
+      const std::vector<DataMap::Entry> vout = cx_vec.results(vargs);
+      check(
+          vout.size() == 2 && vout[0].dims == std::vector<int64_t>{2} &&
+              vout[1].dims == std::vector<int64_t>{2} &&
+              std::fabs(vout[0].r[0] - std::cos(0.5)) < 1e-12 &&
+              std::fabs(vout[1].r[0] - std::sin(0.5)) < 1e-12 &&
+              std::fabs(vout[0].r[1] - std::exp(1.0) * std::cos(-0.25)) <
+                  1e-12 &&
+              std::fabs(vout[1].r[1] - std::exp(1.0) * std::sin(-0.25)) < 1e-12,
+          "standalone complex vector exp");
+
+      Function cx_mat(
+          "functions {\n"
+          "  complex_matrix cx_scale(complex_matrix M, complex s) {\n"
+          "    return s * M;\n"
+          "  }\n"
+          "}\n",
+          "cx_scale");
+      DataMap margs;
+      DataMap::Entry mre;
+      mre.is_int = false;
+      mre.dims = {2, 2};
+      mre.r = {1.0, 2.0, 3.0, 4.0};
+      DataMap::Entry mim;
+      mim.is_int = false;
+      mim.dims = {2, 2};
+      mim.r = {0.5, -1.0, 0.0, 2.0};
+      margs.set("M.real", mre);
+      margs.set("M.imag", mim);
+      margs.set_real("s.real", 0.0);
+      margs.set_real("s.imag", 1.0);
+      // i * (re + i*im) = -im + i*re
+      const std::vector<DataMap::Entry> mout = cx_mat.results(margs);
+      check(mout.size() == 2 && mout[0].dims == (std::vector<int64_t>{2, 2}) &&
+                mout[1].dims == (std::vector<int64_t>{2, 2}) &&
+                std::fabs(mout[0].r[0] - (-0.5)) < 1e-12 &&
+                std::fabs(mout[1].r[0] - 1.0) < 1e-12 &&
+                std::fabs(mout[0].r[3] - (-2.0)) < 1e-12 &&
+                std::fabs(mout[1].r[3] - 4.0) < 1e-12,
+            "standalone complex matrix scale");
+
+      Function cx_tuple(
+          "functions {\n"
+          "  tuple(complex, real) cx_pair(complex z) {\n"
+          "    return (conj(z), abs(z));\n"
+          "  }\n"
+          "}\n",
+          "cx_pair");
+      DataMap targs;
+      targs.set_real("z.real", 3.0);
+      targs.set_real("z.imag", 4.0);
+      const std::vector<DataMap::Entry> tout = cx_tuple.results(targs);
+      check(tout.size() == 3 && std::fabs(tout[0].r[0] - 3.0) < 1e-12 &&
+                std::fabs(tout[1].r[0] - (-4.0)) < 1e-12 &&
+                std::fabs(tout[2].r[0] - 5.0) < 1e-12,
+            "standalone complex tuple return");
+
+      // Public pre-desugaring signature lookup: f(complex) works while
+      // f(real,real) must fail when only f(complex) and f(real) are defined.
+      const char* cx_sig_src =
+          "functions {\n"
+          "  complex cx_id(complex z) { return z; }\n"
+          "  real cx_id(real x) { return x; }\n"
+          "}\n";
+      Function cx_by_sig(cx_sig_src, "cx_id(complex)");
+      const std::vector<DataMap::Entry> sig_out = cx_by_sig.results(targs);
+      check(sig_out.size() == 2 && std::fabs(sig_out[0].r[0] - 3.0) < 1e-12 &&
+                std::fabs(sig_out[1].r[0] - 4.0) < 1e-12,
+            "standalone complex resolved signature lookup");
+      throws_with([&] { Function bad_sig(cx_sig_src, "cx_id(real,real)"); },
+                  "not found",
+                  "standalone complex rejects desugared real,real signature");
+
+      // Mismatched complex half dimensions must be rejected.
+      DataMap bad_dims;
+      DataMap::Entry bre, bim;
+      bre.dims = {1};
+      bre.r = {1.0};
+      bim.dims = {2};
+      bim.r = {1.0, 2.0};
+      bad_dims.set("z.real", bre);
+      bad_dims.set("z.imag", bim);
+      throws_with([&] { (void)cx_vec.results(bad_dims); },
+                  "matching dimensions",
+                  "standalone complex rejects mismatched half dimensions");
+
+      // Unexpected extra named argument must be rejected.
+      DataMap extra_args = targs;
+      extra_args.set_real("bogus_extra", 9.0);
+      throws_with([&] { (void)cx_by_sig.results(extra_args); },
+                  "unexpected argument",
+                  "standalone explicit signature rejects extra argument");
+      throws_with([&] { (void)cx_tuple.results(extra_args); },
+                  "unexpected argument",
+                  "standalone overload selection rejects extra argument");
+
+      // Dynamic CSR structural validation: use a real-controlled branch so u/v
+      // are genuinely runtime-unknown (hitting the kDyn CSR path) and verify
+      // malformed u/v/b are rejected at runtime.
+      Function dyn_csr(
+          "functions {\n"
+          "  vector dyn_mv(int m, int n, vector w, array[] int v, array[] int "
+          "u,\n"
+          "                vector b, real flag, int bad_u0, int bad_col) {\n"
+          "    array[size(u)] int u2 = u;\n"
+          "    array[size(v)] int v2 = v;\n"
+          "    if (flag > 0.0) {\n"
+          "      u2[1] = bad_u0;\n"
+          "      if (size(v2) > 0) v2[1] = bad_col;\n"
+          "    }\n"
+          "    return csr_matrix_times_vector(m, n, w, v2, u2, b);\n"
+          "  }\n"
+          "}\n",
+          "dyn_mv");
+      auto make_csr_args = [](int m, int n, std::vector<double> w,
+                              std::vector<int> v, std::vector<int> u,
+                              std::vector<double> b, int u0, int col) {
+        DataMap a;
+        a.set_int("m", m);
+        a.set_int("n", n);
+        a.set_real_array("w", std::move(w));
+        a.set_int_array("v", std::move(v));
+        a.set_int_array("u", std::move(u));
+        a.set_real_array("b", std::move(b));
+        a.set_real("flag", 1.0);
+        a.set_int("bad_u0", u0);
+        a.set_int("bad_col", col);
+        return a;
+      };
+      throws_with(
+          [&] {
+            (void)dyn_csr.results(
+                make_csr_args(1, 1, {3.0}, {1}, {2, 2}, {1.0}, 2, 1));
+          },
+          "u does not describe", "dynamic CSR rejects u[0] != 1");
+      throws_with(
+          [&] {
+            (void)dyn_csr.results(
+                make_csr_args(1, 1, {3.0}, {1}, {1, 2}, {1.0}, 1, 2));
+          },
+          "out of range", "dynamic CSR rejects v[k] > n");
+      throws_with(
+          [&] {
+            (void)dyn_csr.results(
+                make_csr_args(1, 2, {3.0}, {1}, {1, 2}, {1.0}, 1, 1));
+          },
+          "must match in size", "dynamic CSR rejects size(b) != n");
+      throws_with(
+          [&] {
+            (void)dyn_csr.results(
+                make_csr_args(2, 2, {3.0}, {1}, {1, 3, 2}, {1.0, 2.0}, 1, 1));
+          },
+          "not monotone", "dynamic CSR rejects non-monotone u");
+    }
   } catch (const std::exception& e) {
     std::printf("FAIL unexpected exception: %s\n", e.what());
     ++failures;

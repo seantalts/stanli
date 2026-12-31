@@ -379,8 +379,25 @@ Val Lowerer::dyn_narrow_to_static(const Val& src, const Val& target_shape,
     return with_value(target_shape, acc);
   }
   const int64_t len = target_shape.static_len();
-  reject_if_args(b_, b_.cmp(CmpOp::Ne, b_.dyn_dim(src.v, 0), i32_k(b_, len)),
-                 MessageError::InvalidArgument, {msg});
+  const ValueId src_len = b_.dyn_dim(src.v, 0);
+  if (target_shape.kind == ViewKind::Array) {
+    reject_if_args(b_, b_.cmp(CmpOp::Ne, src_len, i32_k(b_, len)),
+                   MessageError::InvalidArgument,
+                   {"assign array size: assigning variable " + lhs + " (" +
+                        std::to_string(len) + ") and right hand side (",
+                    ") must match in size"},
+                   {src_len});
+  } else if (target_shape.kind == ViewKind::Vector) {
+    reject_if_args(b_, b_.cmp(CmpOp::Ne, src_len, i32_k(b_, len)),
+                   MessageError::InvalidArgument,
+                   {"vector assign rows: assigning variable " + lhs + " (" +
+                        std::to_string(len) + ") and right hand side rows (",
+                    ") must match in size"},
+                   {src_len});
+  } else {
+    reject_if_args(b_, b_.cmp(CmpOp::Ne, src_len, i32_k(b_, len)),
+                   MessageError::InvalidArgument, {msg});
+  }
   if (len == 0) return as_known_empty(target_shape);
   if (!src.is_int && !target_shape.is_int) {
     return with_value(target_shape,

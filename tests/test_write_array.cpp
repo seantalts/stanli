@@ -1167,10 +1167,10 @@ void test_write_array_vector_rng() {
   }
 }
 
-// A loop over the data whose body calls csr_extract_w on a parameter
-// matrix, which StanLIR does not lower, so compile_model refuses the model
-// and names the call. N=1 once crashed the rollback of
-// the legacy graph engine.
+// A loop over the data whose body assigns containers of different sizes to a
+// zero-size local, which StanLIR does not lower, so compile_model refuses the
+// model and names the variable. N=1 once crashed the rollback of the legacy
+// graph engine.
 void test_write_array_selected_loop_overflow() {
   using namespace stanli;
   const std::string text =
@@ -1183,7 +1183,8 @@ void test_write_array_selected_loop_overflow() {
     for (int i = 0; i < n; ++i)
       y[static_cast<size_t>(i)] = (i % 2 == 0) ? 1.5 : -1.5;
     data.set_real_array("y", y);
-    expect_wa_refused(text, data, "csr_extract_w", what);
+    expect_wa_refused(text, data, "v is given containers of different sizes",
+                      what);
   }
 }
 

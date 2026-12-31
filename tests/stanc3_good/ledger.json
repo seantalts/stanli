@@ -64,14 +64,6 @@
   "cause": "Basis-invariant Schur factorization (U^H U = I, T upper triangular, U T U^H = A, and matching spectrum for U0) verified mathematically across platforms instead of element-by-element basis comparison.",
   "decomp_invariant": "schur"
  },
- "function-signatures/math/matrix/csr_extract_v.stan": {
-  "cause": "csr_extract_v: the number of nonzero entries depends on the values, so the matrix must be data",
-  "status": "unsupported"
- },
- "function-signatures/math/matrix/csr_extract_w.stan": {
-  "cause": "csr_extract_w: the number of nonzero entries depends on the values, so the matrix must be data",
-  "status": "unsupported"
- },
  "function-signatures/math/matrix/eigendecompose.stan": {
   "allowed_mismatches": [
    "lp_grad[1:]"

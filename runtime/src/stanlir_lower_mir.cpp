@@ -2513,8 +2513,10 @@ class Lowerer {
     vector<double> u;
   };
   optional<CsrTriple> extract_csr(const Val& raw, const string& name) const;
-  optional<CsrTriple> extract_csr_expr(const Expr& mat_expr,
-                                       const string& name);
+  optional<CsrTriple> extract_csr_expr(const Expr& mat_expr, const string& name,
+                                       Val* raw_out = nullptr);
+  vector<Val> extract_csr_dyn(const Val& raw, bool want_w, bool want_v,
+                              bool want_u, const string& name);
   void track_target_delta(const Val& v, ValueId x);
 
   // --- expressions
@@ -4929,10 +4931,12 @@ EvalExprOptions Lowerer::base_eval_opts(bool allow_rng, WaRng* rng) const {
 }
 
 optional<Lowerer::CsrTriple> Lowerer::extract_csr_expr(const Expr& mat_expr,
-                                                       const string& name) {
+                                                       const string& name,
+                                                       Val* raw_out) {
   // Bare variables emit no IR ops; scan directly from known/data_pool values.
   if (mat_expr.kind == Expr::Var) {
     const Val arg = expr(mat_expr);
+    if (raw_out) *raw_out = arg;
     return extract_csr(arg, name);
   }
   const bool effectful = expr_has_observable_effects(mat_expr, opts.funs);
@@ -4983,7 +4987,110 @@ optional<Lowerer::CsrTriple> Lowerer::extract_csr_expr(const Expr& mat_expr,
     return csr;
   }
   const Val arg = expr(mat_expr);
+  if (raw_out) *raw_out = arg;
   return extract_csr(arg, name);
+}
+
+// Runtime CSR extraction for parameter- or dynamically-valued matrices:
+// 2-pass High-IR For loops matching stan::math::csr_extract (x != 0.0, 1-based
+// v and u). Only allocates the requested component(s) so csr_extract_{w,v,u}
+// avoid dead allocations; reverse AD flows through DynLoad/If/DynStore.
+vector<Val> Lowerer::extract_csr_dyn(const Val& raw, bool want_w, bool want_v,
+                                     bool want_u, const string& name) {
+  if (raw.kind != ViewKind::Matrix)
+    refuse_cat(name, ": argument must be a matrix");
+  const Val mat = to_dyn(raw, 2, Elem::F64);
+  const ValueId rows = b_.dyn_dim(mat.v, 0);
+  const ValueId cols = b_.dyn_dim(mat.v, 1);
+  const ValueId c0 = b_.constant_i32(0);
+  const ValueId c1 = b_.constant_i32(1);
+  const ValueId r_hi = b_.binary(BinaryOp::ISub, rows, c1);
+  const ValueId c_hi = b_.binary(BinaryOp::ISub, cols, c1);
+  const ValueId zero_f = b_.constant(0.0);
+
+  // Pass 1: count nonzeros in row-major order.
+  const ValueId nnz = b_.for_loop(
+      c0, r_hi, {c0}, [&](ValueId r, const vector<ValueId>& outer_acc) {
+        return b_.for_loop(
+            c0, c_hi, outer_acc, [&](ValueId c, const vector<ValueId>& acc) {
+              const ValueId x = b_.dyn_load(mat.v, {r, c});
+              const ValueId nz = b_.cmp(CmpOp::Ne, x, zero_f);
+              const ValueId next =
+                  b_.select(nz, b_.binary(BinaryOp::IAdd, acc[0], c1), acc[0]);
+              return vector<ValueId>{next};
+            });
+      })[0];
+
+  Val w_out, v_out, u_out;
+  vector<ValueId> init_carry{c0};
+  int w_slot = -1, v_slot = -1, u_slot = -1;
+  if (want_w) {
+    w_out = dyn_alloc_val(ViewKind::Vector, ViewKind::Flat, {nnz}, false,
+                          DynInitKind::Zero);
+    w_slot = (int)init_carry.size();
+    init_carry.push_back(w_out.v);
+  }
+  if (want_v) {
+    v_out = dyn_alloc_val(ViewKind::Array, ViewKind::Flat, {nnz}, true,
+                          DynInitKind::Zero, ValueId{}, 1);
+    v_slot = (int)init_carry.size();
+    init_carry.push_back(v_out.v);
+  }
+  if (want_u) {
+    const ValueId rows_p1 = b_.binary(BinaryOp::IAdd, rows, c1);
+    u_out = dyn_alloc_val(ViewKind::Array, ViewKind::Flat, {rows_p1}, true,
+                          DynInitKind::Zero, ValueId{}, 1);
+    u_slot = (int)init_carry.size();
+    init_carry.push_back(u_out.v);
+  }
+
+  // Pass 2: populate requested w, v, u buffers in row-major order.
+  const vector<ValueId> final_carry = b_.for_loop(
+      c0, r_hi, init_carry, [&](ValueId r, const vector<ValueId>& outer_c) {
+        vector<ValueId> row_c = outer_c;
+        if (u_slot >= 0) {
+          row_c[(size_t)u_slot] =
+              b_.dyn_store(row_c[(size_t)u_slot], {r},
+                           b_.binary(BinaryOp::IAdd, row_c[0], c1));
+        }
+        return b_.for_loop(
+            c0, c_hi, row_c, [&](ValueId c, const vector<ValueId>& inner_c) {
+              const ValueId x = b_.dyn_load(mat.v, {r, c});
+              const ValueId nz = b_.cmp(CmpOp::Ne, x, zero_f);
+              return b_.if_else(
+                  nz,
+                  [&] {
+                    vector<ValueId> next = inner_c;
+                    const ValueId k = next[0];
+                    if (w_slot >= 0)
+                      next[(size_t)w_slot] =
+                          b_.dyn_store(next[(size_t)w_slot], {k}, x);
+                    if (v_slot >= 0)
+                      next[(size_t)v_slot] =
+                          b_.dyn_store(next[(size_t)v_slot], {k},
+                                       b_.binary(BinaryOp::IAdd, c, c1));
+                    next[0] = b_.binary(BinaryOp::IAdd, k, c1);
+                    return next;
+                  },
+                  [&] { return inner_c; });
+            });
+      });
+
+  vector<Val> out;
+  if (w_slot >= 0) {
+    w_out.v = final_carry[(size_t)w_slot];
+    out.push_back(std::move(w_out));
+  }
+  if (v_slot >= 0) {
+    v_out.v = final_carry[(size_t)v_slot];
+    out.push_back(std::move(v_out));
+  }
+  if (u_slot >= 0) {
+    u_out.v = b_.dyn_store(final_carry[(size_t)u_slot], {rows},
+                           b_.binary(BinaryOp::IAdd, final_carry[0], c1));
+    out.push_back(std::move(u_out));
+  }
+  return out;
 }
 
 void Lowerer::multi_assign(const Stmt& s) {
@@ -4996,10 +5103,14 @@ void Lowerer::multi_assign(const Stmt& s) {
     const auto* tspec = mir::find_builtin_tuple(call.name);
     if (!tspec || s.fn_args.size() != tspec->result_count)
       refuse("csr_extract returned the wrong number of values");
-    if (optional<CsrTriple> csr = extract_csr_expr(call.args[0], call.name)) {
+    Val raw_mat;
+    if (optional<CsrTriple> csr =
+            extract_csr_expr(call.args[0], call.name, &raw_mat)) {
       values = {make_csr_part_val(std::move(csr->w), false),
                 make_csr_part_val(std::move(csr->v), true),
                 make_csr_part_val(std::move(csr->u), true)};
+    } else if (raw_mat.v.valid()) {
+      values = extract_csr_dyn(raw_mat, true, true, true, call.name);
     }
   } else if (call.name == "generate_laplace_options" &&
              call.fn_lib == Expr::Lib::StanLib && call.args.size() == 1) {
@@ -10781,7 +10892,133 @@ optional<Val> Lowerer::matrix_function(const Expr& e) {
       (e.name == "csr_to_dense_matrix" && e.args.size() == 5)) {
     const bool matvec = e.name == "csr_matrix_times_vector";
     const Val rows_v = expr(e.args[0]), cols_v = expr(e.args[1]);
-    if (!rows_v.known || !cols_v.known) refuse_cat(e.name, ": unknown extents");
+    const Val w = to_real(expr(e.args[2]));
+    const Val v = expr(e.args[3]), u = expr(e.args[4]);
+    const Val b = matvec ? to_real(expr(e.args[5])) : Val{};
+    // Runtime kDyn fallback when CSR components come from parameter-valued
+    // csr_extract{,_w,_v,_u}.
+    if (w.is_dyn() || v.is_dyn() || u.is_dyn() || !rows_v.known ||
+        !cols_v.known || !v.known || !u.known) {
+      if (w.kind != ViewKind::Vector || (matvec && b.kind != ViewKind::Vector))
+        refuse_cat(e.name, matvec ? ": w and b must be vectors"
+                                  : ": w must be a vector");
+      const ValueId c0 = b_.constant_i32(0), c1 = b_.constant_i32(1);
+      const ValueId rows_id = to_i32(b_, materialize(rows_v));
+      const ValueId cols_id = to_i32(b_, materialize(cols_v));
+      const Val wd = to_dyn(w, 1, Elem::F64);
+      const Val vd = to_dyn(v, 1, Elem::I32);
+      const Val ud = to_dyn(u, 1, Elem::I32);
+      const Val bd = matvec ? to_dyn(b, 1, Elem::F64) : Val{};
+      const ValueId nnz = b_.dyn_dim(wd.v, 0);
+      const ValueId v_len = b_.dyn_dim(vd.v, 0);
+      const ValueId u_len = b_.dyn_dim(ud.v, 0);
+      const ValueId r_hi = b_.binary(BinaryOp::ISub, rows_id, c1);
+      auto reject_if = [&](ValueId cond, const string& msg) {
+        b_.if_else(
+            cond,
+            [&] {
+              b_.reject(msg);
+              return vector<ValueId>{};
+            },
+            [&] { return vector<ValueId>{}; });
+      };
+      reject_if(b_.cmp(CmpOp::Le, rows_id, c0),
+                e.name + ": m must be positive!");
+      reject_if(b_.cmp(CmpOp::Le, cols_id, c0),
+                e.name + ": n must be positive!");
+      if (matvec)
+        reject_if(b_.cmp(CmpOp::Ne, b_.dyn_dim(bd.v, 0), cols_id),
+                  e.name + ": n and b must match in size");
+      reject_if(b_.cmp(CmpOp::Ne, v_len, nnz),
+                e.name + ": w and v must match in size");
+      reject_if(
+          b_.cmp(CmpOp::Ne, u_len, b_.binary(BinaryOp::IAdd, rows_id, c1)),
+          e.name + ": m and u must match in size");
+      reject_if(b_.cmp(CmpOp::Ne, b_.dyn_load(ud.v, {c0}), c1),
+                e.name + ": u does not describe the requested rows");
+      reject_if(
+          b_.cmp(CmpOp::Ne,
+                 b_.binary(BinaryOp::ISub, b_.dyn_load(ud.v, {rows_id}), c1),
+                 nnz),
+          e.name + ": u/z and v must match in size");
+      // Validate all column indices v[k] in 1..n and row pointer monotonicity.
+      b_.for_loop(c0, b_.binary(BinaryOp::ISub, nnz, c1), {},
+                  [&](ValueId k, const vector<ValueId>&) {
+                    const ValueId col1 = b_.dyn_load(vd.v, {k});
+                    const ValueId bad =
+                        b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Lt, col1, c1),
+                                  b_.cmp(CmpOp::Gt, col1, cols_id));
+                    reject_if(bad, e.name + ": v[] index out of range");
+                    return vector<ValueId>{};
+                  });
+      b_.for_loop(c0, r_hi, {}, [&](ValueId r, const vector<ValueId>&) {
+        const ValueId lo =
+            b_.binary(BinaryOp::ISub, b_.dyn_load(ud.v, {r}), c1);
+        const ValueId hi = b_.binary(
+            BinaryOp::ISub,
+            b_.dyn_load(ud.v, {b_.binary(BinaryOp::IAdd, r, c1)}), c1);
+        const ValueId bad =
+            b_.binary(BinaryOp::Or,
+                      b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Lt, lo, c0),
+                                b_.cmp(CmpOp::Lt, hi, lo)),
+                      b_.cmp(CmpOp::Gt, hi, nnz));
+        reject_if(bad, e.name + ": u is not monotone or is out of range");
+        return vector<ValueId>{};
+      });
+      if (matvec) {
+        Val out = dyn_alloc_val(ViewKind::Vector, ViewKind::Flat, {rows_id},
+                                false, DynInitKind::Zero);
+        out.v = b_.for_loop(
+            c0, r_hi, {out.v}, [&](ValueId r, const vector<ValueId>& acc) {
+              const ValueId lo =
+                  b_.binary(BinaryOp::ISub, b_.dyn_load(ud.v, {r}), c1);
+              const ValueId hi = b_.binary(
+                  BinaryOp::ISub,
+                  b_.dyn_load(ud.v, {b_.binary(BinaryOp::IAdd, r, c1)}), c1);
+              const ValueId kh = b_.binary(BinaryOp::ISub, hi, c1);
+              const ValueId sum = b_.for_loop(
+                  lo, kh, {b_.constant(0.0)},
+                  [&](ValueId k, const vector<ValueId>& s) {
+                    const ValueId col =
+                        b_.binary(BinaryOp::ISub, b_.dyn_load(vd.v, {k}), c1);
+                    const ValueId prod =
+                        b_.binary(BinaryOp::Mul, b_.dyn_load(wd.v, {k}),
+                                  b_.dyn_load(bd.v, {col}));
+                    return vector<ValueId>{
+                        b_.binary(BinaryOp::Add, s[0], prod)};
+                  })[0];
+              return vector<ValueId>{b_.dyn_store(acc[0], {r}, sum)};
+            })[0];
+        if (rows_v.known && (int64_t)rows_v.kv[0] >= 0)
+          return dyn_narrow_to_static(out, vec_val((int64_t)rows_v.kv[0]),
+                                      e.name);
+        return out;
+      }
+      Val out = dyn_alloc_val(ViewKind::Matrix, ViewKind::Flat,
+                              {rows_id, cols_id}, false, DynInitKind::Zero);
+      out.v = b_.for_loop(
+          c0, r_hi, {out.v}, [&](ValueId r, const vector<ValueId>& acc) {
+            const ValueId lo =
+                b_.binary(BinaryOp::ISub, b_.dyn_load(ud.v, {r}), c1);
+            const ValueId hi = b_.binary(
+                BinaryOp::ISub,
+                b_.dyn_load(ud.v, {b_.binary(BinaryOp::IAdd, r, c1)}), c1);
+            const ValueId kh = b_.binary(BinaryOp::ISub, hi, c1);
+            return b_.for_loop(
+                lo, kh, acc, [&](ValueId k, const vector<ValueId>& cur) {
+                  const ValueId col =
+                      b_.binary(BinaryOp::ISub, b_.dyn_load(vd.v, {k}), c1);
+                  const ValueId wv = b_.dyn_load(wd.v, {k});
+                  return vector<ValueId>{b_.dyn_store(cur[0], {r, col}, wv)};
+                });
+          })[0];
+      if (rows_v.known && cols_v.known && (int64_t)rows_v.kv[0] >= 0 &&
+          (int64_t)cols_v.kv[0] >= 0)
+        return dyn_narrow_to_static(
+            out, make_matrix_val((int64_t)rows_v.kv[0], (int64_t)cols_v.kv[0]),
+            e.name);
+      return out;
+    }
     const int64_t rows = (int64_t)rows_v.kv[0], cols = (int64_t)cols_v.kv[0];
     const auto zero_val = [&](int64_t rr, int64_t cc) {
       Val z = matvec ? vec_val(rr) : make_matrix_val(rr, cc);
@@ -10800,10 +11037,6 @@ optional<Val> Lowerer::matrix_function(const Expr& e) {
     };
     if (rows <= 0) return check_pos(rows, "m");
     if (cols <= 0) return check_pos(cols, "n");
-    const Val w = to_real(expr(e.args[2]));
-    const Val b = matvec ? to_real(expr(e.args[5])) : Val{};
-    const Val v = expr(e.args[3]), u = expr(e.args[4]);
-    if (!v.known || !u.known) refuse_cat(e.name, ": unknown sparsity pattern");
     if (w.kind != ViewKind::Vector || (matvec && b.kind != ViewKind::Vector))
       refuse_cat(e.name,
                  matvec ? ": w and b must be vectors" : ": w must be a vector");
@@ -11227,12 +11460,19 @@ Val Lowerer::call(const Expr& e) {
   if ((e.name == "csr_extract_w" || e.name == "csr_extract_v" ||
        e.name == "csr_extract_u") &&
       e.args.size() == 1) {
-    if (optional<CsrTriple> csr = extract_csr_expr(e.args[0], e.name))
+    Val raw_mat;
+    if (optional<CsrTriple> csr = extract_csr_expr(e.args[0], e.name, &raw_mat))
       return e.name == "csr_extract_w"
                  ? make_csr_part_val(std::move(csr->w), false)
                  : make_csr_part_val(
                        std::move(e.name == "csr_extract_v" ? csr->v : csr->u),
                        true);
+    if (raw_mat.v.valid()) {
+      const bool ww = e.name == "csr_extract_w";
+      const bool wv = e.name == "csr_extract_v";
+      const bool wu = e.name == "csr_extract_u";
+      return extract_csr_dyn(raw_mat, ww, wv, wu, e.name)[0];
+    }
     refuse(csr_values_message(e.name));
   }
 
@@ -12086,12 +12326,37 @@ std::shared_ptr<StanLirProgram> finish_program(
   p->plain_fn = fn;
   p->multi_sweep = multi_sweep;
   if (gradient) {
+    // Only reverse-AD callable_udf functions reachable from `fn`
+    // (build_tangent_ir may leave superseded primal callees in m->functions).
+    std::vector<uint8_t> reachable(m->functions.size(), 0);
+    std::vector<uint32_t> work{fn};
+    reachable[fn] = 1;
+    while (!work.empty()) {
+      const uint32_t cur = work.back();
+      work.pop_back();
+      std::vector<RegionId> stack{m->functions[cur].body};
+      while (!stack.empty()) {
+        const RegionId r = stack.back();
+        stack.pop_back();
+        for (OpId oi : m->region(r).ops) {
+          const Op op = m->op(oi);
+          if (op.kind == OpKind::CallUdf &&
+              (op.sub == static_cast<uint16_t>(CallUdfMode::Forward) ||
+               op.sub == static_cast<uint16_t>(CallUdfMode::Backward)) &&
+              op.aux < m->functions.size() && !reachable[op.aux]) {
+            reachable[op.aux] = 1;
+            work.push_back(op.aux);
+          }
+          for (int k = 0; k < op.n_regions; ++k)
+            stack.push_back(op.region_id(k));
+        }
+      }
+    }
     std::vector<uint32_t> rec_fns;
     for (uint32_t fi = 0; fi < static_cast<uint32_t>(m->functions.size());
          ++fi) {
       const Function& f = m->functions[fi];
-      if (fi != fn && f.callable_udf && f.role == FunctionRole::LogProb &&
-          f.udf_bwd_fn == kNone)
+      if (fi != fn && reachable[fi] && f.callable_udf && f.udf_bwd_fn == kNone)
         rec_fns.push_back(fi);
     }
     if (!rec_fns.empty()) {

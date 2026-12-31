@@ -499,12 +499,43 @@ void test_linear_growth() {
             std::to_string(growth) + "x)");
 }
 
+void test_param_csr_extract() {
+  stanli::DataMap data;
+  data.set_real_array("b", {1.0, -2.0, 3.0}, {3});
+  const std::vector<double> x = {0.1, 0.0, -0.1, 0.25};
+  const std::vector<double> m = {x[0] + 2.0, x[1] - 3.0, x[2] + 4.0,
+                                 x[3] + 5.0};
+  const std::vector<double> b = {1.0, -2.0, 3.0};
+  const double y0 = m[0] * b[0] + m[1] * b[2];
+  const double y1 = m[2] * b[1] + m[3] * b[2];
+  const double want_lp =
+      0.5 * (y0 * y0 + y1 * y1) +
+      (m[0] * m[0] + m[1] * m[1] + m[2] * m[2] + m[3] * m[3]) +
+      0.01 * (1 + 3 + 2 + 3) + 0.001 * (1 + 3 + 5);
+  const std::vector<double> want_g = {
+      y0 * b[0] + 2.0 * m[0], y0 * b[2] + 2.0 * m[1], y1 * b[1] + 2.0 * m[2],
+      y1 * b[2] + 2.0 * m[3]};
+
+  stanli::CompiledModel cm = stanli::compile_model(
+      slurp("tests/fixtures/param_csr_extract.mir"), data, 0);
+  check((size_t)cm.n_unconstrained == x.size(), "param csr_extract n_params");
+  stanli::Executor ex(std::move(cm.program));
+  for (size_t i = 0; i < x.size(); ++i) ex.params_data()[i] = x[i];
+  std::vector<double> g(4, 0.0);
+  const double lp = ex.gradient(g.data());
+  check(std::fabs(lp - want_lp) < 1e-12, "param csr_extract lp");
+  for (size_t i = 0; i < 4; ++i)
+    check(std::fabs(g[i] - want_g[i]) < 1e-12,
+          "param csr_extract grad[" + std::to_string(i) + "]");
+}
+
 }  // namespace
 
 int main() {
   try {
     test_values();
     test_linear_growth();
+    test_param_csr_extract();
   } catch (const std::exception& e) {
     ++failures;
     std::printf("FAIL exception: %s\n", e.what());

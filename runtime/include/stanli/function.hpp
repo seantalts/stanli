@@ -40,10 +40,13 @@ int stanli_function_has_print(const stanli_function* function);
 // copy on the caller side avoids transferring STL-owned storage across the
 // shared-library boundary, where the two sides may use different C++ runtimes.
 //
-// Tuples are passed as their leaves. A tuple argument is one argument per
-// leaf, named by the leaf's formal: `x.1`, `x.2.1`, ... for a formal `x`.
-// A function returning a tuple calls the writer once per leaf of the result,
-// depth first; any other function calls it once.
+// Tuples and complex values are passed as their real leaves. A tuple argument
+// is one argument per leaf, named by the leaf's formal: `x.1`, `x.2.1`, ... for
+// a formal `x`. A complex argument `z` (scalar, vector, row_vector, matrix, or
+// array thereof) is passed as two real arguments `z.real` and `z.imag` with the
+// same shape. A function returning a tuple or complex value calls the writer
+// once per real leaf of the result, depth first (real then imaginary for each
+// complex leaf); any other function calls it once.
 typedef int (*stanli_function_result_writer)(
     void* context, int is_int, const double* reals, size_t real_size,
     const int* ints, size_t int_size, const int64_t* dims, size_t dim_size);

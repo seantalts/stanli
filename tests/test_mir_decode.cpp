@@ -1748,15 +1748,16 @@ void check_decompositions() {
   active.log_prob[4].rhs.data_only = false;
   for (size_t k = 1; k < 4; ++k) active.log_prob[k].decl_data_only = false;
   for (mir::Expr& t : active.log_prob[4].fn_args) t.data_only = false;
-  bool refused = false;
+  Density active_d{std::nan(""), std::nan("")};
+  std::string active_err;
   try {
-    (void)compile_model(write_portable(active), data);
+    active_d = density(write_portable(active), data, 2.0);
   } catch (const std::exception& e) {
-    refused = std::string(e.what()).find(
-                  "csr_extract: the number of nonzero entries depends on the "
-                  "values, so the matrix must be data") != std::string::npos;
+    active_err = e.what();
   }
-  check(refused, "csr_extract of a parameter matrix is refused");
+  check(active_d.value == 6.0 * 4.0 + 6.0 + 8.0 && active_d.gradient == 24.0,
+        "csr_extract of a parameter matrix evaluates with exact gradient (" +
+            active_err + ")");
   mir::Program short_qr = csr;
   short_qr.log_prob[4].rhs.name = "qr_thin";
   short_qr.log_prob[4].rhs.args = {var("S", kMatrix, true)};

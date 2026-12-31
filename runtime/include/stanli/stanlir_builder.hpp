@@ -22,6 +22,11 @@ class Builder {
 
   // Starts a function and makes its body the current region.
   uint32_t begin_function(FunctionRole role);
+  // Attaches this builder to an existing function and its body region.
+  void resume_function(uint32_t fn) {
+    fn_ = fn;
+    region_ = m_.functions[fn].body;
+  }
   // A parameter. `static_var` says whether the MIR type is a var; `active`
   // whether it may receive an adjoint (see Function::param_active).
   ValueId param(Type t, bool static_var = true, bool active = true);
