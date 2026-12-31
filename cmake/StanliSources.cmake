@@ -75,6 +75,7 @@ set(STANLI_RUNTIME_SOURCES
   runtime/kernels/unity_library_ginv.cpp
   runtime/kernels/unity_ode.cpp
   runtime/kernels/unity_quadrature.cpp
+  runtime/kernels/laplace_marginal.cpp
   runtime/kernels/fixed_nvector.cpp
   runtime/kernels/unity_constrain.cpp
   runtime/src/nuts.cpp

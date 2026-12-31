@@ -484,6 +484,7 @@
     "eigendecompose_sym": "tests/regressions/tuple_decompositions.stan in transformed data, model and generated quantities; tuples/qr_unpack and function-signatures/math/matrix/qr{,_thin} in tests/stanc3_good; CmdStan references",
     "gaussian_dlm_obs_lpdf": "tests/fixtures/library_functions.stan; CmdStan references in sized_functions_references.json.gz",
     "generalized_inverse": "tests/fixtures/library_functions.stan; CmdStan references in sized_functions_references.json.gz",
+    "generate_laplace_options": "tests/stanc3_good/function-signatures/math/functions/generate_laplace_options.stan and tests/test_laplace.cpp exercise generate_laplace_options tuple construction and defaults against CmdStan",
     "get_imag": "tests/test_complex.cpp and tests/stanc3_good complex fixtures exercise front-door complex desugaring on interpreter and JIT against CmdStan and finite differences",
     "get_real": "tests/test_complex.cpp and tests/stanc3_good complex fixtures exercise front-door complex desugaring on interpreter and JIT against CmdStan and finite differences",
     "hmm_hidden_state_prob": "tests/fixtures/library_functions.stan; CmdStan references in sized_functions_references.json.gz",

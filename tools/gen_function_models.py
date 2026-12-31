@@ -283,6 +283,11 @@ def render(stanc_path=None):
         "tests/test_lyapunov.cpp exercises real Bartels-Stewart OP_SOLVE_LYAPUNOV "
         "on interp and native JIT including pullbacks, edge cases, and error checks"
     )
+    focused["generate_laplace_options"] = (
+        "tests/stanc3_good/function-signatures/math/functions/generate_laplace_options.stan "
+        "and tests/test_laplace.cpp exercise generate_laplace_options tuple "
+        "construction and defaults against CmdStan"
+    )
     for name in ("multi_normal_prec_rng", "matrix_normal_prec_rng"):
         focused[name] = (
             "tests/test_rng.cpp and tests/test_stanlir_lower.cpp "

@@ -784,9 +784,83 @@ enum class HigherOrderFamily : uint8_t {
   MapRect,
   Algebra,
   Integrate1D,
+  Laplace,
   Ode,
   Dae,
 };
+
+enum class LaplaceLikelihood : uint8_t {
+  General,
+  BernoulliLogit,
+  PoissonLog,
+  NegBinomial2Log,
+};
+
+struct LaplaceCall {
+  LaplaceLikelihood likelihood = LaplaceLikelihood::General;
+  bool with_tol = false;
+  bool is_rng = false;
+  bool is_solve = false;
+  bool is_builtin() const { return likelihood != LaplaceLikelihood::General; }
+  bool has_phi() const {
+    return likelihood == LaplaceLikelihood::NegBinomial2Log;
+  }
+};
+
+inline std::optional<LaplaceCall> laplace_call(std::string_view name) {
+  auto strip_suffix = [](std::string_view s, std::string_view suf,
+                         bool* hit) -> std::string_view {
+    if (s.size() >= suf.size() && s.substr(s.size() - suf.size()) == suf) {
+      if (hit) *hit = true;
+      return s.substr(0, s.size() - suf.size());
+    }
+    if (hit) *hit = false;
+    return s;
+  };
+  bool is_rng = false;
+  bool is_solve = false;
+  std::string_view base;
+  if (name.rfind("laplace_marginal_", 0) == 0) {
+    base = name.substr(17);
+    bool lpmf = false, lupmf = false;
+    base = strip_suffix(base, "_lpmf", &lpmf);
+    if (!lpmf) base = strip_suffix(base, "_lupmf", &lupmf);
+    if (!lpmf && !lupmf) return {};
+  } else if (name.rfind("laplace_latent_", 0) == 0) {
+    base = name.substr(15);
+    base = strip_suffix(base, "_rng", &is_rng);
+    if (!is_rng) {
+      if (base == "solve")
+        return LaplaceCall{LaplaceLikelihood::General, false, false, true};
+      if (base == "solve_tol")
+        return LaplaceCall{LaplaceLikelihood::General, true, false, true};
+      return {};
+    }
+  } else {
+    return {};
+  }
+  bool with_tol = false;
+  if (base == "tol") {
+    with_tol = true;
+    base = "";
+  } else if (base.rfind("tol_", 0) == 0) {
+    with_tol = true;
+    base = base.substr(4);
+  }
+  LaplaceLikelihood lik = LaplaceLikelihood::General;
+  if (base.empty()) {
+    lik = LaplaceLikelihood::General;
+  } else if (base == "bernoulli_logit") {
+    lik = LaplaceLikelihood::BernoulliLogit;
+  } else if (base == "poisson_log") {
+    lik = LaplaceLikelihood::PoissonLog;
+  } else if (base == "neg_binomial_2_log") {
+    lik = LaplaceLikelihood::NegBinomial2Log;
+  } else {
+    return {};
+  }
+  return LaplaceCall{lik, with_tol, is_rng, is_solve};
+}
 
 struct HigherOrderCall {
   HigherOrderFamily family;
@@ -893,6 +967,7 @@ inline std::optional<HigherOrderCall> higher_order_call(const Expr& e) {
   if (algebra_call(name)) return HigherOrderCall{HigherOrderFamily::Algebra};
   if (quadrature_call(name))
     return HigherOrderCall{HigherOrderFamily::Integrate1D};
+  if (laplace_call(name)) return HigherOrderCall{HigherOrderFamily::Laplace};
   if (ode_call(name)) return HigherOrderCall{HigherOrderFamily::Ode};
   if (dae_call(name)) return HigherOrderCall{HigherOrderFamily::Dae};
   return {};

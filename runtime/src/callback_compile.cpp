@@ -2,6 +2,7 @@
 #include <stanli/algebra.hpp>
 #include <stanli/callback.hpp>
 #include <stanli/dae.hpp>
+#include <stanli/laplace_marginal.hpp>
 #include <stanli/ode.hpp>
 #include <stanli/ode_adjoint.hpp>
 #include <stanli/optable.hpp>
@@ -35,6 +36,10 @@ bool compile_callback_program(
       break;
     case CallbackFamily::Quadrature:
       r = ir::compile_quadrature_callback(f, funs, args, values_only,
+                                          higher_order);
+      break;
+    case CallbackFamily::Covariance:
+      r = ir::compile_covariance_callback(f, funs, n_y, args, values_only,
                                           higher_order);
       break;
   }
@@ -116,6 +121,13 @@ CallbackView describe_solver_callback(uint16_t opcode, const void* udata,
     case OP_QUADRATURE:
       if (udata != nullptr) {
         const auto* s = static_cast<const QuadratureSpec*>(udata);
+        out = {s, &s->callback_name};
+      }
+      break;
+    case OP_LAPLACE_MARGINAL:
+    case OP_LAPLACE_LATENT_RNG:
+      if (udata != nullptr) {
+        const auto* s = static_cast<const LaplaceMarginalSpec*>(udata);
         out = {s, &s->callback_name};
       }
       break;

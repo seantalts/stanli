@@ -34,6 +34,7 @@
     "e": "stanlir_lower_mir",
     "fma": "stanlir_lower_mir",
     "gaussian_dlm_obs_lpdf": "stanlir_lower_mir",
+    "generate_laplace_options": "stanlir_lower_mir",
     "get_imag": "mir_desugar_complex",
     "get_real": "mir_desugar_complex",
     "gp_dot_prod_cov": "runtime_stdlib",
@@ -130,7 +131,6 @@
     "eigenvectors": "complex eigenvectors not implemented",
     "fft": "complex FFT not implemented",
     "fft2": "complex 2D FFT not implemented",
-    "generate_laplace_options": "tuple Laplace options constructor not implemented",
     "inv_fft": "complex inverse FFT not implemented",
     "inv_fft2": "complex inverse 2D FFT not implemented",
     "solve_sylvester": "complex Sylvester solver not implemented"
