@@ -215,9 +215,11 @@ ARKODE_STDIO_PREAMBLE = (
 
 
 def _strip_c_for_stdio_audit(text: str) -> str:
-    """Strip C comments, string/char literal bodies, and inactive
-    ``#ifndef NO_FPRINTF_OUTPUT`` branches while preserving ``#else`` branches
-    and nested preprocessor blocks."""
+    """Strip C line continuations, comments, string/char literal bodies, and
+    inactive ``#ifndef NO_FPRINTF_OUTPUT`` branches while conservatively
+    checking every ``#else``/``#elif`` branch and nested preprocessor block."""
+    # Join C backslash-newline continuations before lexing comments/tokens.
+    text = re.sub(r"\\\r?\n", "", text)
     out: list[str] = []
     i = 0
     n = len(text)
@@ -274,14 +276,9 @@ def _strip_c_for_stdio_audit(text: str) -> str:
                 if kw in ("ifdef", "if"):
                     stack.append((False, False))
                     continue
-                if kw == "else":
-                    if stack:
-                        is_guard, sup = stack[-1]
-                        if is_guard:
-                            stack[-1] = (True, not sup)
-                    continue
-                if kw == "elif":
+                if kw in ("else", "elif"):
                     if stack and stack[-1][0]:
+                        # Conservatively audit every #elif/#else arm.
                         stack[-1] = (True, False)
                     continue
                 if kw == "endif":
@@ -296,7 +293,8 @@ def _strip_c_for_stdio_audit(text: str) -> str:
 FORBIDDEN_ARKODE_C_TOKENS = re.compile(
     r"\b(?:sprintf|vsprintf|stderr|stdout|printf|vprintf|fprintf|vfprintf|"
     r"puts|putchar|exit|_exit|_Exit|abort|rand|srand|random|srandom|"
-    r"__sprintf_chk|__vsprintf_chk|__printf_chk|__vprintf_chk)\b"
+    r"__sprintf_chk|__vsprintf_chk|__printf_chk|__vprintf_chk|"
+    r"__fprintf_chk|__vfprintf_chk)\b"
 )
 
 

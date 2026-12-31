@@ -4402,11 +4402,11 @@ jobs:
           import pathlib, re, subprocess, sys
           forbidden = re.compile(
               r"^(stdout|stderr|__stdoutp|__stderrp|printf|vprintf|fprintf|"
-              r"vfprintf|puts|putchar|__printf_chk|__vprintf_chk|sprintf|"
-              r"vsprintf|__sprintf_chk|__vsprintf_chk|abort|exit|_exit|_Exit|"
-              r"__assert_fail|__assert_fail_base|__assert_rtn|__assert|"
-              r"__assert_c99|rand|srand|random|srandom|srandom_r|rand_r|"
-              r"srand48)$"
+              r"vfprintf|puts|putchar|__printf_chk|__vprintf_chk|__fprintf_chk|"
+              r"__vfprintf_chk|sprintf|vsprintf|__sprintf_chk|__vsprintf_chk|"
+              r"abort|exit|_exit|_Exit|__assert_fail|__assert_fail_base|"
+              r"__assert_rtn|__assert|__assert_c99|rand|srand|random|srandom|"
+              r"srandom_r|rand_r|srand48)$"
           )
           objs = sorted(pathlib.Path(sys.argv[1]).rglob("*.o"))
           if not objs:
@@ -4423,6 +4423,8 @@ jobs:
                   if not parts:
                       continue
                   sym = parts[-1].split("@", 1)[0]
+                  if sym.startswith("__imp_"):
+                      sym = sym[len("__imp_"):]
                   if forbidden.match(sym):
                       found.setdefault(sym, []).append(str(obj))
           if found:
