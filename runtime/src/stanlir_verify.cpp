@@ -83,7 +83,8 @@ const IdSpan* find_span_overlap(const std::vector<IdSpan>& spans) {
 bool types_compatible(const Type& a, const Type& b) {
   if (a.elem != b.elem) return false;
   if (a.is_dyn() || b.is_dyn())
-    return a.is_dyn() == b.is_dyn() && a.rank == b.rank;
+    return a.is_dyn() == b.is_dyn() && a.rank == b.rank &&
+           a.has(kMatrixLeaf) == b.has(kMatrixLeaf);
   return a.size() == b.size();
 }
 
@@ -91,6 +92,7 @@ bool dyn_or_static_shape_compat(const Type& a, const Type& b) {
   if (a.elem != b.elem || a.is_dyn() != b.is_dyn() || a.rank != b.rank)
     return false;
   if (!a.is_dyn()) return a.size() == b.size();
+  if (a.has(kMatrixLeaf) != b.has(kMatrixLeaf)) return false;
   for (uint32_t d = 0; d < a.rank; ++d) {
     if (a.dims[d] != kDyn && b.dims[d] != kDyn && a.dims[d] != b.dims[d])
       return false;
@@ -103,6 +105,7 @@ bool op_allows_dyn_operand(const Op& op) noexcept {
   const OpKind k = op.kind;
   return k == OpKind::CallKernel || k == OpKind::Copy || k == OpKind::If ||
          k == OpKind::For || k == OpKind::While || k == OpKind::Yield ||
+         k == OpKind::Print || k == OpKind::Reject || k == OpKind::FatalError ||
          k == OpKind::TapePushF64 || k == OpKind::TapePopF64 ||
          k == OpKind::TapeReadF64 || k == OpKind::AdjAccum ||
          k == OpKind::AdjZero || k == OpKind::AdjRead;
@@ -200,6 +203,10 @@ struct Verifier {
     const Type& t = m.types[v.v];
     if (t.rank > 4)
       return failf(fn, reg, op, "ValueId %lld has invalid rank %lld", ll(v.v),
+                   ll(t.rank));
+    if (t.has(kMatrixLeaf) && t.rank < 2)
+      return failf(fn, reg, op,
+                   "ValueId %lld has kMatrixLeaf with rank %lld < 2", ll(v.v),
                    ll(t.rank));
     for (int k = 0; k < t.rank; ++k) {
       if (t.dims[static_cast<size_t>(k)] < 0 &&
@@ -594,23 +601,58 @@ struct Verifier {
     for (int k = 0; k < op.n_out; ++k)
       if (m.types[m.out(op, k).v].is_dyn()) any_dyn = true;
     if (any_dyn) {
-      if (site.stateful || site.make_state != nullptr)
-        return fail("stateful CallKernel is illegal with dynamic operands",
-                    fn_id, r, oi);
-      if (dyn_kernel_spec(site.opcode) == nullptr)
+      const DynKernelSpec* dspec = dyn_kernel_spec(site.opcode);
+      if (dspec == nullptr)
         return failf(fn_id, r, oi,
                      "CallKernel opcode %s is not in dynamic whitelist",
                      opcode_name(site.opcode));
+      if ((site.stateful || site.make_state != nullptr) &&
+          !dspec->allow_stateful)
+        return fail("stateful CallKernel is illegal with dynamic operands",
+                    fn_id, r, oi);
+      auto dyn_in_elem_ok = [&](int k, Elem e) -> bool {
+        if (e == Elem::F64) return true;
+        if (e == Elem::I32 && k >= 0 && k < 8)
+          return ((dspec->allow_i32_in_mask >> k) & 1u) != 0 &&
+                 ((site.adjoint_mask >> k) & 1u) == 0;
+        return false;
+      };
+      auto dyn_out_elem_ok = [&](Elem e) -> bool {
+        if (e == Elem::F64) return true;
+        return e == Elem::I32 && dspec->allow_i32_out && site.adjoint_mask == 0;
+      };
+      auto dyn_in_layout_ok = [&](int k, const Type& t) -> bool {
+        if (k >= 0 && k < 8 && ((dspec->req_matrix_leaf_mask >> k) & 1u) != 0 &&
+            t.is_dyn() && t.rank >= 2 && !t.has(kMatrixLeaf))
+          return false;
+        return true;
+      };
+      auto dyn_out_layout_ok = [&](const Type& t) -> bool {
+        if (dspec->out_matrix_leaf && t.is_dyn() && t.rank >= 2 &&
+            !t.has(kMatrixLeaf))
+          return false;
+        return true;
+      };
       if (!is_bwd) {
         if (op.n_out != 1)
           return fail("dynamic CallKernel requires exactly 1 output", fn_id, r,
                       oi);
         for (int k = 0; k < op.n_in; ++k) {
-          if (m.types[m.in(op, k).v].elem != Elem::F64)
-            return fail("dynamic CallKernel requires F64 inputs", fn_id, r, oi);
+          const Type& it = m.types[m.in(op, k).v];
+          if (!dyn_in_elem_ok(k, it.elem))
+            return fail("dynamic CallKernel input element type disallowed",
+                        fn_id, r, oi);
+          if (!dyn_in_layout_ok(k, it))
+            return fail("dynamic CallKernel matrix input requires kMatrixLeaf",
+                        fn_id, r, oi);
         }
-        if (m.types[m.out(op, 0).v].elem != Elem::F64)
-          return fail("dynamic CallKernel requires F64 output", fn_id, r, oi);
+        const Type& ot = m.types[m.out(op, 0).v];
+        if (!dyn_out_elem_ok(ot.elem))
+          return fail("dynamic CallKernel output element type disallowed",
+                      fn_id, r, oi);
+        if (!dyn_out_layout_ok(ot))
+          return fail("dynamic CallKernel matrix output requires kMatrixLeaf",
+                      fn_id, r, oi);
       } else {
         const int n_fwd_in = static_cast<int>(op.law);
         if (2 * n_fwd_in > static_cast<int>(op.n_in) ||
@@ -621,7 +663,9 @@ struct Verifier {
         for (int k = 0; k < n_fwd_in; ++k) {
           const Type& orig_t = m.types[m.in(op, k).v];
           const Type& val_t = m.types[m.in(op, n_fwd_in + k).v];
-          if (orig_t.elem != Elem::F64 || val_t.elem != Elem::F64 ||
+          if (!dyn_in_elem_ok(k, orig_t.elem) ||
+              !dyn_in_elem_ok(k, val_t.elem) || !dyn_in_layout_ok(k, orig_t) ||
+              !dyn_in_layout_ok(k, val_t) ||
               !dyn_or_static_shape_compat(orig_t, val_t))
             return fail(
                 "dynamic backward CallKernel input pair type/shape mismatch",
@@ -629,7 +673,8 @@ struct Verifier {
         }
         const Type& out_t = m.types[m.in(op, 2 * n_fwd_in).v];
         const Type& val_out_t = m.types[m.in(op, 2 * n_fwd_in + 1).v];
-        if (out_t.elem != Elem::F64 || val_out_t.elem != Elem::F64 ||
+        if (!dyn_out_elem_ok(out_t.elem) || !dyn_out_elem_ok(val_out_t.elem) ||
+            !dyn_out_layout_ok(out_t) || !dyn_out_layout_ok(val_out_t) ||
             !dyn_or_static_shape_compat(out_t, val_out_t))
           return fail(
               "dynamic backward CallKernel output pair type/shape mismatch",
@@ -884,8 +929,8 @@ struct Verifier {
         const Type& t2 = m.type(m.in(op, 2));
         const Type& t3 = m.type(m.in(op, 3));
         if (t0.rank < 1 || !dyn_or_static_shape_compat(t0, t1) ||
-            !t2.is_dyn() || t2.rank != 1 || t2.elem != t0.elem ||
-            t3.rank != 0 || t3.elem != Elem::I32)
+            !t2.is_dyn() || t2.rank < 1 || t2.rank > t0.rank ||
+            t2.elem != t0.elem || t3.rank != 0 || t3.elem != Elem::I32)
           return fail("AdjAccum::DynViewPull operand type/rank/shape mismatch",
                       fn_id, r, oi);
         break;
@@ -1060,9 +1105,16 @@ struct Verifier {
   STANLI_V_COLD bool verify_yield_types(FuncId fn_id, RegionId reg, OpId op_id,
                                         const char* what, ValueId a,
                                         ValueId b) {
-    if (!types_compatible(m.types[a.v], m.types[b.v]))
-      return failf(fn_id, reg, op_id, "%s type mismatch (ValueId %u vs %u)",
-                   what, u(a.v), u(b.v));
+    if (!types_compatible(m.types[a.v], m.types[b.v])) {
+      const Type& ta = m.types[a.v];
+      const Type& tb = m.types[b.v];
+      return failf(fn_id, reg, op_id,
+                   "%s type mismatch (ValueId %u [e=%d r=%d f=0x%x dyn=%d] vs "
+                   "%u [e=%d r=%d f=0x%x dyn=%d])",
+                   what, u(a.v), (int)ta.elem, (int)ta.rank, (int)ta.flags,
+                   (int)ta.is_dyn(), u(b.v), (int)tb.elem, (int)tb.rank,
+                   (int)tb.flags, (int)tb.is_dyn());
+    }
     return true;
   }
 
@@ -1712,9 +1764,9 @@ struct Verifier {
           break;
         }
         case OpKind::DynView: {
-          if ((op.n_in != 3 && op.n_in != 5) || op.n_out != 1)
-            return fail("DynView requires 3 or 5 inputs and 1 output", fn_id, r,
-                        oi);
+          if ((op.n_in != 3 && (op.n_in < 5 || op.n_in > 7)) || op.n_out != 1)
+            return fail("DynView requires 3 or 5..7 inputs and 1 output", fn_id,
+                        r, oi);
           if (m.type(m.in(op, 0)).rank < 1)
             return fail("DynView base must be a container (rank >= 1)", fn_id,
                         r, oi);
@@ -1726,7 +1778,8 @@ struct Verifier {
           }
           const Type& bt = m.type(m.in(op, 0));
           const Type& ot = m.type(m.out(op, 0));
-          const uint8_t want_rank = op.n_in == 5 ? 2 : 1;
+          const uint8_t want_rank =
+              op.n_in == 3 ? uint8_t{1} : static_cast<uint8_t>(op.n_in - 3);
           if (bt.rank < want_rank || !ot.is_dyn() || ot.rank != want_rank ||
               ot.elem != bt.elem)
             return fail(
@@ -1800,9 +1853,12 @@ struct Verifier {
             return fail("DynStore value must be scalar matching base elem",
                         fn_id, r, oi);
           const Type& ot = m.type(m.out(op, 0));
-          if (!ot.is_dyn() || ot.rank != bt.rank || ot.elem != bt.elem)
-            return fail("DynStore output must match base dynamic rank and elem",
-                        fn_id, r, oi);
+          if (!ot.is_dyn() || ot.rank != bt.rank || ot.elem != bt.elem ||
+              ot.has(kMatrixLeaf) != bt.has(kMatrixLeaf))
+            return fail(
+                "DynStore output must match base dynamic rank, elem, and "
+                "layout",
+                fn_id, r, oi);
           break;
         }
         case OpKind::DynGather: {
@@ -1830,9 +1886,10 @@ struct Verifier {
           const Type& it = m.type(m.in(op, 1));
           const Type& vt = m.type(m.in(op, 2));
           if (!bt.is_dyn() || !ot.is_dyn() || bt.rank != ot.rank ||
-              bt.elem != ot.elem)
-            return fail("DynScatter base/out must be matching dynamic types",
-                        fn_id, r, oi);
+              bt.elem != ot.elem || bt.has(kMatrixLeaf) != ot.has(kMatrixLeaf))
+            return fail(
+                "DynScatter base/out must be matching dynamic types and layout",
+                fn_id, r, oi);
           if (it.rank < 1 || it.elem != Elem::I32)
             return fail("DynScatter index operand must be I32 vector", fn_id, r,
                         oi);

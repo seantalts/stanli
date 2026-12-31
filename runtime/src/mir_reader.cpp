@@ -584,6 +584,7 @@ std::optional<size_t> library_results(const std::string& name) {
       {"complex_schur_decompose", 2},
       {"svd", 3},
       {"csr_extract", 3},
+      {"generate_laplace_options", 6},
   };
   for (const Entry& e : kResults)
     if (name == e.name) return e.count;

@@ -1236,7 +1236,7 @@ class ReverseAd {
   }
   Type plain_type(ValueId v) const {
     Type t = m_.type(v);
-    t.flags = 0;
+    t.flags = static_cast<uint8_t>(t.flags & kMatrixLeaf);
     return t;
   }
   ValueId mul_v(ValueId a, ValueId b) { return b_.binary(BinaryOp::Mul, a, b); }
@@ -1774,6 +1774,7 @@ int64_t ReverseAd::per_trip_terms(AdjMode mode, const std::vector<ValueId>& ins,
   if (seed < 0) return 1;
   if ((size_t)seed >= ins.size()) return 1;
   const ValueId dst = ins[(size_t)k];
+  if (m_.type(ins[(size_t)seed]).is_dyn()) return -1;
   if (mode == AdjMode::Scatter) {
     if (law & kGatherRun) return 1;
     return std::max<int64_t>(1, m_.type(ins[(size_t)seed]).size());

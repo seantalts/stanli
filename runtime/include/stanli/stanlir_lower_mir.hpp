@@ -356,6 +356,13 @@ LowerResult compile_quadrature_callback(const mir::FunDef& f,
                                         const std::vector<CallbackArg>& args,
                                         bool values_only = false,
                                         const HigherOrderFn& higher_order = {});
+// K_fun(args...) -> matrix[n, n]: dummy leading t, y (length 1 each),
+// followed by theta, x_r.
+LowerResult compile_covariance_callback(const mir::FunDef& f,
+                                        const FunMap& funs, int n_theta,
+                                        const std::vector<CallbackArg>& args,
+                                        bool values_only = false,
+                                        const HigherOrderFn& higher_order = {});
 
 // Wraps function `fn` of `m` as a program: runs reverse AD on it when
 // `gradient` is set, and otherwise only lays out its values. The caller

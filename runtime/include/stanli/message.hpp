@@ -56,6 +56,7 @@ struct MessageShape {
   bool matrix_leaf = false;
   bool column_major = false;
   bool integer = false;
+  bool is_dyn = false;
   // Printed as std::to_string prints it, with six decimals: a stdlib
   // function's fixed6(x), as Stan Math prints the bound of check_greater.
   bool fixed6 = false;

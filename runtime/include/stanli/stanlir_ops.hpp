@@ -163,7 +163,7 @@ struct OpTraits {
   X(DotRun,            40, kStageHigh | kStagePostAD | kStageCore, kTraitPure | kTraitPassesPointers,                     4,  4, 1,  1, 0) \
   X(CustomVjp,         41, kStageHigh,                             kTraitHasRegions,                                      2, -1, 1, -1, 1) \
   X(DynAlloc,          42, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow | kTraitPassesPointers,                 1,  5, 1,  1, 0) \
-  X(DynView,           43, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow | kTraitPassesPointers,                 3,  5, 1,  1, 0) \
+  X(DynView,           43, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow | kTraitPassesPointers,                 3,  7, 1,  1, 0) \
   X(DynDim,            44, kStageHigh | kStagePostAD | kStageCore, kTraitPure,                                            1,  1, 1,  1, 0) \
   X(DynLoad,           45, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow,                                        2,  5, 1,  1, 0) \
   X(DynStore,          46, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow | kTraitPassesPointers,                 3,  6, 1,  1, 0) \

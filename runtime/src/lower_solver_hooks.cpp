@@ -3,6 +3,7 @@
 // callbacks compile to StanLIR programs of their own (callback_compile.cpp).
 #include "lower_host.hpp"
 #include <stanli/debug_switch.hpp>
+#include <stanli/laplace_marginal.hpp>
 #include <stanli/threading.hpp>
 
 namespace stanli {
@@ -347,6 +348,158 @@ LSH_COLD bool Lowering::region_quadrature(const mir::Expr& e,
   if (runtime_controls) inputs.push_back(controls);
   *out = c.kernel(OP_QUADRATURE, inputs, result, variant, variant, {}, spec,
                   e.name);
+  return true;
+}
+
+LSH_COLD bool Lowering::region_laplace(const mir::Expr& e, ir::RegionCalls& c,
+                                       ir::RegionValue* out) {
+  const auto call = mir::laplace_call(e.name);
+  if (!call) return false;
+  if (!call->is_builtin()) {
+    c.refuse(e.name +
+             ": general user-defined likelihoods in laplace_marginal/latent "
+             "are not supported yet");
+  }
+  const bool has_phi = call->has_phi();
+  const size_t k_fun_idx = has_phi ? 5 : 4;
+  const size_t cov_begin = k_fun_idx + 1;
+  const size_t tol_count = call->with_tol ? 6 : 0;
+  if (e.args.size() < cov_begin + tol_count)
+    c.refuse(e.name + ": too few arguments");
+  const size_t cov_end = e.args.size() - tol_count;
+  if (e.args[k_fun_idx].kind != mir::Expr::Var)
+    c.refuse(e.name + ": covariance function is not a function name");
+  const mir::FunDef* k_fun = mir::find_function(fun_defs, e.args[k_fun_idx]);
+  if (k_fun == nullptr)
+    c.refuse(e.name + ": unknown covariance function " +
+             e.args[k_fun_idx].name);
+
+  auto as_f64 = [&](const ir::RegionValue& rv) {
+    ir::RegionValue r = rv;
+    if (r.view.is_int) {
+      r.v = c.builder().cast(ir::CastOp::ToF64, c.materialize(r));
+      r.view.is_int = false;
+    }
+    return r;
+  };
+
+  const ir::RegionValue y = c.value(e.args[0]);
+  const ir::RegionValue y_idx = c.value(e.args[1]);
+  if (y.view.kind != ViewKind::Array || y_idx.view.kind != ViewKind::Array ||
+      y.view.len != y_idx.view.len)
+    c.refuse(e.name + ": y and y_index must be matching 1D integer arrays");
+  const size_t phi_arg = has_phi ? 2 : 0;
+  const size_t mean_arg = has_phi ? 3 : 2;
+  const size_t blk_arg = has_phi ? 4 : 3;
+  ir::RegionValue phi;
+  if (has_phi) {
+    phi = c.value(e.args[phi_arg]);
+    if (!region_scalar(phi)) c.refuse(e.name + ": phi must be a scalar");
+  }
+  const ir::RegionValue mean = c.value(e.args[mean_arg]);
+  if (mean.view.kind != ViewKind::Vector)
+    c.refuse(e.name + ": mean must be a vector");
+  const ir::RegionValue blk = c.value(e.args[blk_arg]);
+  if (!region_scalar(blk))
+    c.refuse(e.name + ": hessian_block_size must be a scalar integer");
+
+  auto spec = std::make_shared<LaplaceMarginalSpec>();
+  spec->callback_name = mir::function_key(*k_fun);
+  spec->likelihood = call->likelihood;
+  spec->with_tol = call->with_tol;
+  spec->is_rng = call->is_rng;
+  spec->has_phi = has_phi;
+  spec->n_y = y.view.len;
+  spec->n_theta = mean.view.len;
+
+  int cov_param_count = 0;
+  const ir::RegionValue cov_theta =
+      region_callback_theta(c, e, cov_begin, cov_end, *spec, &cov_param_count);
+  spec->cov_theta_len = cov_param_count;
+
+  const bool values_only = call->is_rng || in_write_array || c.values_only();
+  const uint8_t mean_act = !values_only && c.autodiff(e.args[mean_arg])
+                               ? LaplaceMarginalSpec::kMeanActive
+                               : 0u;
+  const uint8_t phi_act = has_phi && !values_only && c.autodiff(e.args[phi_arg])
+                              ? LaplaceMarginalSpec::kPhiActive
+                              : 0u;
+  const uint8_t cov_act = !values_only && cov_param_count > 0
+                              ? LaplaceMarginalSpec::kCovActive
+                              : 0u;
+  const uint8_t variant =
+      call->is_rng ? 0u : static_cast<uint8_t>(mean_act | phi_act | cov_act);
+
+  compile_callback_program(*spec, CallbackFamily::Covariance, *k_fun, fun_defs,
+                           (int)spec->n_theta, spec->args,
+                           variant == 0u || values_only, higher_order_hook());
+  if (!spec->prog)
+    refuse_callback("the covariance function " + spec->callback_name,
+                    spec->prog_why);
+
+  // Pack into at most 6 inputs (KernelCtx::in[6]):
+  //   in[0]: y_and_idx (2 * n_y, double-encoded ints)
+  //   in[1]: mean (vector[n_theta])
+  //   in[2]: phi (scalar, iff has_phi)
+  //   in[2/3]: controls ([block_size] or [block_size, tol, max_num_steps,
+  //            solver, max_ls, allow_fallthrough])
+  //   in[3/4]: theta_0 (vector[n_theta], iff with_tol)
+  //   last:    cov_theta (iff cov_param_count > 0)
+  std::vector<ir::RegionValue> inputs;
+  const ir::RegionValue y_f = as_f64(y);
+  const ir::RegionValue yi_f = as_f64(y_idx);
+  std::vector<ir::ValueId> y_parts;
+  if (y.view.len > 0) {
+    y_parts.push_back(c.materialize(y_f));
+    y_parts.push_back(c.materialize(yi_f));
+  }
+  ir::RegionValue y_packed =
+      y.view.len > 0
+          ? region_vector(c.builder().concat(y_parts), 2 * y.view.len)
+          : region_vector(c.builder().constant_vec({}), 0);
+  inputs.push_back(y_packed);
+  inputs.push_back(as_f64(mean));
+  const size_t mean_slot = 1;
+  size_t phi_slot = 0;
+  if (has_phi) {
+    phi_slot = inputs.size();
+    inputs.push_back(as_f64(phi));
+  }
+  std::vector<ir::ValueId> ctrl_parts{c.materialize(as_f64(blk))};
+  if (call->with_tol) {
+    for (size_t k = 1; k < 6; ++k) {
+      ir::RegionValue cv = c.value(e.args[cov_end + k]);
+      if (!region_scalar(cv))
+        c.refuse(e.name + ": laplace options field must be scalar");
+      ctrl_parts.push_back(c.materialize(as_f64(cv)));
+    }
+  }
+  inputs.push_back(region_vector(c.builder().concat(ctrl_parts),
+                                 (int64_t)ctrl_parts.size()));
+  if (call->with_tol) {
+    ir::RegionValue t0 = c.value(e.args[cov_end]);
+    if (t0.view.kind != ViewKind::Vector)
+      c.refuse(e.name + ": theta_0 must be a vector");
+    inputs.push_back(as_f64(t0));
+  }
+  if (cov_param_count > 0) inputs.push_back(cov_theta);
+
+  ir::OuterValue result;
+  if (call->is_rng) {
+    result.kind = ViewKind::Vector;
+    result.len = spec->n_theta;
+    *out = c.kernel(OP_LAPLACE_LATENT_RNG, inputs, result, 0u, 0u, {}, spec,
+                    e.name);
+  } else {
+    result.kind = ViewKind::Flat;
+    result.len = 1;
+    uint8_t in_mask = 0u;
+    if (mean_act) in_mask |= static_cast<uint8_t>(1u << mean_slot);
+    if (phi_act) in_mask |= static_cast<uint8_t>(1u << phi_slot);
+    if (cov_act) in_mask |= static_cast<uint8_t>(1u << (inputs.size() - 1));
+    *out = c.kernel(OP_LAPLACE_MARGINAL, inputs, result, variant, in_mask, {},
+                    spec, e.name);
+  }
   return true;
 }
 
@@ -697,6 +850,8 @@ LSH_COLD bool Lowering::region_higher_order(const mir::Expr& e,
   const CallbackDepthGuard depth_guard(callback_depth_);
   if (higher_order->family == mir::HigherOrderFamily::Integrate1D)
     return region_quadrature(e, c, out);
+  if (higher_order->family == mir::HigherOrderFamily::Laplace)
+    return region_laplace(e, c, out);
   if (higher_order->family == mir::HigherOrderFamily::Ode)
     return region_ode_adjoint(e, c, out) || region_ode(e, c, out);
   if (higher_order->family == mir::HigherOrderFamily::Dae)

@@ -66,12 +66,23 @@ struct LiveOut {
 // A callback's calling convention (the packing of rhs_arg.hpp's RhsArg):
 // inputs are t, y, then y' for a DAE, then the active real arguments
 // (theta) and the data real arguments (x_r), each packed in source order.
+struct CallbackArgLayout {
+  bool is_dyn = false;
+  uint8_t rank = 0;          // 0 for scalar, 1..4 for container
+  bool matrix_leaf = false;  // matches TypeFlags::kMatrixLeaf
+  bool is_int = false;       // Elem::I32 vs Elem::F64
+  bool active = false;       // participates in reverse AD
+  int64_t static_len = 0;    // valid iff !is_dyn
+};
+
 struct CallbackLayout {
   int64_t n_y = 0;
   int64_t n_yp = 0;
   int64_t n_theta = 0;
   int64_t n_xr = 0;
   bool dae = false;
+  // Dynamic callback arguments excluded from static x_r packing.
+  std::vector<CallbackArgLayout> dyn_args;
 };
 
 struct StanLirProgram {
