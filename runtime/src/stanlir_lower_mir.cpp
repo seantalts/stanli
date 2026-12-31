@@ -28,6 +28,7 @@
 #include <stanli/container_shape.hpp>
 #include <stanli/rejection.hpp>
 #include <stanli/stanlir_model_runner.hpp>
+#include <stanli/stanlir_tangent.hpp>
 #include <stanli/debug_switch.hpp>
 #include <stanli/density_registry.hpp>
 #include <tuple>
@@ -2195,6 +2196,7 @@ class Lowerer {
   // --- values
   ValueId concat_real_vals(const vector<Val>& parts, bool single_raw);
   ValueId materialize(const Val& x);
+  vector<Val> laplace_solve_multi(const Expr& call);
   ValueId as_real(const Val& x);
   ValueId as_i1(const Val& x);
   Val to_real(Val x);
@@ -4990,6 +4992,13 @@ void Lowerer::multi_assign(const Stmt& s) {
     values = {std::move(theta0),        known_scalar(1.49012e-08, false),
               known_scalar(500, true),  known_scalar(1, true),
               known_scalar(1000, true), known_scalar(1, true)};
+  } else if ((call.name == "laplace_latent_solve" ||
+              call.name == "laplace_latent_solve_tol") &&
+             call.fn_lib == Expr::Lib::StanLib) {
+    if (s.fn_args.size() != 2)
+      refuse(call.name + " returned the wrong number of values");
+    if (!opts.higher_order) refuse_cat("higher-order call ", call.name);
+    values = laplace_solve_multi(call);
   }
   if (!values.empty()) {
   } else if (call.name == "csr_extract" && call.fn_lib == Expr::Lib::StanLib) {
@@ -11488,6 +11497,29 @@ optional<Val> Lowerer::matrix_function(const Expr& e) {
   return nullopt;
 }
 
+vector<Val> Lowerer::laplace_solve_multi(const Expr& call) {
+  LowererCalls calls(*this);
+  RegionValue packed_out;
+  if (!opts.higher_order(call, calls, &packed_out))
+    refuse_cat("higher-order call ", call.name);
+  const Val packed = from_region(packed_out);
+  if (packed.raw_len() < 0) refuse(call.name + ": invalid packed output size");
+  int64_t n = 0;
+  while (n + n * n < packed.raw_len()) ++n;
+  if (n + n * n != packed.raw_len())
+    refuse(call.name + ": malformed packed solve result");
+  Val mean_v;
+  mean_v.kind = ViewKind::Vector;
+  mean_v.set_raw_len(n);
+  if (n > 0) mean_v.v = b_.gather_run(packed.v, b_.constant_i32(0), (int32_t)n);
+  Val chol_v = make_matrix_val(n, n);
+  if (n > 0)
+    chol_v.v = b_.reshape(
+        b_.gather_run(packed.v, b_.constant_i32((int32_t)n), (int32_t)(n * n)),
+        Type::mat((int32_t)n, (int32_t)n));
+  return {std::move(mean_v), std::move(chol_v)};
+}
+
 Val Lowerer::call(const Expr& e) {
   if (mir::stateful_intrinsic_kind(e)) {
     if (!track_target_) refuse("target() in this context");
@@ -13071,9 +13103,19 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
         // compiles: the solver, as Stan Math's, rejects the size when it runs.
         const bool solver_checks =
             family == CallbackFamily::Ode || family == CallbackFamily::Algebra;
-        if (n_out != want && !solver_checks)
+        if (covariance && n_y == 0) {
+          if (out->kind != ViewKind::Matrix || out->static_rows() <= 0 ||
+              out->static_rows() != out->static_cols())
+            refuse("covariance function must return a square matrix");
+        } else if (covariance && n_y > 0) {
+          if (out->kind != ViewKind::Matrix || out->static_rows() != n_y ||
+              out->static_cols() != n_y)
+            refuse("covariance function must return a " + to_string(n_y) + "x" +
+                   to_string(n_y) + " matrix");
+        } else if (n_out != want && !solver_checks) {
           refuse(string(what) + " returns " + to_string(n_out) +
                  " values for " + to_string(want) + " states");
+        }
         b.set_results({L.as_real(*out)});
         // A solver callback keeps CmdStan's order of evaluation: CmdStan's
         // right-hand side is a var function, which contracts nothing.
@@ -13338,6 +13380,257 @@ LowerResult compile_covariance_callback(const mir::FunDef& f,
   wrapped.arg_data_only.insert(wrapped.arg_data_only.begin(), {true, true});
   return lower_callback(wrapped, funs, n_theta, args,
                         CallbackFamily::Covariance, values_only, higher_order);
+}
+
+LaplaceLlResult compile_laplace_ll_programs(
+    const mir::FunDef& f, const FunMap& funs, int n_theta,
+    const std::vector<CallbackArg>& args, const std::vector<double>& x_r_in,
+    bool need_h2, const HigherOrderFn& higher_order) {
+  LaplaceLlResult out;
+  if (n_theta <= 0) {
+    out.why = "Laplace likelihood requires n_theta > 0";
+    return out;
+  }
+  if (f.arg_names.size() != args.size() + 1) {
+    out.why = "Laplace likelihood takes " + to_string(f.arg_names.size()) +
+              " arguments, the call passes " + to_string(args.size() + 1);
+    return out;
+  }
+  if (f.arg_views.size() != f.arg_names.size()) {
+    out.why = "Laplace likelihood has incomplete argument metadata";
+    return out;
+  }
+  for (size_t i = 0; i < f.arg_views.size(); ++i) {
+    if (!supported_callback_view(f.arg_views[i])) {
+      out.why = "Laplace likelihood argument " + to_string(i + 1) +
+                " has an unsupported logical view";
+      return out;
+    }
+  }
+
+  // Pack runtime x_r (skipping data args bound as constants).
+  int64_t n_eta = 0, n_xr = 0;
+  std::vector<double> packed_xr;
+  size_t xr_src_at = 0;
+  for (const CallbackArg& a : args) {
+    if (a.is_int && !a.is_param) continue;
+    if (a.is_param) {
+      n_eta += a.len;
+      continue;
+    }
+    const size_t len = static_cast<size_t>(a.len);
+    if (xr_src_at + len > x_r_in.size()) {
+      out.why = "Laplace likelihood data arguments overrun x_r";
+      return out;
+    }
+    if (!binds_as_constant(a)) {
+      packed_xr.insert(packed_xr.end(), x_r_in.begin() + xr_src_at,
+                       x_r_in.begin() + xr_src_at + len);
+      n_xr += a.len;
+    }
+    xr_src_at += len;
+  }
+  if (xr_src_at != x_r_in.size()) {
+    out.why = "Laplace likelihood data arguments do not cover x_r";
+    return out;
+  }
+
+  out.n_theta = n_theta;
+  out.n_eta = n_eta;
+  out.n_xr = n_xr;
+  out.x_r = std::move(packed_xr);
+  out.theta_off = 0;
+  int64_t off = n_theta;
+  if (n_eta > 0) {
+    out.eta_off = off;
+    off += n_eta;
+  }
+  if (n_xr > 0) {
+    out.xr_off = off;
+    off += n_xr;
+  }
+  out.primal_in_len = off;
+  out.jvp_v1_off = off;
+  out.jvp_in_len = off + n_theta;
+  out.h2_v1_off = off;
+  out.h2_v2_off = off + n_theta;
+  out.h2_in_len = off + 2 * n_theta;
+
+  auto build_high = [&](std::shared_ptr<Module>& mod_out, uint32_t& fn_out,
+                        std::string& why_out) -> bool {
+    RetryState retry;
+    std::shared_ptr<Module> captured_m;
+    uint32_t captured_fn = kNone;
+    auto lr = with_lower_restarts(
+        &retry, /*allow_unroll=*/false, /*allow_version=*/false,
+        [&](vector<const Stmt*>*) -> LowerResult {
+          LowerSession S(&funs, nullptr);
+          auto& m = S.m;
+          Lowerer& L = S.L;
+          L.opts.funs = &funs;
+          L.opts.higher_order = higher_order;
+          L.local_shapes = retry.local_shapes;
+          L.begin(FunctionRole::Callback);
+          Builder& b = L.builder();
+          const ValueId th_p = b.param(Type::vec((int32_t)n_theta), true, true);
+          const ValueId eta_p =
+              n_eta > 0 ? b.param(Type::vec((int32_t)n_eta), true, true)
+                        : ValueId{};
+          const ValueId xr_p =
+              n_xr > 0 ? b.param(Type::vec((int32_t)n_xr), false, false)
+                       : ValueId{};
+
+          vector<Val> vals;
+          vector<bool> vars;
+          const auto push_arg = [&](Val v, bool is_var) {
+            vals.push_back(std::move(v));
+            vars.push_back(is_var);
+          };
+          Val tv = callback_view(f.arg_views[0], n_theta, nullptr);
+          tv.v = th_p;
+          push_arg(std::move(tv), true);
+
+          int64_t eta_at = 0, xr_at = 0;
+          for (size_t k = 0; k < args.size(); ++k) {
+            const CallbackArg& a = args[k];
+            const mir::UnsizedView& view = f.arg_views[k + 1];
+            if (a.is_int && !a.is_param) {
+              push_arg(make_known_callback_int(a, view, false), false);
+              continue;
+            }
+            if (binds_as_constant(a)) {
+              Val v = callback_view(view, a.len, &a);
+              if (v.scalar()) v = known_scalar(a.reals[0], false);
+              v.known = true;
+              v.kv = a.reals;
+              push_arg(std::move(v), false);
+              continue;
+            }
+            const ValueId src = a.is_param ? eta_p : xr_p;
+            int64_t& at = a.is_param ? eta_at : xr_at;
+            Val v = callback_view(view, a.len, &a);
+            v.is_int = a.is_int;
+            ValueId x;
+            if (v.scalar()) {
+              x = b.extract(src, {b.constant_i32((int32_t)at)});
+            } else if (a.len == 0) {
+              v.known = true;
+            } else if (at == 0 && a.len == (a.is_param ? n_eta : n_xr)) {
+              x = src;
+            } else {
+              x = b.gather_run(src, b.constant_i32((int32_t)at),
+                               (int32_t)a.len);
+            }
+            v.v = x;
+            at += a.len;
+            push_arg(std::move(v), a.is_param);
+          }
+
+          const std::optional<Val> r = L.callee_body(f, vals, vars, false);
+          if (!r || !r->scalar())
+            refuse("Laplace likelihood must return a scalar real");
+          if (r->is_int) {
+            b.set_results({b.cast(CastOp::ToF64, L.materialize(*r))});
+          } else {
+            b.set_results({L.materialize(*r)});
+          }
+          pass_inline_stdlib_densities(*m, L.fn_, PassOptions{});
+          PassOptions po;
+          po.const_fold = true;
+          po.dce = true;
+          run_stanlir_passes(*m, L.fn_, po);
+          captured_m = m;
+          captured_fn = L.fn_;
+          auto dummy = std::make_shared<StanLirProgram>();
+          dummy->module = m;
+          dummy->plain_fn = L.fn_;
+          LowerResult ok = make_lower_ok(std::move(dummy), retry.restarts);
+          return ok;
+        });
+    if (!lr.ok) {
+      why_out = std::move(lr.why);
+      return false;
+    }
+    mod_out = std::move(captured_m);
+    fn_out = captured_fn;
+    return true;
+  };
+
+  auto stamp_io = [&](StanLirProgram& p, bool has_v1, bool has_v2) {
+    p.kind = ProgramKind::Callback;
+    p.ins.push_back(LiveIn{"theta", n_theta, true, true});
+    if (n_eta > 0) p.ins.push_back(LiveIn{"eta", n_eta, true, true});
+    if (n_xr > 0) p.ins.push_back(LiveIn{"x_r", n_xr, false, false});
+    if (has_v1) p.ins.push_back(LiveIn{"v1", n_theta, false, false});
+    if (has_v2) p.ins.push_back(LiveIn{"v2", n_theta, false, false});
+    p.outs.push_back(LiveOut{"ll", 1});
+  };
+
+  // 1. Primal program: (theta, [eta], [x_r]) -> ll
+  {
+    std::shared_ptr<Module> m;
+    uint32_t fn = kNone;
+    if (!build_high(m, fn, out.why)) return out;
+    auto p = finish_program(m, fn, /*gradient=*/true, /*multi_sweep=*/false,
+                            /*fma=*/false);
+    stamp_io(*p, false, false);
+    out.primal = std::move(p);
+  }
+
+  // 2. JVP program (RoF): (theta, [eta], [x_r], v1) -> v1^T g_theta
+  {
+    std::shared_ptr<Module> m;
+    uint32_t fn = kNone;
+    if (!build_high(m, fn, out.why)) return out;
+    TangentOptions to;
+    to.active_params = {0};
+    to.tangent_params_active = false;
+    to.result_index = 0;
+    const TangentResult tr = build_tangent_ir(*m, fn, to);
+    if (!tr.ok) {
+      out.why = tr.why;
+      return out;
+    }
+    run_cleanup_passes(*m, tr.fn_idx);
+    auto p = finish_program(m, tr.fn_idx, /*gradient=*/true,
+                            /*multi_sweep=*/false, /*fma=*/false);
+    stamp_io(*p, true, false);
+    out.jvp = std::move(p);
+  }
+
+  // 3. Second-order tangent program (RoFoF): (theta, [eta], [x_r], v1, v2) ->
+  //    v1^T H v2
+  if (need_h2) {
+    std::shared_ptr<Module> m;
+    uint32_t fn = kNone;
+    if (!build_high(m, fn, out.why)) return out;
+    TangentOptions to1;
+    to1.active_params = {0};
+    to1.tangent_params_active = false;
+    to1.result_index = 0;
+    const TangentResult tr1 = build_tangent_ir(*m, fn, to1);
+    if (!tr1.ok) {
+      out.why = tr1.why;
+      return out;
+    }
+    TangentOptions to2;
+    to2.active_params = {0};
+    to2.tangent_params_active = false;
+    to2.result_index = 0;
+    const TangentResult tr2 = build_tangent_ir(*m, tr1.fn_idx, to2);
+    if (!tr2.ok) {
+      out.why = tr2.why;
+      return out;
+    }
+    run_cleanup_passes(*m, tr2.fn_idx);
+    auto p = finish_program(m, tr2.fn_idx, /*gradient=*/true,
+                            /*multi_sweep=*/false, /*fma=*/false);
+    stamp_io(*p, true, true);
+    out.h2 = std::move(p);
+  }
+
+  out.ok = true;
+  return out;
 }
 
 std::shared_ptr<StanLirProgram> make_program(std::shared_ptr<Module> m,

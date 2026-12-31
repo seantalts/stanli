@@ -100,32 +100,51 @@ Eigen::MatrixXd posterior_covariance(const Eigen::MatrixXd& K,
 
 }  // namespace laplace_marginal
 
-// Retained metadata carried in KernelCtx::udata for OP_LAPLACE_MARGINAL and
-// OP_LAPLACE_LATENT_RNG. Inherits RetainedCallback for the covariance function
-// K_fun.
+// Compiled High->tangent->reverse StanLIR programs for a general user-defined
+// likelihood ll_fun(theta, flat_ll_args...) -> real.
+struct LaplaceGeneralPrograms {
+  std::shared_ptr<const ir::StanLirProgram> primal;
+  std::shared_ptr<const ir::StanLirProgram> jvp;
+  std::shared_ptr<const ir::StanLirProgram> h2;
+  int64_t n_theta = 0;
+  int64_t n_eta = 0;
+  int64_t n_xr = 0;
+  std::vector<double> x_r;
+  // Flat input offset (in doubles) inside each program's parameter buffer.
+  int64_t theta_off = 0;
+  int64_t eta_off = -1;
+  int64_t xr_off = -1;
+  int64_t jvp_v1_off = -1;
+  int64_t h2_v1_off = -1;
+  int64_t h2_v2_off = -1;
+  int64_t primal_in_len = 0;
+  int64_t jvp_in_len = 0;
+  int64_t h2_in_len = 0;
+};
+
+// Retained metadata carried in KernelCtx::udata for OP_LAPLACE_MARGINAL,
+// OP_LAPLACE_LATENT_RNG, and OP_LAPLACE_LATENT_SOLVE. Inherits RetainedCallback
+// for the covariance function K_fun.
 struct LaplaceMarginalSpec : RetainedCallback {
   mir::LaplaceLikelihood likelihood = mir::LaplaceLikelihood::General;
   bool with_tol = false;
   bool is_rng = false;
-  // Number of runtime kernel inputs before the packed covariance theta vector:
-  //   in[0]: y (double-encoded ints, len = n_y)
-  //   in[1]: y_index (double-encoded ints, len = n_y)
-  //   in[2]: mean (len = n_theta)
-  //   in[3]: hessian_block_size (scalar int, double-encoded)
-  //   optional phi (if has_phi, right after y_index)
-  //   optional tol tuple (theta_0, tol, max_num_steps, solver, max_ls,
-  //                       allow_fallthrough)
-  //   last: packed active covariance args (if cov_theta_len > 0)
+  bool is_solve = false;
+  // General user-defined likelihood programs (non-null iff likelihood ==
+  // General).
+  std::shared_ptr<LaplaceGeneralPrograms> ll_progs;
+  int64_t ll_eta_len = 0;
   int64_t n_y = 0;
   int64_t n_theta = 0;
   int64_t cov_theta_len = 0;
   bool has_phi = false;
   // Kernel variant bits:
-  //   bit 0: mean active
-  //   bit 1: phi active (when has_phi)
+  //   bit 0: mean active (built-in only)
+  //   bit 1: phi active (built-in) or eta active (general)
   //   bit 2: cov_theta active
   static constexpr uint8_t kMeanActive = 1u << 0;
   static constexpr uint8_t kPhiActive = 1u << 1;
+  static constexpr uint8_t kEtaActive = 1u << 1;
   static constexpr uint8_t kCovActive = 1u << 2;
 };
 

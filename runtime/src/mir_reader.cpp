@@ -577,8 +577,14 @@ std::optional<size_t> library_results(const std::string& name) {
     size_t count;
   };
   static constexpr Entry kResults[] = {
-      {"qr", 2},  {"qr_thin", 2},     {"eigendecompose_sym", 2},
-      {"svd", 3}, {"csr_extract", 3}, {"generate_laplace_options", 6},
+      {"qr", 2},
+      {"qr_thin", 2},
+      {"eigendecompose_sym", 2},
+      {"svd", 3},
+      {"csr_extract", 3},
+      {"generate_laplace_options", 6},
+      {"laplace_latent_solve", 2},
+      {"laplace_latent_solve_tol", 2},
   };
   for (const Entry& e : kResults)
     if (name == e.name) return e.count;

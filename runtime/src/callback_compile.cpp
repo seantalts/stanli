@@ -126,6 +126,7 @@ CallbackView describe_solver_callback(uint16_t opcode, const void* udata,
       break;
     case OP_LAPLACE_MARGINAL:
     case OP_LAPLACE_LATENT_RNG:
+    case OP_LAPLACE_LATENT_SOLVE:
       if (udata != nullptr) {
         const auto* s = static_cast<const LaplaceMarginalSpec*>(udata);
         out = {s, &s->callback_name};
