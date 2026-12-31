@@ -7870,10 +7870,26 @@ Val Lowerer::map_rect(const Expr& e) {
   const int64_t job_width = job_dims[1];
   const int64_t real_width = real_dims[1];
 
+  const auto append_dyn_vec = [&](ValueId acc, const Val& chunk) {
+    const Val sv = to_dyn(to_real(chunk), 1, Elem::F64);
+    const ValueId cur_n = b_.dyn_dim(acc, 0);
+    const ValueId add_n = b_.dyn_dim(sv.v, 0);
+    const ValueId new_n = i32_add(b_, cur_n, add_n);
+    ValueId next =
+        b_.dyn_alloc({new_n}, Elem::F64, DynInitKind::Zero, ValueId{}, false);
+    next = dyn_1d_loop(b_, next, cur_n, [&](ValueId k, ValueId a) {
+      return b_.dyn_store(a, {k}, b_.dyn_load(acc, {k}));
+    });
+    next = dyn_1d_loop(b_, next, add_n, [&](ValueId k, ValueId a) {
+      return b_.dyn_store(a, {i32_add(b_, cur_n, k)}, b_.dyn_load(sv.v, {k}));
+    });
+    return next;
+  };
   const bool shared_var = autodiff(e.args[1]);
   const bool jobs_var = autodiff(e.args[2]);
-  vector<ValueId> parts;
-  int64_t total = 0;
+  vector<Val> outs;
+  outs.reserve((size_t)n);
+  bool any_dyn_out = false;
   for (int64_t job = 0; job < n; ++job) {
     Val job_shape;
     job_shape.kind = ViewKind::Vector;
@@ -7900,9 +7916,21 @@ Val Lowerer::map_rect(const Expr& e) {
         f, args, {shared_var, jobs_var, false, false}, frame().propto);
     if (!out || out->kind != ViewKind::Vector)
       refuse("map_rect: callback result is not a vector");
-    if (out->static_len() == 0) continue;
-    parts.push_back(as_real(*out));
-    total += out->static_len();
+    if (out->is_dyn()) any_dyn_out = true;
+    outs.push_back(*out);
+  }
+  if (any_dyn_out) {
+    ValueId acc =
+        b_.dyn_alloc({c0()}, Elem::F64, DynInitKind::Zero, ValueId{}, false);
+    for (const Val& out : outs) acc = append_dyn_vec(acc, out);
+    return make_dyn_val(acc, ViewKind::Vector, ViewKind::Flat, 1, false, 0);
+  }
+  vector<ValueId> parts;
+  int64_t total = 0;
+  for (const Val& out : outs) {
+    if (out.static_len() == 0) continue;
+    parts.push_back(as_real(out));
+    total += out.static_len();
   }
   Val r = make_vec_val(ViewKind::Vector, total);
   if (total == 0) {
@@ -12876,16 +12904,8 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
         // alone folds when it is lowered.
         std::vector<CallbackArgLayout> dyn_args;
         for (const CallbackArg& a : args) {
-          if (a.is_dyn) {
-            CallbackArgLayout dl;
-            dl.is_dyn = true;
-            dl.rank = a.rank;
-            dl.matrix_leaf = a.matrix_leaf;
-            dl.is_int = a.is_int;
-            dl.active = a.is_param;
-            dyn_args.push_back(dl);
-            continue;
-          }
+          if (a.is_dyn)
+            refuse("dynamic callback arguments are not supported yet");
           if ((a.is_int && !a.is_param) || binds_as_constant(a)) continue;
           (a.is_param ? n_th : n_xr) += a.len;
         }
@@ -12929,33 +12949,8 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
         for (size_t k = 0; k < args.size(); ++k) {
           const CallbackArg& a = args[k];
           const mir::UnsizedView& view = f.arg_views[k + lead];
-          if (a.is_dyn) {
-            if (a.rank < 1 || a.rank > 4)
-              refuse("dynamic callback argument rank must be in 1..4");
-            Type dt = Type::dyn(a.rank, a.is_int ? Elem::I32 : Elem::F64);
-            if (a.matrix_leaf) dt.flags |= kMatrixLeaf;
-            const bool act = a.is_param && !a.is_int;
-            const ValueId dv = b.param(dt, act, act);
-            ins.push_back(LiveIn{f.arg_names[k + lead], kDyn, act, act});
-            ViewKind ekind = ViewKind::Array;
-            ViewKind eleaf = ViewKind::Flat;
-            if (view.depth == 0) {
-              ekind = view.leaf == UnsizedLeaf::Matrix ? ViewKind::Matrix
-                      : view.leaf == UnsizedLeaf::RowVector
-                          ? ViewKind::RowVector
-                          : ViewKind::Vector;
-            } else {
-              eleaf = view.leaf == UnsizedLeaf::Matrix ? ViewKind::Matrix
-                      : view.leaf == UnsizedLeaf::RowVector
-                          ? ViewKind::RowVector
-                      : view.leaf == UnsizedLeaf::Vector ? ViewKind::Vector
-                                                         : ViewKind::Flat;
-            }
-            Val v = L.make_dyn_val(dv, ekind, eleaf, a.rank, a.is_int,
-                                   ekind == ViewKind::Array ? a.rank : 0);
-            push_arg(std::move(v), act);
-            continue;
-          }
+          if (a.is_dyn)
+            refuse("dynamic callback arguments are not supported yet");
           if (a.is_int && !a.is_param) {
             push_arg(make_known_callback_int(a, view, false), false);
             continue;

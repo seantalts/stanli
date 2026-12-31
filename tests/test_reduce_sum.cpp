@@ -1110,38 +1110,55 @@ int main() {
   expect_true("the two propto spellings differ by a nonzero constant",
               std::fabs(normalizer) > 1.0);
 
-  // P3-B/C: 4-thread ReduceSumSpec::DynWindow per-child dyn_slot isolation
-  //         and deterministic chunk-order adjoint merge.
+  // P3-B/C: 4-thread ReduceSumSpec::DynWindow with variable chunk lengths,
+  //         mixed static shared + dynamic window args, deterministic chunk
+  //         merge, and central finite-difference gradient oracle.
   {
     using namespace stanli::ir;
-    Module cm;
-    Builder cb(cm);
-    const uint32_t cfn = cb.begin_function(FunctionRole::Callback);
-    const ValueId cx = cb.param(Type::vec(2), true, true);
-    const ValueId c0 = cb.extract(cx, {cb.constant_i32(0)});
-    const ValueId c1 = cb.extract(cx, {cb.constant_i32(1)});
-    cb.set_results(std::vector<ValueId>{
-        cb.binary(BinaryOp::Add, cb.binary(BinaryOp::Mul, c0, c0),
-                  cb.binary(BinaryOp::Mul, cb.constant(3.0), c1))});
-    lower_to_core(cm);
-    auto prog = std::make_shared<StanLirProgram>();
-    prog->module = std::make_shared<Module>(std::move(cm));
-    prog->ad = build_reverse_ad(*const_cast<Module*>(prog->module.get()), cfn);
-    prog->kind = ProgramKind::Callback;
-    prog->ins = {LiveIn{"x", 2, true, true}};
-    prog->outs = {LiveOut{"y", 1, false}};
-
+    const int chunk_lens[4] = {1, 3, 2, 2};
+    const int chunk_offs[4] = {0, 1, 4, 6};
     auto spec = std::make_shared<ReduceSumSpec>();
     for (int ch = 0; ch < 4; ++ch) {
+      const int clen = chunk_lens[ch];
+      Module cm;
+      Builder cb(cm);
+      const uint32_t cfn = cb.begin_function(FunctionRole::Callback);
+      const ValueId cx = cb.param(Type::vec(clen), true, true);
+      const ValueId cscale = cb.param(Type::scalar(), true, true);
+      ValueId acc = cb.constant(0.0);
+      for (int i = 0; i < clen; ++i) {
+        const ValueId xi = cb.extract(cx, {cb.constant_i32(i)});
+        const ValueId term =
+            cb.binary(BinaryOp::Add, cb.binary(BinaryOp::Mul, xi, xi),
+                      cb.binary(BinaryOp::Mul, cscale, xi));
+        acc = cb.binary(BinaryOp::Add, acc, term);
+      }
+      cb.set_results(std::vector<ValueId>{acc});
+      lower_to_core(cm);
+      auto prog = std::make_shared<StanLirProgram>();
+      prog->module = std::make_shared<Module>(std::move(cm));
+      prog->ad =
+          build_reverse_ad(*const_cast<Module*>(prog->module.get()), cfn);
+      prog->kind = ProgramKind::Callback;
+      prog->ins = {LiveIn{"x", clen, true, true},
+                   LiveIn{"scale", 1, true, true}};
+      prog->outs = {LiveOut{"y", 1, false}};
+
       ReduceSumSpec::Child child;
       child.program = prog;
       ReduceSumSpec::DynWindow dw;
       dw.input = 0;
       dw.dyn_slot = 0;
-      dw.offset = ch * 2;
-      dw.len = 2;
+      dw.offset = chunk_offs[ch];
+      dw.len = clen;
       dw.active = true;
       child.dyn_windows.push_back(dw);
+      ReduceSumSpec::Window sw;
+      sw.input = 1;
+      sw.offset = 0;
+      sw.len = 1;
+      sw.active = true;
+      child.windows.push_back(sw);
       spec->children.push_back(std::move(child));
     }
 
@@ -1149,32 +1166,39 @@ int main() {
     Builder pb(pm);
     const uint32_t pfn = pb.begin_function(FunctionRole::LogProb);
     const ValueId px = pb.param(Type::vec(8), true, true);
+    const ValueId pscale = pb.param(Type::scalar(), true, true);
     KernelSite rs;
     const bool bound =
-        bind_kernel_site(stanli::OP_REDUCE_SUM, 0, {8}, 1, {}, spec, &rs);
+        bind_kernel_site(stanli::OP_REDUCE_SUM, 0, {8, 1}, 1, {}, spec, &rs);
     expect_true("DynWindow bind OP_REDUCE_SUM", bound);
     if (bound) {
-      rs.adjoint_mask = 1u;
+      rs.adjoint_mask = 3u;
       const uint32_t sid = pb.add_site(rs);
-      pb.target_add(pb.call_kernel(sid, {px}, {Type::scalar()})[0]);
+      pb.target_add(pb.call_kernel(sid, {px, pscale}, {Type::scalar()})[0]);
       const AdResult pad = build_reverse_ad(pm, pfn);
       InterpRunner runner(pm, pad, pfn);
       ReduceExecutionContext ctx(4);
       runner.set_reduce_context(&ctx);
-      const double xv[8] = {1.0, 2.0, -1.0, 0.5, 3.0, -2.0, 0.25, 4.0};
-      double gv[8] = {};
+      double xv[9] = {1.0, 2.0, -1.0, 0.5, 3.0, -2.0, 0.25, 4.0, 1.75};
+      double gv[9] = {};
       const double lp = runner.gradient(xv, 1.0, gv);
-      double want_lp = 0.0;
-      for (int ch = 0; ch < 4; ++ch)
-        want_lp += xv[ch * 2] * xv[ch * 2] + 3.0 * xv[ch * 2 + 1];
-      expect_true("DynWindow 4-thread lp exact",
-                  std::fabs(lp - want_lp) < 1e-12);
-      for (int ch = 0; ch < 4; ++ch) {
-        expect_true("DynWindow 4-thread grad even",
-                    std::fabs(gv[ch * 2] - 2.0 * xv[ch * 2]) < 1e-12);
-        expect_true("DynWindow 4-thread grad odd",
-                    std::fabs(gv[ch * 2 + 1] - 3.0) < 1e-12);
+      const double eps = 1e-6;
+      for (int i = 0; i < 9; ++i) {
+        double xp[9], xm[9];
+        std::memcpy(xp, xv, sizeof(xv));
+        std::memcpy(xm, xv, sizeof(xv));
+        xp[i] += eps;
+        xm[i] -= eps;
+        const double fd =
+            (runner.forward_double(xp) - runner.forward_double(xm)) /
+            (2.0 * eps);
+        expect_true("DynWindow mixed+var FD grad",
+                    std::fabs(gv[i] - fd) < 1e-7);
       }
+      double want_lp = 0.0;
+      for (int i = 0; i < 8; ++i) want_lp += xv[i] * xv[i] + xv[8] * xv[i];
+      expect_true("DynWindow 4-thread mixed+var lp exact",
+                  std::fabs(lp - want_lp) < 1e-12);
     }
   }
 
