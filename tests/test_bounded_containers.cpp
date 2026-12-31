@@ -2496,6 +2496,42 @@ void test_option2_acceptance() {
                  check_close("r1_gp_tiny_ls lp", e.lp, 3.0 * 2.25, 1e-12);
                  check_close("r1_gp_tiny_ls dsigma", e.grad[3], 9.0, 1e-12);
                });
+    // Subnormal rho=1e-160 makes rho^2 nonzero (~1e-320) while -0.5/rho^2 == -Inf.
+    check_eval("r2_gp_subnormal_ls", R"(
+      data { int k; }
+      parameters { vector[3] x; real sigma; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        target += sum(gp_exp_quad_cov(to_array_1d(x[1:kk]), sigma, 1e-160));
+      }
+    )",
+               R"({"k": 3})", {0.0, 1.0, 2.0, 1.5, 0.0}, [](const Eval& e) {
+                 check_close("r2_gp_subnormal_ls lp", e.lp, 3.0 * 2.25, 1e-12);
+                 check_close("r2_gp_subnormal_ls dx0", e.grad[0], 0.0, 1e-12);
+                 check_close("r2_gp_subnormal_ls dx1", e.grad[1], 0.0, 1e-12);
+                 check_close("r2_gp_subnormal_ls dx2", e.grad[2], 0.0, 1e-12);
+                 check_close("r2_gp_subnormal_ls dsigma", e.grad[3], 9.0, 1e-12);
+               });
+    // Empty ordered_logistic (array[0] int, vector[0], cutpoints) returns 0
+    // for both lpmf and lupmf while still validating cutpoints.
+    for (const char* fn : {"ordered_logistic_lpmf", "ordered_logistic_lupmf"}) {
+      const std::string src = std::string(R"(
+        data { int k; }
+        parameters { vector[2] eta; real fk; }
+        model {
+          int kk = 0;
+          while (kk < k && fk > -1e9) kk += 1;
+          array[kk] int y;
+          target += )") + fn + R"((y | eta[1:kk], [-0.5, 0.5]');
+        }
+      )";
+      check_eval(std::string("r2_ol_empty_") + fn, src, R"({"k": 0})",
+                 {0.0, 0.0, 0.0}, [](const Eval& e) {
+                   check_close("r2_ol_empty lp", e.lp, 0.0, 1e-12);
+                   check_close("r2_ol_empty g0", e.grad[0], 0.0, 1e-12);
+                 });
+    }
     // R1 P2 #3: rectangular and empty trace.
     check_eval("r1_trace_rect", R"(
       data { int r; int c; }

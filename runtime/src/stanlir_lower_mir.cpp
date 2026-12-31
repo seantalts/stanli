@@ -12400,26 +12400,33 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
               b_, b_.cmp(CmpOp::Eq, i, j),
               [&]() { return b_.dyn_store(acc, {i, j}, a2); },
               [&]() {
-                // When rho^2 underflows to 0.0 (e.g. length_scale=1e-200),
-                // avoid computing -0.5/rho^2 * d^2 so reverse-mode AD never
-                // forms 0.0 * -Inf = NaN on x.
+                // When rho^2 underflows to 0.0 (e.g. rho=1e-200) or -0.5/rho^2
+                // overflows to -Inf (e.g. subnormal rho=1e-160), branch before
+                // multiplying by d^2 so AD never forms 0.0 * -Inf = NaN on x.
                 const ValueId kv = if_one(
                     b_, rho2_zero, [&]() { return b_.constant(0.0); },
                     [&]() {
                       const ValueId inv_2r2 =
                           b_.binary(BinaryOp::Div, b_.constant(-0.5), rho2);
-                      const ValueId d =
-                          b_.binary(BinaryOp::Sub, b_.dyn_load(x.v, {i}),
-                                    b_.dyn_load(x.v, {j}));
-                      const ValueId arg =
-                          b_.binary(BinaryOp::Mul, inv_2r2,
-                                    b_.binary(BinaryOp::Mul, d, d));
+                      const ValueId inv_bad = b_.unary(
+                          UnaryOp::Not,
+                          b_.cmp(CmpOp::Gt, inv_2r2, b_.constant(-INFINITY)));
                       return if_one(
-                          b_, b_.cmp(CmpOp::Lt, arg, b_.constant(-746.0)),
-                          [&]() { return b_.constant(0.0); },
+                          b_, inv_bad, [&]() { return b_.constant(0.0); },
                           [&]() {
-                            return b_.binary(BinaryOp::Mul, a2,
-                                             b_.unary(UnaryOp::Exp, arg));
+                            const ValueId d =
+                                b_.binary(BinaryOp::Sub, b_.dyn_load(x.v, {i}),
+                                          b_.dyn_load(x.v, {j}));
+                            const ValueId arg =
+                                b_.binary(BinaryOp::Mul, inv_2r2,
+                                          b_.binary(BinaryOp::Mul, d, d));
+                            return if_one(
+                                b_, b_.cmp(CmpOp::Lt, arg, b_.constant(-746.0)),
+                                [&]() { return b_.constant(0.0); },
+                                [&]() {
+                                  return b_.binary(BinaryOp::Mul, a2,
+                                                   b_.unary(UnaryOp::Exp, arg));
+                                });
                           });
                     });
                 return b_.dyn_store(acc, {i, j}, kv);
@@ -12996,13 +13003,16 @@ optional<Val> Lowerer::try_dyn_density(const Expr& e, const DensitySpec* spec,
     const auto log1m_inv_logit = [&](ValueId z) {
       return b_.unary(UnaryOp::Neg, b_.unary(UnaryOp::Log1pExp, z));
     };
-    const auto one_ol = [&](ValueId yi, ValueId etai) -> ValueId {
+    const auto check_eta_finite = [&](ValueId etai) {
       const ValueId eta_bad = b_.unary(
           UnaryOp::Not, b_.cmp(CmpOp::Lt, b_.unary(UnaryOp::Fabs, etai),
                                b_.constant(INFINITY)));
       reject_if_args(b_, eta_bad, MessageError::Domain,
                      {dnm + ": Location parameter is ", ", but must be finite"},
                      {etai});
+    };
+    const auto one_ol = [&](ValueId yi, ValueId etai) -> ValueId {
+      check_eta_finite(etai);
       const ValueId bad_y = b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Lt, yi, c1()),
                                       b_.cmp(CmpOp::Gt, yi, K));
       reject_if_args(b_, bad_y, MessageError::Domain,
@@ -13068,6 +13078,8 @@ optional<Val> Lowerer::try_dyn_density(const Expr& e, const DensitySpec* spec,
                      MessageError::InvalidArgument,
                      {dnm + ": y and eta dimensions must match"});
     }
+    // Validate scalar eta even when y is empty (and before propto pruning).
+    if (eta_sc) check_eta_finite(materialize(to_real(eta)));
     const ValueId lp =
         bounded_1d_loop(b_, b_.constant(0.0), n, [&](ValueId i, ValueId acc) {
           const ValueId yi = y_sc ? materialize(y) : b_.dyn_load(y.v, {i});
