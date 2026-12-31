@@ -2195,6 +2195,7 @@ class Lowerer {
   // --- values
   ValueId concat_real_vals(const vector<Val>& parts, bool single_raw);
   ValueId materialize(const Val& x);
+  Val complex_linalg(const Expr& e);
   ValueId as_real(const Val& x);
   ValueId as_i1(const Val& x);
   Val to_real(Val x);
@@ -9899,6 +9900,116 @@ Val Lowerer::stdlib_intrinsic_call(const Expr& e) {
              " arguments");
 }
 
+Val Lowerer::complex_linalg(const Expr& e) {
+  if (e.args.size() < 4)
+    refuse("FnComplexLinalg: expected opcode, variant, and inputs");
+  const int32_t kind = static_cast<int32_t>(e.args[0].lit_i);
+  const uint8_t variant = static_cast<uint8_t>(e.args[1].lit_i);
+  vector<Val> ins;
+  ins.reserve(e.args.size() - 2);
+  uint8_t adj_mask = 0;
+  for (size_t k = 2; k < e.args.size(); ++k) {
+    ins.push_back(to_real(expr(e.args[k])));
+    if (!ins.back().is_int && autodiff(e.args[k]))
+      adj_mask |= static_cast<uint8_t>(1u << (k - 2));
+  }
+  auto rows_of = [&](const Val& v) -> int64_t {
+    if (v.kind == ViewKind::Matrix) return v.static_rows();
+    if (v.kind == ViewKind::RowVector) return 1;
+    return v.static_len();
+  };
+  auto cols_of = [&](const Val& v) -> int64_t {
+    if (v.kind == ViewKind::Matrix) return v.static_cols();
+    if (v.kind == ViewKind::RowVector) return v.static_len();
+    return 1;
+  };
+  uint16_t opcode = 0;
+  vector<int32_t> idata;
+  int64_t out_len = 0;
+  switch (kind) {
+    case 0: {  // OP_COMPLEX_FFT
+      if (ins.size() != 2) refuse("FnComplexLinalg(fft): expected 2 inputs");
+      const int64_t r = rows_of(ins[0]), c = cols_of(ins[0]);
+      opcode = OP_COMPLEX_FFT;
+      idata = {(int32_t)r, (int32_t)c};
+      out_len = 2 * r * c;
+      break;
+    }
+    case 1: {  // OP_COMPLEX_MDIVIDE_RIGHT
+      if (ins.size() != 4)
+        refuse("FnComplexLinalg(mdivide_right): expected 4 inputs");
+      const int64_t br = rows_of(ins[0]), bc = cols_of(ins[0]);
+      const int64_t ar = rows_of(ins[2]), ac = cols_of(ins[2]);
+      if (ar != ac || bc != ar)
+        refuse("mdivide_right: incompatible matrix dimensions");
+      if ((variant & 0x01u) == 0) adj_mask &= static_cast<uint8_t>(~(1u << 1));
+      if ((variant & 0x02u) == 0) adj_mask &= static_cast<uint8_t>(~(1u << 3));
+      opcode = OP_COMPLEX_MDIVIDE_RIGHT;
+      idata = {(int32_t)br, (int32_t)bc, (int32_t)ar, (int32_t)ac};
+      out_len = 2 * br * bc;
+      break;
+    }
+    case 2: {  // OP_SOLVE_SYLVESTER
+      if (ins.size() != 6)
+        refuse("FnComplexLinalg(solve_sylvester): expected 6 inputs");
+      const int64_t ar = rows_of(ins[0]), ac = cols_of(ins[0]);
+      const int64_t br = rows_of(ins[2]), bc = cols_of(ins[2]);
+      const int64_t cr = rows_of(ins[4]), cc = cols_of(ins[4]);
+      if (ar != ac || br != bc || cr != ar || cc != br)
+        refuse("solve_sylvester: incompatible matrix dimensions");
+      opcode = OP_SOLVE_SYLVESTER;
+      idata = {(int32_t)ar, (int32_t)ac, (int32_t)br,
+               (int32_t)bc, (int32_t)cr, (int32_t)cc};
+      out_len = 2 * cr * cc;
+      break;
+    }
+    case 3:  // OP_COMPLEX_SCHUR
+    case 4:  // OP_COMPLEX_EIGEN
+    case 5:  // OP_COMPLEX_EIGEN_SYM
+    {
+      if (ins.size() != 2) refuse("FnComplexLinalg(decomp): expected 2 inputs");
+      const int64_t r = rows_of(ins[0]), c = cols_of(ins[0]);
+      if (r != 0 && c != 0 && r != c)
+        refuse("complex decomposition: matrix must be square");
+      const uint8_t mode = variant & 0x03u;
+      if (kind == 3) {
+        opcode = OP_COMPLEX_SCHUR;
+        out_len = (mode == 0 ? 4 : 2) * r * c;
+      } else {
+        opcode = (kind == 4) ? OP_COMPLEX_EIGEN : OP_COMPLEX_EIGEN_SYM;
+        out_len =
+            (mode == 0) ? (2 * r * c + 2 * r) : (mode == 1 ? 2 * r : 2 * r * c);
+      }
+      if ((variant & 0x04u) != 0) adj_mask &= 0x01u;
+      idata = {(int32_t)r, (int32_t)c};
+      break;
+    }
+    case 6: {  // OP_COMPLEX_SVD
+      if (ins.size() != 2) refuse("FnComplexLinalg(svd): expected 2 inputs");
+      const int64_t m = rows_of(ins[0]), n = cols_of(ins[0]);
+      const int64_t k = std::min(m, n);
+      const uint8_t mode = variant & 0x03u;
+      opcode = OP_COMPLEX_SVD;
+      idata = {(int32_t)m, (int32_t)n};
+      if (mode == 0)
+        out_len = 2 * m * k + k + 2 * n * k;
+      else if (mode == 1)
+        out_len = k;
+      else if (mode == 2)
+        out_len = 2 * m * k;
+      else
+        out_len = 2 * n * k;
+      break;
+    }
+    default:
+      refuse("FnComplexLinalg: unknown opcode kind");
+  }
+  Val out;
+  out.kind = ViewKind::Vector;
+  out.set_cap_len(out_len);
+  return kernel(opcode, ins, out, variant, adj_mask, std::move(idata), e.name);
+}
+
 Val Lowerer::complex_scalar(const Expr& e) {
   if (e.args.size() != 3 && e.args.size() != 5)
     refuse("FnComplexScalar: expected 3 or 5 arguments");
@@ -11452,6 +11563,7 @@ Val Lowerer::call(const Expr& e) {
     if (e.name == "FnMakeArray" || e.name == "FnMakeRowVec")
       return make_array(e);
     if (e.name == "FnComplexScalar") return complex_scalar(e);
+    if (e.name == "FnComplexLinalg") return complex_linalg(e);
     if (e.name == "FnLength" && e.args.size() == 1)
       return eval_shape_query(
           *shaped_builtin_spec("size", 1, BuiltinShapePolicy::ShapeQuery),

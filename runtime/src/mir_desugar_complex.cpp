@@ -616,6 +616,267 @@ class Desugarer {
                    rv)};
   }
 
+  // ---- Native pure-double complex linalg kernel dispatch -------------------
+
+  Expr call_cx_linalg(int kind, int variant, std::vector<Expr> real_args,
+                      std::vector<Stmt>& out) {
+    std::vector<Expr> args;
+    args.reserve(2 + real_args.size());
+    args.push_back(mk_int(kind));
+    args.push_back(mk_int(variant));
+    for (Expr& a : real_args) args.push_back(std::move(a));
+    return force_bind(mk_call("FnComplexLinalg", std::move(args),
+                              {0, UnsizedLeaf::Vector}, Expr::Lib::Internal),
+                      out);
+  }
+
+  Expr slice_cx_mat(const Expr& packed, Expr off1, Expr len, Expr r, Expr c) {
+    return mk_call(
+        "to_matrix",
+        {mk_call("segment", {packed, std::move(off1), std::move(len)},
+                 {0, UnsizedLeaf::Vector}),
+         std::move(r), std::move(c)},
+        {0, UnsizedLeaf::Matrix});
+  }
+
+  Expr slice_cx_vec(const Expr& packed, Expr off1, Expr len) {
+    return mk_call("segment", {packed, std::move(off1), std::move(len)},
+                   {0, UnsizedLeaf::Vector});
+  }
+
+  Expr slice_cx_rv(const Expr& packed, Expr off1, Expr len) {
+    return mk_call(
+        "to_row_vector",
+        {mk_call("segment", {packed, std::move(off1), std::move(len)},
+                 {0, UnsizedLeaf::Vector})},
+        {0, UnsizedLeaf::RowVector});
+  }
+
+  Expr zero_mat_expr(Expr r, Expr c) {
+    return mk_call("rep_matrix", {mk_real(0.0), std::move(r), std::move(c)},
+                   {0, UnsizedLeaf::Matrix});
+  }
+
+  Expr zero_vec_expr(Expr n) {
+    return mk_call("rep_vector", {mk_real(0.0), std::move(n)},
+                   {0, UnsizedLeaf::Vector});
+  }
+
+  Expr zero_rv_expr(Expr n) {
+    return mk_call("rep_row_vector", {mk_real(0.0), std::move(n)},
+                   {0, UnsizedLeaf::RowVector});
+  }
+
+  void assign_expr_target(const Expr& tgt, Expr val, std::vector<Stmt>& out) {
+    if (tgt.kind == Expr::Var) {
+      out.push_back(mk_assign(tgt.name, {}, std::move(val)));
+      return;
+    }
+    if (tgt.kind == Expr::Indexed && !tgt.args.empty() &&
+        tgt.args[0].kind == Expr::Var) {
+      std::vector<Expr> idxs(tgt.args.begin() + 1, tgt.args.end());
+      out.push_back(
+          mk_assign(tgt.args[0].name, std::move(idxs), std::move(val)));
+      return;
+    }
+    throw CompileError("unsupported tuple assignment target in complex call");
+  }
+
+  Pair emit_cx_mdivide_right(const Expr& b_expr, const Expr& a_expr,
+                             UnsizedView rv, std::vector<Stmt>& out) {
+    const bool b_cx = is_complex_expr(b_expr);
+    const bool a_cx = is_complex_expr(a_expr);
+    const int variant = (b_cx ? 1 : 0) | (a_cx ? 2 : 0);
+    Pair ab = bind_pair(desugar_complex_expr(b_expr, out), out);
+    Pair bb = bind_pair(desugar_complex_expr(a_expr, out), out);
+    const bool data = ab.re.data_only && (!b_cx || ab.im.data_only) &&
+                      bb.re.data_only && (!a_cx || bb.im.data_only);
+    const bool is_rv = rv.leaf == UnsizedLeaf::RowVector;
+    Expr br = is_rv ? mk_int(1) : bind_temp(mk_unary("rows", ab.re, kInt), out);
+    Expr bc = bind_temp(mk_unary("cols", ab.re, kInt), out);
+    Expr ar = bind_temp(mk_unary("rows", bb.re, kInt), out);
+    Expr ac = bind_temp(mk_unary("cols", bb.re, kInt), out);
+    // Validate square A and cols(b) == rows(A) before empty shortcuts.
+    out.push_back(
+        mk_if(mk_logic(Expr::EOr, mk_bin("NEquals__", ar, ac, kInt),
+                       mk_bin("NEquals__", bc, ar, kInt)),
+              {mk_fatal_error(
+                  "mdivide_right: incompatible matrix dimensions for complex "
+                  "division")}));
+    Expr len = is_rv ? bc : bind_temp(mk_bin("Times__", br, bc, kInt), out);
+    Pair res =
+        declare_pair("d",
+                     sized_type_for(rv, is_rv ? std::vector<Expr>{bc}
+                                              : std::vector<Expr>{br, bc}),
+                     rv, data, out);
+    std::vector<Stmt> b_empty, b_solve;
+    assign_pair(res,
+                is_rv ? Pair{zero_rv_expr(bc), zero_rv_expr(bc)}
+                      : Pair{zero_mat_expr(br, bc), zero_mat_expr(br, bc)},
+                b_empty);
+    Expr p = call_cx_linalg(
+        1, variant, {ab.re, b_cx ? ab.im : ab.re, bb.re, a_cx ? bb.im : bb.re},
+        b_solve);
+    Expr off_im = mk_bin("Plus__", len, mk_int(1), kInt);
+    Pair sliced = is_rv ? Pair{slice_cx_rv(p, mk_int(1), len),
+                               slice_cx_rv(p, off_im, len)}
+                        : Pair{slice_cx_mat(p, mk_int(1), len, br, bc),
+                               slice_cx_mat(p, off_im, len, br, bc)};
+    assign_pair(res, std::move(sliced), b_solve);
+    out.push_back(mk_if(mk_bin("Equals__", len, mk_int(0), kInt),
+                        std::move(b_empty), std::move(b_solve)));
+    return res;
+  }
+
+  Pair emit_cx_fft(int variant, const Expr& x_expr, UnsizedView rv,
+                   std::vector<Stmt>& out) {
+    const bool is_2d = (variant >= 2);
+    Pair x = bind_pair(desugar_complex_expr(x_expr, out), out);
+    const bool data = x.re.data_only && x.im.data_only;
+    Expr r = bind_temp(mk_unary("rows", x.re, kInt), out);
+    Expr c = is_2d ? bind_temp(mk_unary("cols", x.re, kInt), out) : mk_int(1);
+    Expr len = is_2d ? bind_temp(mk_bin("Times__", r, c, kInt), out) : r;
+    Pair res = declare_pair("ff",
+                            sized_type_for(rv, is_2d ? std::vector<Expr>{r, c}
+                                                     : std::vector<Expr>{r}),
+                            rv, data, out);
+    std::vector<Stmt> b_empty, b_solve;
+    assign_pair(res,
+                is_2d ? Pair{zero_mat_expr(r, c), zero_mat_expr(r, c)}
+                      : Pair{zero_vec_expr(r), zero_vec_expr(r)},
+                b_empty);
+    Expr p = call_cx_linalg(0, variant, {x.re, x.im}, b_solve);
+    Expr off_im = mk_bin("Plus__", len, mk_int(1), kInt);
+    Pair sliced = is_2d ? Pair{slice_cx_mat(p, mk_int(1), len, r, c),
+                               slice_cx_mat(p, off_im, len, r, c)}
+                        : Pair{slice_cx_vec(p, mk_int(1), len),
+                               slice_cx_vec(p, off_im, len)};
+    assign_pair(res, std::move(sliced), b_solve);
+    out.push_back(mk_if(mk_bin("Equals__", len, mk_int(0), kInt),
+                        std::move(b_empty), std::move(b_solve)));
+    return res;
+  }
+
+  Pair emit_cx_sylvester(const Expr& a_expr, const Expr& b_expr,
+                         const Expr& c_expr, UnsizedView rv,
+                         std::vector<Stmt>& out) {
+    Pair a = bind_pair(desugar_complex_expr(a_expr, out), out);
+    Pair b = bind_pair(desugar_complex_expr(b_expr, out), out);
+    Pair c = bind_pair(desugar_complex_expr(c_expr, out), out);
+    const bool data = a.re.data_only && a.im.data_only && b.re.data_only &&
+                      b.im.data_only && c.re.data_only && c.im.data_only;
+    Expr ar = bind_temp(mk_unary("rows", a.re, kInt), out);
+    Expr ac = bind_temp(mk_unary("cols", a.re, kInt), out);
+    Expr br = bind_temp(mk_unary("rows", b.re, kInt), out);
+    Expr bc = bind_temp(mk_unary("cols", b.re, kInt), out);
+    Expr cr = bind_temp(mk_unary("rows", c.re, kInt), out);
+    Expr cc = bind_temp(mk_unary("cols", c.re, kInt), out);
+    Expr bad = mk_logic(Expr::EOr,
+                        mk_logic(Expr::EOr, mk_bin("NEquals__", ar, ac, kInt),
+                                 mk_bin("NEquals__", br, bc, kInt)),
+                        mk_logic(Expr::EOr, mk_bin("NEquals__", cr, ar, kInt),
+                                 mk_bin("NEquals__", cc, br, kInt)));
+    out.push_back(mk_if(
+        std::move(bad),
+        {mk_fatal_error("solve_sylvester: incompatible matrix dimensions")}));
+    Expr len = bind_temp(mk_bin("Times__", cr, cc, kInt), out);
+    Pair res = declare_pair("sy", sized_type_for(rv, {cr, cc}), rv, data, out);
+    std::vector<Stmt> b_empty, b_solve;
+    assign_pair(res, {zero_mat_expr(cr, cc), zero_mat_expr(cr, cc)}, b_empty);
+    Expr p =
+        call_cx_linalg(2, 0, {a.re, a.im, b.re, b.im, c.re, c.im}, b_solve);
+    Expr off_im = mk_bin("Plus__", len, mk_int(1), kInt);
+    assign_pair(res,
+                {slice_cx_mat(p, mk_int(1), len, cr, cc),
+                 slice_cx_mat(p, off_im, len, cr, cc)},
+                b_solve);
+    out.push_back(mk_if(mk_bin("Equals__", len, mk_int(0), kInt),
+                        std::move(b_empty), std::move(b_solve)));
+    return res;
+  }
+
+  Pair emit_cx_decomp_single(int kind, int mode, const Expr& m_expr,
+                             UnsizedView rv, std::vector<Stmt>& out) {
+    // Only Schur (kind=3) and Eigen (kind=4) honor kDecompInputReal (bit 2).
+    const bool in_real = (kind == 3 || kind == 4) && !is_complex_expr(m_expr);
+    const int variant = mode | (in_real ? 4 : 0);
+    Pair x = bind_pair(desugar_complex_expr(m_expr, out), out);
+    const bool data = x.re.data_only && (in_real || x.im.data_only);
+    Expr r = bind_temp(mk_unary("rows", x.re, kInt), out);
+    Expr c = bind_temp(mk_unary("cols", x.re, kInt), out);
+    Expr empty =
+        bind_temp(mk_logic(Expr::EOr, mk_bin("Equals__", r, mk_int(0), kInt),
+                           mk_bin("Equals__", c, mk_int(0), kInt)),
+                  out);
+    out.push_back(mk_if(
+        mk_logic(Expr::EAnd, mk_unary("PNot__", empty, kInt),
+                 mk_bin("NEquals__", r, c, kInt)),
+        {mk_fatal_error("complex decomposition: matrix must be square")}));
+    const bool is_vec = (rv.leaf == UnsizedLeaf::Vector);
+    const bool preserve_rect_empty = (kind == 3);
+    Expr out_r =
+        is_vec
+            ? r
+            : (preserve_rect_empty ? r : mk_ternary(empty, mk_int(0), r, kInt));
+    Expr out_c =
+        preserve_rect_empty ? c : mk_ternary(empty, mk_int(0), c, kInt);
+    Pair res = declare_pair(
+        "dc",
+        sized_type_for(rv, is_vec ? std::vector<Expr>{out_r}
+                                  : std::vector<Expr>{out_r, out_c}),
+        rv, data, out);
+    std::vector<Stmt> b_empty, b_solve;
+    assign_pair(
+        res,
+        is_vec ? Pair{zero_vec_expr(mk_int(0)), zero_vec_expr(mk_int(0))}
+               : Pair{zero_mat_expr(out_r, out_c), zero_mat_expr(out_r, out_c)},
+        b_empty);
+    Expr p =
+        call_cx_linalg(kind, variant, {x.re, in_real ? x.re : x.im}, b_solve);
+    Expr len = is_vec ? r : bind_temp(mk_bin("Times__", r, r, kInt), b_solve);
+    Expr off_im = mk_bin("Plus__", len, mk_int(1), kInt);
+    Pair sliced = is_vec ? Pair{slice_cx_vec(p, mk_int(1), len),
+                                slice_cx_vec(p, off_im, len)}
+                         : Pair{slice_cx_mat(p, mk_int(1), len, r, r),
+                                slice_cx_mat(p, off_im, len, r, r)};
+    assign_pair(res, std::move(sliced), b_solve);
+    out.push_back(mk_if(empty, std::move(b_empty), std::move(b_solve)));
+    return res;
+  }
+
+  Pair emit_cx_svd_uv(int mode, const Expr& m_expr, UnsizedView rv,
+                      std::vector<Stmt>& out) {
+    const bool is_u = (mode == 2);
+    Pair x = bind_pair(desugar_complex_expr(m_expr, out), out);
+    const bool data = x.re.data_only && x.im.data_only;
+    Expr m = bind_temp(mk_unary("rows", x.re, kInt), out);
+    Expr n = bind_temp(mk_unary("cols", x.re, kInt), out);
+    Expr empty =
+        bind_temp(mk_logic(Expr::EOr, mk_bin("Equals__", m, mk_int(0), kInt),
+                           mk_bin("Equals__", n, mk_int(0), kInt)),
+                  out);
+    Expr k =
+        bind_temp(mk_ternary(mk_bin("Less__", m, n, kInt), m, n, kInt), out);
+    Expr rows_out = mk_ternary(empty, mk_int(0), is_u ? m : n, kInt);
+    Expr cols_out = mk_ternary(empty, mk_int(0), k, kInt);
+    Pair res = declare_pair("sv", sized_type_for(rv, {rows_out, cols_out}), rv,
+                            data, out);
+    std::vector<Stmt> b_empty, b_solve;
+    assign_pair(res,
+                {zero_mat_expr(mk_int(0), mk_int(0)),
+                 zero_mat_expr(mk_int(0), mk_int(0))},
+                b_empty);
+    Expr p = call_cx_linalg(6, mode, {x.re, x.im}, b_solve);
+    Expr len = bind_temp(mk_bin("Times__", is_u ? m : n, k, kInt), b_solve);
+    Expr off_im = mk_bin("Plus__", len, mk_int(1), kInt);
+    assign_pair(res,
+                {slice_cx_mat(p, mk_int(1), len, is_u ? m : n, k),
+                 slice_cx_mat(p, off_im, len, is_u ? m : n, k)},
+                b_solve);
+    out.push_back(mk_if(empty, std::move(b_empty), std::move(b_solve)));
+    return res;
+  }
+
   // ---- Native C99/Kahan complex scalar kernel dispatch ---------------------
 
   Pair call_cx_scalar(ComplexScalarOp op, std::vector<Expr> real_args,
@@ -807,64 +1068,49 @@ class Desugarer {
     }
 
     if (fn == "Divide__" && e.args.size() == 2) {
+      // Complex matrix right-division A * B^{-1} (matrix/matrix or
+      // row_vector/matrix) via OP_COMPLEX_MDIVIDE_RIGHT.
+      const UnsizedView av = to_real_view(e.args[0].unsized);
+      const UnsizedView bv = to_real_view(e.args[1].unsized);
+      const bool a_scalar = av.depth == 0 && (av.leaf == UnsizedLeaf::Real ||
+                                              av.leaf == UnsizedLeaf::Int);
+      if (!a_scalar && bv.depth == 0 && bv.leaf == UnsizedLeaf::Matrix) {
+        return emit_cx_mdivide_right(e.args[0], e.args[1], rv, out);
+      }
       Pair a = desugar_complex_expr(e.args[0], out);
       Pair b = desugar_complex_expr(e.args[1], out);
-      // Complex matrix right-division A * B^{-1} (matrix/matrix or
-      // row_vector/matrix) via real 2N x 2N block solve:
-      //   [Xr, Xi] * [[Br, Bi], [-Bi, Br]] = [Ar, Ai].
-      if (!is_scalar_num(a.re) && b.re.unsized.depth == 0 &&
-          b.re.unsized.leaf == UnsizedLeaf::Matrix) {
-        Pair ab = bind_pair(a, out), bb = bind_pair(b, out);
-        const UnsizedView mv{0, UnsizedLeaf::Matrix};
-        const bool data = ab.re.data_only && ab.im.data_only &&
-                          bb.re.data_only && bb.im.data_only;
-        Expr n = bind_temp(mk_unary("cols", ab.re, kInt), out);
-        Expr br = bind_temp(mk_unary("rows", bb.re, kInt), out);
-        Expr bc = bind_temp(mk_unary("cols", bb.re, kInt), out);
-        // Validate square B and cols(A) == rows(B) before any empty-matrix
-        // shortcut so invalid empty shapes (e.g. [0,2]/[3,3], [0,2]/[2,3],
-        // [2,0]/[1,1]) are always rejected.
-        out.push_back(mk_if(
-            mk_logic(Expr::EOr, mk_bin("NEquals__", br, bc, kInt),
-                     mk_bin("NEquals__", n, br, kInt)),
-            {mk_fatal_error(
-                "mdivide_right: incompatible matrix dimensions for complex "
-                "division")}));
-        const bool is_rv = rv.leaf == UnsizedLeaf::RowVector;
-        Expr k = is_rv ? Expr{} : bind_temp(mk_unary("rows", ab.re, kInt), out);
-        Pair res =
-            declare_pair("d",
-                         sized_type_for(rv, is_rv ? std::vector<Expr>{n}
-                                                  : std::vector<Expr>{k, n}),
-                         rv, data, out);
-        Expr empty =
-            is_rv ? mk_bin("Equals__", n, mk_int(0), kInt)
-                  : mk_logic(Expr::EOr, mk_bin("Equals__", k, mk_int(0), kInt),
-                             mk_bin("Equals__", n, mk_int(0), kInt));
-        std::vector<Stmt> b_empty, b_solve;
-        assign_pair(res, ab, b_empty);
-        Expr m_top = mk_call("append_col", {bb.re, bb.im}, mv);
-        Expr m_bot =
-            mk_call("append_col", {mk_unary("PMinus__", bb.im, mv), bb.re}, mv);
-        Expr m_blk =
-            mk_call("append_row", {std::move(m_top), std::move(m_bot)}, mv);
-        Expr rhs = mk_call("append_col", {ab.re, ab.im}, rv);
-        Expr x = bind_temp(
-            mk_bin("Divide__", std::move(rhs), std::move(m_blk), rv), b_solve);
-        Pair sliced =
-            is_rv
-                ? Pair{mk_call("head", {x, n}, rv), mk_call("tail", {x, n}, rv)}
-                : Pair{mk_call("block", {x, mk_int(1), mk_int(1), k, n}, rv),
-                       mk_call("block",
-                               {x, mk_int(1),
-                                mk_bin("Plus__", n, mk_int(1), kInt), k, n},
-                               rv)};
-        assign_pair(res, std::move(sliced), b_solve);
-        out.push_back(
-            mk_if(std::move(empty), std::move(b_empty), std::move(b_solve)));
-        return res;
-      }
       return lift_cx_scalar_binop(ComplexScalarOp::Div, a, b, rv, out);
+    }
+
+    if (e.fn_lib == Expr::Lib::StanLib && fn == "mdivide_right" &&
+        e.args.size() == 2) {
+      return emit_cx_mdivide_right(e.args[0], e.args[1], rv, out);
+    }
+    if (e.fn_lib == Expr::Lib::StanLib && fn == "solve_sylvester" &&
+        e.args.size() == 3) {
+      return emit_cx_sylvester(e.args[0], e.args[1], e.args[2], rv, out);
+    }
+    if (e.fn_lib == Expr::Lib::StanLib && e.args.size() == 1) {
+      if (fn == "fft") return emit_cx_fft(0, e.args[0], rv, out);
+      if (fn == "inv_fft") return emit_cx_fft(1, e.args[0], rv, out);
+      if (fn == "fft2") return emit_cx_fft(2, e.args[0], rv, out);
+      if (fn == "inv_fft2") return emit_cx_fft(3, e.args[0], rv, out);
+      if (fn == "complex_schur_decompose_t")
+        return emit_cx_decomp_single(3, 1, e.args[0], rv, out);
+      if (fn == "complex_schur_decompose_u")
+        return emit_cx_decomp_single(3, 2, e.args[0], rv, out);
+      if (fn == "eigenvalues")
+        return emit_cx_decomp_single(4, 1, e.args[0], rv, out);
+      if (fn == "eigenvectors")
+        return emit_cx_decomp_single(4, 2, e.args[0], rv, out);
+      if (fn == "eigenvalues_sym" && is_complex_expr(e.args[0]))
+        return emit_cx_decomp_single(5, 1, e.args[0], rv, out);
+      if (fn == "eigenvectors_sym" && is_complex_expr(e.args[0]))
+        return emit_cx_decomp_single(5, 2, e.args[0], rv, out);
+      if (fn == "svd_U" && is_complex_expr(e.args[0]))
+        return emit_cx_svd_uv(2, e.args[0], rv, out);
+      if (fn == "svd_V" && is_complex_expr(e.args[0]))
+        return emit_cx_svd_uv(3, e.args[0], rv, out);
     }
 
     if (e.args.size() == 2 &&
@@ -1166,6 +1412,32 @@ class Desugarer {
           });
     }
 
+    if (e.fn_lib == Expr::Lib::StanLib && fn == "singular_values" &&
+        e.args.size() == 1 && is_complex_expr(e.args[0])) {
+      Pair x = bind_pair(desugar_complex_expr(e.args[0], out), out);
+      const bool data = x.re.data_only && x.im.data_only;
+      Expr m = bind_temp(mk_unary("rows", x.re, kInt), out);
+      Expr n = bind_temp(mk_unary("cols", x.re, kInt), out);
+      Expr empty =
+          bind_temp(mk_logic(Expr::EOr, mk_bin("Equals__", m, mk_int(0), kInt),
+                             mk_bin("Equals__", n, mk_int(0), kInt)),
+                    out);
+      Expr k =
+          bind_temp(mk_ternary(mk_bin("Less__", m, n, kInt), m, n, kInt), out);
+      std::string id = fresh("sv");
+      out.push_back(
+          mk_decl(id,
+                  sized_type_for({0, UnsizedLeaf::Vector},
+                                 {mk_ternary(empty, mk_int(0), k, kInt)}),
+                  data));
+      std::vector<Stmt> b_empty, b_solve;
+      b_empty.push_back(mk_assign(id, {}, zero_vec_expr(mk_int(0))));
+      Expr p = call_cx_linalg(6, 1, {x.re, x.im}, b_solve);
+      b_solve.push_back(mk_assign(id, {}, std::move(p)));
+      out.push_back(mk_if(empty, std::move(b_empty), std::move(b_solve)));
+      return mk_var(std::move(id), {0, UnsizedLeaf::Vector}, data);
+    }
+
     // P1-5: bind both operands before short-circuiting EAnd/EOr.
     if ((fn == "Equals__" || fn == "NEquals__") && e.args.size() == 2) {
       Pair a = bind_pair(desugar_complex_expr(e.args[0], out), out);
@@ -1316,6 +1588,124 @@ class Desugarer {
         if (r.rhs.fn_lib == Expr::Lib::UserDefined) {
           r.rhs.args = expand_expr_list(s.rhs.args, out);
           r.rhs.fn_overload = remapped_overload(s.rhs.name, s.rhs.fn_overload);
+        } else if (r.rhs.fn_lib == Expr::Lib::StanLib &&
+                   r.rhs.args.size() == 1 &&
+                   (r.rhs.name == "complex_schur_decompose" ||
+                    r.rhs.name == "eigendecompose" ||
+                    (r.rhs.name == "eigendecompose_sym" &&
+                     is_complex_expr(r.rhs.args[0])))) {
+          if (targets.size() != 4)
+            throw CompileError(r.rhs.name + ": expected 2 complex outputs");
+          const int kind = r.rhs.name == "complex_schur_decompose"
+                               ? 3
+                               : (r.rhs.name == "eigendecompose" ? 4 : 5);
+          const bool in_real =
+              (kind == 3 || kind == 4) && !is_complex_expr(s.rhs.args[0]);
+          const int variant = in_real ? 4 : 0;
+          Pair x = bind_pair(desugar_complex_expr(s.rhs.args[0], out), out);
+          Expr row_n = bind_temp(mk_unary("rows", x.re, kInt), out);
+          Expr col_n = bind_temp(mk_unary("cols", x.re, kInt), out);
+          Expr empty = bind_temp(
+              mk_logic(Expr::EOr, mk_bin("Equals__", row_n, mk_int(0), kInt),
+                       mk_bin("Equals__", col_n, mk_int(0), kInt)),
+              out);
+          out.push_back(
+              mk_if(mk_logic(Expr::EAnd, mk_unary("PNot__", empty, kInt),
+                             mk_bin("NEquals__", row_n, col_n, kInt)),
+                    {mk_fatal_error(
+                        "complex decomposition: matrix must be square")}));
+          std::vector<Stmt> b_empty, b_solve;
+          if (kind == 3) {
+            assign_expr_target(targets[0], zero_mat_expr(row_n, col_n),
+                               b_empty);
+            assign_expr_target(targets[1], zero_mat_expr(row_n, col_n),
+                               b_empty);
+            assign_expr_target(targets[2], zero_mat_expr(row_n, col_n),
+                               b_empty);
+            assign_expr_target(targets[3], zero_mat_expr(row_n, col_n),
+                               b_empty);
+          } else {
+            assign_expr_target(targets[0], zero_mat_expr(mk_int(0), mk_int(0)),
+                               b_empty);
+            assign_expr_target(targets[1], zero_mat_expr(mk_int(0), mk_int(0)),
+                               b_empty);
+            assign_expr_target(targets[2], zero_vec_expr(mk_int(0)), b_empty);
+            assign_expr_target(targets[3], zero_vec_expr(mk_int(0)), b_empty);
+          }
+          Expr p = call_cx_linalg(kind, variant, {x.re, in_real ? x.re : x.im},
+                                  b_solve);
+          Expr nn = bind_temp(mk_bin("Times__", row_n, row_n, kInt), b_solve);
+          assign_expr_target(targets[0],
+                             slice_cx_mat(p, mk_int(1), nn, row_n, row_n),
+                             b_solve);
+          assign_expr_target(
+              targets[1],
+              slice_cx_mat(p, mk_bin("Plus__", nn, mk_int(1), kInt), nn, row_n,
+                           row_n),
+              b_solve);
+          Expr off2 = mk_bin("Plus__", mk_bin("Times__", mk_int(2), nn, kInt),
+                             mk_int(1), kInt);
+          if (kind == 3) {
+            assign_expr_target(
+                targets[2], slice_cx_mat(p, off2, nn, row_n, row_n), b_solve);
+            assign_expr_target(targets[3],
+                               slice_cx_mat(p, mk_bin("Plus__", off2, nn, kInt),
+                                            nn, row_n, row_n),
+                               b_solve);
+          } else {
+            assign_expr_target(targets[2], slice_cx_vec(p, off2, row_n),
+                               b_solve);
+            assign_expr_target(
+                targets[3],
+                slice_cx_vec(p, mk_bin("Plus__", off2, row_n, kInt), row_n),
+                b_solve);
+          }
+          out.push_back(mk_if(empty, std::move(b_empty), std::move(b_solve)));
+          return;
+        } else if (r.rhs.fn_lib == Expr::Lib::StanLib &&
+                   r.rhs.args.size() == 1 && r.rhs.name == "svd" &&
+                   is_complex_expr(r.rhs.args[0])) {
+          if (targets.size() != 5)
+            throw CompileError(
+                "svd: expected (complex_matrix, vector, complex_matrix)");
+          Pair x = bind_pair(desugar_complex_expr(s.rhs.args[0], out), out);
+          Expr m = bind_temp(mk_unary("rows", x.re, kInt), out);
+          Expr n = bind_temp(mk_unary("cols", x.re, kInt), out);
+          Expr empty = bind_temp(
+              mk_logic(Expr::EOr, mk_bin("Equals__", m, mk_int(0), kInt),
+                       mk_bin("Equals__", n, mk_int(0), kInt)),
+              out);
+          std::vector<Stmt> b_empty, b_solve;
+          assign_expr_target(targets[0], zero_mat_expr(mk_int(0), mk_int(0)),
+                             b_empty);
+          assign_expr_target(targets[1], zero_mat_expr(mk_int(0), mk_int(0)),
+                             b_empty);
+          assign_expr_target(targets[2], zero_vec_expr(mk_int(0)), b_empty);
+          assign_expr_target(targets[3], zero_mat_expr(mk_int(0), mk_int(0)),
+                             b_empty);
+          assign_expr_target(targets[4], zero_mat_expr(mk_int(0), mk_int(0)),
+                             b_empty);
+          Expr p = call_cx_linalg(6, 0, {x.re, x.im}, b_solve);
+          Expr k = bind_temp(
+              mk_ternary(mk_bin("Less__", m, n, kInt), m, n, kInt), b_solve);
+          Expr mk = bind_temp(mk_bin("Times__", m, k, kInt), b_solve);
+          Expr nk = bind_temp(mk_bin("Times__", n, k, kInt), b_solve);
+          Expr off_ui = mk_bin("Plus__", mk, mk_int(1), kInt);
+          Expr off_d = mk_bin("Plus__", mk_bin("Times__", mk_int(2), mk, kInt),
+                              mk_int(1), kInt);
+          Expr off_vr = mk_bin("Plus__", off_d, k, kInt);
+          Expr off_vi = mk_bin("Plus__", off_vr, nk, kInt);
+          assign_expr_target(targets[0], slice_cx_mat(p, mk_int(1), mk, m, k),
+                             b_solve);
+          assign_expr_target(targets[1], slice_cx_mat(p, off_ui, mk, m, k),
+                             b_solve);
+          assign_expr_target(targets[2], slice_cx_vec(p, off_d, k), b_solve);
+          assign_expr_target(targets[3], slice_cx_mat(p, off_vr, nk, n, k),
+                             b_solve);
+          assign_expr_target(targets[4], slice_cx_mat(p, off_vi, nk, n, k),
+                             b_solve);
+          out.push_back(mk_if(empty, std::move(b_empty), std::move(b_solve)));
+          return;
         } else {
           // P1-3: fail closed if any non-UDF MultiAssign has complex args or
           // targets.
