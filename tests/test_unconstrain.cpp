@@ -400,8 +400,8 @@ void forward_matches_stan_math() {
 }
 
 // constrain_leaf computes a starting value and does not need the Jacobian,
-// so it calls stan-math's value-only overloads. On saturated input those
-// return NaN, and the Jacobian overloads throw from log1m.
+// so it calls stan-math's value-only overloads. On saturated input the
+// cancellation-free formula stays finite and matches stan-math bitwise.
 void forward_saturated_matches_stan_math() {
   using K = stanli::mir::Transform;
   const std::vector<double> y = {0, 0, 0, -0.16714370728371986, 20, 0};
@@ -416,9 +416,9 @@ void forward_saturated_matches_stan_math() {
     std::printf("FAIL saturated cholesky_factor_corr[4] threw: %s\n", e.what());
     return;
   }
-  bool any_nan = false;
+  bool all_finite = true;
   for (size_t i = 0; i < want.size(); ++i) {
-    any_nan = any_nan || std::isnan(want[i]);
+    all_finite = all_finite && std::isfinite(want[i]);
     const bool same = std::isnan(want[i])
                           ? std::isnan(got[i])
                           : std::memcmp(&got[i], &want[i], sizeof(double)) == 0;
@@ -431,7 +431,7 @@ void forward_saturated_matches_stan_math() {
       return;
     }
   }
-  check(any_nan, "saturated cholesky_factor_corr[4] gives NaN in stan-math");
+  check(all_finite, "saturated cholesky_factor_corr[4] is finite in stan-math");
 }
 
 // Leaves with no elements constrain to nothing and free back to nothing.

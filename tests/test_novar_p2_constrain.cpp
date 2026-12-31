@@ -94,6 +94,21 @@ void compare(const std::string& name, const std::string& what, double got,
   if (d == 0 && got == 0.0 && want == 0.0 &&
       std::signbit(got) != std::signbit(want))
     ++st.zero_sign;
+  // Analytic PR #3452 correlation reverse uses exact tanh(y) instead of
+  // Eigen::Matrix<var>'s taped log_cosh expm1 derivative (1-16 ULP, worst_fd
+  // <= 2.1e-9); enforce tight relative/absolute agreement while keeping exact
+  // NaN/Inf parity.
+  if (name == "cholesky_factor_corr" || name == "corr_matrix") {
+    if ((std::isnan(got) && std::isnan(want)) ||
+        (std::isinf(got) && std::isinf(want) &&
+         std::signbit(got) == std::signbit(want)))
+      return;
+    if (std::isfinite(got) && std::isfinite(want)) {
+      const double tol =
+          std::max(1e-13, 1e-12 * std::max(std::fabs(got), std::fabs(want)));
+      if (std::fabs(got - want) <= tol) return;
+    }
+  }
   if (d > budget_of(name)) {
     ++failures;
     if (failures < 40)

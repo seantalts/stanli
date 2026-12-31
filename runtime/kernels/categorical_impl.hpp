@@ -30,7 +30,7 @@ inline double log_sum_exp_vec(const Eigen::Map<const Eigen::VectorXd>& x) {
 
 inline double categorical_logit_row_value(
     int outcome, const Eigen::Map<const Eigen::VectorXd>& arg,
-    double* out_normalizer, bool propto = false) {
+    double* out_normalizer, bool propto = false, bool arg_is_autodiff = true) {
   static constexpr const char* kFn = "categorical_logit_lpmf";
   const Eigen::Index n = arg.size();
   if (STANLI_CHECKS_UNLIKELY(outcome < 1 ||
@@ -41,13 +41,35 @@ inline double categorical_logit_row_value(
   const double* data = arg.data();
   double max_val = data[0];
   bool all_finite = std::isfinite(max_val);
+  bool any_nan = std::isnan(max_val);
   for (Eigen::Index i = 1; i < n; ++i) {
     const double v = data[i];
     all_finite = all_finite & std::isfinite(v);
+    any_nan = any_nan | std::isnan(v);
     if (v > max_val) max_val = v;
   }
-  if (STANLI_CHECKS_UNLIKELY(!all_finite)) {
-    stanli::checks::check_finite(kFn, "log odds parameter", arg);
+  if (arg_is_autodiff) {
+    if (STANLI_CHECKS_UNLIKELY(!all_finite)) {
+      stanli::checks::check_finite(kFn, "log odds parameter", arg);
+    }
+  } else {
+    if (STANLI_CHECKS_UNLIKELY(any_nan)) {
+      stanli::checks::check_not_nan(kFn, "log odds parameter", arg);
+    }
+    constexpr double kNegInf = -std::numeric_limits<double>::infinity();
+    constexpr double kPosInf = std::numeric_limits<double>::infinity();
+    if (STANLI_CHECKS_UNLIKELY(!(max_val > kNegInf))) {
+      stanli::checks::check_greater(kFn, "log odds parameter", max_val,
+                                    kNegInf);
+    }
+    if (propto) return 0.0;
+    if (STANLI_CHECKS_UNLIKELY(max_val == kPosInf)) {
+      int num_inf = 0;
+      for (Eigen::Index i = 0; i < n; ++i)
+        if (data[i] == kPosInf) ++num_inf;
+      if (data[outcome - 1] != kPosInf) return kNegInf;
+      return -std::log(static_cast<double>(num_inf));
+    }
   }
   if (propto) return 0.0;
   const double normalizer =

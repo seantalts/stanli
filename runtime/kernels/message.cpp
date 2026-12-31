@@ -214,7 +214,7 @@ bool leaf_valid_fast(const double* one, int64_t rows, int64_t cols,
       return true;
     case mir::Transform::PositiveOrdered:
       if (rows == 0) return true;
-      if (one[0] < 0.0) return false;
+      if (!(one[0] > 0.0)) return false;
       for (int64_t n = 1; n < rows; ++n)
         if (!(one[n] > one[n - 1])) return false;
       return true;
@@ -470,8 +470,9 @@ double categorical_eval(uint8_t variant, int outcome,
                         const Eigen::Map<const Eigen::VectorXd>& arg) {
   const bool propto = (variant & kCategoricalPropto) != 0;
   if (variant & kCategoricalLogit) {
+    const bool arg_is_ad = (variant & kCategoricalArgAutodiff) != 0;
     return cat_detail::categorical_logit_row_value(outcome, arg, nullptr,
-                                                   propto);
+                                                   propto, arg_is_ad);
   }
   static constexpr const char* function = "categorical_lpmf";
   stanli::checks::check_bounded(function, "Number of categories", outcome, 1,

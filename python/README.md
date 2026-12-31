@@ -300,8 +300,8 @@ use `init_radius=0` for CmdStan's `init=0`.
 - How it works: [docs/how-it-works.md](https://github.com/seantalts/stanli/blob/main/docs/how-it-works.md)
 - Correctness: verified on <!--gen:corpus_verified_of-->118 of 120<!--/gen-->
   posteriordb models against CmdStan's log density and full gradient;
-  of these, <!--gen:corpus_bitwise-->55<!--/gen--> match bitwise and the
-  worst relative error is <!--gen:corpus_worst-->7.1e-13<!--/gen-->
+  of these, <!--gen:corpus_bitwise-->5<!--/gen--> match bitwise and the
+  worst relative error is <!--gen:corpus_worst-->2.0e-11<!--/gen-->
   ([TESTING.md](https://github.com/seantalts/stanli/blob/main/TESTING.md)).
 - Speed: across <!--gen:benchmark_models-->415<!--/gen--> models, the median
   gradient is <!--gen:corpus_median-->4.34x<!--/gen--> faster than CmdStan's

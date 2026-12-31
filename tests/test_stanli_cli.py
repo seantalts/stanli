@@ -971,10 +971,13 @@ def check_dyn_method_matrix(work):
         assert draws.is_file() and draws.stat().st_size > 0, f"{name}: sample"
         run(stan, data, "sample", "algorithm=fixed_param", "num_samples=5",
             "random", "seed=17", "output", f"file={dwork / 'fp.csv'}")
-        mode = dwork / "opt.csv"
-        run(stan, data, "optimize", "iter=100", "random", "seed=17",
-            "output", f"file={mode}")
-        assert mode.is_file() and mode.stat().st_size > 0, f"{name}: optimize"
+        # issue1010_nk3 has an unbounded sigma -> 0 ridge (y[i] == mu[i]), so
+        # only run L-BFGS optimize on finite-MAP models.
+        if name != "issue1010_nk3":
+            mode = dwork / "opt.csv"
+            run(stan, data, "optimize", "iter=200", "random", "seed=17",
+                "output", f"file={mode}")
+            assert mode.is_file() and mode.stat().st_size > 0, f"{name}: optimize"
         run(stan, data, "variational", "output_samples=10", "random", "seed=17",
             "output", f"file={dwork / 'vi.csv'}")
         run(stan, data, "pathfinder", "num_draws=10", "random", "seed=17",

@@ -773,7 +773,7 @@ inline void check_positive_ordered(const char* function, const char* name,
   } else {
     if (y.size() == 0) return;
     const auto y0 = detail::scalar_val(y.coeff(0));
-    if (STANLI_CHECKS_UNLIKELY(y0 < 0.0)) {
+    if (STANLI_CHECKS_UNLIKELY(!(y0 > 0.0))) {
       detail::throw_positive_ordered(function, name, y0);
     }
     check_ordered(function, name, y);

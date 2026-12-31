@@ -7,13 +7,13 @@ versions pinned in [`deps/pins.env`](deps/pins.env).
 
 - **Whole-model parity:** <!--gen:testing_models-->431<!--/gen--> reference models
   checked against CmdStan at 3 points each (<!--gen:testing_points-->1293<!--/gen-->
-  points, <!--gen:testing_values-->1,576,563<!--/gen--> values), plus 80-digit
-  true-value checks on <!--gen:testing_truth_entries-->534<!--/gen--> entries
+  points, <!--gen:testing_values-->1,602,072<!--/gen--> values), plus 80-digit
+  true-value checks on <!--gen:testing_truth_entries-->521<!--/gen--> entries
   across <!--gen:testing_truth_models-->96<!--/gen--> models.
 - **posteriordb match:** <!--gen:corpus_verified-->118/120<!--/gen-->
   posteriordb models match CmdStan's log density and full gradient
-  (<!--gen:corpus_bitwise-->55<!--/gen--> bitwise identical; worst relative
-  deviation <!--gen:corpus_worst-->7.1e-13<!--/gen-->).
+  (<!--gen:corpus_bitwise-->5<!--/gen--> bitwise identical; worst relative
+  deviation <!--gen:corpus_worst-->2.0e-11<!--/gen-->).
 - **Benchmarked corpus:** <!--gen:benchmark_models-->415<!--/gen--> application
   models are timed and numerically gated against CmdStan (median
   gradient <!--gen:corpus_median-->4.34x<!--/gen--> faster; see
@@ -392,7 +392,7 @@ entry, which is at least 10 ULP of the true value.**
   entry got true values where stanli was closer to the true value than
   CmdStan. A gradient entry also needed a full finite-difference gradient
   from the 80-digit evaluation at every point that CmdStan accepts.
-- <!--gen:testing_truth_entries-->534<!--/gen--> entries of <!--gen:testing_truth_models-->96<!--/gen--> models store true
+- <!--gen:testing_truth_entries-->521<!--/gen--> entries of <!--gen:testing_truth_models-->96<!--/gen--> models store true
   values. The bounds of <!--gen:testing_truth_over-->36<!--/gen--> of them are over 10.
 - `tools/hp/ledger_accuracy.py --write-true-values` refreshes the existing
   entries ([`tools/hp`](tools/hp/README.md#the-ulp-ledger)). It never raises
@@ -486,10 +486,10 @@ that lists its exceptions.
 
 The main corpus has <!--gen:testing_models-->431<!--/gen--> models. We recorded CmdStan's
 answers at 3 points for each model. That makes <!--gen:testing_points-->1293<!--/gen--> points
-and <!--gen:testing_values-->1,576,563<!--/gen--> values. CmdStan rejects <!--gen:testing_rejected_points-->9<!--/gen-->
+and <!--gen:testing_values-->1,602,072<!--/gen--> values. CmdStan rejects <!--gen:testing_rejected_points-->12<!--/gen-->
 of the points.
 
-The ledger stores [true values](#true-values) for <!--gen:testing_truth_entries-->534<!--/gen-->
+The ledger stores [true values](#true-values) for <!--gen:testing_truth_entries-->521<!--/gen-->
 entries of <!--gen:testing_truth_models-->96<!--/gen--> models, and the run checks those values
 against them.
 
@@ -694,7 +694,7 @@ table and those files disagree.
 | `seeds_stanified_model` | posteriordb | 26 | 26 | 0.38 | 0.66 | 0.21 | 0.20 | 0.01 | 0.01 | 1e-9 |  |
 | `sesame_one_pred_a` | posteriordb | 3 | 3 | 6.58 | 0.58 | 7.17 | 0.64 | 0.04 | 0.04 | lp 10 from the true value, gradient 10 from the true value |  |
 | `sir` | posteriordb |  |  |  |  |  |  |  |  |  | CmdStan rejects every point, and stanli must too |
-| `soil_incubation` | posteriordb | 6 | 31 |  |  |  |  |  |  | lp 10 from the true value, gradient 10 from the true value, outputs 10 from the true value |  |
+| `soil_incubation` | posteriordb | 6 | 31 |  |  |  |  |  |  | lp 10 from the true value, gradient 10 from the true value |  |
 | `state_space_stochastic_level_stochastic_seasonal` | posteriordb | 389 | 581 | 6.01 | 1.01 |  |  | 0.16 | 0.16 | 1e-9 |  |
 | `surgical_model` | posteriordb | 14 | 28 | 0.37 | 0.32 | 0.09 | 0.09 | 0.12 | 0.12 | 1e-9 |  |
 | `Survey_model` | posteriordb | 1 | 1002 | 2.58 | 2.58 | 57.9 | 72.2 | 85.1 | 85.1 | 1e-9 |  |
@@ -934,7 +934,7 @@ table and those files disagree.
 | `examplemodels_arch1` | examplemodels | 3 | 3 | 0.72 | 0.72 | 0.34 | 0.34 | 0.13 | 0.13 | 1e-9 |  |
 | `examplemodels_bym2_islands` | examplemodels | 116 | 284 |  |  |  |  |  |  | 1e-9 |  |
 | `examplemodels_cjs_cov_raneff` | examplemodels | 23 | 16574 | 3.20 | 0.42 | 2.27 | 1.79 | 1.1e302 | 1.1e302 | gradient 10 from the true value |  |
-| `examplemodels_cjs_mnl_ran` | examplemodels | 21 | 0 | 0.29 | 0.94 | 0.47 | 0.26 |  |  | 1e-9 |  |
+| `examplemodels_cjs_mnl_ran` | examplemodels | 21 | 1790 | 0.29 | 0.94 | 0.47 | 0.26 |  |  | 1e-9 |  |
 | `examplemodels_covid_sens_spec` | examplemodels | 23 | 41 | 1.31 | 0.64 | 0.05 | 0.07 | 0.38 | 0.23 | outputs 10 from the true value |  |
 | `examplemodels_dlm_fx_equicorr` | examplemodels | 7 | 25 |  |  |  |  |  |  | 1e-9 |  |
 | `examplemodels_dlm_fx_factor` | examplemodels | 7 | 10 |  |  |  |  |  |  | 1e-9 |  |
@@ -963,7 +963,7 @@ table and those files disagree.
 | `stanguide_copula` | stanguide | 6 | 21 |  |  |  |  |  |  | 1e-9 |  |
 | `stanguide_integrate_1d_normal` | stanguide | 3 | 3 |  |  |  |  |  |  | 1e-9 |  |
 | `stanguide_map_rect_logistic` | stanguide | 2 | 2 |  |  |  |  |  |  | 1e-9 |  |
-| `stanguide_ode_adjoint` | stanguide | 5 | 5 |  |  |  |  |  |  | 1e-9 | known mismatch in grad[1], grad[2], grad[5], which have their own relative limit |
+| `stanguide_ode_adjoint` | stanguide | 5 | 5 |  |  |  |  |  |  | 1e-9 |  |
 | `casestudies_birthdays_hsgp` | casestudies | 41 | 5892 |  |  |  |  |  |  | 1e-9 |  |
 | `casestudies_gumbel_copula` | casestudies | 5 | 6 |  |  |  |  |  |  | 1e-9 |  |
 | `casestudies_mixedsolver_twocpt` | casestudies | 11 | 305 |  |  |  |  |  |  | 1e-9 |  |
@@ -984,8 +984,8 @@ table and those files disagree.
 | `epinow2_estimate_secondary` | epinow2 | 4 | 72 | 105 | 4.27 | 38.3 | 10.9 | 43.6 | 43.6 | lp 10 from the true value, gradient 10 from the true value |  |
 | `mlumr_survival_mspline_relaxed` | mlumr | 32 | 1052 | 1.03 | 0.53 | 0.24 | 0.18 | 4.63 | 4.83 | 1e-9 |  |
 | `mlumr_survival_relaxed` | mlumr | 12 | 925 | 1.52 | 2.23 | 0.69 | 0.69 | 11.0 | 11.0 | outputs 10 from the true value |  |
-| `rbioacc_odetk` | rbioacc | 3 | 124 |  |  |  |  |  |  | 1e-9 |  |
-| `beeguts_guts_sd` | beeguts | 4 | 540 |  |  |  |  |  |  | 1e-9 |  |
+| `rbioacc_odetk` | rbioacc | 3 | 124 |  |  |  |  |  |  | 1e-9 | known mismatch in grad[1], grad[2], which have their own relative limit |
+| `beeguts_guts_sd` | beeguts |  |  |  |  |  |  |  |  |  | CmdStan rejects every point, and stanli must too |
 | `hdbayes_lm_npp` | hdbayes | 6 | 6 |  |  |  |  |  |  | 1e-9 |  |
 | `hdbayes_pwe_npp` | hdbayes | 8 | 64 |  |  |  |  |  |  | 1e-9 |  |
 | `ecoensemble_hierarchical_withdrivers` | ecoensemble | 63 | 612 |  |  |  |  |  |  | 1e-9 |  |
@@ -994,12 +994,12 @@ table and those files disagree.
 | `hbayesdm_gng_m4` | hbayesdm | 72 | 14548 | 9.66 | 9.66 | 0.18 | 0.16 | 1.32 | 2.55 | outputs 19 from the true value |  |
 | `hbayesdm_igt_pvl_delta` | hbayesdm | 24 | 448 | 1.81 | 1.81 | 0.32 | 0.28 | 0.27 | 0.29 | 1e-9 |  |
 | `hbayesdm_prl_rp` | hbayesdm | 66 | 8149 | 3.02 | 3.02 | 0.06 | 0.06 | 2.26 | 2.26 | 1e-9 |  |
-| `bmgarch_bekk_arma` | bmgarch | 27 | 0 |  |  |  |  |  |  | 1e-9 |  |
-| `bmgarch_ccc` | bmgarch | 22 | 0 |  |  |  |  |  |  | 1e-9 |  |
+| `bmgarch_bekk_arma` | bmgarch | 27 | 3461 |  |  |  |  |  |  | 1e-9 |  |
+| `bmgarch_ccc` | bmgarch | 22 | 3443 |  |  |  |  |  |  | 1e-9 |  |
 | `walker_rw1_model` | walker | 4 | 410 |  |  |  |  |  |  | 1e-9 |  |
 | `walker_rw1_model_naive` | walker | 304 | 607 |  |  |  |  |  |  | 1e-9 |  |
 | `bayesdfa_dfa` | bayesdfa | 25 | 416 | 1.04 | 1.04 | 0.40 | 0.32 | 3.30 | 0.25 | outputs 10 from the true value |  |
-| `bayesdfa_dfa_gp` | bayesdfa | 13 | 0 | 0.57 | 0.91 | 0.71 | 0.55 |  |  | 1e-9 |  |
+| `bayesdfa_dfa_gp` | bayesdfa | 13 | 354 | 0.57 | 0.91 | 0.71 | 0.55 |  |  | 1e-9 |  |
 | `rmsb_ormcon_logistic` | rmsb | 84 | 6164 |  |  |  |  |  |  | 1e-9 |  |
 | `rmsb_ormcon_probit` | rmsb | 84 | 6164 |  |  |  |  |  |  | 1e-9 |  |
 | `empty_return_shape` | regressions | 3 | 4 |  |  |  |  |  |  | 1e-9 |  |
@@ -1353,7 +1353,7 @@ the tests.
 ### Most values have no true value
 
 The replay holds a value to its true value only where the ledger stores
-one: <!--gen:testing_truth_entries-->534<!--/gen--> entries of <!--gen:testing_truth_models-->96<!--/gen--> models. Every other value is held
+one: <!--gen:testing_truth_entries-->521<!--/gen--> entries of <!--gen:testing_truth_models-->96<!--/gen--> models. Every other value is held
 only to 1e-9 relative error against CmdStan, which is far looser than
 10 ULP. When we removed the strict tier, we counted 3,921 of the 1,504,551
 values that the replay compares that were more than 10 scaled ULP from
@@ -1438,7 +1438,7 @@ requires at least 0. Their
 references record the rejections, and the replay checks that stanli rejects
 every point too. The replay fails on a corpus model that has no reference.
 
-Another <!--gen:testing_models_no_wa-->6<!--/gen--> models have no recorded outputs. For those
+Another <!--gen:testing_models_no_wa-->2<!--/gen--> models have no recorded outputs. For those
 models the replay checks that stanli writes a row and does not check the
 values in it. The big table shows 0 in their outputs column.
 

@@ -96,13 +96,14 @@ EXCEPTIONS: dict[str, ModelException] = {
             "eigenvectors_sym of a covariance with eigenvalue gaps near 1e-17: against a "
             "160-digit reference CmdStan's d/d var1 is -27.2 where the truth is -11.44")),
         # Floor is 4x the largest deviation measured on another platform,
-        # 8.2e-3 at point 2 on x86_64 (CI run 32637919029), because the
-        # amplification is not proportional to arm64's 1.05e-3 deviation.
+        # 4.97e-2 at point 0 on Linux x86_64 under CmdStan a170029c3 (previously
+        # 8.2e-3 at point 2 in CI run 32637919029), because the amplification is
+        # not proportional to arm64's 1.05e-3 deviation.
         mismatch=Mismatch(
             (1, 2),
             "the two gradient entries that flow through eigenvectors_sym "
             "of a covariance with eigenvalue gaps down to 6.5e-17",
-            floor=4.0 * 8.2e-3,
+            floor=4.0 * 5.0e-2,
         ),
         corpus_note=(
             "lp matches CmdStan to 1e-13 and 436/438 gradients match; the two "
@@ -119,27 +120,19 @@ EXCEPTIONS: dict[str, ModelException] = {
         hp_excluded=(("2", "grad", "non-finite reference gradient"),),
     ),
     "stanguide_ode_adjoint": ModelException(
-        bench_gate=Gate(1e-9, lp_only=True, reason=(
-            "the adjoint ODE solve runs at the guide's 1e-6 tolerances (MISMATCH_OUTPUTS in "
-            "tools/verify_refs.py), so gradient entries 1, 2 and 5 differ from CmdStan by up "
-            "to 4.0e-5; the log density agrees to 1e-14")),
-        mismatch=Mismatch(
-            (1, 2, 5),
-            "the gradient entries of y0 and theta come from the "
-            "adjoint ODE solve at the guide's tolerances of 1e-6; "
-            "solved at 1e-11 the two engines agree to 1e-10, and "
-            "at 1e-6 both are up to 4.4e-5 from that solution "
-            "(NOTES in tools/corpus.py)",
-        ),
         corpus_note=(
-            "With the guide's adjoint call and tolerances of 1e-6, stanli and "
-            "CmdStan differ by 3.9e-6 and 3.3e-6 relative at the first two "
-            "points and agree to 3.8e-14 at the third. With every tolerance at "
-            "1e-11 the two agree to 5e-11 and 9e-11 at the first two points. "
-            "Against that tight-tolerance solution at the first point, the log "
-            "density is off by 3.0e-6 in both engines, the first gradient entry "
-            "by 4.0e-6 in stanli and 1.5e-5 in CmdStan, and the second by 4.0e-5 "
-            "in stanli and 4.4e-5 in CmdStan (absolute differences)."),
+            "With the upstream qBdot fix (stan-dev/math PR #3508), stanli and "
+            "CmdStan agree to <= 3.84e-14 at all three reference points."),
+    ),
+    "rbioacc_odetk": ModelException(
+        mismatch=Mismatch(
+            (1, 2),
+            "kinked linear-interpolation RHS under ARKODE ode_rk45 "
+            "(stan-dev/math PR #3453): at point 2 grad[1] differs by 7.63e-9 "
+            "and grad[2] by 1.00e-9 while lp agrees to 1.52e-11 (points 0 and "
+            "1 agree to 6.94e-12 and 9.89e-14)",
+            floor=4.0 * 7.64e-9,
+        ),
     ),
     "examplemodels_gp_fit_multi_output": ModelException(
         bench_gate=Gate(3e-7, lp_only=True, reason=(

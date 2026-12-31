@@ -144,8 +144,8 @@ correlated random effects (opt-in via `stanli.laplace_whiten` in Python or
   the <!--gen:corpus_verified-->118/120<!--/gen--> verified models match
   CmdStan's log density and full gradient; of those
   all <!--gen:corpus_verified_n-->118<!--/gen-->, a total
-  of <!--gen:corpus_bitwise-->55<!--/gen--> are bitwise identical, and
-  the worst relative deviation is <!--gen:corpus_worst-->7.1e-13<!--/gen-->
+  of <!--gen:corpus_bitwise-->5<!--/gen--> are bitwise identical, and
+  the worst relative deviation is <!--gen:corpus_worst-->2.0e-11<!--/gen-->
   ([every model](TESTING.md#every-model)).
 - **Comparing against CmdStan or `rstan`:** If `log_prob()` or `lp__` does not
   match CmdStan or `rstan` bit-for-bit, do not assume CmdStan is the ground
@@ -160,7 +160,7 @@ correlated random effects (opt-in via `stanli.laplace_whiten` in Python or
   examples where CmdStan loses precision in tails while stanli stays exact.
 - **Language & distribution coverage:** We test stanc3's own language suite
   ([tests/stanc3_good/README.md](tests/stanc3_good/README.md)), all
-  of the <!--gen:lang_verified-->14/14<!--/gen--> regression models
+  of the <!--gen:lang_verified-->16/16<!--/gen--> regression models
   ([tests/regressions/README.md](tests/regressions/README.md)), 73/73
   densities, and 108/108 CDF/LCDF/LCCDF functions (name metric: zero
   unexpected unsupported signatures; [docs/coverage.md](docs/coverage.md)).

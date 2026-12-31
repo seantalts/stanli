@@ -293,9 +293,11 @@ async function checkModelReuse(compile, sample, configure, dispose) {
   assert.match(warning, /2 of 4000 transitions saturated the maximum treedepth of 10/);
   assert.match(warning, /E-BFMI is below 0.3 in 4 of 4 chains/);
   assert.match(warning, /R-hat reaches .* \(y\)/);
+  assert.match(warning, /Bulk ESS falls to .* \(y\)/);
+  assert.match(warning, /Tail ESS falls to .* \(y\)/);
   assert.doesNotMatch(warning, /No problems detected/);
-  assert.match(warning, /5 diagnostic checks failed/);
-  assert.equal((await diagnoseReport(bad)).failed, 5);
+  assert.match(warning, /6 diagnostic checks failed/);
+  assert.equal((await diagnoseReport(bad)).failed, 6);
 
   const short = { ...fits[0], samples: 1,
     columns: { x: Float64Array.of(1), y: Float64Array.of(2) },

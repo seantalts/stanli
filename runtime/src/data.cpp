@@ -415,17 +415,17 @@ DataMap read_json(FunctionRef<std::string(JsonFilter&)> feed) {
   handler.end_text();
   DataMap data;
   for (auto& [name, v] : reals)
-    if (v.second.empty())
-      data.set_real(name, v.first.at(0));
+    if (v.dims.empty())
+      data.set_real(name, v.values.at(0));
     else
-      data.set_real_array(name, std::move(v.first),
-                          {v.second.begin(), v.second.end()});
+      data.set_real_array(name, std::move(v.values),
+                          {v.dims.begin(), v.dims.end()});
   for (auto& [name, v] : integers)
-    if (v.second.empty())
-      data.set_int(name, v.first.at(0));
+    if (v.dims.empty())
+      data.set_int(name, v.values.at(0));
     else
-      data.set_int_array(name, std::move(v.first),
-                         {v.second.begin(), v.second.end()});
+      data.set_int_array(name, std::move(v.values),
+                         {v.dims.begin(), v.dims.end()});
   return data;
 }
 

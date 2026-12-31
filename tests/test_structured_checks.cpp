@@ -208,7 +208,7 @@ void test_leaf_oracles() {
        UnsizedLeaf::Vector,
        3,
        1,
-       {0, 1, 2},
+       {0.5, 1, 2},
        {-1, 1, 2}},
       {"unit_vector",
        Transform::UnitVector,
@@ -585,7 +585,7 @@ void test_data_arrays() {
   const std::vector<std::pair<std::string, std::string>> invalid{
       {"\"d_simplex\": [[0.2, 0.3, 0.5]", "\"d_simplex\": [[0.2, 0.3, 0.6]"},
       {"\"d_ordered\": [[0, 1, 2]", "\"d_ordered\": [[0, 0, 2]"},
-      {"\"d_positive_ordered\": [[0, 1, 2]",
+      {"\"d_positive_ordered\": [[0.5, 1, 2]",
        "\"d_positive_ordered\": [[-1, 1, 2]"},
       {"\"d_unit_vector\": [[1, 0, 0]", "\"d_unit_vector\": [[1, 1, 0]"},
       {"\"d_sum_to_zero_vector\": [[1, -1, 0]",

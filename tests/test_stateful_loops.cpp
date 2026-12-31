@@ -210,7 +210,7 @@ model {
 
 void test_ode_for_loop(const std::string& label, const std::string& call, int n,
                        double unroll_tol, double fd_tol,
-                       bool check_not_parfor = false) {
+                       bool check_not_parfor = false, double vo_lp_tol = 1e-6) {
   const std::string data = make_decay_data(n);
   CompiledModel loop_cm = [&] {
     if (!check_not_parfor)
@@ -248,7 +248,8 @@ void test_ode_for_loop(const std::string& label, const std::string& call, int n,
     const double lp_only = eval_values_only(loop_ex, pts[i]);
     const Eval got = eval_grad(loop_ex, pts[i]);
     const Eval want = eval_grad(unrolled_ex, pts[i]);
-    check_close_scalar(tag + " values_only vs grad lp", lp_only, got.lp, 1e-6);
+    check_close_scalar(tag + " values_only vs grad lp", lp_only, got.lp,
+                       vo_lp_tol);
     check_close_scalar(tag + " lp vs unrolled", got.lp, want.lp, unroll_tol);
     check_close_vec(tag + " grad vs unrolled", got.grad, want.grad, unroll_tol);
     if (i == 0) {
@@ -2044,8 +2045,12 @@ model {
 }  // namespace
 
 int main() {
+  // Under ARKODE default rtol=atol=1e-6, Stan Math's own ode_rk45 differs by
+  // ~4.8e-7 per state (~2.1e-4 summed across 24 terms at s=0.08) between
+  // double (uncoupled) and var (coupled sensitivity) solves.
   test_ode_for_loop("ode_rk45_n24", "ode_rk45(decay, y0, 0.0, {ts[n]}, k)", 24,
-                    1e-12, 1e-5, /*check_not_parfor=*/true);
+                    1e-12, 1e-5, /*check_not_parfor=*/true,
+                    /*vo_lp_tol=*/3e-4);
   test_ode_for_loop("ode_bdf_n24", "ode_bdf(decay, y0, 0.0, {ts[n]}, k)", 24,
                     1e-12, 1e-5, /*check_not_parfor=*/true);
   test_ode_for_loop("ode_adams_n8", "ode_adams(decay, y0, 0.0, {ts[n]}, k)", 8,

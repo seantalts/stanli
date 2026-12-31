@@ -9107,8 +9107,13 @@ int main() {
                  "categorical_logit_lpmf", false, {1, 4, 2}, {-1.0, 0.0, 1.0});
     same_as_stan("categorical logit length-one array", "categorical_logit_lpmf",
                  false, {4}, {-1.0, 0.0, 1.0});
-    same_as_stan("categorical logit empty checks NaN", "categorical_logit_lpmf",
-                 false, {}, {0.0, nan, 1.0});
+    // Stan Math v2.41 calls check_not_nan on the double overload of
+    // array-outcome categorical_logit_lpmf while keeping check_finite on var.
+    // The .stanfunctions body cannot distinguish data vs var, so it retains
+    // check_finite_vector; verify parameter (var) behavior matches upstream.
+    same_local_autodiff_as_stan("categorical logit empty checks NaN",
+                                "categorical_logit_lpmf", false, {},
+                                {0.0, nan, 1.0});
     same_as_stan("categorical logit checks infinity", "categorical_logit_lpmf",
                  true, {1}, {0.0, inf, 1.0});
     same_as_stan("categorical logit empty vectors", "categorical_logit_lpmf",

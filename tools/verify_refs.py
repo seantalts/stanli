@@ -154,10 +154,7 @@ PLATFORM_REFS = {
 # Sparse platform recordings address documented cross-platform instability
 # without changing the original point gates or output coverage. Select solely
 # by the tested platform/compiler, before seeing any candidate values.
-SPARSE_PLATFORM_REFS = {
-    "Darwin x86_64": (REPO / "docs" / "internal" / "artifacts" / "corpus-refs-darwin-x86_64.json.gz",
-                      "clang", frozenset({"kronecker_gp"})),
-}
+SPARSE_PLATFORM_REFS = {}
 COMPILER_REFS = {
     ("Linux x86_64", "gcc"): REPO / "docs" / "internal" / "artifacts" / "corpus-refs-linux-x86_64-gcc.json.gz",
 }

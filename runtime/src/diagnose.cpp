@@ -33,21 +33,11 @@ namespace {
 // Local copies of stan::analyze::{is_finite_and_varies, rhat}: their upstream
 // headers include <stan/math/prim.hpp> solely for Eigen::MatrixXd.
 bool is_finite_and_varies(const Eigen::MatrixXd& chains) {
-  const size_t num_chains = chains.cols();
-  const size_t num_samples = chains.rows();
-  if (num_samples < 2) return false;
-  Eigen::VectorXd first_draws = Eigen::VectorXd::Zero(num_chains);
-  for (size_t i = 0; i < num_chains; ++i) {
-    first_draws(i) = chains.col(i)(0);
-    for (size_t j = 0; j < num_samples; ++j) {
-      if (!std::isfinite(chains.col(i)(j))) return false;
-    }
-    if (chains.col(i).isApproxToConstant(first_draws(i))) return false;
+  if (chains.rows() < 2 || !chains.allFinite()) return false;
+  for (Eigen::Index i = 0; i < chains.cols(); ++i) {
+    if (!chains.col(i).isApproxToConstant(chains(0, i))) return true;
   }
-  if (num_chains > 1 && first_draws.isApproxToConstant(first_draws(0))) {
-    return false;
-  }
-  return true;
+  return false;
 }
 
 double rhat(const Eigen::MatrixXd& chains) {
@@ -210,7 +200,13 @@ double ess_with_workspace(const Eigen::MatrixXd& chains, WorkerScratch& ws) {
     const double col_mean = draw_col.mean();
     ws.chain_mean(i) = col_mean;
 
-    // Exact match to stan::analyze::autocorrelation(draw_col, cov_col, fft).
+    // Exact match to stan::analyze::autocorrelation(draw_col, cov_col, fft),
+    // with zero autocovariance for a constant chain (stan-dev/stan 0a34885c8).
+    if (draws_per_chain > 0 && (draw_col.array() == draw_col(0)).all()) {
+      ws.acov.col(i).setZero();
+      ws.chain_var(i) = 0.0;
+      continue;
+    }
     ws.centered_signal.setZero();
     ws.centered_signal.head(draws_per_chain) = draw_col.array() - col_mean;
     ws.fft.fwd(ws.freqvec, ws.centered_signal);
@@ -236,6 +232,9 @@ double ess_with_workspace(const Eigen::MatrixXd& chains, WorkerScratch& ws) {
       w_chain_var * (double)(draws_per_chain - 1) / (double)draws_per_chain;
   if (num_chains > 1) {
     var_plus += stan::math::variance(ws.chain_mean);
+  }
+  if (!(var_plus > 0.0)) {
+    return kNaN;
   }
 
   ws.rho_hat_t.setZero(draws_per_chain);
@@ -269,14 +268,15 @@ double ess_with_workspace(const Eigen::MatrixXd& chains, WorkerScratch& ws) {
     t += 2;
   }
 
-  const auto max_t = t;
-  if (rho_hat_even > 0) {
-    ws.rho_hat_t((Eigen::Index)(max_t + 1)) = rho_hat_even;
-  }
+  const Eigen::Index max_t = (Eigen::Index)t - 1;
+  const double rho_hat_last =
+      (rho_hat_even > 0.0 || rho_hat_even + rho_hat_odd >= 0.0) ? rho_hat_even
+                                                                : 0.0;
 
   const double draws_total = (double)(num_chains * draws_per_chain);
-  double tau_hat = -1.0 + 2.0 * ws.rho_hat_t.head((Eigen::Index)max_t).sum() +
-                   ws.rho_hat_t((Eigen::Index)(max_t + 1));
+  double tau_hat =
+      -1.0 + 2.0 * ws.rho_hat_t.head(std::max<Eigen::Index>(max_t, 1)).sum() +
+      rho_hat_last;
   tau_hat = std::max(tau_hat, 1.0 / std::log10(draws_total));
   return draws_total / tau_hat;
 }
@@ -343,9 +343,9 @@ SplitRankDiag compute_split_rank_diag(const Eigen::MatrixXd& split_draws,
     const double ess_tail_05 = ess_with_workspace(ws.z, ws);
     ws.z = (split_draws.array() >= r.q95).cast<double>();
     const double ess_tail_95 = ess_with_workspace(ws.z, ws);
-    r.ess_tail = std::isnan(ess_tail_05)   ? ess_tail_95
-                 : std::isnan(ess_tail_95) ? ess_tail_05
-                                           : std::min(ess_tail_05, ess_tail_95);
+    r.ess_tail = (std::isnan(ess_tail_05) || std::isnan(ess_tail_95))
+                     ? kNaN
+                     : std::min(ess_tail_05, ess_tail_95);
   }
   return r;
 }
@@ -768,20 +768,21 @@ std::vector<ParamSummary> summarize(const DrawSet& d,
 
             // MCSE for mean and sd, matching stan::analyze::mcse_mean /
             // stan::analyze::mcse_sd bit-for-bit while reusing `ws.fft`.
-            const bool m_ok = m.rows() >= 4 && is_finite_and_varies(m);
-            s.mcse_mean =
-                m_ok ? std::sqrt(sample_var / ess_with_workspace(m, ws)) : kNaN;
-            if (m.rows() >= 8 && m_ok) {
-              ws.draws_ctr = (m.array() - s.mean).abs().matrix();
+            const bool m_ok = m.rows() >= 8 && is_finite_and_varies(m);
+            if (m_ok) {
+              split_chains_into(m, ws.split_ctr);
+              s.mcse_mean =
+                  std::sqrt(sample_var / ess_with_workspace(ws.split_ctr, ws));
+              ws.draws_ctr = (m.array() - s.mean).square().matrix();
               split_chains_into(ws.draws_ctr, ws.split_ctr);
               const double ess_mean = ess_with_workspace(ws.split_ctr, ws);
-              const double evar = ws.draws_ctr.array().square().mean();
-              const double fourth_moment = ws.draws_ctr.array().pow(4).mean();
+              const double evar = ws.draws_ctr.mean();
               const double varvar =
-                  (fourth_moment - std::pow(evar, 2)) / ess_mean;
+                  (ws.draws_ctr.array() - evar).square().mean() / ess_mean;
               const double varsd = varvar / evar / 4.0;
               s.mcse_sd = std::sqrt(varsd);
             } else {
+              s.mcse_mean = kNaN;
               s.mcse_sd = kNaN;
             }
           }

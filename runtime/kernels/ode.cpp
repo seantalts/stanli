@@ -928,57 +928,101 @@ struct DirectRkAdapter {
   }
 };
 
+struct DirectArkodeUserData {
+  const DirectRkAdapter* adapter = nullptr;
+  CallbackError cb_err;
+};
+
+realtype direct_arkode_max_norm(N_Vector x, N_Vector w) {
+  Eigen::Map<const Eigen::ArrayXd> x_map(NV_DATA_S(x), NV_LENGTH_S(x));
+  Eigen::Map<const Eigen::ArrayXd> w_map(NV_DATA_S(w), NV_LENGTH_S(w));
+  return (x_map * w_map).abs().maxCoeff();
+}
+
+int direct_arkode_rhs(realtype t, N_Vector y, N_Vector ydot, void* user_data) {
+  auto* self = static_cast<DirectArkodeUserData*>(user_data);
+  return self->cb_err.guard(
+      [&] { self->adapter->eval_raw(NV_DATA_S(y), NV_DATA_S(ydot), t); });
+}
+
 void run_direct_rk_integrator(const OdeSpec& spec,
                               const DirectSolveSetup& setup,
                               DirectRkWorkspace& workspace,
-                              const DirectRkAdapter& adapter, bool coupled,
+                              const DirectRkAdapter& adapter, bool /*coupled*/,
                               size_t n_ts, size_t& time_index) {
-  using boost::numeric::odeint::integrate_times;
-  using boost::numeric::odeint::max_step_checker;
-  using boost::numeric::odeint::no_progress_error;
-
+  using stan::math::arkode_check;
   const size_t coupled_size = workspace.state.size();
-  try {
-    if (spec.solver == OdeSpec::RK45) {
-      auto run_dopri5 = [&](auto fixed_n) {
-        integrate_dopri5_impl<decltype(fixed_n)::value>(
-            coupled_size, workspace.state.data(), workspace.times, setup.atol,
-            setup.rtol, setup.max_steps, workspace.dopri5_buf, adapter,
-            adapter);
-      };
-      switch (coupled ? coupled_size : 0) {
-        case 2:
-          run_dopri5(std::integral_constant<size_t, 2>{});
-          break;
-        case 3:
-          run_dopri5(std::integral_constant<size_t, 3>{});
-          break;
-        case 4:
-          run_dopri5(std::integral_constant<size_t, 4>{});
-          break;
-        default:
-          run_dopri5(std::integral_constant<size_t, 0>{});
-          break;
+  sundials::Context sundials_context;
+  N_Vector nv_state = N_VMake_Serial(static_cast<sunindextype>(coupled_size),
+                                     workspace.state.data(), sundials_context);
+  if (!nv_state)
+    throw std::runtime_error("N_VMake_Serial failed to allocate memory");
+  struct NVecGuard {
+    N_Vector v;
+    ~NVecGuard() { N_VDestroy_Serial(v); }
+  } nv_guard{nv_state};
+  nv_state->ops->nvwrmsnorm = &direct_arkode_max_norm;
+
+  void* arkode_mem = ERKStepCreate(&direct_arkode_rhs, workspace.times[0],
+                                   nv_state, sundials_context);
+  if (!arkode_mem)
+    throw std::runtime_error("ERKStepCreate failed to allocate memory");
+  struct ArkGuard {
+    void* m;
+    ~ArkGuard() { ERKStepFree(&m); }
+  } ark_guard{arkode_mem};
+
+  DirectArkodeUserData user_data{&adapter, {}};
+  CHECK_ARKODE_CALL(ERKStepSetUserData(arkode_mem, &user_data));
+  const ARKODE_ERKTableID table = spec.solver == OdeSpec::CKRK
+                                      ? ARKODE_CASH_KARP_6_4_5
+                                      : ARKODE_DORMAND_PRINCE_7_4_5;
+  CHECK_ARKODE_CALL(ERKStepSetTableNum(arkode_mem, table));
+  CHECK_ARKODE_CALL(ERKStepSStolerances(arkode_mem, setup.rtol, setup.atol));
+  CHECK_ARKODE_CALL(
+      ERKStepSetMaxNumSteps(arkode_mem, static_cast<long>(setup.max_steps)));
+
+  // Match Stan Math's arkode_integrator step-size control (PR #3453).
+  realtype adapt_params[3] = {1.0, 0.0, 0.0};
+  CHECK_ARKODE_CALL(ERKStepSetInitStep(arkode_mem, 0.1));
+  CHECK_ARKODE_CALL(
+      ERKStepSetAdaptivityMethod(arkode_mem, ARK_ADAPT_I, 0, 1, adapt_params));
+  CHECK_ARKODE_CALL(ERKStepSetSafetyFactor(arkode_mem, 0.9));
+  CHECK_ARKODE_CALL(ERKStepSetErrorBias(arkode_mem, 1.0));
+  CHECK_ARKODE_CALL(ERKStepSetMaxGrowth(arkode_mem, 4.5));
+  CHECK_ARKODE_CALL(ERKStepSetMaxFirstGrowth(arkode_mem, 4.5));
+  CHECK_ARKODE_CALL(ERKStepSetMinReduction(arkode_mem, 0.2));
+  CHECK_ARKODE_CALL(
+      ERKStepSetFixedStepBounds(arkode_mem, 0.9, 0.9 * std::pow(0.5, -0.2)));
+
+  const bool dense_output = spec.solver != OdeSpec::CKRK;
+  if (!dense_output) {
+    CHECK_ARKODE_CALL(
+        ERKStepSetInterpolantType(arkode_mem, ARK_INTERP_LAGRANGE));
+  }
+
+  // Observe initial state to match observe_raw's skip-first convention.
+  adapter(workspace.state.data());
+  double t_init = workspace.times[0];
+  for (size_t n = 0; n < n_ts; ++n) {
+    const double t_final = workspace.times[n + 1];
+    if (t_final != t_init) {
+      if (!dense_output) {
+        CHECK_ARKODE_CALL(ERKStepSetStopTime(arkode_mem, t_final));
       }
-    } else {
-      if (!workspace.ckrk || workspace.ckrk_size != coupled_size) {
-        workspace.ckrk.emplace(DirectRkErrorChecker{&workspace.tol});
-        workspace.ckrk_size = coupled_size;
+      const int flag =
+          ERKStepEvolve(arkode_mem, t_final, nv_state, &t_init, ARK_NORMAL);
+      user_data.cb_err.rethrow();
+      if (flag == ARK_TOO_MUCH_WORK) {
+        stanli::checks::throw_domain_error(
+            setup.function_name, "", t_final,
+            "Failed to integrate to next output time (",
+            ") in less than max_num_steps steps");
       }
-      integrate_times(std::ref(*workspace.ckrk), std::ref(adapter),
-                      workspace.state, workspace.times.begin(),
-                      workspace.times.end(), 0.1, std::ref(adapter),
-                      max_step_checker(setup.max_steps));
+      stan::math::arkode_check(flag, "ERKStepEvolve");
     }
-  } catch (const no_progress_error&) {
-    workspace.reset_steppers();
-    stanli::checks::throw_domain_error(
-        setup.function_name, "", workspace.times[time_index + 1],
-        "Failed to integrate to next output time (",
-        ") in less than max_num_steps steps");
-  } catch (...) {
-    workspace.reset_steppers();
-    throw;
+    adapter(workspace.state.data());
+    t_init = t_final;
   }
   if (time_index != n_ts)
     throw std::runtime_error("direct RK observer produced too few states");
