@@ -1406,8 +1406,8 @@ summary.stanli_fit <- function(object, ...) {
 #' bulk/tail effective sample size -- each either confirmed or reported
 #' with the number that failed and what to do about it.
 #'
-#' @param fit A `stanli_fit` from NUTS. The other algorithms have no chains
-#'   to diagnose.
+#' @param fit A `stanli_fit` from NUTS or WALNUTS. The other algorithms
+#'   have no chains to diagnose.
 #' @return A character string of class `"stanli_diagnose"` containing the
 #'   report. Printing it displays the report; it can also be inspected or
 #'   searched directly as text.
@@ -1421,14 +1421,54 @@ summary.stanli_fit <- function(object, ...) {
 #' }
 #' @export
 stanli_diagnose <- function(fit) {
-  require_nuts_fit(fit, "stanli_diagnose()")
+  alg <- fit_algorithm(fit)
+  if (!alg %in% c("sampling", "walnuts"))
+    require_nuts_fit(fit, "stanli_diagnose()")
   rows <- post_warmup_rows(fit)
   slice <- length(rows) != dim(fit$draws)[1L]
   draws <- if (slice) fit$draws[rows, , , drop = FALSE] else fit$draws
   sampler <- if (slice) fit$sampler[rows, , , drop = FALSE] else fit$sampler
+  sc <- .Call("stanli_r_sampler_columns")
+  snames <- dimnames(sampler)[[3L]]
+  if (alg == "walnuts" && !all(sc %in% snames))
+    stop("this WALNUTS fit does not carry per-draw sampler diagnostics; ",
+         "re-run with the current Stanli version and runtime", call. = FALSE)
+  std_sampler <- if (!identical(snames, sc)) {
+    sampler[, , sc, drop = FALSE]
+  } else {
+    sampler
+  }
   d <- dim(draws)
   txt <- .Call("stanli_r_diagnose", draws, as.integer(c(d[2], d[1], d[3])),
-               fit$columns, sampler, as.integer(fit$max_depth))
+               fit$columns, std_sampler, as.integer(fit$max_depth))
+  if (alg == "walnuts" && "rev_fail__" %in% snames) {
+    rf <- as.vector(sampler[, , "rev_fail__"])
+    n_valid <- sum(is.finite(rf))
+    rf_line <- if (n_valid == 0L) {
+      paste0("Reversibility failure diagnostics are unavailable for this fit ",
+             "(re-run with a newer runtime).\n")
+    } else {
+      n_rf <- sum(is.finite(rf) & rf != 0)
+      rf_rate <- n_rf / n_valid
+      if (n_rf > 0L && rf_rate > 0.05) {
+        cur_err <- if (!is.null(fit$max_error)) {
+          paste0(" (currently ", fit$max_error, ")")
+        } else {
+          ""
+        }
+        sprintf(
+          paste0("%d of %d iterations (%.1f%%) ended with a reversibility ",
+                 "failure. Consider increasing max_error%s to reduce step ",
+                 "halving and reversibility rejections.\n"),
+          n_rf, n_valid, 100 * rf_rate, cur_err)
+      } else {
+        sprintf(
+          "%d of %d iterations (%.1f%%) ended with a reversibility failure.\n",
+          n_rf, n_valid, 100 * rf_rate)
+      }
+    }
+    txt <- paste0(txt, rf_line)
+  }
   structure(txt, class = "stanli_diagnose")
 }
 
