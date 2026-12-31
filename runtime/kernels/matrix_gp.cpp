@@ -706,10 +706,10 @@ void gp_cov_replay_bwd(KernelCtx& ctx) {
     ctx.in_adj[jitter_input].data[0] += jitter_adj;
   }
 
-  // Exact scaled-difference path for isotropic exp_quad when rho^2/rho^3
-  // underflows (subnormal/tiny rho): scales (x_i - x_j) / rho before squaring
+  // Exact scaled-difference path for isotropic exp_quad when -0.5 / rho^2
+  // overflows (matching gp_cov_fwd): scales (x_i - x_j) / rho before squaring
   // so distinct tiny points retain full value and x/rho gradients.
-  if (!ard && mode.family == kGpExpQuad && !std::isnormal(rho * rho * rho)) {
+  if (!ard && mode.family == kGpExpQuad && !std::isfinite(-0.5 / (rho * rho))) {
     double s_adj = 0.0;
     if (sigma_active)
       for (int64_t j = 0; j < N; ++j) s_adj += adj[j * N + j];
