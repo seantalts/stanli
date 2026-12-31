@@ -815,9 +815,7 @@ class Desugarer {
     const bool is_vec = (rv.leaf == UnsizedLeaf::Vector);
     const bool preserve_rect_empty = (kind == 3);
     Expr out_r =
-        is_vec
-            ? r
-            : (preserve_rect_empty ? r : mk_ternary(empty, mk_int(0), r, kInt));
+        preserve_rect_empty ? r : mk_ternary(empty, mk_int(0), r, kInt);
     Expr out_c =
         preserve_rect_empty ? c : mk_ternary(empty, mk_int(0), c, kInt);
     Pair res = declare_pair(
