@@ -28,9 +28,11 @@ def run_stan(
         dp.write_text(data)
         env = dict(os.environ, STANLI_VERIFY_IR="1")
         if jit:
-            env["STANLI_JIT"] = "1"
+            env.pop("STANLI_DISABLE_JIT", None)
+            env["STANLI_JIT_FORCE"] = "1"
         else:
-            env.pop("STANLI_JIT", None)
+            env["STANLI_DISABLE_JIT"] = "1"
+            env.pop("STANLI_JIT_FORCE", None)
         cmd = [str(stanli_check), str(sp), str(dp), "--points", pts]
         if wa_values:
             cmd.append("--wa-values")
@@ -47,11 +49,17 @@ def run_stan(
                     f"{name}: expected {expect_err!r} in output:\n{combined}"
                 )
             return [], combined
-        if r.returncode != 0:
+        if r.returncode != 0 or "EVAL_FAIL" in combined:
             raise AssertionError(
                 f"{name} (jit={int(jit)}) failed rc={r.returncode}:\n{combined}"
             )
+        expected_pts = len([p for p in pts.split(",") if p.strip()])
         oks = [line for line in r.stdout.splitlines() if line.startswith("OK ")]
+        if len(oks) != expected_pts:
+            raise AssertionError(
+                f"{name} (jit={int(jit)}): expected {expected_pts} OK lines, "
+                f"got {len(oks)}:\n{combined}"
+            )
         return oks, r.stdout
 
 
@@ -273,7 +281,8 @@ model {
     )
     print("PASS nested_rank5_refused")
 
-    # 7. P3-C: dynamic reduce_sum (nested dynamic slice + dynamic shared arg).
+    # 7. P3-C: parameter-dependent dynamic reduce_sum (nested dynamic slice + shared arg)
+    #    checked against an independent direct-loop reference.
     rs_code = """
 functions {
   real psum_vec(array[] vector xs, int start, int end, vector mu, real sigma) {
@@ -286,17 +295,38 @@ functions {
 data { int<lower=0> nk; }
 parameters { real a; real<lower=0> sigma; }
 model {
-  array[nk] vector[2] xs;
+  int m = (a > -100.0) ? nk : 1;
+  array[m] vector[2] xs;
   vector[2] mu = [a, -0.5 * a]';
-  for (i in 1:nk) xs[i] = [0.5 * i + a, -0.25 * i]';
+  for (i in 1:m) xs[i] = [0.5 * i + a, -0.25 * i]';
   target += reduce_sum(psum_vec, xs, 1, mu, sigma);
   target += normal_lpdf(a | 0, 2) + exponential_lpdf(sigma | 1);
 }
 """
+    rs_ref = """
+data { int<lower=0> nk; }
+parameters { real a; real<lower=0> sigma; }
+model {
+  vector[2] mu = [a, -0.5 * a]';
+  for (i in 1:nk) {
+    vector[2] xi = [0.5 * i + a, -0.25 * i]';
+    target += normal_lpdf(xi | mu, sigma);
+  }
+  target += normal_lpdf(a | 0, 2) + exponential_lpdf(sigma | 1);
+}
+"""
     for nk in (0, 4):
-        check_parity(sc, f"dyn_reduce_sum_nk{nk}", rs_code, f'{{"nk": {nk}}}')
+        ok_rs, _ = check_parity(sc, f"dyn_reduce_sum_nk{nk}", rs_code, f'{{"nk": {nk}}}')
+        ok_ref, _ = run_stan(sc, f"ref_reduce_sum_nk{nk}", rs_ref, f'{{"nk": {nk}}}', jit=False, pts="0,1")
+        for line_a, line_b in zip(ok_rs, ok_ref):
+            fa = [float(x) for x in line_a.split()[1:]]
+            fb = [float(x) for x in line_b.split()[1:]]
+            assert len(fa) == len(fb) and all(abs(x - y) <= 1e-11 * max(1.0, abs(y)) for x, y in zip(fa, fb)), (
+                f"dyn_reduce_sum_nk{nk} != ref: {fa} vs {fb}"
+            )
+        print(f"PASS dyn_reduce_sum_nk{nk} matches independent oracle")
 
-    # 8. P3-C: dynamic map_rect (dynamic G=0 and G=3).
+    # 8. P3-C: parameter-dependent dynamic map_rect (G=0 and G=3) + independent oracle.
     mr_code = """
 functions {
   vector shard_fn(vector phi, vector theta, data array[] real xr, data array[] int xi) {
@@ -314,16 +344,85 @@ transformed data {
 }
 parameters { vector[1] phi; real a; }
 model {
-  array[G] vector[2] theta;
-  for (g in 1:G) {
+  int m = G;
+  if (a < -100.0) m = G;
+  array[m] vector[2] theta;
+  for (g in 1:m) {
     theta[g] = [a + g, -0.5 * a]';
   }
-  vector[G] res = map_rect(shard_fn, phi, theta, xr, xi);
+  vector[m] res = map_rect(shard_fn, phi, theta, xr, xi);
   target += sum(square(res)) + normal_lpdf(phi | 0, 2) + normal_lpdf(a | 0, 2);
 }
 """
+    mr_ref = """
+data { int<lower=0> G; }
+parameters { vector[1] phi; real a; }
+model {
+  for (g in 1:G) {
+    real t = ((a + g) + (-0.5 * a)) * phi[1] + 0.25 * g + g;
+    target += square(t);
+  }
+  target += normal_lpdf(phi | 0, 2) + normal_lpdf(a | 0, 2);
+}
+"""
     for g in (0, 3):
-        check_parity(sc, f"dyn_map_rect_g{g}", mr_code, f'{{"G": {g}}}')
+        ok_mr, _ = check_parity(sc, f"dyn_map_rect_g{g}", mr_code, f'{{"G": {g}}}')
+        ok_ref, _ = run_stan(sc, f"ref_map_rect_g{g}", mr_ref, f'{{"G": {g}}}', jit=False, pts="0,1")
+        for line_a, line_b in zip(ok_mr, ok_ref):
+            fa = [float(x) for x in line_a.split()[1:]]
+            fb = [float(x) for x in line_b.split()[1:]]
+            assert len(fa) == len(fb) and all(abs(x - y) <= 1e-11 * max(1.0, abs(y)) for x, y in zip(fa, fb)), (
+                f"dyn_map_rect_g{g} != ref: {fa} vs {fb}"
+            )
+        print(f"PASS dyn_map_rect_g{g} matches independent oracle")
+
+    # 9. P3-C R2 P1 #2: static map_rect inputs with runtime-sized variable shard outputs!
+    mr_var_code = """
+functions {
+  vector shard_var(vector phi, vector theta, data array[] real xr, data array[] int xi) {
+    int k = 2;
+    if (phi[1] > -100.0) k = xi[1];
+    vector[k] out = rep_vector(0.0, k);
+    for (i in 1:k)
+      out[i] = (sum(theta) + i) * phi[1] + xr[1];
+    return out;
+  }
+}
+transformed data {
+  array[3, 1] real xr = {{0.25}, {0.5}, {0.75}};
+  array[3, 1] int xi = {{1}, {2}, {3}};
+}
+parameters { vector[1] phi; real a; }
+model {
+  array[3] vector[2] theta;
+  for (g in 1:3)
+    theta[g] = [a + g, -0.5 * a]';
+  vector[6] res = map_rect(shard_var, phi, theta, xr, xi);
+  target += sum(square(res)) + normal_lpdf(phi | 0, 2) + normal_lpdf(a | 0, 2);
+}
+"""
+    mr_var_ref = """
+parameters { vector[1] phi; real a; }
+model {
+  for (g in 1:3) {
+    real s = (a + g) + (-0.5 * a);
+    for (i in 1:g) {
+      real v = (s + i) * phi[1] + 0.25 * g;
+      target += square(v);
+    }
+  }
+  target += normal_lpdf(phi | 0, 2) + normal_lpdf(a | 0, 2);
+}
+"""
+    ok_mv, _ = check_parity(sc, "dyn_map_rect_var_shard_out", mr_var_code, "{}")
+    ok_mvr, _ = run_stan(sc, "ref_map_rect_var_shard_out", mr_var_ref, "{}", jit=False, pts="0,1")
+    for line_a, line_b in zip(ok_mv, ok_mvr):
+        fa = [float(x) for x in line_a.split()[1:]]
+        fb = [float(x) for x in line_b.split()[1:]]
+        assert len(fa) == len(fb) and all(abs(x - y) <= 1e-11 * max(1.0, abs(y)) for x, y in zip(fa, fb)), (
+            f"dyn_map_rect_var_shard_out != ref: {fa} vs {fb}"
+        )
+    print("PASS dyn_map_rect_var_shard_out matches independent oracle")
 
     print("ALL P3-A/B/C E2E TESTS PASSED!")
     return 0

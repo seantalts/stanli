@@ -5906,6 +5906,10 @@ inline void copy_fn_results(const Module& m, uint32_t fn, const double* vals,
 
 void InterpRunner::load_params(const Function& fn, const double* params) {
   for (ValueId p : fn.params) {
+    if (m_.type(p).is_dyn())
+      throw std::logic_error(
+          "StanLIR: dynamic runner parameter cannot be loaded via flat "
+          "load_params");
     const int64_t len = m_.type(p).size();
     copy_values(vals_.get() + m_.val_offset[p.v], params, len);
     params += len;
