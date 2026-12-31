@@ -303,9 +303,53 @@ struct DirectCvodesCache {
   ~DirectCvodesCache() { reset(); }
 };
 
+struct DirectRkAdapter;
+
+struct DirectArkodeUserData {
+  const DirectRkAdapter* adapter = nullptr;
+  CallbackError cb_err;
+};
+
+struct DirectArkodeCache {
+  sundials::Context sundials_context;
+  DirectArkodeUserData user_data;
+  void* arkode_mem = nullptr;
+  N_Vector nv_state = nullptr;
+  size_t size = 0;
+  ARKODE_ERKTableID table = ARKODE_ERK_NONE;
+  bool dense_output = false;
+  double rtol = 0.0;
+  double atol = 0.0;
+  long max_steps = 0;
+  bool initialized = false;
+
+  DirectArkodeCache() = default;
+  DirectArkodeCache(const DirectArkodeCache&) = delete;
+  DirectArkodeCache& operator=(const DirectArkodeCache&) = delete;
+
+  void reset() {
+    if (arkode_mem) ERKStepFree(&arkode_mem);
+    if (nv_state) {
+      N_VDestroy_Serial(nv_state);
+      nv_state = nullptr;
+    }
+    user_data = {};
+    size = 0;
+    table = ARKODE_ERK_NONE;
+    dense_output = false;
+    rtol = 0.0;
+    atol = 0.0;
+    max_steps = 0;
+    initialized = false;
+  }
+
+  ~DirectArkodeCache() { reset(); }
+};
+
 struct OdeState : KernelState {
   DirectRkWorkspace direct_rk;
   DirectCvodesCache direct_cvodes;
+  DirectArkodeCache direct_arkode;
   CallbackRunner fallback_runner;
   std::vector<double> dyn_scratch;
   int64_t dyn_hdr_len = 0;
@@ -940,15 +984,16 @@ struct DirectRkAdapter {
   }
 };
 
-struct DirectArkodeUserData {
-  const DirectRkAdapter* adapter = nullptr;
-  CallbackError cb_err;
-};
-
 realtype direct_arkode_max_norm(N_Vector x, N_Vector w) {
-  Eigen::Map<const Eigen::ArrayXd> x_map(NV_DATA_S(x), NV_LENGTH_S(x));
-  Eigen::Map<const Eigen::ArrayXd> w_map(NV_DATA_S(w), NV_LENGTH_S(w));
-  return (x_map * w_map).abs().maxCoeff();
+  const realtype* xp = NV_DATA_S(x);
+  const realtype* wp = NV_DATA_S(w);
+  const sunindextype n = NV_LENGTH_S(x);
+  realtype mx = 0.0;
+  for (sunindextype i = 0; i < n; ++i) {
+    const realtype v = std::abs(xp[i] * wp[i]);
+    if (v > mx) mx = v;
+  }
+  return mx;
 }
 
 int direct_arkode_rhs(realtype t, N_Vector y, N_Vector ydot, void* user_data) {
@@ -960,58 +1005,92 @@ int direct_arkode_rhs(realtype t, N_Vector y, N_Vector ydot, void* user_data) {
 void run_direct_rk_integrator(const OdeSpec& spec,
                               const DirectSolveSetup& setup,
                               DirectRkWorkspace& workspace,
+                              DirectArkodeCache& cache,
                               const DirectRkAdapter& adapter, bool /*coupled*/,
                               size_t n_ts, size_t& time_index) {
   using stan::math::arkode_check;
   const size_t coupled_size = workspace.state.size();
-  sundials::Context sundials_context;
-  N_Vector nv_state = N_VMake_Serial(static_cast<sunindextype>(coupled_size),
-                                     workspace.state.data(), sundials_context);
-  if (!nv_state)
-    throw std::runtime_error("N_VMake_Serial failed to allocate memory");
-  struct NVecGuard {
-    N_Vector v;
-    ~NVecGuard() { N_VDestroy_Serial(v); }
-  } nv_guard{nv_state};
-  nv_state->ops->nvwrmsnorm = &direct_arkode_max_norm;
-
-  void* arkode_mem = ERKStepCreate(&direct_arkode_rhs, workspace.times[0],
-                                   nv_state, sundials_context);
-  if (!arkode_mem)
-    throw std::runtime_error("ERKStepCreate failed to allocate memory");
-  struct ArkGuard {
-    void* m;
-    ~ArkGuard() { ERKStepFree(&m); }
-  } ark_guard{arkode_mem};
-
-  DirectArkodeUserData user_data{&adapter, {}};
-  CHECK_ARKODE_CALL(ERKStepSetUserData(arkode_mem, &user_data));
   const ARKODE_ERKTableID table = spec.solver == OdeSpec::CKRK
                                       ? ARKODE_CASH_KARP_6_4_5
                                       : ARKODE_DORMAND_PRINCE_7_4_5;
-  CHECK_ARKODE_CALL(ERKStepSetTableNum(arkode_mem, table));
-  CHECK_ARKODE_CALL(ERKStepSStolerances(arkode_mem, setup.rtol, setup.atol));
-  CHECK_ARKODE_CALL(
-      ERKStepSetMaxNumSteps(arkode_mem, static_cast<long>(setup.max_steps)));
-
-  // Match Stan Math's arkode_integrator step-size control (PR #3453).
-  realtype adapt_params[3] = {1.0, 0.0, 0.0};
-  CHECK_ARKODE_CALL(ERKStepSetInitStep(arkode_mem, 0.1));
-  CHECK_ARKODE_CALL(
-      ERKStepSetAdaptivityMethod(arkode_mem, ARK_ADAPT_I, 0, 1, adapt_params));
-  CHECK_ARKODE_CALL(ERKStepSetSafetyFactor(arkode_mem, 0.9));
-  CHECK_ARKODE_CALL(ERKStepSetErrorBias(arkode_mem, 1.0));
-  CHECK_ARKODE_CALL(ERKStepSetMaxGrowth(arkode_mem, 4.5));
-  CHECK_ARKODE_CALL(ERKStepSetMaxFirstGrowth(arkode_mem, 4.5));
-  CHECK_ARKODE_CALL(ERKStepSetMinReduction(arkode_mem, 0.2));
-  CHECK_ARKODE_CALL(
-      ERKStepSetFixedStepBounds(arkode_mem, 0.9, 0.9 * std::pow(0.5, -0.2)));
-
   const bool dense_output = spec.solver != OdeSpec::CKRK;
-  if (!dense_output) {
+  const long max_steps = static_cast<long>(setup.max_steps);
+
+  // Guard against leaking half-evolved state (e.g. stale tstopset) on error.
+  bool ok = false;
+  struct ResetOnFailure {
+    DirectArkodeCache& c;
+    bool& ok;
+    ~ResetOnFailure() {
+      if (!ok) c.reset();
+    }
+  } guard{cache, ok};
+
+  const bool need_create = !cache.initialized || cache.size != coupled_size ||
+                           cache.table != table ||
+                           cache.dense_output != dense_output;
+  if (need_create) {
+    cache.reset();
+    cache.nv_state =
+        N_VMake_Serial(static_cast<sunindextype>(coupled_size),
+                       workspace.state.data(), cache.sundials_context);
+    if (!cache.nv_state)
+      throw std::runtime_error("N_VMake_Serial failed to allocate memory");
+    cache.nv_state->ops->nvwrmsnorm = &direct_arkode_max_norm;
+
+    cache.arkode_mem = ERKStepCreate(&direct_arkode_rhs, workspace.times[0],
+                                     cache.nv_state, cache.sundials_context);
+    if (!cache.arkode_mem)
+      throw std::runtime_error("ERKStepCreate failed to allocate memory");
+    CHECK_ARKODE_CALL(ERKStepSetUserData(cache.arkode_mem, &cache.user_data));
+    CHECK_ARKODE_CALL(ERKStepSetTableNum(cache.arkode_mem, table));
     CHECK_ARKODE_CALL(
-        ERKStepSetInterpolantType(arkode_mem, ARK_INTERP_LAGRANGE));
+        ERKStepSStolerances(cache.arkode_mem, setup.rtol, setup.atol));
+    CHECK_ARKODE_CALL(ERKStepSetMaxNumSteps(cache.arkode_mem, max_steps));
+
+    // Match Stan Math's arkode_integrator step-size control (PR #3453).
+    realtype adapt_params[3] = {1.0, 0.0, 0.0};
+    CHECK_ARKODE_CALL(ERKStepSetInitStep(cache.arkode_mem, 0.1));
+    CHECK_ARKODE_CALL(ERKStepSetAdaptivityMethod(cache.arkode_mem, ARK_ADAPT_I,
+                                                 0, 1, adapt_params));
+    CHECK_ARKODE_CALL(ERKStepSetSafetyFactor(cache.arkode_mem, 0.9));
+    CHECK_ARKODE_CALL(ERKStepSetErrorBias(cache.arkode_mem, 1.0));
+    CHECK_ARKODE_CALL(ERKStepSetMaxGrowth(cache.arkode_mem, 4.5));
+    CHECK_ARKODE_CALL(ERKStepSetMaxFirstGrowth(cache.arkode_mem, 4.5));
+    CHECK_ARKODE_CALL(ERKStepSetMinReduction(cache.arkode_mem, 0.2));
+    CHECK_ARKODE_CALL(ERKStepSetFixedStepBounds(cache.arkode_mem, 0.9,
+                                                0.9 * std::pow(0.5, -0.2)));
+    if (!dense_output) {
+      CHECK_ARKODE_CALL(
+          ERKStepSetInterpolantType(cache.arkode_mem, ARK_INTERP_LAGRANGE));
+    }
+    cache.size = coupled_size;
+    cache.table = table;
+    cache.dense_output = dense_output;
+    cache.rtol = setup.rtol;
+    cache.atol = setup.atol;
+    cache.max_steps = max_steps;
+    cache.initialized = true;
+  } else {
+    NV_DATA_S(cache.nv_state) = workspace.state.data();
+    CHECK_ARKODE_CALL(ERKStepReInit(cache.arkode_mem, &direct_arkode_rhs,
+                                    workspace.times[0], cache.nv_state));
+    if (cache.rtol != setup.rtol || cache.atol != setup.atol) {
+      CHECK_ARKODE_CALL(
+          ERKStepSStolerances(cache.arkode_mem, setup.rtol, setup.atol));
+      cache.rtol = setup.rtol;
+      cache.atol = setup.atol;
+    }
+    if (cache.max_steps != max_steps) {
+      CHECK_ARKODE_CALL(ERKStepSetMaxNumSteps(cache.arkode_mem, max_steps));
+      cache.max_steps = max_steps;
+    }
   }
+
+  cache.user_data.adapter = &adapter;
+  cache.user_data.cb_err = {};
+  void* const arkode_mem = cache.arkode_mem;
+  N_Vector const nv_state = cache.nv_state;
 
   // Observe initial state to match observe_raw's skip-first convention.
   adapter(workspace.state.data());
@@ -1024,7 +1103,7 @@ void run_direct_rk_integrator(const OdeSpec& spec,
       }
       const int flag =
           ERKStepEvolve(arkode_mem, t_final, nv_state, &t_init, ARK_NORMAL);
-      user_data.cb_err.rethrow();
+      cache.user_data.cb_err.rethrow();
       if (flag == ARK_TOO_MUCH_WORK) {
         stanli::checks::throw_domain_error(
             setup.function_name, "", t_final,
@@ -1038,6 +1117,7 @@ void run_direct_rk_integrator(const OdeSpec& spec,
   }
   if (time_index != n_ts)
     throw std::runtime_error("direct RK observer produced too few states");
+  ok = true;
 }
 
 template <bool YAutodiff, bool ThetaAutodiff>
@@ -1089,7 +1169,11 @@ void solve_direct_rk(KernelCtx& ctx, const OdeSpec& spec, double t0,
         (*static_cast<decltype(observe_raw)*>(p))(s);
       },
   };
-  run_direct_rk_integrator(spec, setup, workspace, adapter,
+  DirectArkodeCache local_arkode;
+  DirectArkodeCache& arkode_cache =
+      ctx.state ? static_cast<OdeState*>(ctx.state)->direct_arkode
+                : local_arkode;
+  run_direct_rk_integrator(spec, setup, workspace, arkode_cache, adapter,
                            YAutodiff || ThetaAutodiff, n_ts, time_index);
 }
 
