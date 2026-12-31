@@ -1840,6 +1840,102 @@ void test_p2b_tangent_ir() {
     const TangentResult r = build_tangent_ir(*m, fn, to);
     expect_true("P2-8 Print dropped silently in tangent IR: " + r.why, r.ok);
   }
+
+  // 9. R2 P1 #1: Broadcast Fmax/Fmin selects per-element rather than
+  //    broadcasting element 0's decision. sum(fmax([0, 2], s)) at s=1 -> 1.
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::Callback);
+    const ValueId v = b.param(Type::vec(2), false, false);
+    const ValueId s = b.param(Type::scalar(), true, true);
+    b.set_results({b.reduce(ReduceOp::Sum, b.binary(BinaryOp::Fmax, v, s))});
+    TangentOptions to;
+    to.active_params = {1};
+    const TangentResult r = build_tangent_ir(*m, fn, to);
+    expect_true("R2 P1-1 broadcast Fmax JVP ok: " + r.why, r.ok);
+    if (r.ok) {
+      auto p = make_program(m, r.fn_idx, true, false);
+      p->kind = ProgramKind::Callback;
+      p->ins = {LiveIn{"v", 2, false, false}, LiveIn{"s", 1, true, true},
+                LiveIn{"ds", 1, false, false}};
+      p->outs = {LiveOut{"dout", 1}};
+      StanLirRunner runner(p, /*allow_native=*/false);
+      const double ins[4] = {0.0, 2.0, 1.0, 1.0};
+      double dout = -1.0;
+      runner.callback_forward(ins, &dout);
+      expect_true(
+          "R2 P1-1 sum(fmax([0,2], s=1)) d/ds == 1 got=" + std::to_string(dout),
+          std::fabs(dout - 1.0) < 1e-12);
+    }
+  }
+
+  // 10. R2 P1 #2: Nested 0-iteration For loop inside enclosing If initialized
+  //     with active x whose body yields constant must pass through d/dx == 1.
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::Callback);
+    const ValueId x = b.param(Type::scalar(), true, true);
+    const ValueId flag = b.cmp(CmpOp::Gt, x, b.constant(0.0));
+    const ValueId out = b.if_else(
+        flag,
+        [&]() -> std::vector<ValueId> {
+          auto res = b.for_loop(
+              b.constant_i32(1), b.constant_i32(0), {x},
+              [&](ValueId /*idx*/, const std::vector<ValueId>& /*car*/)
+                  -> std::vector<ValueId> { return {b.constant(0.0)}; });
+          return {res[0]};
+        },
+        [&]() -> std::vector<ValueId> { return {b.constant(0.0)}; })[0];
+    b.set_results({out});
+    TangentOptions to;
+    to.active_params = {0};
+    const TangentResult r = build_tangent_ir(*m, fn, to);
+    expect_true("R2 P1-2 0-iter nested For JVP ok: " + r.why, r.ok);
+    if (r.ok) {
+      auto p = make_program(m, r.fn_idx, true, false);
+      p->kind = ProgramKind::Callback;
+      p->ins = {LiveIn{"x", 1, true, true}, LiveIn{"dx", 1, false, false}};
+      p->outs = {LiveOut{"dout", 1}};
+      StanLirRunner runner(p, /*allow_native=*/false);
+      const double ins[2] = {1.5, 1.0};
+      double dout = -1.0;
+      runner.callback_forward(ins, &dout);
+      expect_true(
+          "R2 P1-2 0-iter nested For d/dx == 1 got=" + std::to_string(dout),
+          std::fabs(dout - 1.0) < 1e-12);
+    }
+  }
+
+  // 11. R2 P1 #3: Fma broadcasts sole active scalar 3rd operand to result
+  //     shape: sum(fma(data_vec[4], 2.0, s)) -> d/ds == 4, not 1.
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::Callback);
+    const ValueId v = b.param(Type::vec(4), false, false);
+    const ValueId s = b.param(Type::scalar(), true, true);
+    b.set_results({b.reduce(ReduceOp::Sum, b.fma(v, b.constant(2.0), s))});
+    TangentOptions to;
+    to.active_params = {1};
+    const TangentResult r = build_tangent_ir(*m, fn, to);
+    expect_true("R2 P1-3 broadcast Fma JVP ok: " + r.why, r.ok);
+    if (r.ok) {
+      auto p = make_program(m, r.fn_idx, true, false);
+      p->kind = ProgramKind::Callback;
+      p->ins = {LiveIn{"v", 4, false, false}, LiveIn{"s", 1, true, true},
+                LiveIn{"ds", 1, false, false}};
+      p->outs = {LiveOut{"dout", 1}};
+      StanLirRunner runner(p, /*allow_native=*/false);
+      const double ins[6] = {1.0, 2.0, 3.0, 4.0, 0.5, 1.0};
+      double dout = -1.0;
+      runner.callback_forward(ins, &dout);
+      expect_true(
+          "R2 P1-3 sum(fma(v,2,s)) d/ds == 4 got=" + std::to_string(dout),
+          std::fabs(dout - 4.0) < 1e-12);
+    }
+  }
 }
 
 }  // namespace
