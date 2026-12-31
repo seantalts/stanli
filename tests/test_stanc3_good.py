@@ -603,6 +603,14 @@ class LedgerTest(unittest.TestCase):
                                 [[0.6 + 0j, 0j], [0.8 + 0j, 1 + 0j]], True))
         self.assertTrue(
             g.verify_decomp_invariant("eigenvectors", ref_ev, bad_ev)[1])
+        # Repeating column 0 across all columns must fail Rayleigh spectrum check.
+        rep_ev = pack(put_mat("p_cmatrix", A, True)
+                      + put_mat("transformed_param_matrix",
+                                [[1 + 0j, 1 + 0j], [0j, 0j]], True))
+        self.assertTrue(any(
+            "Rayleigh spectrum" in e
+            for e in g.verify_decomp_invariant("eigenvectors", ref_ev,
+                                               rep_ev)[1]))
 
         # 4. svd: sign-flipped real & phase-flipped complex singular vectors pass;
         # corrupted reconstruction fails.
@@ -658,6 +666,29 @@ class LedgerTest(unittest.TestCase):
                 g.verify_decomp_invariant(kind, ref_f, good_f)[1], [])
             self.assertTrue(
                 g.verify_decomp_invariant(kind, ref_f, bad_f)[1])
+            # Swapping columns with distinct singular values must fail order check.
+            swap = [[0.0, 1.0], [1.0, 0.0]]
+            swap_f = pack(put_mat("p_matrix", Ar, False)
+                          + put_mat("p_cmatrix", Ac, True)
+                          + put_mat("transformed_param_matrix", swap, False)
+                          + put_mat("transformed_param_cmatrix", Sc, True))
+            self.assertTrue(any(
+                "order" in e or "non-increasing" in e
+                for e in g.verify_decomp_invariant(kind, ref_f, swap_f)[1]))
+
+        # Point-level grad exceptions must never swallow decomp_invariant failures.
+        svd_entry = {
+            "cause": "deg grad",
+            "decomp_invariant": "svd",
+            "points": {"1": "mismatch"},
+            "allowed_mismatches": ["lp_grad["],
+        }
+        self.assertIsNone(g.ledger_verdict(
+            "points", {"1": "mismatch"}, svd_entry,
+            ["point 1: lp_grad[5] stanli=0 CmdStan=nan rel=nan"]))
+        self.assertIn("REGRESSED", g.ledger_verdict(
+            "points", {"1": "mismatch"}, svd_entry,
+            ["point 1: decomp svd_real.U not unitary (err=1.41)"]))
 
         # Shared validate_ledger() contract.
         known = {"m.stan"}

@@ -423,10 +423,14 @@ def verify_decomp_invariant(kind, ref_wa, got_wa, tol=DECOMP_TOL):
         if off > tol * scale:
             errs.append(f"decomp {name} Q^H*G*Q not diagonal ({off:.3g})")
         n = len(got_d)
-        if not _multiset_close([got_d[i][i] for i in range(n)],
-                               [ref_d[i][i] for i in range(n)],
-                               tol * scale):
-            errs.append(f"decomp {name} singular spectrum mismatch")
+        got_spec = [got_d[i][i].real for i in range(n)]
+        ref_spec = [ref_d[i][i].real for i in range(n)]
+        if any(got_spec[i] + tol * scale < got_spec[i + 1]
+               for i in range(n - 1)):
+            errs.append(f"decomp {name} singular spectrum not non-increasing")
+        if any(abs(got_spec[i] - ref_spec[i]) > tol * scale
+               for i in range(n)):
+            errs.append(f"decomp {name} singular spectrum/order mismatch")
 
     if kind == "schur":
         A, _ = _read_mat(rm, "p_cmatrix", True)
@@ -476,13 +480,20 @@ def verify_decomp_invariant(kind, ref_wa, got_wa, tol=DECOMP_TOL):
     elif kind == "eigenvectors":
         A, _ = _read_mat(rm, "p_cmatrix", True)
         V, lv = _read_mat(gm, "transformed_param_matrix", True)
+        ref_V, _ = _read_mat(rm, "transformed_param_matrix", True)
         skip |= lv
-        if A is None or V is None:
+        if A is None or V is None or ref_V is None:
             return skip, ["decomp eigenvectors missing expected outputs"]
         if _check_finite(V, "eigenvectors.V", errs):
             n = len(A)
             scale = max(1.0, _mfrob(A))
+            got_lams, ref_lams = [], []
             for j in range(n):
+                rv = [ref_V[i][j] for i in range(n)]
+                rav = [sum(A[i][k] * rv[k] for k in range(n))
+                       for i in range(n)]
+                ref_lams.append(sum(rv[i].conjugate() * rav[i]
+                                    for i in range(n)))
                 v = [V[i][j] for i in range(n)]
                 nrm = math.sqrt(sum(abs(x) ** 2 for x in v))
                 if abs(nrm - 1.0) > tol:
@@ -490,11 +501,17 @@ def verify_decomp_invariant(kind, ref_wa, got_wa, tol=DECOMP_TOL):
                     continue
                 av = [sum(A[i][k] * v[k] for k in range(n)) for i in range(n)]
                 lam = sum(v[i].conjugate() * av[i] for i in range(n))
+                got_lams.append(lam)
                 res = math.sqrt(sum(abs(av[i] - lam * v[i]) ** 2
                                     for i in range(n)))
                 if res > tol * scale:
                     errs.append(f"decomp eigenvectors col {j} residual "
                                 f"{res:.3g}")
+            if len(got_lams) == n and not _multiset_close(
+                    got_lams, ref_lams, tol * scale):
+                errs.append(
+                    "decomp eigenvectors Rayleigh spectrum differs from "
+                    "reference")
     elif kind == "svd":
         Ar, _ = _read_mat(rm, "p_matrix", False)
         Ur, lur = _read_mat(gm, "transformed_param_svd_tuple:1", False)
@@ -729,6 +746,12 @@ def ledger_verdict(status, points, entry, details=None):
     else:
         want = None
     got = (status, points) if status in DIVERGES else None
+    if entry and entry.get("decomp_invariant") and details:
+        for d in details:
+            _, sep, body = d.partition(": ")
+            msg = body if sep else d
+            if msg.startswith("decomp "):
+                return f"REGRESSED: decomposition invariant failed: {d}"
     if want == got:
         if entry and entry.get("cause", "").startswith("UNTRIAGED"):
             return "ledger entry has no named cause"

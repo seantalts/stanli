@@ -64,6 +64,9 @@
   "status": "unsupported"
  },
  "function-signatures/math/matrix/eigendecompose.stan": {
+  "allowed_mismatches": [
+   "lp_grad["
+  ],
   "cause": "At point 2 (all-zero input matrix, repeated zero eigenvalues), CmdStan produces 42 NaN gradients on unused transformed parameters while stanli produces finite 0. On all points, eigendecomposition outputs are verified via basis-invariant checks (A V = V diag(d), unit-norm columns, matching eigenvalue multiset).",
   "decomp_invariant": "eigen",
   "points": {
@@ -89,6 +92,9 @@
   }
  },
  "function-signatures/math/matrix/eigenvectors.stan": {
+  "allowed_mismatches": [
+   "lp_grad["
+  ],
   "cause": "At point 2 (all-zero input matrix, repeated zero eigenvalues), CmdStan produces 42 NaN gradients on unused transformed parameters while stanli produces finite 0. On all points, eigenvector outputs are verified via basis-invariant checks (unit-norm columns and Rayleigh-quotient residual ||A v - lam v||).",
   "decomp_invariant": "eigenvectors",
   "points": {
@@ -129,6 +135,9 @@
   }
  },
  "function-signatures/math/matrix/svd.stan": {
+  "allowed_mismatches": [
+   "lp_grad["
+  ],
   "cause": "At points 1, 2, and 4 (degenerate/rank-deficient inputs), CmdStan produces 72 NaN gradients on unused transformed parameters while stanli produces finite 0. On all points, real and complex SVD outputs are verified via basis-invariant checks (U^H U = V^H V = I, ordered non-negative singular values matching reference, U diag(s) V^H = A).",
   "decomp_invariant": "svd",
   "points": {
@@ -138,6 +147,9 @@
   }
  },
  "function-signatures/math/matrix/svd_U.stan": {
+  "allowed_mismatches": [
+   "lp_grad["
+  ],
   "cause": "At points 1, 2, and 4 (degenerate/rank-deficient inputs), CmdStan produces 72 NaN gradients on unused transformed parameters while stanli produces finite 0. On all points, real and complex svd_U outputs are verified via basis-invariant checks (U^H U = I and U^H (A A^H) U diagonal with reference spectrum).",
   "decomp_invariant": "svd_U",
   "points": {
@@ -147,6 +159,9 @@
   }
  },
  "function-signatures/math/matrix/svd_V.stan": {
+  "allowed_mismatches": [
+   "lp_grad["
+  ],
   "cause": "At points 1, 2, and 4 (degenerate/rank-deficient inputs), CmdStan produces 72 NaN gradients on unused transformed parameters while stanli produces finite 0. On all points, real and complex svd_V outputs are verified via basis-invariant checks (V^H V = I and V^H (A^H A) V diagonal with reference spectrum).",
   "decomp_invariant": "svd_V",
   "points": {
