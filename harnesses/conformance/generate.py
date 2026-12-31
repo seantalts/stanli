@@ -535,18 +535,24 @@ def _helper_name_for(value: StanType, tag: str = "") -> str:
 
 
 def _emit_generic_reduce_body(value: StanType, expr: str,
-                              indent: str, depth: int = 0) -> Tuple[str, ...]:
+                              indent: str,
+                              seq: Optional[list[int]] = None) \
+        -> Tuple[str, ...]:
+    if seq is None:
+        seq = [0]
+    uid = seq[0]
+    seq[0] += 1
     if isinstance(value, ArrayType):
         lines = []
         cur = expr
         cur_indent = indent
         for dim in range(value.rank):
-            var = f"el_{depth}_{dim}"
+            var = f"el_{uid}_{dim}"
             lines.append(f"{cur_indent}for ({var} in {cur}) {{")
             cur = var
             cur_indent += "  "
         lines.extend(_emit_generic_reduce_body(value.element, cur,
-                                               cur_indent, depth + 1))
+                                               cur_indent, seq))
         for dim in range(value.rank - 1, -1, -1):
             lines.append(f"{indent}{'  ' * dim}}}")
         return tuple(lines)
@@ -554,7 +560,7 @@ def _emit_generic_reduce_body(value: StanType, expr: str,
         lines = []
         for idx, element in enumerate(value.elements, 1):
             lines.extend(_emit_generic_reduce_body(
-                element, f"{expr}.{idx}", indent, depth + idx))
+                element, f"{expr}.{idx}", indent, seq))
         return tuple(lines)
     if not isinstance(value, AtomicType):
         raise ValueError(f"cannot reduce composite {value.canonical()}")
@@ -566,13 +572,13 @@ def _emit_generic_reduce_body(value: StanType, expr: str,
     if value.name == "complex":
         return (
             f"{indent}idx += 1;",
-            f"{indent}real w_{depth} = 1.0 + ((idx * idx * 3 + idx * 5) % 17) / 32.0;",
-            f"{indent}acc += w_{depth} * get_real({expr}) "
-            f"+ (w_{depth} + 0.15625) * get_imag({expr});",
+            f"{indent}real w_{uid} = 1.0 + ((idx * idx * 3 + idx * 5) % 17) / 32.0;",
+            f"{indent}acc += w_{uid} * get_real({expr}) "
+            f"+ (w_{uid} + 0.15625) * get_imag({expr});",
         )
     if value.name in ("vector", "row_vector"):
         size_fn = "rows" if value.name == "vector" else "cols"
-        v = f"k_{depth}"
+        v = f"k_{uid}"
         return (
             f"{indent}for ({v} in 1:{size_fn}({expr})) {{",
             f"{indent}  idx += 1;",
@@ -581,18 +587,18 @@ def _emit_generic_reduce_body(value: StanType, expr: str,
         )
     if value.name in ("complex_vector", "complex_row_vector"):
         size_fn = "rows" if value.name == "complex_vector" else "cols"
-        v = f"k_{depth}"
+        v = f"k_{uid}"
         return (
             f"{indent}for ({v} in 1:{size_fn}({expr})) {{",
             f"{indent}  idx += 1;",
-            f"{indent}  real w_{depth} = 1.0 + ((idx * idx * 3 + idx * 5) % 17) / 32.0;",
-            f"{indent}  acc += w_{depth} * get_real({expr}[{v}]) "
-            f"+ (w_{depth} + 0.15625) * get_imag({expr}[{v}]);",
+            f"{indent}  real w_{uid} = 1.0 + ((idx * idx * 3 + idx * 5) % 17) / 32.0;",
+            f"{indent}  acc += w_{uid} * get_real({expr}[{v}]) "
+            f"+ (w_{uid} + 0.15625) * get_imag({expr}[{v}]);",
             f"{indent}}}",
         )
     if value.name == "matrix":
-        r = f"r_{depth}"
-        c = f"c_{depth}"
+        r = f"r_{uid}"
+        c = f"c_{uid}"
         return (
             f"{indent}for ({r} in 1:rows({expr})) {{",
             f"{indent}  for ({c} in 1:cols({expr})) {{",
@@ -602,15 +608,15 @@ def _emit_generic_reduce_body(value: StanType, expr: str,
             f"{indent}}}",
         )
     if value.name == "complex_matrix":
-        r = f"r_{depth}"
-        c = f"c_{depth}"
+        r = f"r_{uid}"
+        c = f"c_{uid}"
         return (
             f"{indent}for ({r} in 1:rows({expr})) {{",
             f"{indent}  for ({c} in 1:cols({expr})) {{",
             f"{indent}    idx += 1;",
-            f"{indent}    real w_{depth} = 1.0 + ((idx * idx * 3 + idx * 5) % 17) / 32.0;",
-            f"{indent}    acc += w_{depth} * get_real({expr}[{r}, {c}]) "
-            f"+ (w_{depth} + 0.15625) * get_imag({expr}[{r}, {c}]);",
+            f"{indent}    real w_{uid} = 1.0 + ((idx * idx * 3 + idx * 5) % 17) / 32.0;",
+            f"{indent}    acc += w_{uid} * get_real({expr}[{r}, {c}]) "
+            f"+ (w_{uid} + 0.15625) * get_imag({expr}[{r}, {c}]);",
             f"{indent}  }}",
             f"{indent}}}",
         )
@@ -688,10 +694,12 @@ _SCHUR_T_HELPER = (
         "      idx += 1;",
         "      real wd = 1.0 + ((idx * 5) % 11) / 32.0;",
         "      acc += wd * get_real(T[i, i]) + (wd + 0.15625) * get_imag(T[i, i]);",
-        "      for (j in (i + 1):cols(T)) {",
-        "        idx += 1;",
-        "        real w = 1.0 + ((idx * 5) % 11) / 32.0;",
-        "        acc += w * norm(T[i, j]);",
+        "      for (j in 1:cols(T)) {",
+        "        if (j != i) {",
+        "          idx += 1;",
+        "          real w = 1.0 + ((idx * 5) % 11) / 32.0;",
+        "          acc += w * norm(T[i, j]);",
+        "        }",
         "      }",
         "    }",
         "    return acc;",
@@ -762,10 +770,27 @@ def _reduction_plan(signature: Signature) \
             return h_name, (proj, (vec_h_name, vec_h_src), (h_name, h_src))
     if name == "complex_schur_decompose":
         h_name = _helper_name_for(result, "schur")
+        # Include the gauge-invariant coupled contraction U * T * U^H so a sign
+        # flip on T[1, 2] or phase desynchronization between U and T is caught.
         h_src = "\n".join((
             f"  real {h_name}({_stan_unsized_type(result)} s) {{",
+            "    real coupled = 0;",
+            "    int idx = 0;",
+            "    for (a in 1:rows(s.1)) {",
+            "      for (b in 1:rows(s.1)) {",
+            "        complex entry = to_complex(0, 0);",
+            "        for (i in 1:cols(s.1)) {",
+            "          for (j in 1:cols(s.2)) {",
+            "            entry += s.1[a, i] * s.2[i, j] * conj(s.1[b, j]);",
+            "          }",
+            "        }",
+            "        idx += 1;",
+            "        real w = 1.0 + ((idx * idx * 3 + idx * 5) % 17) / 32.0;",
+            "        coupled += w * get_real(entry) + (w + 0.15625) * get_imag(entry);",
+            "      }",
+            "    }",
             f"    return {_COL_PROJ_COMPLEX_HELPER[0]}(s.1) "
-            f"+ 1.21875 * {_SCHUR_T_HELPER[0]}(s.2);",
+            f"+ 1.21875 * {_SCHUR_T_HELPER[0]}(s.2) + 0.5 * coupled;",
             "  }",
         ))
         return h_name, (_COL_PROJ_COMPLEX_HELPER, _SCHUR_T_HELPER,
@@ -816,9 +841,23 @@ def _reduction_plan(signature: Signature) \
     return helper[0], (helper,)
 
 
+def _count_int_leaves(value: StanType, dimensions: Sequence[int],
+                      axis: int = 0) -> int:
+    if isinstance(value, ArrayType):
+        return (_product(dimensions[axis:axis + value.rank])
+                * _count_int_leaves(value.element, dimensions,
+                                    axis + value.rank))
+    if isinstance(value, TupleType):
+        return sum(_count_int_leaves(el, dimensions, axis)
+                   for el in value.elements)
+    if isinstance(value, AtomicType) and value.name == "int":
+        return 1
+    return 0
+
+
 def _composite_int_args(signature: Signature,
                         dimensions: Sequence[int]) -> Tuple[int, ...]:
-    n_ints = sum(isinstance(arg, AtomicType) and arg.name == "int"
+    n_ints = sum(_count_int_leaves(arg, dimensions)
                  for arg in signature.arguments)
     if n_ints == 0:
         return ()

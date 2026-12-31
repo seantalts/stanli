@@ -1264,6 +1264,29 @@ class GeneratorTests(unittest.TestCase):
         sub = make_subshard_source(shard.cases[:2], shard.parameter_count)
         self.assertIn("real conformance_reduce_", sub)
 
+    def test_composite_nested_tuples_and_schur_coupling(self):
+        inventory = inventory_from_dump(
+            "complex_schur_decompose(complex_matrix) => tuple(complex_matrix, complex_matrix)\n"
+            "nested_out(complex) => tuple(tuple(complex, complex), complex)\n"
+            "nested_in(tuple(real, tuple(int, complex))) => complex\n",
+            "test")
+        specs = {spec.inventory_id: spec for spec in generated_inventory(inventory)}
+        self.assertEqual(len(specs), 3)
+        self.assertEqual(
+            specs["nested_in(tuple(real,tuple(int,complex)))=>complex"].parameter_count,
+            3)
+        shard = make_scalar_shards(tuple(specs.values()), shard_size=16)[0]
+        # Nested tuple output must not collide on local weight variable names.
+        import re
+        w_decls = re.findall(r"\breal (w_\d+)\b", shard.source)
+        self.assertEqual(len(w_decls), len(set(w_decls)), w_decls)
+        # Nested int inside tuple argument renders without IndexError.
+        self.assertIn("tuple(real, tuple(int, complex)) conformance_arg_1",
+                      shard.source)
+        # Schur tuple helper includes coupled U * T * U^H and full off-diagonal T check.
+        self.assertIn("conj(s.1[b, j])", shard.source)
+        self.assertIn("if (j != i)", shard.source)
+
     def test_ordinary_real_shards_emit_no_composite_helpers(self):
         inventory = inventory_from_dump(
             "sin(real) => real\n"

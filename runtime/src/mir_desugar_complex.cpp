@@ -513,10 +513,20 @@ class Desugarer {
       val = mk_call("rep_matrix", {val, dims[ad], dims[ad + 1]},
                     {0, UnsizedLeaf::Matrix});
     if (ad == 0) return val;
-    std::vector<Expr> args = {std::move(val)};
-    args.insert(args.end(), dims.begin(),
-                dims.begin() + static_cast<ptrdiff_t>(ad));
-    return mk_call("rep_array", std::move(args), target_view);
+    // Stan's rep_array takes at most 3 dimension arguments per call; nest
+    // calls from innermost to outermost for higher-rank arrays (ranks 4..7).
+    UnsizedView cur_view{0, target_view.leaf};
+    size_t pos = ad;
+    while (pos > 0) {
+      const size_t chunk = std::min<size_t>(3, pos);
+      pos -= chunk;
+      cur_view.depth = static_cast<uint8_t>(cur_view.depth + chunk);
+      std::vector<Expr> args = {std::move(val)};
+      args.insert(args.end(), dims.begin() + static_cast<ptrdiff_t>(pos),
+                  dims.begin() + static_cast<ptrdiff_t>(pos + chunk));
+      val = mk_call("rep_array", std::move(args), cur_view);
+    }
+    return val;
   }
 
   Expr zero_like(const Expr& donor, std::vector<Stmt>& out) {
@@ -1019,7 +1029,23 @@ class Desugarer {
       throw CompileError("unsupported internal complex call: " + e.name);
     }
 
-    const std::string& fn = e.name;
+    auto normalize_cx_fn = [&](const std::string& name) -> std::string {
+      if (e.fn_lib != Expr::Lib::StanLib) return name;
+      if (e.args.size() == 1) {
+        if (name == "plus") return "PPlus__";
+        if (name == "minus") return "PMinus__";
+        if (name == "transpose") return "Transpose__";
+      } else if (e.args.size() == 2) {
+        if (name == "add") return "Plus__";
+        if (name == "subtract") return "Minus__";
+        if (name == "multiply") return "Times__";
+        if (name == "divide") return "Divide__";
+        if (name == "elt_multiply") return "EltTimes__";
+        if (name == "elt_divide") return "EltDivide__";
+      }
+      return name;
+    };
+    const std::string fn = normalize_cx_fn(e.name);
     if (fn == "to_complex") {
       if (e.args.empty()) return {mk_real(0.0), mk_real(0.0)};
       if (e.args.size() == 1) return desugar_complex_expr(e.args[0], out);
