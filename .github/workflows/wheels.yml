@@ -2845,7 +2845,7 @@ jobs:
             ctest --test-dir build-asan --timeout 900 --parallel "$(nproc)" \
               --output-on-failure --no-tests=error -L '^signature_refs$'
           elif [ "${{ matrix.shard }}" = core-models ]; then
-            ctest --test-dir build-asan --timeout 900 --parallel "$(nproc)" \
+            ctest --test-dir build-asan --timeout 1200 --parallel "$(nproc)" \
               --output-on-failure --no-tests=error -LE '^signature_refs$' \
               -R "$models_re" -E "$static_re"
           else

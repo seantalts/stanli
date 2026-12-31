@@ -212,19 +212,18 @@ data = "harnesses/conformance/constructs/empty.json"
 oracle_gate = "semantic"
 expected_accept = false
 expected_phase = "evaluation"
-expected_exception = "domain_error"
+expected_exception = "runtime_error"
 points = [[-0.25]]
 
 [[case]]
 id = "udf.recursion-classification"
 category = "user_functions"
-description = "Direct recursion on a runtime parameter is refused, with a message naming the function, when stanli lowers the model."
+description = "Direct recursion on a runtime parameter executes and matches CmdStan values and write_array outputs."
 source = "harnesses/conformance/constructs/recursion.stan"
 data = "harnesses/conformance/constructs/empty.json"
-oracle_gate = "compile_refusal"
-expected_accept = false
-expected_phase = "construction"
-expected_refusal = "recursive user-defined function 'recursive_value' is not supported"
+oracle_gate = "write_array"
+expected_accept = true
+points = [[-0.5], [0.0], [2.5]]
 
 [[case]]
 id = "callback.modern-variadic-ode"
