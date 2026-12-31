@@ -1095,7 +1095,8 @@ bool Lowerer::try_dyn_assign(const Stmt& s, Binding* target, const Val& base,
           base.kind == ViewKind::Matrix && slice_axes.size() == 2;
       auto store_at = [&](ValueId acc, const vector<ValueId>& dst_idx,
                           ValueId val) {
-        if (base.is_int && m_.type(val).elem != Elem::I32) val = to_i32(b_, val);
+        if (base.is_int && m_.type(val).elem != Elem::I32)
+          val = to_i32(b_, val);
         if (!base.is_int && m_.type(val).elem != Elem::F64)
           val = to_f64(b_, val);
         return b_.dyn_store(acc, dst_idx, val);
@@ -1129,15 +1130,13 @@ bool Lowerer::try_dyn_assign(const Stmt& s, Binding* target, const Val& base,
       if (rv.v == db.v) {
         vector<ValueId> rdims;
         rdims.reserve(srk);
-        for (uint32_t p = 0; p < srk; ++p)
-          rdims.push_back(b_.dyn_dim(rv.v, p));
-        Val snap = dyn_alloc_val(rv.kind, rv.leaf, rdims, rv.is_int,
-                                 DynInitKind::Zero, ValueId{},
-                                 rv.raw_dims().size());
+        for (uint32_t p = 0; p < srk; ++p) rdims.push_back(b_.dyn_dim(rv.v, p));
+        Val snap =
+            dyn_alloc_val(rv.kind, rv.leaf, rdims, rv.is_int, DynInitKind::Zero,
+                          ValueId{}, rv.raw_dims().size());
         vector<ValueId> ridx(srk);
         auto copy_rec = [&](auto&& self, size_t p, ValueId acc) -> ValueId {
-          if (p == srk)
-            return b_.dyn_store(acc, ridx, b_.dyn_load(rv.v, ridx));
+          if (p == srk) return b_.dyn_store(acc, ridx, b_.dyn_load(rv.v, ridx));
           return dyn_1d_loop(b_, acc, rdims[p], [&](ValueId t, ValueId cur) {
             ridx[p] = t;
             return self(self, p + 1, cur);
@@ -1454,12 +1453,11 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
   bool any_dyn = false;
   vector<Val> args = eval_args_checked_dyn(e, &any_dyn);
   if (!any_dyn) return fallthrough_with_pre_eval(e, std::move(args));
-  const bool keep_int = kind == DL::Reverse || kind == DL::CumSum ||
-                        kind == DL::SortAsc || kind == DL::SortDesc ||
-                        kind == DL::SortIndicesAsc ||
-                        kind == DL::SortIndicesDesc || kind == DL::Rank ||
-                        kind == DL::Block || kind == DL::SubRow ||
-                        kind == DL::SubCol;
+  const bool keep_int =
+      kind == DL::Reverse || kind == DL::CumSum || kind == DL::SortAsc ||
+      kind == DL::SortDesc || kind == DL::SortIndicesAsc ||
+      kind == DL::SortIndicesDesc || kind == DL::Rank || kind == DL::Block ||
+      kind == DL::SubRow || kind == DL::SubCol;
   if (!keep_int) {
     for (Val& v : args) v = to_real(v);
   }
@@ -1704,8 +1702,8 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
       const ValueId pos = materialize(args[1]);
       KernelSite site;
       if (!bind_kernel_site(OP_ORDERING,
-                            static_cast<uint8_t>(BuiltinOrdering::Rank),
-                            {1, 1}, 1, {}, nullptr, &site))
+                            static_cast<uint8_t>(BuiltinOrdering::Rank), {1, 1},
+                            1, {}, nullptr, &site))
         refuse("rank kernel unavailable");
       site.adjoint_mask = 0;
       const uint32_t sid = b_.add_site(std::move(site));
@@ -1723,7 +1721,8 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
       refuse("sort_indices kernel unavailable");
     site.adjoint_mask = 0;
     const uint32_t sid = b_.add_site(std::move(site));
-    const ValueId res = b_.call_kernel(sid, {a.v}, {Type::dyn_vec(Elem::I32)})[0];
+    const ValueId res =
+        b_.call_kernel(sid, {a.v}, {Type::dyn_vec(Elem::I32)})[0];
     return make_dyn_val(res, ViewKind::Array, ViewKind::Flat, 1, true, 1);
   }
   if (kind == DL::Norm1) {
@@ -2282,11 +2281,11 @@ optional<Val> Lowerer::try_dyn_density(const Expr& e, const DensitySpec* spec,
     const Val beta = to_dyn(to_real(evaluated[1]), 1, Elem::F64);
     const ValueId K = b_.dyn_dim(y.v, 0);
     const ValueId Kb = b_.dyn_dim(beta.v, 0);
-    reject_if_args(b_, b_.cmp(CmpOp::Ne, K, Kb), MessageError::InvalidArgument,
-                   {dnm + ": Size of number of trials variable (",
-                    ") and rows of log-probabilities parameter (",
-                    ") must match in size"},
-                   {K, Kb}, true);
+    reject_if_args(
+        b_, b_.cmp(CmpOp::Ne, K, Kb), MessageError::InvalidArgument,
+        {dnm + ": Size of number of trials variable (",
+         ") and rows of log-probabilities parameter (", ") must match in size"},
+        {K, Kb}, true);
     (void)dyn_1d_loop(b_, c0(), K, [&](ValueId k, ValueId acc) {
       const ValueId yk = b_.dyn_load(y.v, {k});
       reject_if_args(b_, b_.cmp(CmpOp::Lt, yk, c0()), MessageError::Domain,
@@ -2294,9 +2293,9 @@ optional<Val> Lowerer::try_dyn_density(const Expr& e, const DensitySpec* spec,
                       ", but must be nonnegative!"},
                      {yk}, true);
       const ValueId bk = b_.dyn_load(beta.v, {k});
-      const ValueId bad_b = b_.unary(
-          UnaryOp::Not,
-          b_.cmp(CmpOp::Lt, b_.unary(UnaryOp::Fabs, bk), b_.constant(INFINITY)));
+      const ValueId bad_b =
+          b_.unary(UnaryOp::Not, b_.cmp(CmpOp::Lt, b_.unary(UnaryOp::Fabs, bk),
+                                        b_.constant(INFINITY)));
       reject_if_args(
           b_, bad_b, MessageError::Domain,
           {dnm + ": log-probabilities parameter is ", ", but must be finite"},
@@ -2307,29 +2306,27 @@ optional<Val> Lowerer::try_dyn_density(const Expr& e, const DensitySpec* spec,
     return make_val(if_one(
         b_, b_.cmp(CmpOp::Gt, K, c0()),
         [&]() {
-          const ValueId mx =
-              dyn_1d_loop(b_, b_.dyn_load(beta.v, {c0()}), K,
-                          [&](ValueId k, ValueId acc) {
-                            return b_.binary(BinaryOp::Fmax, acc,
-                                             b_.dyn_load(beta.v, {k}));
-                          });
-          const ValueId sum_exp = dyn_1d_loop(
-              b_, b_.constant(0.0), K, [&](ValueId k, ValueId acc) {
+          const ValueId mx = dyn_1d_loop(
+              b_, b_.dyn_load(beta.v, {c0()}), K, [&](ValueId k, ValueId acc) {
+                return b_.binary(BinaryOp::Fmax, acc, b_.dyn_load(beta.v, {k}));
+              });
+          const ValueId sum_exp =
+              dyn_1d_loop(b_, b_.constant(0.0), K, [&](ValueId k, ValueId acc) {
                 return b_.binary(
                     BinaryOp::Add, acc,
                     b_.unary(UnaryOp::Exp,
-                             b_.binary(BinaryOp::Sub,
-                                       b_.dyn_load(beta.v, {k}), mx)));
+                             b_.binary(BinaryOp::Sub, b_.dyn_load(beta.v, {k}),
+                                       mx)));
               });
           const ValueId lse =
               b_.binary(BinaryOp::Add, mx, b_.unary(UnaryOp::Log, sum_exp));
-          const ValueId sum_y = dyn_1d_loop(
-              b_, b_.constant(0.0), K, [&](ValueId k, ValueId acc) {
+          const ValueId sum_y =
+              dyn_1d_loop(b_, b_.constant(0.0), K, [&](ValueId k, ValueId acc) {
                 return b_.binary(BinaryOp::Add, acc,
                                  to_f64(b_, b_.dyn_load(y.v, {k})));
               });
-          const ValueId lp_beta = dyn_1d_loop(
-              b_, b_.constant(0.0), K, [&](ValueId k, ValueId acc) {
+          const ValueId lp_beta =
+              dyn_1d_loop(b_, b_.constant(0.0), K, [&](ValueId k, ValueId acc) {
                 const ValueId yk = to_f64(b_, b_.dyn_load(y.v, {k}));
                 const ValueId bk = b_.dyn_load(beta.v, {k});
                 const ValueId lpk = b_.binary(BinaryOp::Sub, bk, lse);
@@ -2340,10 +2337,11 @@ optional<Val> Lowerer::try_dyn_density(const Expr& e, const DensitySpec* spec,
                               b_.binary(BinaryOp::Mul, yk, lpk)));
               });
           if (propto) return inc_beta ? lp_beta : b_.constant(0.0);
-          const ValueId norm = b_.unary(
-              UnaryOp::Lgamma, b_.binary(BinaryOp::Add, sum_y, b_.constant(1.0)));
-          const ValueId denom = dyn_1d_loop(
-              b_, b_.constant(0.0), K, [&](ValueId k, ValueId acc) {
+          const ValueId norm =
+              b_.unary(UnaryOp::Lgamma,
+                       b_.binary(BinaryOp::Add, sum_y, b_.constant(1.0)));
+          const ValueId denom =
+              dyn_1d_loop(b_, b_.constant(0.0), K, [&](ValueId k, ValueId acc) {
                 const ValueId yk = to_f64(b_, b_.dyn_load(y.v, {k}));
                 return b_.binary(
                     BinaryOp::Add, acc,
