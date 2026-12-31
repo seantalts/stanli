@@ -326,7 +326,8 @@ inline int run_pathfinder_single(
     int max_history_size, double init_alpha, double tol_obj, double tol_rel_obj,
     double tol_grad, double tol_rel_grad, double tol_param, int num_iterations,
     int num_elbo_draws, int num_draws, bool save_iterations,
-    stan::callbacks::logger& logger, bool calculate_lp, int refresh = 0) {
+    stan::callbacks::logger& logger, bool calculate_lp, int refresh = 0,
+    pathfinder_impl::ElboEst* fresh_out = nullptr) {
   stan::rng_t rng = stan::services::util::create_rng(random_seed, stride_id);
   const std::string path_num("Path [" + std::to_string(stride_id) + "] :");
   std::vector<double> cont_vector((size_t)ex.n_params());
@@ -503,6 +504,21 @@ inline int run_pathfinder_single(
                 "] ELBO (" + std::to_string(elbo_best.elbo) +
                 ") evaluations: (" + std::to_string(lbfgs.func().fevals()) +
                 ")");
+  }
+
+  // Multi-path mode (matching Stan 2.41 single.hpp ReturnLpSamples=true):
+  // draw a fresh num_draws proposal batch without reusing the ELBO batch or
+  // consuming constrained/GQ RNG on discarded candidates.
+  if (fresh_out != nullptr) {
+    try {
+      *fresh_out = pathfinder_impl::est_approx_draws(
+          hooks, rng, taylor_best, (size_t)num_draws, calculate_lp, false);
+    } catch (const std::domain_error& e) {
+      logger.error(path_num +
+                   "Final sampling approximation failed: " + e.what());
+      return stan::services::error_codes::SOFTWARE;
+    }
+    return stan::services::error_codes::OK;
   }
 
   std::vector<double> row(hooks.n_columns, 0.0);

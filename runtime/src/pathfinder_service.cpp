@@ -315,12 +315,14 @@ AlgorithmResult run_pathfinder_paths(Executor& ex, const AlgorithmHost& host,
     return out;
   }
 
-  // Multi-path Pathfinder (!save_single_paths, matching Stan 2.41 multi.hpp).
+  // Multi-path Pathfinder (!save_single_paths, matching Stan 2.41 multi.hpp):
+  // each path produces a fresh unconstrained proposal batch (no ELBO-batch
+  // reuse), and constrained/GQ rows are generated post-selection with
+  // duplicate-pick reuse so discarded candidates never consume GQ RNG.
   struct PathDraws {
-    std::vector<double> lp_approx;
-    std::vector<double> lp;
-    std::vector<double> path_id;
-    std::vector<double> values;  // rows * ncols
+    int path_iter = 0;
+    unsigned int stride_id = 0;
+    detail::pathfinder_impl::ElboEst est;
     int best_iter = -1;
     double best_elbo = -std::numeric_limits<double>::infinity();
   };
@@ -331,32 +333,33 @@ AlgorithmResult run_pathfinder_paths(Executor& ex, const AlgorithmHost& host,
   int best_iter = -1;
   double best_elbo = std::numeric_limits<double>::quiet_NaN();
 
+  const auto constrain_into = [&](stan::rng_t& rng_local,
+                                  const Eigen::VectorXd& u, double* dst) {
+    try {
+      model.write_row(rng_local, u.data(), dst, true);
+    } catch (const std::domain_error&) {
+      std::fill(dst, dst + ncols, std::numeric_limits<double>::quiet_NaN());
+    }
+  };
+
   const auto start = std::chrono::steady_clock::now();
   detail::run_service(out, logger, "pathfinder", [&] {
     for (int iter = 0; iter < cfg.num_paths; ++iter) {
       if (host.poll && host.poll()) throw detail::Interrupted{};
       PathDraws cur;
+      cur.path_iter = iter;
+      cur.stride_id = (unsigned int)cfg.chain_id + (unsigned int)iter;
       detail::PathfinderHooks ph = make_common_hooks();
       ph.on_selection = [&](int sel_iter, double sel_elbo) {
         cur.best_iter = sel_iter;
         cur.best_elbo = sel_elbo;
       };
-      ph.on_draw = [&](double lp_approx, double lp, double path_id,
-                       const double* row) {
-        if (host.poll && host.poll()) throw detail::Interrupted{};
-        cur.lp_approx.push_back(lp_approx);
-        cur.lp.push_back(lp);
-        cur.path_id.push_back(path_id);
-        cur.values.insert(cur.values.end(), row, row + ncols);
-      };
-      const unsigned int stride_id =
-          (unsigned int)cfg.chain_id + (unsigned int)iter;
       const int rc = detail::run_pathfinder_single(
-          ex, ph, cfg.inits, cfg.seed, stride_id, cfg.init_radius,
+          ex, ph, cfg.inits, cfg.seed, cur.stride_id, cfg.init_radius,
           cfg.history_size, cfg.init_alpha, cfg.tol_obj, cfg.tol_rel_obj,
           cfg.tol_grad, cfg.tol_rel_grad, cfg.tol_param, cfg.max_lbfgs_iters,
           cfg.num_elbo_draws, cfg.num_draws, /*save_iterations=*/false, logger,
-          cfg.calculate_lp, cfg.refresh);
+          cfg.calculate_lp, cfg.refresh, &cur.est);
       if (rc != stan::services::error_codes::OK) {
         logger.error("Pathfinder iteration: " + std::to_string(iter) +
                      " failed.");
@@ -382,40 +385,53 @@ AlgorithmResult run_pathfinder_paths(Executor& ex, const AlgorithmHost& host,
 
     if (!do_psis) {
       size_t total = 0;
-      for (const auto& pd : succeeded) total += pd.lp.size();
-      out.lp_approx.reserve(total);
-      out.lp.reserve(total);
-      out.path.reserve(total);
-      out.values.reserve(total * ncols);
+      for (const auto& pd : succeeded)
+        total += (size_t)pd.est.repeat_draws.cols();
+      out.lp_approx.resize(total);
+      out.lp.resize(total);
+      out.path.resize(total);
+      out.values.resize(total * ncols);
       std::vector<double> ratios;
       ratios.reserve(total);
+      size_t row_idx = 0;
       for (const auto& pd : succeeded) {
-        out.lp_approx.insert(out.lp_approx.end(), pd.lp_approx.begin(),
-                             pd.lp_approx.end());
-        out.lp.insert(out.lp.end(), pd.lp.begin(), pd.lp.end());
-        out.path.insert(out.path.end(), pd.path_id.begin(), pd.path_id.end());
-        out.values.insert(out.values.end(), pd.values.begin(), pd.values.end());
-        for (size_t i = 0; i < pd.lp.size(); ++i)
-          ratios.push_back(pd.lp[i] - pd.lp_approx[i]);
+        stan::rng_t local_rng =
+            stan::services::util::create_rng(cfg.seed, pd.stride_id);
+        const Eigen::Index n_draws = pd.est.repeat_draws.cols();
+        for (Eigen::Index j = 0; j < n_draws; ++j) {
+          if (host.poll && host.poll()) throw detail::Interrupted{};
+          const double lpa = pd.est.lp_mat(j, 0);
+          const double lp = pd.est.lp_mat(j, 1);
+          out.lp_approx[row_idx] = lpa;
+          out.lp[row_idx] = lp;
+          out.path[row_idx] = static_cast<double>(pd.stride_id);
+          Eigen::VectorXd u = pd.est.repeat_draws.col(j);
+          if (ncols > 0)
+            constrain_into(local_rng, u, out.values.data() + row_idx * ncols);
+          ratios.push_back(lp - lpa);
+          ++row_idx;
+        }
       }
       khat = pareto_khat(std::move(ratios));
       out.n_columns = (int64_t)ncols;
-      out.n_rows = (int64_t)out.lp.size();
+      out.n_rows = (int64_t)total;
       return stan::services::error_codes::OK;
     }
 
-    // Flatten draws across successful paths and apply PSIS resampling.
-    std::vector<std::pair<size_t, size_t>> draw_map;
+    // Flatten fresh unconstrained draws across successful paths and apply PSIS.
+    std::vector<std::pair<size_t, Eigen::Index>> draw_map;
     std::vector<double> lp_ratios;
     size_t total = 0;
-    for (const auto& pd : succeeded) total += pd.lp.size();
+    for (const auto& pd : succeeded)
+      total += (size_t)pd.est.repeat_draws.cols();
     draw_map.reserve(total);
     lp_ratios.reserve(total);
     for (size_t p = 0; p < succeeded.size(); ++p) {
       const auto& pd = succeeded[p];
-      for (size_t j = 0; j < pd.lp.size(); ++j) {
+      const Eigen::Index n_draws = pd.est.repeat_draws.cols();
+      for (Eigen::Index j = 0; j < n_draws; ++j) {
         draw_map.emplace_back(p, j);
-        lp_ratios.push_back(pd.lp[j] - pd.lp_approx[j]);
+        lp_ratios.push_back(pd.est.lp_mat(j, 1) - pd.est.lp_mat(j, 0));
       }
     }
     std::vector<double> weights;
@@ -438,14 +454,30 @@ AlgorithmResult run_pathfinder_paths(Executor& ex, const AlgorithmHost& host,
     out.lp.resize(n_out);
     out.path.resize(n_out);
     out.values.resize(n_out * ncols);
+    std::vector<double> row_buf(ncols);
+    size_t prev_p = succeeded.size();
+    size_t prev_pick = total;
+    stan::rng_t local_rng;
     for (size_t i = 0; i < n_out; ++i) {
-      const auto [p, j] = draw_map[picks[i]];
+      if (host.poll && host.poll()) throw detail::Interrupted{};
+      const size_t pick = picks[i];
+      const auto [p, j] = draw_map[pick];
       const auto& pd = succeeded[p];
-      out.lp_approx[i] = pd.lp_approx[j];
-      out.lp[i] = pd.lp[j];
-      out.path[i] = pd.path_id[j];
-      std::copy_n(pd.values.data() + j * ncols, ncols,
-                  out.values.data() + i * ncols);
+      if (p != prev_p) {
+        local_rng = stan::services::util::create_rng(cfg.seed, pd.stride_id);
+        prev_p = p;
+        prev_pick = total;
+      }
+      if (pick != prev_pick) {
+        Eigen::VectorXd u = pd.est.repeat_draws.col(j);
+        if (ncols > 0) constrain_into(local_rng, u, row_buf.data());
+        prev_pick = pick;
+      }
+      out.lp_approx[i] = pd.est.lp_mat(j, 0);
+      out.lp[i] = pd.est.lp_mat(j, 1);
+      out.path[i] = static_cast<double>(pd.stride_id);
+      if (ncols > 0)
+        std::copy_n(row_buf.data(), ncols, out.values.data() + i * ncols);
     }
     out.n_columns = (int64_t)ncols;
     out.n_rows = (int64_t)n_out;

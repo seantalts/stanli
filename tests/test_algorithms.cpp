@@ -245,6 +245,36 @@ static void test_pathfinder_single_only() {
   expect("multi-path no-psis runs: " + mp_raw.message,
          mp_raw.return_code == 0 && mp_raw.rows() == 4 * 300);
 
+  // calculate_lp = false skips PSIS resampling even when psis_resample = true,
+  // and verifies fresh proposal draws (all lp values are NaN, none reused from
+  // the ELBO batch).
+  cfg.psis_resample = true;
+  cfg.calculate_lp = false;
+  cfg.num_draws = 15;
+  cfg.num_elbo_draws = 5;
+  expect("multi-path capacity (calculate_lp=false)",
+         pathfinder_max_draws(cfg) == 4 * 15);
+  const AlgorithmResult mp_nolp =
+      run_pathfinder_paths(ex.executor(), host, cfg);
+  expect("multi-path calculate_lp=false runs: " + mp_nolp.message,
+         mp_nolp.return_code == 0 && mp_nolp.rows() == 4 * 15);
+  bool all_lp_nan = true;
+  for (double v : mp_nolp.lp) all_lp_nan = all_lp_nan && std::isnan(v);
+  expect("multi-path fresh proposal batch has NaN lp when calculate_lp=false",
+         all_lp_nan);
+
+  // All-paths-failed returns nonzero error (starting directly at the mode).
+  cfg.calculate_lp = true;
+  cfg.num_draws = 50;
+  cfg.num_psis_draws = 25;
+  const double at_mode[D] = {0.0, 0.0};
+  cfg.inits = at_mode;
+  const AlgorithmResult all_fail =
+      run_pathfinder_paths(ex.executor(), host, cfg);
+  expect("multi-path all-fail errors cleanly",
+         all_fail.return_code != 0 && all_fail.rows() == 0);
+  cfg.inits = nullptr;
+
   cfg.psis_resample = true;
   cfg.num_psis_draws = 0;
   expect("multi-path zero psis capacity", pathfinder_max_draws(cfg) == 0);
@@ -253,6 +283,15 @@ static void test_pathfinder_single_only() {
   expect("multi-path zero psis refused",
          refused.return_code != 0 && refused.rows() == 0 &&
              refused.message.find("num_psis_draws") != std::string::npos);
+
+  // Check overflow-safe multiplication for large int32 inputs.
+  cfg.psis_resample = false;
+  cfg.num_paths = std::numeric_limits<int>::max();
+  cfg.num_draws = std::numeric_limits<int>::max();
+  expect("multi-path large int64 capacity",
+         pathfinder_max_draws(cfg) ==
+             (int64_t)std::numeric_limits<int>::max() *
+                 (int64_t)std::numeric_limits<int>::max());
 }
 
 // Initialization must poll for cancellation before evaluating the point,
