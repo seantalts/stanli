@@ -473,6 +473,10 @@ struct CoreScalarOps {
     tail = e.tail;
     sbits = e.sbits;
   }
+  STANLI_BLOCK_ALWAYS_INLINE static void exp_tab_lookup_sbits(
+      uint64_t idx, uint64_t& sbits) noexcept {
+    sbits = kExpTab[idx].sbits;
+  }
   STANLI_BLOCK_ALWAYS_INLINE static void log_tab_lookup(
       uint64_t idx, double& inv_c, double& log_hi, double& log_lo) noexcept {
     const LogTabEntry& e = kLogTab[idx];
@@ -487,6 +491,13 @@ struct CoreScalarOps {
 STANLI_BLOCK_ALWAYS_INLINE double exp_normal(double x) noexcept {
   formulas::CoreScalarOps ops;
   return veclift::math_formulas::exp_normal(ops, x);
+}
+
+// Single-lookup exp(x) for |x| <= 700: delegates to
+// veclift::math_formulas::exp_tab_no_tail (<= 1 ULP, matches JIT kernels).
+STANLI_BLOCK_ALWAYS_INLINE double exp_tab_no_tail(double x) noexcept {
+  formulas::CoreScalarOps ops;
+  return veclift::math_formulas::exp_tab_no_tail(ops, x);
 }
 
 // Shared kExpTab[128] reduction + degree-5 polynomial for exp(hi + lo) *

@@ -3598,10 +3598,12 @@ int main() {
       auto r = testutil::run_one_op(OP_POISSON_LOG_GLM_LPMF, {X, alpha, beta},
                                     {false, true, false}, idata, 0x02u);
       const double want = -std::exp(37.0) - static_cast<double>(N - 1);
+      // exp_tab_no_tail is <= 1 ULP (2.0 at exp(37)), so allow 2 ULPs (4.0)
+      // while still asserting all 1,023 unit rows are retained (vs ~1e16 drop).
       expect_true("poisson_log_glm 1024-row compensated lp",
-                  std::fabs(r.value - want) <= 2.0);
+                  std::fabs(r.value - want) <= 4.0);
       expect_true("poisson_log_glm 1024-row compensated dalpha",
-                  std::fabs(r.grad[0] - want) <= 2.0);
+                  std::fabs(r.grad[0] - want) <= 4.0);
     }
   }
   check_probit_alias();
