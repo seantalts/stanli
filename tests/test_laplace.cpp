@@ -1581,6 +1581,188 @@ void test_p2b_tangent_ir() {
     const TangentResult r = build_tangent_ir(m, fn, to);
     expect_true("build_tangent_ir fails closed on active Digamma", !r.ok);
   }
+
+  // 3. P1 #1: Broadcast Add/Sub tangent keeps primal result shape
+  //    sum(data_vec[4] + active_scalar) -> derivative 4, not 1.
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::Callback);
+    const ValueId dvec = b.param(Type::vec(4), false, false);
+    const ValueId s = b.param(Type::scalar(), true, true);
+    const ValueId sum_add =
+        b.reduce(ReduceOp::Sum, b.binary(BinaryOp::Add, dvec, s));
+    const ValueId sum_sub =
+        b.reduce(ReduceOp::Sum, b.binary(BinaryOp::Sub, dvec, s));
+    b.set_results({b.binary(BinaryOp::Sub, sum_add, sum_sub)});
+    TangentOptions to;
+    to.active_params = {1};
+    const TangentResult r = build_tangent_ir(*m, fn, to);
+    expect_true("P1-1 broadcast Add/Sub JVP succeeds: " + r.why, r.ok);
+    if (r.ok) {
+      auto p = make_program(m, r.fn_idx, true, false);
+      p->kind = ProgramKind::Callback;
+      p->ins = {LiveIn{"dvec", 4, false, false}, LiveIn{"s", 1, true, true},
+                LiveIn{"ds", 1, false, false}};
+      p->outs = {LiveOut{"dout", 1}};
+      StanLirRunner runner(p, /*allow_native=*/false);
+      const double ins[6] = {1.0, 2.0, 3.0, 4.0, 0.5, 1.0};
+      double out = 0.0;
+      runner.callback_forward(ins, &out);
+      expect_true(
+          "P1-1 sum(dvec+s)-sum(dvec-s) d/ds == 8 got=" + std::to_string(out),
+          std::fabs(out - 8.0) < 1e-12);
+    }
+  }
+
+  // 4. P1 #2: Nested loop 2-step carry swap (a, b) -> (b, x) inside enclosing
+  //    If must propagate tangent through fixed-point activity probing.
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::Callback);
+    const ValueId x = b.param(Type::scalar(), true, true);
+    const ValueId flag = b.cmp(CmpOp::Gt, x, b.constant(0.0));
+    const ValueId out = b.if_else(
+        flag,
+        [&]() -> std::vector<ValueId> {
+          auto res =
+              b.for_loop(b.constant_i32(1), b.constant_i32(2),
+                         {b.constant(0.0), b.constant(0.0)},
+                         [&](ValueId /*idx*/, const std::vector<ValueId>& car)
+                             -> std::vector<ValueId> { return {car[1], x}; });
+          return {res[0]};
+        },
+        [&]() -> std::vector<ValueId> { return {b.constant(0.0)}; })[0];
+    b.set_results({out});
+    TangentOptions to;
+    to.active_params = {0};
+    const TangentResult r = build_tangent_ir(*m, fn, to);
+    expect_true("P1-2 nested loop carry-swap JVP succeeds: " + r.why, r.ok);
+    if (r.ok) {
+      auto p = make_program(m, r.fn_idx, true, false);
+      p->kind = ProgramKind::Callback;
+      p->ins = {LiveIn{"x", 1, true, true}, LiveIn{"dx", 1, false, false}};
+      p->outs = {LiveOut{"dout", 1}};
+      StanLirRunner runner(p, /*allow_native=*/false);
+      const double ins[2] = {1.5, 1.0};
+      double dout = 0.0;
+      runner.callback_forward(ins, &dout);
+      expect_true(
+          "P1-2 nested loop carry-swap d/dx == 1 got=" + std::to_string(dout),
+          std::fabs(dout - 1.0) < 1e-12);
+    }
+  }
+
+  // 5. P1 #4: Pow zero-exponent guard at (a = 0, b = 0) yields 0, not NaN.
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::Callback);
+    const ValueId a = b.param(Type::scalar(), true, true);
+    const ValueId bb = b.param(Type::scalar(), true, true);
+    b.set_results({b.binary(BinaryOp::Pow, a, bb)});
+    TangentOptions to;
+    to.active_params = {0, 1};
+    const TangentResult r = build_tangent_ir(*m, fn, to);
+    expect_true("P1-4 Pow(0,0) JVP succeeds: " + r.why, r.ok);
+    if (r.ok) {
+      auto p = make_program(m, r.fn_idx, true, false);
+      p->kind = ProgramKind::Callback;
+      p->ins = {LiveIn{"a", 1, true, true}, LiveIn{"b", 1, true, true},
+                LiveIn{"da", 1, false, false}, LiveIn{"db", 1, false, false}};
+      p->outs = {LiveOut{"dout", 1}};
+      StanLirRunner runner(p, /*allow_native=*/false);
+      const double ins[4] = {0.0, 0.0, 1.0, 1.0};
+      double dout = -1.0;
+      runner.callback_forward(ins, &dout);
+      expect_true("P1-4 Pow(0,0) d(a^b) == 0 (no 0*Inf NaN) got=" +
+                      std::to_string(dout),
+                  std::fabs(dout) < 1e-15);
+    }
+  }
+
+  // 6. P1 #5: Active CallKernel with adjoint_mask == 0 MUST fail closed.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::Callback);
+    const ValueId x = b.param(Type::scalar(), true, true);
+    KernelSite site;
+    site.opcode = 1;
+    site.adjoint_mask = 0;
+    const uint32_t sid = static_cast<uint32_t>(m.sites.size());
+    m.sites.push_back(site);
+    const ValueId out =
+        b.emit1(OpKind::CallKernel, 0, {x}, Type::scalar(), sid);
+    b.set_results({out});
+    TangentOptions to;
+    to.active_params = {0};
+    const TangentResult r = build_tangent_ir(m, fn, to);
+    expect_true("P1-5 active CallKernel with adjoint_mask=0 refused", !r.ok);
+  }
+
+  // 7. P2 #6: Fmax/Fmin tie-breaking (law), NaN routing, and both-NaN.
+  {
+    auto eval_fmax_t = [&](bool a_act, bool b_act, double a, double bb,
+                           double da, double db) {
+      auto m = std::make_shared<Module>();
+      Builder b(*m);
+      const uint32_t fn = b.begin_function(FunctionRole::Callback);
+      const ValueId pa = b.param(Type::scalar(), a_act, a_act);
+      const ValueId pb = b.param(Type::scalar(), b_act, b_act);
+      b.set_results({b.binary(BinaryOp::Fmax, pa, pb)});
+      TangentOptions to;
+      if (a_act) to.active_params.push_back(0);
+      if (b_act) to.active_params.push_back(1);
+      const TangentResult r = build_tangent_ir(*m, fn, to);
+      expect_true("P2-6 Fmax JVP ok: " + r.why, r.ok);
+      auto p = make_program(m, r.fn_idx, true, false);
+      p->kind = ProgramKind::Callback;
+      p->ins.push_back(LiveIn{"a", 1, a_act, a_act});
+      p->ins.push_back(LiveIn{"b", 1, b_act, b_act});
+      std::vector<double> ins{a, bb};
+      if (a_act) {
+        p->ins.push_back(LiveIn{"da", 1, false, false});
+        ins.push_back(da);
+      }
+      if (b_act) {
+        p->ins.push_back(LiveIn{"db", 1, false, false});
+        ins.push_back(db);
+      }
+      p->outs = {LiveOut{"dout", 1}};
+      StanLirRunner runner(p, /*allow_native=*/false);
+      double dout = 0.0;
+      runner.callback_forward(ins.data(), &dout);
+      return dout;
+    };
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    expect_true(
+        "P2-6 fmax(var,var) tie routes right",
+        std::fabs(eval_fmax_t(true, true, 2.0, 2.0, 3.0, 7.0) - 7.0) < 1e-15);
+    expect_true(
+        "P2-6 fmax(var,double) tie routes left",
+        std::fabs(eval_fmax_t(true, false, 2.0, 2.0, 3.0, 0.0) - 3.0) < 1e-15);
+    expect_true(
+        "P2-6 fmax(x,NaN) routes to x",
+        std::fabs(eval_fmax_t(true, true, 2.0, nan, 3.0, 7.0) - 3.0) < 1e-15);
+    expect_true("P2-6 fmax(NaN,NaN) returns NaN",
+                std::isnan(eval_fmax_t(true, true, nan, nan, 3.0, 7.0)));
+  }
+
+  // 8. P2 #8: Print op is intentionally dropped during tangent sweeps.
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::Callback);
+    const ValueId x = b.param(Type::scalar(), true, true);
+    b.emit(OpKind::Print, 0, {x}, {});
+    b.set_results({b.binary(BinaryOp::Mul, x, x)});
+    TangentOptions to;
+    to.active_params = {0};
+    const TangentResult r = build_tangent_ir(*m, fn, to);
+    expect_true("P2-8 Print dropped silently in tangent IR: " + r.why, r.ok);
+  }
 }
 
 }  // namespace

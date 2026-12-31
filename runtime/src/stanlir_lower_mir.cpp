@@ -15857,10 +15857,14 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
         const bool solver_checks =
             family == CallbackFamily::Ode || family == CallbackFamily::Algebra;
         if (covariance && n_y == 0) {
-          int64_t d = 0;
-          while (d * d < n_out) ++d;
-          if (d <= 0 || d * d != n_out)
+          if (out->kind != ViewKind::Matrix || out->static_rows() <= 0 ||
+              out->static_rows() != out->static_cols())
             refuse("covariance function must return a square matrix");
+        } else if (covariance && n_y > 0) {
+          if (out->kind != ViewKind::Matrix || out->static_rows() != n_y ||
+              out->static_cols() != n_y)
+            refuse("covariance function must return a " + to_string(n_y) + "x" +
+                   to_string(n_y) + " matrix");
         } else if (n_out != want && !solver_checks) {
           refuse(string(what) + " returns " + to_string(n_out) +
                  " values for " + to_string(want) + " states");
