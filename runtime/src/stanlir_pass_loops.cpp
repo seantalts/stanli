@@ -769,24 +769,11 @@ int lower_elementwise_kernels(Module& m, uint32_t fn_idx) {
   return n;
 }
 
-// Whether density `opcode` accepts every finite value of its argument `k`:
-// that argument's only check is Stan Math's check_not_nan or check_finite
-// (density_fused.cpp). Whether such a call throws then does not depend on the
-// finite values that it reads there.
-bool accepts_any_finite(uint16_t opcode, int k) {
-  return density_accepts_any_finite(opcode, k);
-}
-
-// The elements of `v` when they are constants or the module's data.
+// Whether density `opcode` accepts every finite value of its argument `k`
+// (see density_accepts_any_finite in stanlir_passes_internal.hpp).
 const double* data_values(const Module& m, const FnInfo& I, ValueId v) {
   if (const double* p = const_data(m, I, v)) return p;
-  const OpId d = I.def(v);
-  if (!d.valid()) return nullptr;
-  const Op dop = m.op(d);
-  if (dop.kind != OpKind::Arg ||
-      (int64_t)dop.aux + len(m, v) > (int64_t)m.data_pool.size())
-    return nullptr;
-  return m.data_pool.data() + dop.aux;
+  return const_or_data_pool_ptr(m, I.def(v), v);
 }
 
 bool all_finite(const double* p, int64_t n) {
@@ -2370,7 +2357,8 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
                 uniform_throw =
                     uniform_throw && (len(m, ins[k]) == 1 ||
                                       (finite_lanes.count(ins[k].v) &&
-                                       accepts_any_finite(opcode, (int)k)));
+                                       density_accepts_any_finite(opcode,
+                                                                  (int)k)));
               throwers.push_back(uniform_throw ? 1 : 0);
             }
             s.unit_seed = false;

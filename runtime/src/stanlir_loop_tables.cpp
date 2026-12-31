@@ -29,16 +29,6 @@ using std::vector;
 
 namespace {
 
-void resolve_data_ptr(const Module& m, const PassOptions& opt,
-                      const double** data, int64_t* data_size) {
-  *data = opt.data_ptr;
-  *data_size = opt.data_size;
-  if (!*data && !m.data_pool.empty()) {
-    *data = m.data_pool.data();
-    *data_size = (int64_t)m.data_pool.size();
-  }
-}
-
 Type vec_type(int64_t n, Elem elem = Elem::F64, uint8_t flags = 0) {
   Type t = Type::vec((int32_t)n, elem);
   t.flags = flags;
@@ -53,15 +43,6 @@ Type scalar_type(Elem elem, uint8_t flags = 0) {
 
 bool is_int_double(double x) { return std::isfinite(x) && std::trunc(x) == x; }
 
-bool const_fwd_for(const Module& m, const FnInfo& I, OpId for_oi, int64_t* lo,
-                   int64_t* hi) {
-  if (for_oi.v >= I.op_region.size() || !I.op_region[for_oi.v].valid())
-    return false;
-  const Op fo = m.op(for_oi);
-  return !(fo.law & kForReverse) && fo.n_regions == 1 &&
-         for_bounds(m, I, fo, lo, hi) && *hi >= *lo;
-}
-
 int64_t extract_const_idx(const Module& m, const FnInfo& I, const Op& op) {
   return (op.kind == OpKind::Extract && op.n_in >= 2)
              ? const_flat_index(m, I, op, 1, op.n_in - 1, m.type(m.in(op, 0)))
@@ -69,16 +50,6 @@ int64_t extract_const_idx(const Module& m, const FnInfo& I, const Op& op) {
 }
 
 uint8_t static_flag(const Type& t) { return (uint8_t)(t.flags & kStaticVar); }
-
-bool same_shape_flags(const Type& a, const Type& b) {
-  return same_shape(a, b) && static_flag(a) == static_flag(b);
-}
-
-bool is_data_arg(const Module& m, const Op& op, const double* data,
-                 int64_t data_size) {
-  return op.kind == OpKind::Arg && data &&
-         (int64_t)op.aux + len(m, m.out(op, 0)) <= data_size;
-}
 
 bool is_gather2(const Op& op) {
   return op.kind == OpKind::Gather && op.n_in == 2 && op.n_out == 1;
@@ -90,11 +61,6 @@ bool has_flag(const vector<uint8_t>& v, size_t i) {
 
 bool has_any(const vector<uint8_t>& v) {
   return std::find(v.begin(), v.end(), 1) != v.end();
-}
-
-template <class Fn>
-void walk_op_regions(const Module& m, const Op& o, Fn&& fn) {
-  for (int k = 0; k < o.n_regions; ++k) walk_region(m, o.region_id(k), fn);
 }
 
 bool is_forced_if(const Module& m, const Op& op, ValueId cond, int force_val) {
@@ -155,18 +121,6 @@ int run_dead_code(Module& m, uint32_t fn_idx, PassStats* stats) {
   const int removed = dead_code(m, fn_idx);
   if (stats) stats->ops_removed += removed;
   return removed;
-}
-
-template <class Fn>
-void rewrite_regions(Module& m, RegionId root, Fn&& emit_op) {
-  vector<RegionId> regions;
-  walk_regions(m, root, [&](RegionId r) { regions.push_back(r); });
-  for (RegionId r : regions) {
-    vector<OpId> ops;
-    ops.reserve(m.region(r).ops.size());
-    for (OpId oi : m.region(r).ops) emit_op(oi, ops);
-    m.region(r).ops = std::move(ops);
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -3017,34 +2971,16 @@ int pass_hoist_trip_slices_and_gathers(Module& m, uint32_t fn_idx,
 
 namespace {
 
-bool data_subtree_impl(const Module& m, const Op& op, bool allow_reject) {
-  for (int k = 0; k < op.n_regions; ++k)
-    for (OpId oi : m.region(op, k).ops) {
-      const Op x = m.op(oi);
-      if (x.kind == OpKind::Yield || x.kind == OpKind::CheckIndex ||
-          (allow_reject && x.kind == OpKind::Reject))
-        continue;
-      if (is_control(x.kind)) {
-        if (x.kind == OpKind::For && (x.law & (kForReverse | kLoopPushTrip)))
-          return false;
-        if (x.kind == OpKind::While && (x.law & kLoopPushTrip)) return false;
-        if (x.kind == OpKind::If && (x.law & kIfPushBit)) return false;
-        if (!data_subtree_impl(m, x, allow_reject)) return false;
-        continue;
-      }
-      if (!pure_kind(m, x)) return false;
-    }
-  return true;
-}
-
 bool data_pure_subtree(const Module& m, const Op& op) {
-  return data_subtree_impl(m, op, /*allow_reject=*/false);
+  return pure_subtree(m, op, /*allow_throw=*/true, /*allow_reject=*/false,
+                      /*allow_check_index=*/true);
 }
 
 // Like data_pure_subtree, but also permits OpKind::Reject (throwing domain
 // checks) for zero-table check-loop elimination and O(1) data reductions.
 bool data_check_only_subtree(const Module& m, const Op& op) {
-  return data_subtree_impl(m, op, /*allow_reject=*/true);
+  return pure_subtree(m, op, /*allow_throw=*/true, /*allow_reject=*/true,
+                      /*allow_check_index=*/true);
 }
 
 bool all_slices_identical(const vector<double>& data, int64_t T,

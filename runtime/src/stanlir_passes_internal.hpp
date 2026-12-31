@@ -74,6 +74,55 @@ inline bool same_shape(const Type& a, const Type& b) {
   return true;
 }
 
+inline bool same_shape_flags(const Type& a, const Type& b) {
+  return same_shape(a, b) &&
+         (a.flags & kStaticVar) == (b.flags & kStaticVar);
+}
+
+inline bool is_const_or_arg(OpKind k) {
+  return k == OpKind::Const || k == OpKind::Arg;
+}
+
+inline bool is_data_arg(const Module& m, const Op& op, const double* data,
+                        int64_t data_size) {
+  return op.kind == OpKind::Arg && data &&
+         (int64_t)op.aux + m.type(m.out(op, 0)).size() <= data_size;
+}
+
+inline void resolve_data_ptr(const Module& m, const PassOptions& opt,
+                             const double** data, int64_t* data_size) {
+  *data = opt.data_ptr;
+  *data_size = opt.data_size;
+  if (!*data && !m.data_pool.empty()) {
+    *data = m.data_pool.data();
+    *data_size = (int64_t)m.data_pool.size();
+  }
+}
+
+inline std::optional<Op> region_yield_op(const Module& m, RegionId r,
+                                         int expected_n_in = -1) {
+  const auto y = yield_of(m, m.region(r));
+  return (y && (expected_n_in < 0 || y->n_in == expected_n_in)) ? y
+                                                                : std::nullopt;
+}
+
+inline void append_root_ops(Module& m, uint32_t fn_idx,
+                            const std::vector<OpId>& ops) {
+  auto& dst = m.regions[m.functions[fn_idx].body.v].ops;
+  dst.insert(dst.end(), ops.begin(), ops.end());
+}
+
+inline bool replace_op_with_ops(Module& m, RegionId r, OpId target,
+                                const std::vector<OpId>& rep) {
+  auto& ops = m.regions[r.v].ops;
+  auto it = std::find(ops.begin(), ops.end(), target);
+  if (it == ops.end()) return false;
+  const auto pos = it - ops.begin();
+  ops.erase(it);
+  ops.insert(ops.begin() + pos, rep.begin(), rep.end());
+  return true;
+}
+
 inline int64_t len(const Module& m, ValueId v) { return m.type(v).size(); }
 inline bool f64(const Module& m, ValueId v) {
   return m.type(v).elem == Elem::F64;
@@ -240,6 +289,37 @@ inline void walk_regions(const Module& m, RegionId r, F&& f) {
   walk_regions_impl(
       m, r, [](void* ctx, RegionId rr) { (*static_cast<Fn*>(ctx))(rr); },
       const_cast<void*>(static_cast<const void*>(&f)));
+}
+
+template <typename F>
+inline void walk_op_regions(const Module& m, const Op& o, F&& fn) {
+  for (int k = 0; k < o.n_regions; ++k) walk_region(m, o.region_id(k), fn);
+}
+
+template <typename F>
+inline void rewrite_regions(Module& m, RegionId root, F&& emit_op) {
+  std::vector<RegionId> regions;
+  walk_regions(m, root, [&](RegionId r) { regions.push_back(r); });
+  for (RegionId r : regions) {
+    std::vector<OpId> ops;
+    ops.reserve(m.region(r).ops.size());
+    for (OpId oi : m.region(r).ops) emit_op(oi, ops);
+    m.region(r).ops = std::move(ops);
+  }
+}
+
+inline void erase_ops_in_fn(Module& m, uint32_t fn_idx,
+                            const std::vector<OpId>& targets) {
+  if (targets.empty()) return;
+  walk_regions(m, m.functions[fn_idx].body, [&](RegionId r) {
+    auto& ops = m.regions[r.v].ops;
+    ops.erase(std::remove_if(ops.begin(), ops.end(),
+                             [&](OpId id) {
+                               return std::find(targets.begin(), targets.end(),
+                                                id) != targets.end();
+                             }),
+              ops.end());
+  });
 }
 
 template <typename F>
@@ -745,8 +825,10 @@ bool flat_index_affine(const Module& m, const FnInfo& I, const Op& op,
                        int first, int count, const Type& t, Affine* out);
 
 // A control op whose regions hold only pure ops (and Yields), none of
-// which may throw unless `allow_throw`.
-bool pure_subtree(const Module& m, const Op& op, bool allow_throw);
+// which may throw unless `allow_throw`. When `allow_check_index` is set,
+// CheckIndex ops are skipped; when `allow_reject` is set, Reject ops are too.
+bool pure_subtree(const Module& m, const Op& op, bool allow_throw,
+                  bool allow_reject = false, bool allow_check_index = false);
 
 // Facts that the ops computing v prove, whatever guards surround v. A
 // caller asks for the columns it needs (`want`), and each column follows
@@ -825,6 +907,14 @@ int collapse_idempotent_loops(Module& m, uint32_t fn_idx, PassStats* stats);
 bool const_scalar(const Module& m, const FnInfo& I, ValueId v, double* x);
 bool for_bounds(const Module& m, const FnInfo& I, const Op& op, int64_t* lo,
                 int64_t* hi);
+inline bool const_fwd_for(const Module& m, const FnInfo& I, OpId for_oi,
+                          int64_t* lo, int64_t* hi) {
+  if (for_oi.v >= I.op_region.size() || !I.op_region[for_oi.v].valid())
+    return false;
+  const Op fo = m.op(for_oi);
+  return !(fo.law & kForReverse) && fo.n_regions == 1 &&
+         for_bounds(m, I, fo, lo, hi) && *hi >= *lo;
+}
 bool affine_of(const Module& m, const FnInfo& I, ValueId v, Affine* out,
                int depth = 0);
 int64_t const_flat_index(const Module& m, const FnInfo& I, const Op& op,

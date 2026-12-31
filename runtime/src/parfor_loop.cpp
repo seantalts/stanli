@@ -112,9 +112,11 @@ void set_at(std::vector<T>& vec, uint32_t idx, T val, T fill = T{}) {
   vec[idx] = std::move(val);
 }
 
-bool is_const_or_arg(OpKind k) {
-  return k == OpKind::Const || k == OpKind::Arg;
-}
+using pass_detail::append_root_ops;
+using pass_detail::erase_ops_in_fn;
+using pass_detail::is_const_or_arg;
+using pass_detail::region_yield_op;
+using pass_detail::replace_op_with_ops;
 
 bool size_fits(const Module& m, ValueId v, int64_t cap) {
   const int64_t sz = m.type(v).size();
@@ -125,13 +127,6 @@ RegionId new_region(Module& m) {
   const RegionId r{(uint32_t)m.regions.size()};
   m.regions.emplace_back();
   return r;
-}
-
-std::optional<Op> region_yield_op(const Module& m, RegionId r,
-                                  int expected_n_in = -1) {
-  const auto y = pass_detail::yield_of(m, m.region(r));
-  return (y && (expected_n_in < 0 || y->n_in == expected_n_in)) ? y
-                                                                : std::nullopt;
 }
 
 bool doubles_bits_equal(const double* a, const double* b, size_t n) {
@@ -353,11 +348,6 @@ std::optional<std::pair<OpId, int>> single_user_of(const FnInfo& fn_info,
   const auto& u = fn_info.users[v.v][0];
   if (!u.first.valid()) return std::nullopt;
   return u;
-}
-
-void append_root_ops(Module& m, uint32_t fn_idx, const std::vector<OpId>& ops) {
-  auto& dst = m.regions[m.functions[fn_idx].body.v].ops;
-  dst.insert(dst.end(), ops.begin(), ops.end());
 }
 
 template <typename T, size_t N>
@@ -3470,31 +3460,6 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
     return p_one;
   }
   return p_none;
-}
-
-void erase_ops_in_fn(Module& m, uint32_t fn_idx,
-                     const std::vector<OpId>& targets) {
-  if (targets.empty()) return;
-  pass_detail::walk_regions(m, m.functions[fn_idx].body, [&](RegionId r) {
-    auto& ops = m.regions[r.v].ops;
-    ops.erase(std::remove_if(ops.begin(), ops.end(),
-                             [&](OpId id) {
-                               return std::find(targets.begin(), targets.end(),
-                                                id) != targets.end();
-                             }),
-              ops.end());
-  });
-}
-
-bool replace_op_with_ops(Module& m, RegionId r, OpId target,
-                         const std::vector<OpId>& rep) {
-  auto& ops = m.regions[r.v].ops;
-  auto it = std::find(ops.begin(), ops.end(), target);
-  if (it == ops.end()) return false;
-  const auto pos = it - ops.begin();
-  ops.erase(it);
-  ops.insert(ops.begin() + pos, rep.begin(), rep.end());
-  return true;
 }
 
 ValueId emit_zero_const(Module& m, Type t, std::vector<OpId>* out_ops) {
