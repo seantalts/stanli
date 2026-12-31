@@ -122,6 +122,7 @@ rejections are evidence, not current task instructions, authorization or
 prohibitions; confirm current behavior in code and tests.
 Do not load entire archive directories or raw measurement logs into context.
 Use the [document catalog](docs/internal/catalog.md) to locate a specific record.
+For perf work, also check and update [`notes/performance/failed-experiments.md`](notes/performance/failed-experiments.md) on rejected or abandoned experiments.
 
 Human-facing guides belong in `docs/`; internal topic guides and historical
 plans belong in `docs/internal/`; new research results belong in a topical

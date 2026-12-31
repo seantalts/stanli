@@ -14,6 +14,7 @@ use it for lookup, not as a required reading list. Human readers start at
 | Numerical disagreement, sampler work, corpus oracles, performance claims | [Numerics and measurement](research/numerics.md) | Authoritative gates, source/platform provenance, unresolved exceptions and benchmark boundaries. |
 | Native reduce_sum, shared inputs, worker ownership | [Parallel reductions](research/parallelism.md) | Shipped interface versus historical prototypes, deterministic partitions and memory costs. |
 | Binaries, browser packaging, interfaces, installation | [Packaging and interfaces](research/packaging.md) | Current contracts and earlier designs or rejected packaging experiments. |
+| Rejected or abandoned performance experiments | [Failed experiments](../../notes/performance/failed-experiments.md) | Dated negative results, root causes, and re-test triggers before repeating perf work. |
 
 ## Rules for interpreting the records
 
