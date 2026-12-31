@@ -2740,7 +2740,7 @@ void test_p2b_tangent_ir() {
     const ValueId pre = b.binary(BinaryOp::Add, x, b.constant(1.0));
     const ValueId y =
         b.emit1(OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::Forward),
-                {pre}, Type::scalar(), helper_fn);
+                {pre}, Type::scalar(), helper_fn, kCallUdfLp);
     b.set_results({y});
     const size_t n_fns = m.functions.size();
     const size_t n_ops = m.num_ops();
