@@ -343,15 +343,20 @@ def replay_refs(fixtures_dir: pathlib.Path, refs_path: pathlib.Path,
                 print(f"  PASS {name:30s} ({len(ref['points'])} pts)")
                 passed += 1
 
+    skipped = 0
     print(f"test_dyn_cmdstan_parity: {passed}/{total} PASS, {failed} FAIL ({time.monotonic() - t0:.1f}s)")
     if not only or "issue1010_keep_multi_index" in only:
-        sweep_ok = check_issue1010_param_sweep(check_bin)
-        if not sweep_ok:
+        sweep_status = check_issue1010_param_sweep(check_bin)
+        if sweep_status == "fail":
             failed += 1
+        elif sweep_status == "skip":
+            skipped += 1
+    if skipped:
+        print(f"test_dyn_cmdstan_parity: summary {passed}/{total} PASS, {failed} FAIL, {skipped} SKIP")
     return 1 if failed else 0
 
 
-def check_issue1010_param_sweep(check_bin: pathlib.Path) -> bool:
+def check_issue1010_param_sweep(check_bin: pathlib.Path) -> str:
     """Verify issue1010_keep_multi_index at m=0.5..4.5 (nk=4..0) via libstanli."""
     import ctypes
     lib_candidates = (
@@ -364,14 +369,14 @@ def check_issue1010_param_sweep(check_bin: pathlib.Path) -> bool:
     data_path = REGRESSIONS_DIR / "issue1010_keep_multi_index.json"
     if not lib_candidates or not stan.is_file() or not data_path.is_file():
         print("  SKIP issue1010_keep_multi_index m-sweep (libstanli not found)")
-        return True
+        return "skip"
     data = json.loads(data_path.read_text(encoding="utf-8"))
     ys = data["y"]
     mir_proc = subprocess.run([str(check_bin), "--emit-mir", str(stan)],
                               capture_output=True, text=True, timeout=15)
     if mir_proc.returncode != 0:
         print(f"  FAIL issue1010_sweep emit-mir: {mir_proc.stderr.strip()[:120]}")
-        return False
+        return "fail"
     try:
         lib = ctypes.CDLL(str(lib_candidates[0]))
     except OSError as exc:
@@ -391,7 +396,7 @@ def check_issue1010_param_sweep(check_bin: pathlib.Path) -> bool:
         )
         if any(tok in msg for tok in san_tokens):
             print("  SKIP issue1010_sweep (sanitizer-instrumented libstanli cannot be dlopened by Python)")
-            return True
+            return "skip"
         raise
     lib.stanli_model_new_with_opts.argtypes = [
         ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p,
@@ -413,7 +418,7 @@ def check_issue1010_param_sweep(check_bin: pathlib.Path) -> bool:
     )
     if not m_handle:
         print(f"  FAIL issue1010_sweep COMPILE: {err.value.decode('utf-8', 'replace')[:120]}")
-        return False
+        return "fail"
     try:
         for m_val in ISSUE1010_SWEEP_M:
             kept = [v for v in ys if v > m_val]
@@ -426,13 +431,13 @@ def check_issue1010_param_sweep(check_bin: pathlib.Path) -> bool:
             if rc != 0:
                 print(f"  FAIL issue1010_sweep m={m_val} nk={len(kept)} rc={rc}: "
                       f"{err.value.decode('utf-8', 'replace')[:120]}")
-                return False
+                return "fail"
             if abs(lp.value - want_lp) > 1e-11 or abs(g[0] - want_g) > 1e-11:
                 print(f"  FAIL issue1010_sweep m={m_val} nk={len(kept)} "
                       f"lp={lp.value}!={want_lp} g={g[0]}!={want_g}")
-                return False
+                return "fail"
         print(f"  PASS issue1010_sweep m={ISSUE1010_SWEEP_M} (nk=4..0)")
-        return True
+        return "pass"
     finally:
         lib.stanli_model_free(m_handle)
 

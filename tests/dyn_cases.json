@@ -265,6 +265,15 @@
       ],
       "min_oracle_checks": 1,
       "min_dyn_ops_executed": 1
+    },
+    {
+      "id": "p2.fuzzer.runtime_size_varying_evals",
+      "phase": 2,
+      "backends": [
+        "interp-jit-fuzz"
+      ],
+      "min_oracle_checks": 1,
+      "min_dyn_ops_executed": 1
     }
   ]
 }
