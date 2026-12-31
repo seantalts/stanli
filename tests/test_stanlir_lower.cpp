@@ -10,6 +10,7 @@
 #include <stanli/block_math.hpp>
 #include <stanli/density_registry.hpp>
 #include <stanli/message_sink.hpp>
+#include <stanli/ode_adjoint.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_core.hpp>
@@ -5094,6 +5095,7 @@ void test_dyn_solver_callbacks_source() {
       expect_true(tag + ": ok: " + r.error, r.error.empty());
       if (!r.error.empty()) continue;
       expect_true(tag + ": finite lp", std::isfinite(r.lp));
+      expect_true(tag + ": runs native", !native || r.native);
       for (size_t j = 0; j < q.size(); ++j) {
         std::vector<double> qp = q, qm = q;
         qp[j] += eps;
@@ -5312,9 +5314,10 @@ model {
     }
   }
 
-  // 6c. Adjoint ODE with data-only / integer-only dynamic array args.
-  check_fd("dyn_ode_adjoint_int_data",
-           R"(
+  // 6c. Adjoint ODE with runtime-sized data-only / integer-only dynamic array
+  // args (constructed from runtime condition so they do not constant-fold).
+  {
+    const std::string dyn_int_data_src = R"(
 functions {
   vector rhs(real t, vector y, real theta, array[] int idx, array[] real w) {
     real rate = theta;
@@ -5323,25 +5326,86 @@ functions {
   }
 }
 data {
-  int k;
-  array[k] int idx;
-  array[3] real w;
+  array[3] int idx_all;
+  array[3] real w_all;
 }
 parameters {
   real theta;
   real y0_val;
 }
 model {
+  int k = 1;
+  while (k < 2 && y0_val > 1.0) {
+    k += 1;
+  }
+  array[k] int idx = idx_all[1:k];
   array[1] vector[1] sol = ode_adjoint_tol_ctl(
       rhs, [y0_val]', 0.0, {0.5},
       1e-8, [1e-8]', 1e-8, [1e-8]', 1e-8, 1e-8,
       10000, 100, 1, 2, 2,
-      theta, idx, w);
+      theta, idx, w_all[1:(k + 1)]);
   target += sol[1, 1];
 }
-)",
-           R"({"k": 2, "idx": [1, 3], "w": [0.2, 0.5, 0.3]})", {0.4, 1.5}, 1e-6,
-           1e-4);
+)";
+    const std::string dyn_int_data_json =
+        R"({"idx_all": [1, 3, 2], "w_all": [0.2, 0.5, 0.3]})";
+    {
+      const StancResult sr = embedded_stanc_compile(
+          dyn_int_data_src.c_str(), "dyn_ode_adjoint_int_data.stan", nullptr, 0,
+          0);
+      expect_true("dyn_ode_adjoint_int_data stanc3: " + sr.error,
+                  sr.mir.has_value());
+      if (sr.mir) {
+        CompiledModel cm =
+            compile_model(*sr.mir, DataMap::from_json(dyn_int_data_json), 1);
+        const KernelSite* site = nullptr;
+        for (const KernelSite& s : cm.program.program->module->sites)
+          if (s.opcode == OP_ODE_ADJOINT) site = &s;
+        expect_true("dyn_ode_adjoint_int_data has OP_ODE_ADJOINT site",
+                    site != nullptr);
+        if (site) {
+          const auto* spec =
+              static_cast<const OdeAdjointSpec*>(site->udata.get());
+          expect_true("dyn_ode_adjoint_int_data has prog",
+                      spec && spec->prog != nullptr);
+          if (spec && spec->prog) {
+            const auto& dargs = spec->prog->callback.dyn_args;
+            expect_true("dyn_ode_adjoint_int_data dyn_args size == 2 (got " +
+                            std::to_string(dargs.size()) + ")",
+                        dargs.size() == 2);
+            if (dargs.size() == 2) {
+              expect_true(
+                  "dyn_ode_adjoint_int_data dyn_args inactive int+real "
+                  "(0: act=" +
+                      std::to_string(dargs[0].active) +
+                      " int=" + std::to_string(dargs[0].is_int) +
+                      ", 1: act=" + std::to_string(dargs[1].active) +
+                      " int=" + std::to_string(dargs[1].is_int) + ")",
+                  !dargs[0].active && dargs[0].is_int && !dargs[1].active &&
+                      !dargs[1].is_int);
+            }
+          }
+        }
+      }
+    }
+    check_fd("dyn_ode_adjoint_int_data_k2", dyn_int_data_src, dyn_int_data_json,
+             {0.4, 1.5}, 1e-6, 1e-4);
+    check_fd("dyn_ode_adjoint_int_data_k1", dyn_int_data_src, dyn_int_data_json,
+             {0.4, 0.5}, 1e-6, 1e-4);
+    // Exact closed-form check confirms runtime-varying idx and w contents.
+    const SourceRun r2 =
+        run_source("dyn_ode_adjoint_int_data_k2_val", dyn_int_data_src,
+                   dyn_int_data_json, {0.4, 1.5}, jit_available());
+    const SourceRun r1 =
+        run_source("dyn_ode_adjoint_int_data_k1_val", dyn_int_data_src,
+                   dyn_int_data_json, {0.4, 0.5}, jit_available());
+    const double exact_k2 = 1.5 * std::exp(-(0.4 + 0.2 + 0.3) * 0.5);
+    const double exact_k1 = 0.5 * std::exp(-(0.4 + 0.2) * 0.5);
+    expect_true("dyn_ode_adjoint_int_data k=2 exact lp",
+                r2.error.empty() && std::fabs(r2.lp - exact_k2) <= 1e-7);
+    expect_true("dyn_ode_adjoint_int_data k=1 exact lp",
+                r1.error.empty() && std::fabs(r1.lp - exact_k1) <= 1e-7);
+  }
 
   // 6d. Adjoint ODE with empty dynamic vector (0 elements at u[1] > 0).
   const std::string dyn_adj_empty_src = R"(
@@ -5371,34 +5435,107 @@ model {
   check_fd("dyn_ode_adjoint_empty_2", dyn_adj_empty_src, "{}",
            {-0.5, 0.6, -0.1, 1.1}, 1e-6, 1e-4);
 
-  // 6e. Adjoint ODE reused in a loop with changing dynamic matrix shape
-  // (1x2 vs 2x1, identical flat elements — tests dyn_hdr_ check in holds()).
-  check_fd("dyn_ode_adjoint_shape_reuse",
-           R"(
+  // 6e. Adjoint ODE with numerically shape-dependent dynamic matrix RHS
+  // (1x2 vs 2x1, identical flat elements) plus a direct-kernel
+  // forward(A) -> forward(B) -> backward(A) test on the same KernelState to
+  // directly exercise the dyn_hdr_ check in DirectAdjoint::holds().
+  {
+    const std::string shape_src = R"(
 functions {
   vector rhs(real t, vector y, matrix M) {
-    real rate = 0.2 * M[1, 1] + 0.7 * M[rows(M), cols(M)];
+    real off = rows(M) == 1 ? 0.7 * M[1, 2] : 1.5 * M[2, 1];
+    real rate = 0.2 * M[1, 1] + off;
     return -rate * y;
   }
 }
 parameters {
-  vector[2] p;
+  matrix[2, 2] A;
 }
 model {
-  for (it in 1:2) {
-    int nr = it;
-    int nc = 3 - it;
-    matrix[nr, nc] M = to_matrix(p, nr, nc);
-    array[1] vector[1] sol = ode_adjoint_tol_ctl(
-        rhs, [1.0]', 0.0, {0.4},
-        1e-8, [1e-8]', 1e-8, [1e-8]', 1e-8, 1e-8,
-        10000, 100, 1, 2, 2,
-        M);
-    target += sol[1, 1];
-  }
+  int nr = A[1, 1] > 0.0 ? 1 : 2;
+  int nc = 3 - nr;
+  matrix[nr, nc] M = A[1:nr, 1:nc];
+  array[1] vector[1] sol = ode_adjoint_tol_ctl(
+      rhs, [1.0]', 0.0, {0.4},
+      1e-8, [1e-8]', 1e-8, [1e-8]', 1e-8, 1e-8,
+      10000, 100, 1, 2, 2,
+      M);
+  target += sol[1, 1];
 }
-)",
-           "{}", {0.4, 0.8}, 1e-6, 1e-4);
+)";
+    check_fd("dyn_ode_adjoint_shape_1x2", shape_src, "{}", {0.4, 0.2, 0.8, 0.5},
+             1e-6, 1e-4);
+    check_fd("dyn_ode_adjoint_shape_2x1", shape_src, "{}",
+             {-0.4, 0.8, 0.2, 0.5}, 1e-6, 1e-4);
+    const StancResult sr = embedded_stanc_compile(
+        shape_src.c_str(), "dyn_ode_adjoint_shape_direct.stan", nullptr, 0, 0);
+    expect_true("dyn_ode_adjoint_shape_direct stanc3: " + sr.error,
+                sr.mir.has_value());
+    if (sr.mir) {
+      CompiledModel cm = compile_model(*sr.mir, DataMap::from_json("{}"), 1);
+      const KernelSite* site = nullptr;
+      for (const KernelSite& s : cm.program.program->module->sites)
+        if (s.opcode == OP_ODE_ADJOINT) site = &s;
+      const Kernel* k = find_kernel(OP_ODE_ADJOINT);
+      expect_true("dyn_ode_adjoint_shape_direct site & kernel",
+                  site != nullptr && k != nullptr);
+      if (site && k) {
+        const auto* spec =
+            static_cast<const OdeAdjointSpec*>(site->udata.get());
+        expect_true(
+            "dyn_ode_adjoint_shape_direct has dynamic matrix arg",
+            spec && spec->prog && !spec->prog->callback.dyn_args.empty());
+        const KernelShape shape = kernel_shape(*site);
+        auto make_ctx = [&](std::vector<double>& y0, std::vector<double>& t0,
+                            std::vector<double>& ts, std::vector<double>& th,
+                            std::vector<double>& out,
+                            std::vector<double>& out_adj,
+                            std::vector<double>& th_adj, KernelState* st) {
+          KernelCtx ctx;
+          ctx.n_in = 4;
+          ctx.variant = site->variant;
+          ctx.udata = site->udata.get();
+          ctx.state = st;
+          ctx.in[0] = Desc{y0.data(), (int64_t)y0.size()};
+          ctx.in[1] = Desc{t0.data(), (int64_t)t0.size()};
+          ctx.in[2] = Desc{ts.data(), (int64_t)ts.size()};
+          ctx.in[3] = Desc{th.data(), (int64_t)th.size()};
+          ctx.in_adj[3] = Desc{th_adj.data(), (int64_t)th_adj.size()};
+          ctx.out = Desc{out.data(), (int64_t)out.size()};
+          ctx.out_adj_vec = Desc{out_adj.data(), (int64_t)out_adj.size()};
+          return ctx;
+        };
+        std::vector<double> y0{1.0}, t0{0.0}, ts{0.4}, w{1.0};
+        std::vector<double> th_a{1.0, 2.0, 0.4, 0.8};  // 1x2, flat [0.4, 0.8]
+        std::vector<double> th_b{2.0, 1.0, 0.4, 0.8};  // 2x1, flat [0.4, 0.8]
+        std::vector<double> out_a(1), out_b(1), out_ref(1);
+        std::vector<double> adj_a(4, 0.0), adj_ref(4, 0.0), adj_b(4, 0.0);
+        // Reference: clean forward(A) -> backward(A) on its own state.
+        std::unique_ptr<KernelState> st_ref(k->make_state(shape));
+        KernelCtx ctx_ref =
+            make_ctx(y0, t0, ts, th_a, out_ref, w, adj_ref, st_ref.get());
+        k->forward(ctx_ref);
+        k->backward(ctx_ref);
+        // Interleaved: forward(A) -> forward(B) -> backward(A) on one state.
+        std::unique_ptr<KernelState> st(k->make_state(shape));
+        KernelCtx ctx_a = make_ctx(y0, t0, ts, th_a, out_a, w, adj_a, st.get());
+        KernelCtx ctx_b = make_ctx(y0, t0, ts, th_b, out_b, w, adj_b, st.get());
+        k->forward(ctx_a);
+        k->forward(ctx_b);
+        expect_true("dyn_ode_adjoint_shape_direct A != B",
+                    std::fabs(out_a[0] - out_b[0]) > 1e-2);
+        k->backward(ctx_a);
+        expect_true("dyn_ode_adjoint_shape_direct hdr untouched",
+                    adj_a[0] == 0.0 && adj_a[1] == 0.0);
+        expect_true("dyn_ode_adjoint_shape_direct value matches ref",
+                    std::fabs(out_a[0] - out_ref[0]) == 0.0);
+        for (size_t j = 0; j < 4; ++j)
+          expect_true("dyn_ode_adjoint_shape_direct adj[" + std::to_string(j) +
+                          "] matches ref",
+                      adj_a[j] == adj_ref[j]);
+      }
+    }
+  }
 
   // 6f. Exception unwinding & recovery on the same Executor / KernelState
   // (callback reject inside CVodeF -> release(), post-forward reject ->
@@ -5482,6 +5619,7 @@ model {
         ex.params_data()[1] = 0.5;
         std::fill(g.begin(), g.end(), 0.0);
         const double lp = ex.gradient(g.data());
+        expect_true(tag + ": runs native", !native || ex.runs_native());
         expect_true(tag + " recovery lp matches ref",
                     std::fabs(lp - ref.lp) <= 1e-9);
         for (size_t j = 0; j < 2; ++j)
