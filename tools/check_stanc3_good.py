@@ -48,6 +48,15 @@ NO_DATA_ALLOWLIST = SUITE / "no_data_allowlist.json"
 OVERRIDES = SUITE / "overrides.json"
 POINTS = (0, 1, 2, 3, 4)
 MAX_REL = 1e-9
+DECOMP_INVARIANTS = (
+    "schur",
+    "eigen",
+    "eigenvectors",
+    "svd",
+    "svd_U",
+    "svd_V",
+)
+DECOMP_TOL = 1e-9
 TIMEOUT = 300.0
 LEDGERED_TIMEOUT = 5.0
 SCHEMA = 1
@@ -191,7 +200,8 @@ def accepted(lp_grad):
 def compare_values(want, got, field, labels=None,
                    cmdstan_nan_zero_indices=None,
                    platform_nan_zero_indices=None,
-                   truth_overrides=None):
+                   truth_overrides=None,
+                   skip_labels=None):
     """Mismatch descriptions for two lists of value strings."""
     if len(want) != len(got):
         return [f"{field} width CmdStan {len(want)}, stanli {len(got)}"]
@@ -200,6 +210,8 @@ def compare_values(want, got, field, labels=None,
     for i, (a, b) in enumerate(zip(want, got)):
         fa, fb = float(a), float(b)
         label = labels[i] if labels else str(i)
+        if skip_labels and label in skip_labels:
+            continue
         if truth_overrides and label in truth_overrides:
             seen_truth.add(label)
             ft = float(truth_overrides[label])
@@ -241,9 +253,285 @@ def _wa_unsupported(record):
     return bool(wa_meta) and not wa_meta.get("ok") and unsupported(wa_meta)
 
 
+def _wa_map(wa):
+    return {n: float(v) for n, v in zip(wa["names"], wa["values"])}
+
+
+def _read_mat(m, prefix, is_complex, n=None):
+    pat = re.compile(rf"^{re.escape(prefix)}\.(\d+)\.(\d+)"
+                     + (r"\.(real|imag)$" if is_complex else r"$"))
+    entries = {}
+    rmax = cmax = 0
+    labels = set()
+    for k, v in m.items():
+        mo = pat.match(k)
+        if not mo:
+            continue
+        r, c = int(mo.group(1)) - 1, int(mo.group(2)) - 1
+        rmax, cmax = max(rmax, r + 1), max(cmax, c + 1)
+        labels.add(k)
+        if is_complex:
+            cur = entries.get((r, c), 0j)
+            entries[(r, c)] = (complex(v, cur.imag) if mo.group(3) == "real"
+                               else complex(cur.real, v))
+        else:
+            entries[(r, c)] = complex(v, 0.0)
+    if not entries:
+        return None, labels
+    rows = n if n is not None else rmax
+    cols = n if n is not None else cmax
+    mat = [[entries.get((i, j), 0j) for j in range(cols)] for i in range(rows)]
+    return mat, labels
+
+
+def _read_vec(m, prefix, is_complex):
+    pat = re.compile(rf"^{re.escape(prefix)}\.(\d+)"
+                     + (r"\.(real|imag)$" if is_complex else r"$"))
+    entries = {}
+    n = 0
+    labels = set()
+    for k, v in m.items():
+        mo = pat.match(k)
+        if not mo:
+            continue
+        i = int(mo.group(1)) - 1
+        n = max(n, i + 1)
+        labels.add(k)
+        if is_complex:
+            cur = entries.get(i, 0j)
+            entries[i] = (complex(v, cur.imag) if mo.group(2) == "real"
+                          else complex(cur.real, v))
+        else:
+            entries[i] = complex(v, 0.0)
+    if not entries:
+        return None, labels
+    return [entries.get(i, 0j) for i in range(n)], labels
+
+
+def _mm(A, B):
+    r, k, c = len(A), len(B), len(B[0])
+    return [[sum(A[i][t] * B[t][j] for t in range(k)) for j in range(c)]
+            for i in range(r)]
+
+
+def _mh(A):
+    r, c = len(A), len(A[0])
+    return [[A[i][j].conjugate() for i in range(r)] for j in range(c)]
+
+
+def _msub(A, B):
+    return [[A[i][j] - B[i][j] for j in range(len(A[0]))]
+            for i in range(len(A))]
+
+
+def _mfrob(A):
+    return math.sqrt(sum(abs(x) ** 2 for row in A for x in row))
+
+
+def _meye(n):
+    return [[1j * 0 + (1.0 if i == j else 0.0) for j in range(n)]
+            for i in range(n)]
+
+
+def _mdiff_diag(A):
+    n = len(A)
+    return math.sqrt(sum(abs(A[i][j]) ** 2 for i in range(n)
+                         for j in range(n) if i != j))
+
+
+def _multiset_close(a, b, tol):
+    if len(a) != len(b):
+        return False
+    rem = list(b)
+    for x in a:
+        best = min(range(len(rem)), key=lambda i: abs(x - rem[i]))
+        if abs(x - rem[best]) > tol:
+            return False
+        rem.pop(best)
+    return True
+
+
+def _check_finite(A, name, errs):
+    if any(not (math.isfinite(x.real) and math.isfinite(x.imag))
+           for row in A for x in row):
+        errs.append(f"decomp {name} contains non-finite value")
+        return False
+    return True
+
+
+def verify_decomp_invariant(kind, ref_wa, got_wa, tol=DECOMP_TOL):
+    """Check basis-invariant matrix decomposition properties.
+
+    Returns (skip_labels, errors). Only the decomposition output columns are
+    returned in skip_labels; inputs, lp, and lp_grad stay strictly compared.
+    """
+    rm, gm = _wa_map(ref_wa), _wa_map(got_wa)
+    skip, errs = set(), []
+
+    def check_unitary(U, name):
+        n = len(U)
+        err = _mfrob(_msub(_mm(_mh(U), U), _meye(n)))
+        if err > tol * max(1.0, math.sqrt(n)):
+            errs.append(f"decomp {name} not unitary (err={err:.3g})")
+
+    def check_schur(A, U, T, name):
+        if not (_check_finite(U, name + ".U", errs)
+                and _check_finite(T, name + ".T", errs)):
+            return
+        n = len(A)
+        scale = max(1.0, _mfrob(A))
+        check_unitary(U, name + ".U")
+        sub = math.sqrt(sum(abs(T[i][j]) ** 2 for i in range(n)
+                            for j in range(i)))
+        if sub > tol * scale:
+            errs.append(f"decomp {name}.T not upper triangular ({sub:.3g})")
+        rec = _mfrob(_msub(_mm(_mm(U, T), _mh(U)), A))
+        if rec > tol * scale:
+            errs.append(f"decomp {name} U*T*U^H != A ({rec:.3g})")
+
+    def check_svd(A, U, s, V, ref_s, name):
+        if not (_check_finite(U, name + ".U", errs)
+                and _check_finite(V, name + ".V", errs)
+                and _check_finite([s], name + ".s", errs)):
+            return
+        scale = max(1.0, _mfrob(A))
+        check_unitary(U, name + ".U")
+        check_unitary(V, name + ".V")
+        s_real = [x.real for x in s]
+        if any(abs(x.imag) > tol for x in s) or any(x < -tol for x in s_real):
+            errs.append(f"decomp {name}.s invalid negative/complex entries")
+        if any(s_real[i] + tol * scale < s_real[i + 1]
+               for i in range(len(s_real) - 1)):
+            errs.append(f"decomp {name}.s not non-increasing")
+        if not _multiset_close(s, ref_s, tol * scale):
+            errs.append(f"decomp {name}.s differs from reference")
+        n = len(s)
+        S = [[s[i] if i == j else 0j for j in range(n)] for i in range(n)]
+        rec = _mfrob(_msub(_mm(_mm(U, S), _mh(V)), A))
+        if rec > tol * scale:
+            errs.append(f"decomp {name} U*diag(s)*V^H != A ({rec:.3g})")
+
+    def check_svd_factor(A, Q, ref_Q, left, name):
+        if not _check_finite(Q, name, errs):
+            return
+        gram = _mm(A, _mh(A)) if left else _mm(_mh(A), A)
+        scale = max(1.0, _mfrob(gram))
+        check_unitary(Q, name)
+        got_d = _mm(_mm(_mh(Q), gram), Q)
+        ref_d = _mm(_mm(_mh(ref_Q), gram), ref_Q)
+        off = _mdiff_diag(got_d)
+        if off > tol * scale:
+            errs.append(f"decomp {name} Q^H*G*Q not diagonal ({off:.3g})")
+        n = len(got_d)
+        if not _multiset_close([got_d[i][i] for i in range(n)],
+                               [ref_d[i][i] for i in range(n)],
+                               tol * scale):
+            errs.append(f"decomp {name} singular spectrum mismatch")
+
+    if kind == "schur":
+        A, _ = _read_mat(rm, "p_cmatrix", True)
+        U, lu = _read_mat(gm, "transformed_param_cmatrix_tuple:1", True)
+        T, lt = _read_mat(gm, "transformed_param_cmatrix_tuple:2", True)
+        U0, l0 = _read_mat(gm, "transformed_param_cmatrix", True)
+        skip |= lu | lt | l0
+        if A is None or U is None or T is None or U0 is None:
+            return skip, ["decomp schur missing expected matrices"]
+        check_schur(A, U, T, "schur")
+        if _check_finite(U0, "schur_u", errs):
+            scale = max(1.0, _mfrob(A))
+            check_unitary(U0, "schur_u")
+            T0 = _mm(_mm(_mh(U0), A), U0)
+            n = len(A)
+            sub0 = math.sqrt(sum(abs(T0[i][j]) ** 2 for i in range(n)
+                                 for j in range(i)))
+            if sub0 > tol * scale:
+                errs.append(f"decomp schur_u U^H*A*U not upper triangular "
+                            f"({sub0:.3g})")
+            if not _multiset_close([T0[i][i] for i in range(n)],
+                                   [T[i][i] for i in range(n)], tol * scale):
+                errs.append("decomp schur_u spectrum differs from T")
+    elif kind == "eigen":
+        A, _ = _read_mat(rm, "p_cmatrix", True)
+        V, lv = _read_mat(gm, "tp_eigendec:1", True)
+        d, ld = _read_vec(gm, "tp_eigendec:2", True)
+        ref_d, _ = _read_vec(rm, "tp_eigendec:2", True)
+        skip |= lv | ld
+        if A is None or V is None or d is None or ref_d is None:
+            return skip, ["decomp eigen missing expected outputs"]
+        if _check_finite(V, "eigen.V", errs) and _check_finite(
+                [d], "eigen.d", errs):
+            n = len(A)
+            scale = max(1.0, _mfrob(A))
+            for j in range(n):
+                col = [V[i][j] for i in range(n)]
+                nrm = math.sqrt(sum(abs(x) ** 2 for x in col))
+                if abs(nrm - 1.0) > tol:
+                    errs.append(f"decomp eigen.V col {j} norm={nrm:.3g}")
+            D = [[d[i] if i == j else 0j for j in range(n)] for i in range(n)]
+            rec = _mfrob(_msub(_mm(A, V), _mm(V, D)))
+            if rec > tol * scale:
+                errs.append(f"decomp eigen A*V != V*diag(d) ({rec:.3g})")
+            if not _multiset_close(d, ref_d, tol * scale):
+                errs.append("decomp eigen eigenvalues differ from reference")
+    elif kind == "eigenvectors":
+        A, _ = _read_mat(rm, "p_cmatrix", True)
+        V, lv = _read_mat(gm, "transformed_param_matrix", True)
+        skip |= lv
+        if A is None or V is None:
+            return skip, ["decomp eigenvectors missing expected outputs"]
+        if _check_finite(V, "eigenvectors.V", errs):
+            n = len(A)
+            scale = max(1.0, _mfrob(A))
+            for j in range(n):
+                v = [V[i][j] for i in range(n)]
+                nrm = math.sqrt(sum(abs(x) ** 2 for x in v))
+                if abs(nrm - 1.0) > tol:
+                    errs.append(f"decomp eigenvectors col {j} norm={nrm:.3g}")
+                    continue
+                av = [sum(A[i][k] * v[k] for k in range(n)) for i in range(n)]
+                lam = sum(v[i].conjugate() * av[i] for i in range(n))
+                res = math.sqrt(sum(abs(av[i] - lam * v[i]) ** 2
+                                    for i in range(n)))
+                if res > tol * scale:
+                    errs.append(f"decomp eigenvectors col {j} residual "
+                                f"{res:.3g}")
+    elif kind == "svd":
+        Ar, _ = _read_mat(rm, "p_matrix", False)
+        Ur, lur = _read_mat(gm, "transformed_param_svd_tuple:1", False)
+        sr, lsr = _read_vec(gm, "transformed_param_svd_tuple:2", False)
+        Vr, lvr = _read_mat(gm, "transformed_param_svd_tuple:3", False)
+        rsr, _ = _read_vec(rm, "transformed_param_svd_tuple:2", False)
+        Ac, _ = _read_mat(rm, "p_cmatrix", True)
+        Uc, luc = _read_mat(gm, "transformed_param_csvd_tuple:1", True)
+        sc, lsc = _read_vec(gm, "transformed_param_csvd_tuple:2", False)
+        Vc, lvc = _read_mat(gm, "transformed_param_csvd_tuple:3", True)
+        rsc, _ = _read_vec(rm, "transformed_param_csvd_tuple:2", False)
+        skip |= lur | lsr | lvr | luc | lsc | lvc
+        if any(x is None for x in (Ar, Ur, sr, Vr, rsr, Ac, Uc, sc, Vc, rsc)):
+            return skip, ["decomp svd missing expected outputs"]
+        check_svd(Ar, Ur, sr, Vr, rsr, "svd_real")
+        check_svd(Ac, Uc, sc, Vc, rsc, "svd_complex")
+    elif kind in ("svd_U", "svd_V"):
+        left = kind == "svd_U"
+        Ar, _ = _read_mat(rm, "p_matrix", False)
+        Qr, lr = _read_mat(gm, "transformed_param_matrix", False)
+        rQr, _ = _read_mat(rm, "transformed_param_matrix", False)
+        Ac, _ = _read_mat(rm, "p_cmatrix", True)
+        Qc, lc = _read_mat(gm, "transformed_param_cmatrix", True)
+        rQc, _ = _read_mat(rm, "transformed_param_cmatrix", True)
+        skip |= lr | lc
+        if any(x is None for x in (Ar, Qr, rQr, Ac, Qc, rQc)):
+            return skip, [f"decomp {kind} missing expected outputs"]
+        check_svd_factor(Ar, Qr, rQr, left, f"{kind}_real")
+        check_svd_factor(Ac, Qc, rQc, left, f"{kind}_complex")
+    else:
+        return set(), [f"unknown decomp_invariant {kind!r}"]
+    return skip, errs
+
+
 def point_verdict(want, rec, section, cmdstan_nan_zero_indices=None,
                   lp_offset=0.0, platform_nan_zero_indices=None,
-                  write_array_truth=None):
+                  write_array_truth=None, decomp_invariant=None):
     """(verdict, details) for one point from its JSONL record."""
     if "threw" not in want and not accepted(want.get("lp_grad")):
         # An all-NaN row is how log_prob refuses without throwing.
@@ -306,9 +594,15 @@ def point_verdict(want, rec, section, cmdstan_nan_zero_indices=None,
                            f"{','.join(wa_want['names'])[:120]} stanli "
                            f"{','.join(wa_got['names'])[:120]}")
         else:
+            skip_labels = None
+            if decomp_invariant:
+                skip_labels, inv_errs = verify_decomp_invariant(
+                    decomp_invariant, wa_want, wa_got)
+                details += inv_errs
             details += compare_values(wa_want["values"], wa_got["values"],
                                       "write_array", wa_want["names"],
-                                      truth_overrides=write_array_truth)
+                                      truth_overrides=write_array_truth,
+                                      skip_labels=skip_labels)
     elif write_array_truth:
         for label in sorted(write_array_truth):
             details.append(
@@ -317,7 +611,7 @@ def point_verdict(want, rec, section, cmdstan_nan_zero_indices=None,
 
 
 def classify(ref, run, unstable=(), status=None, cmdstan_nan_grad=None,
-             write_array_truth=None):
+             write_array_truth=None, decomp_invariant=None):
     """(status, points, details) for one model.
 
     A `platform_dependent` override (`unstable`) maps point str -> list of
@@ -413,7 +707,7 @@ def classify(ref, run, unstable=(), status=None, cmdstan_nan_grad=None,
             want, records.points.get(k), section,
             cmdstan_nan_zero_indices=nan_zero, lp_offset=lp_offset,
             platform_nan_zero_indices=plat_nan_zero,
-            write_array_truth=wa_truth)
+            write_array_truth=wa_truth, decomp_invariant=decomp_invariant)
         verdicts[k] = verdict
         details += [f"point {k}: {w}" for w in why]
     bad = {str(k): v for k, v in verdicts.items()
@@ -426,24 +720,14 @@ def classify(ref, run, unstable=(), status=None, cmdstan_nan_grad=None,
     return "verified", {}, []
 
 
-def _is_non_darwin_arm64():
-    return not (platform.system() == "Darwin"
-                and platform.machine().lower() in ("arm64", "aarch64"))
-
-
 def ledger_verdict(status, points, entry, details=None):
     """None when the computed result matches the ledger, else a message."""
-    base_points = entry.get("points") if entry else None
-    extra_non_darwin_arm64 = (entry.get("non_darwin_arm64_points")
-                              if entry and _is_non_darwin_arm64() else None)
-    if entry and (base_points is not None
-                  or extra_non_darwin_arm64 is not None):
-        merged = dict(base_points or {})
-        merged.update(extra_non_darwin_arm64 or {})
-        want = ("points", merged)
+    if entry and "points" in entry:
+        want = ("points", dict(entry["points"]))
+    elif entry and "status" in entry:
+        want = (entry["status"], {})
     else:
-        want = ((entry["status"], {}) if entry and "status" in entry
-                else None)
+        want = None
     got = (status, points) if status in DIVERGES else None
     if want == got:
         if entry and entry.get("cause", "").startswith("UNTRIAGED"):
@@ -528,7 +812,8 @@ def replay_one(path, ctx, worker=None, data_file=None):
     status, points, details = classify(
         ref, run, override.get("platform_dependent"), records,
         override.get("cmdstan_nan_grad"),
-        override.get("write_array_truth"))
+        override.get("write_array_truth"),
+        entry.get("decomp_invariant") if entry else None)
     problem = ledger_verdict(status, points, entry, details)
     ctx["seconds"][path] = time.monotonic() - started
     return path, status, points, details, problem
@@ -612,13 +897,57 @@ def no_data_problems(refs, allowlist):
     return problems
 
 
+def validate_ledger(ledger, known_models, statuses, point_verdicts,
+                    valid_points=None, check_cause=False):
+    """Validate ledger.json entries for both check_stanc3_good.py and
+    gen_stanc3_good_data.py."""
+    problems = []
+    if not isinstance(ledger, dict):
+        return ["ledger is not a JSON object"]
+    for path in sorted(set(ledger) - set(known_models)):
+        problems.append(f"ledger entry for unknown model: {path}")
+    for path, entry in sorted(ledger.items()):
+        if not isinstance(entry, dict):
+            problems.append(f"ledger entry {path} is not an object")
+            continue
+        cause = entry.get("cause")
+        if check_cause:
+            if not isinstance(cause, str) or not cause.strip():
+                problems.append(f"ledger entry {path} needs a non-empty cause")
+            elif cause.startswith("UNTRIAGED"):
+                problems.append(f"ledger entry {path} has UNTRIAGED cause")
+        has_cause = "cause" in entry
+        has_status = "status" in entry
+        has_points = "points" in entry
+        has_decomp = "decomp_invariant" in entry
+        if not has_cause or (has_status and (has_points or has_decomp)) or not (
+                has_status or has_points or has_decomp):
+            problems.append(
+                f"ledger entry {path} needs a cause and status or "
+                "points/decomp_invariant")
+            continue
+        if has_status and entry["status"] not in statuses:
+            problems.append(
+                f"ledger entry {path}: unknown status {entry['status']!r}")
+        if has_decomp and entry["decomp_invariant"] not in DECOMP_INVARIANTS:
+            problems.append(
+                f"ledger entry {path}: unknown decomp_invariant "
+                f"{entry['decomp_invariant']!r}")
+        if has_points:
+            pts = entry["points"]
+            if (not isinstance(pts, dict) or not pts
+                    or (valid_points is not None
+                        and not set(pts) <= valid_points)
+                    or not set(pts.values()) <= set(point_verdicts)):
+                problems.append(f"ledger entry {path}: invalid points {pts!r}")
+    return problems
+
+
 def inventory_problems(models, refs, ledger, overrides, no_data_allowlist=None):
     known = set(models)
     problems = [f"reference for unknown model {p}"
                 for p in sorted(set(refs["models"]) - known)]
     problems += [f"no reference for {p}" for p in sorted(known - set(refs["models"]))]
-    problems += [f"ledger entry for unknown model {p}"
-                 for p in sorted(set(ledger) - known)]
     problems += [f"override for unknown model {p}"
                  for p in sorted(set(overrides) - known)]
     if no_data_allowlist is not None:
@@ -664,22 +993,8 @@ def inventory_problems(models, refs, ledger, overrides, no_data_allowlist=None):
                 source_digest(SUITE / copy) != source_digest(CORPUS / path)):
             problems.append(f"override copy {copy} differs from upstream "
                             f"{path}; a changed source is a 'source' override")
-    for path, entry in ledger.items():
-        has_status = "status" in entry
-        has_points = "points" in entry
-        has_non_darwin_arm64 = "non_darwin_arm64_points" in entry
-        if "cause" not in entry or (
-                has_status and (has_points or has_non_darwin_arm64)) or not (
-                has_status or has_points or has_non_darwin_arm64):
-            problems.append(f"ledger entry {path} needs a cause and status or "
-                            "points/non_darwin_arm64_points")
-        elif has_status and entry["status"] not in DIVERGES[1:]:
-            problems.append(f"ledger entry {path}: unknown status")
-        else:
-            for field in ("points", "non_darwin_arm64_points"):
-                if field in entry and not set(entry[field].values()) <= set(
-                        POINT_VERDICTS[2:]):
-                    problems.append(f"ledger entry {path}: unknown point verdict")
+    problems += validate_ledger(ledger, known, DIVERGES[1:],
+                                POINT_VERDICTS[2:])
     return problems
 
 
