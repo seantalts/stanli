@@ -530,8 +530,8 @@ STANLI_BLOCK_NOINLINE void block_exp(const double* in, double* out,
   if (unary_preamble(in, out, nb, jit_tier1::Op::block_exp, block_exp)) return;
 #if STANLI_BLOCK_POLY
   run_unary_checked(
-      in, out, nb, [](double x) { return std::fabs(x) <= 700.0; }, exp_normal,
-      [](double x) { return std::exp(x); });
+      in, out, nb, [](double x) { return std::fabs(x) <= 700.0; },
+      exp_tab_no_tail, [](double x) { return std::exp(x); });
 #else
   eigen_unary_map(in, out, nb, [](const auto& x) { return x.exp(); });
 #endif

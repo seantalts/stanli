@@ -180,6 +180,7 @@ struct DenseTileSet : private DenseTileMap<uint8_t> {
 }  // namespace
 
 double block_cold_log1p(double x) noexcept { return std::log1p(x); }
+double block_cold_exp(double x) noexcept { return std::exp(x); }
 
 struct BlockGen {
   using K = blk::K;
@@ -334,8 +335,9 @@ struct BlockGen {
     switch (I.k) {
       case K::Unary:
         return (!I.callout && simple_unary(I.sub)) ||
-               ((UnaryOp)I.sub == UnaryOp::Log1p && e.explicit_fma_ok() &&
-                !p.has_if_mask && !use_guards_);
+               (((UnaryOp)I.sub == UnaryOp::Log1p ||
+                 (UnaryOp)I.sub == UnaryOp::Exp) &&
+                e.explicit_fma_ok() && !p.has_if_mask && !use_guards_);
       case K::Binary:
         return !I.callout && simple_binary(I.sub);
       case K::BinVS:
@@ -450,7 +452,8 @@ struct BlockGen {
       const uint16_t g = use_guards_ ? p.code[i].guards : 0;
       size_t j = i + 1;
       auto is_heavy_inline = [](const Instr& I) {
-        return I.k == K::Unary && (UnaryOp)I.sub == UnaryOp::Log1p;
+        return I.k == K::Unary && ((UnaryOp)I.sub == UnaryOp::Log1p ||
+                                   (UnaryOp)I.sub == UnaryOp::Exp);
       };
       if (f && is_heavy_inline(p.code[i])) {
         // Isolate heavy inline transcendentals into their own fused run so
@@ -1103,7 +1106,8 @@ struct BlockGen {
         const Value ok = b().band(b().cmp(Cond::Ge, x, zero),
                                   b().cmp(Cond::Le, x, vsplat(1.0)));
         const Value xs = b().vselect(ok, x, zero);
-        const auto me = mj::math::MathEmitter::vec(b(), W, true);
+        const auto me =
+            mj::math::MathEmitter::vec(b(), W, block_math::kBlockMathUseFma);
         const Value r = me.log1p_unit(xs);
         const Value fast = b().vselect(b().cmp(Cond::Eq, xs, zero), xs, r);
         const mj::Block cold = e.block({}, true);
@@ -1122,6 +1126,41 @@ struct BlockGen {
           b().set_block(fix);
           const Value yl = b().call((const void*)&block_cold_log1p,
                                     mj::sig_of(&block_cold_log1p), {xl}, true);
+          b().br(nxt, {b().insert(cv, yl, j)});
+          b().set_block(nxt);
+          cv = b().param(nxt, 0);
+        }
+        b().br(cont, {cv});
+        b().set_block(cont);
+        y = b().param(cont, 0);
+        break;
+      }
+      case UnaryOp::Exp: {
+        const Value ok =
+            b().cmp(Cond::Le, b().abs(x), vsplat(block_math::kExpNormalMaxAbs));
+        const Value xs = b().vselect(ok, x, vsplat(0.0));
+        const Value tab_ptr = ci(static_cast<int64_t>(
+            reinterpret_cast<uintptr_t>(mj::math_tables::kExpTab)));
+        const mj::MemTag tag_tab{15, true, true};
+        const auto me =
+            mj::math::MathEmitter::vec(b(), W, block_math::kBlockMathUseFma);
+        const Value fast = me.exp_tab_no_tail(xs, tab_ptr, tag_tab);
+        const mj::Block cold = e.block({}, true);
+        const mj::Block cont = e.block({Type::F64V});
+        b().br_cond(b().all(ok), cont, {fast}, cold, {});
+        b().set_block(cold);
+        Value cv = fast;
+        const int sl = lanes_of(it);
+        for (int j = 0; j < sl; ++j) {
+          const Value xl = b().extract(x, j);
+          const Value ok_j =
+              b().cmp(Cond::Le, b().abs(xl), cf(block_math::kExpNormalMaxAbs));
+          const mj::Block fix = e.block({}, true);
+          const mj::Block nxt = e.block({Type::F64V});
+          b().br_cond(ok_j, nxt, {cv}, fix, {});
+          b().set_block(fix);
+          const Value yl = b().call((const void*)&block_cold_exp,
+                                    mj::sig_of(&block_cold_exp), {xl}, true);
           b().br(nxt, {b().insert(cv, yl, j)});
           b().set_block(nxt);
           cv = b().param(nxt, 0);
@@ -1906,6 +1945,216 @@ struct BlockGen {
       if (p.shadow_partial[(size_t)k]) bcast_tile(mask0 + k, 0.0, n);
     }
   }
+  struct PairedDiv {
+    size_t add_idx = 0;
+    size_t div_idx = 0;
+    int32_t out_tile = -1;
+    double num_c = 0.0;
+    bool valid = false;
+  };
+  // Look ahead into the immediately following fused run for `c / (1.0 + u)`
+  // (where `u` is the input to Log1p). When found, Log1p and the division run
+  // together so u1 = 1 + u is shared and both vdivpd instructions overlap.
+  PairedDiv find_paired_inv1p(size_t next_ri, int32_t u_tile,
+                              int32_t l_tile) const {
+    PairedDiv res;
+    if (next_ri >= runs.size() || !runs[next_ri].fused) return res;
+    const Run& NR = runs[next_ri];
+    auto is_one_tile = [&](int32_t t) {
+      double v = 0.0;
+      return const_tile_val(t, &v) && v == 1.0;
+    };
+    size_t add_i = NR.last;
+    int32_t t_add = -1;
+    for (size_t k = NR.first; k < NR.last; ++k) {
+      const Instr& I = p.code[k];
+      if (I.y == u_tile) return res;  // u overwritten before pattern
+      const bool is_bin_like =
+          I.k == K::Binary || I.k == K::BinSV || I.k == K::BinVS;
+      if (is_bin_like && (BinaryOp)I.sub == BinaryOp::Add && I.da < 0 &&
+          I.db < 0 && I.dc < 0 &&
+          ((I.a == u_tile && is_one_tile(I.b)) ||
+           (I.b == u_tile && is_one_tile(I.a)))) {
+        add_i = k;
+        t_add = I.y;
+        break;
+      }
+    }
+    if (add_i == NR.last || t_add < 0) return res;
+    // Check t_add is not used outside NR and find unique Div(c, t_add) in NR.
+    for (int r : reader_runs[(size_t)t_add])
+      if (r != (int)next_ri) return res;
+    if (always_store[(size_t)t_add]) return res;
+    size_t div_i = NR.last;
+    int add_uses = 0;
+    double num_c = 0.0;
+    std::vector<int32_t> rd;
+    for (size_t k = NR.first; k < NR.last; ++k) {
+      const Instr& I = p.code[k];
+      if (k > add_i && I.y == t_add) return res;
+      reads_of(I, rd);
+      for (int32_t r : rd)
+        if (r == t_add) ++add_uses;
+      const bool is_div_like = I.k == K::Binary || I.k == K::BinSV;
+      if (k > add_i && is_div_like && (BinaryOp)I.sub == BinaryOp::Div &&
+          I.b == t_add && I.da < 0 && I.db < 0 && I.dc < 0 &&
+          const_tile_val(I.a, &num_c)) {
+        if (div_i != NR.last) return res;
+        div_i = k;
+      }
+    }
+    if (div_i == NR.last || add_uses != 1) return res;
+    const Instr& D = p.code[div_i];
+    if (D.y < 0 || D.y == u_tile || D.y == l_tile) return res;
+    if (D.y == t_add) return res;
+    for (const ChunkSum& cs : chunk_sums)
+      if (cs.t == D.y || cs.mask == D.y) return res;
+    if (always_store[(size_t)D.y]) return res;
+    // Ensure D.y is not written elsewhere in NR before/after.
+    for (size_t k = NR.first; k < NR.last; ++k) {
+      const Instr& J = p.code[k];
+      if (k != div_i && J.y == D.y) return res;
+      if (k < div_i) {
+        reads_of(J, rd);
+        for (int32_t r : rd)
+          if (r == D.y) return res;
+      }
+      if (k < add_i && J.y == t_add) return res;
+    }
+    res.add_idx = add_i;
+    res.div_idx = div_i;
+    res.out_tile = D.y;
+    res.num_c = num_c;
+    res.valid = true;
+    return res;
+  }
+
+  // Branch-free, call-free 64-lane vector loop for standalone inline Exp (or
+  // Log1p paired with c / (1 + u) in the next run), 2x unrolled with loop-level
+  // ok_acc and post-loop per-lane libm cold fallback.
+  bool emit_unary_chunk_fast(const Instr& I, const PairedDiv& pd) {
+    if (I.k != K::Unary || I.a < 0 || I.y < 0) return false;
+    if (I.da >= 0 || I.db >= 0 || I.dc >= 0) return false;
+    if (inv.get(I.a) || I.a == p.iv) return false;
+    const UnaryOp u = (UnaryOp)I.sub;
+    const bool is_exp = u == UnaryOp::Exp;
+    const bool is_log1p = u == UnaryOp::Log1p;
+    if (!is_exp && !is_log1p) return false;
+    // Only use loop-exit cold fallback for unpaired Log1p when it is NOT
+    // expected to fail frequently; paired Log1p+Div always benefits from
+    // dual-div overlap (e.g. bernoulli_logit).
+    if (is_log1p && !pd.valid) return false;
+    if (!e.explicit_fma_ok()) return false;
+    const auto me =
+        mj::math::MathEmitter::vec(b(), W, block_math::kBlockMathUseFma);
+    const Value zero = b().splat(cf(0.0));
+    const Value one = b().splat(cf(1.0));
+    const Value exp_max = b().splat(cf(block_math::kExpNormalMaxAbs));
+    const Value tab_ptr =
+        is_exp ? ci(static_cast<int64_t>(
+                     reinterpret_cast<uintptr_t>(mj::math_tables::kExpTab)))
+               : Value{};
+    const mj::MemTag tag_tab{15, true, true};
+    const Value num_v = pd.valid ? b().splat(cf(pd.num_c)) : Value{};
+    auto ok_vec = [&](Value x) {
+      return is_exp ? b().cmp(Cond::Le, b().abs(x), exp_max)
+                    : b().band(b().cmp(Cond::Ge, x, zero),
+                               b().cmp(Cond::Le, x, one));
+    };
+    auto emit_pair = [&](Value xs, Value& ly, Value& dy) {
+      if (is_exp) {
+        ly = me.exp_tab_no_tail(xs, tab_ptr, tag_tab);
+        return;
+      }
+      // Share u1 = 1 + u and issue both divisions (f/(2+f) and num/u1)
+      // back-to-back so the CPU overlaps their latency.
+      const Value u1 = b().add(one, xs);
+      const Value sqrt2 = b().splat(cf(mj::math_tables::kLog1pUnitSqrt2));
+      const Value half = b().splat(cf(0.5));
+      const Value two = b().splat(cf(2.0));
+      const Value big = b().cmp(Cond::Ge, u1, sqrt2);
+      const Value f = b().vselect(big, b().sub(b().mul(half, u1), one), xs);
+      const Value s = b().div(f, b().add(two, f));
+      dy = b().div(num_v, u1);
+      const Value k = b().vselect(big, one, zero);
+      const Value corr_scale =
+          b().splat(cf(mj::math_tables::kLog1pUnitCorrScale));
+      const Value c = b().vselect(
+          big, b().mul(b().sub(xs, b().sub(u1, one)), corr_scale), zero);
+      const Value ln2_lo = b().splat(cf(mj::math_tables::kLn2Lo));
+      const Value kl_lo = b().add(b().mul(k, ln2_lo), c);
+      const Value r = me.log1p_fdlibm_poly(f, s, k, kl_lo);
+      ly = b().vselect(b().cmp(Cond::Eq, xs, zero), xs, r);
+    };
+
+    const int step = 2 * W;
+    const Value ok_init = b().cmp(Cond::Eq, zero, zero);
+    const mj::Block head = e.block({Type::I64, Type::MV});
+    const mj::Block body = e.block();
+    const mj::Block done = e.block({Type::MV});
+    b().br(head, {ci(0), ok_init});
+    b().set_block(head);
+    const Value i = b().param(head, 0);
+    const Value ok_acc = b().param(head, 1);
+    b().br_cond(b().cmp(Cond::Lt, i, ci(blk::kTile)), body, {}, done, {ok_acc});
+    b().set_block(body);
+    const Value p0 = lane_ptr(i);
+    const Value x0 =
+        b().load(Type::F64V, p0, (int32_t)(I.a * kTileBytes), bank_tag);
+    const Value x1 =
+        b().load(Type::F64V, p0, (int32_t)(I.a * kTileBytes + W * 8), bank_tag);
+    const Value ok0 = ok_vec(x0);
+    const Value ok1 = ok_vec(x1);
+    Value y0, d0, y1, d1;
+    emit_pair(b().vselect(ok0, x0, zero), y0, d0);
+    emit_pair(b().vselect(ok1, x1, zero), y1, d1);
+    b().store(y0, p0, (int32_t)(I.y * kTileBytes), bank_tag);
+    b().store(y1, p0, (int32_t)(I.y * kTileBytes + W * 8), bank_tag);
+    if (pd.valid) {
+      b().store(d0, p0, (int32_t)(pd.out_tile * kTileBytes), bank_tag);
+      b().store(d1, p0, (int32_t)(pd.out_tile * kTileBytes + W * 8), bank_tag);
+    }
+    b().br(head, {b().add(i, ci(step)), b().band(ok_acc, b().band(ok0, ok1))});
+
+    b().set_block(done);
+    const Value all_ok = b().all(b().param(done, 0));
+    const mj::Block cold = e.block({}, true);
+    const mj::Block after = e.block();
+    b().br_cond(all_ok, after, {}, cold, {});
+
+    b().set_block(cold);
+    const mj::Block ch = e.block({Type::I64}, true);
+    const mj::Block cb = e.block({}, true);
+    const mj::Block cf_blk = e.block({}, true);
+    const mj::Block cn = e.block({}, true);
+    b().br(ch, {ci(0)});
+    b().set_block(ch);
+    const Value j = b().param(ch, 0);
+    b().br_cond(b().cmp(Cond::Lt, j, ci(blk::kTile)), cb, {}, after, {});
+    b().set_block(cb);
+    const Value xl = lane_ld(Type::F64, I.a, j);
+    const Value ok_j = is_exp ? b().cmp(Cond::Le, b().abs(xl),
+                                        cf(block_math::kExpNormalMaxAbs))
+                              : b().band(b().cmp(Cond::Ge, xl, cf(0.0)),
+                                         b().cmp(Cond::Le, xl, cf(1.0)));
+    b().br_cond(ok_j, cn, {}, cf_blk, {});
+    b().set_block(cf_blk);
+    const void* fn_ptr =
+        is_exp ? (const void*)&block_cold_exp : (const void*)&block_cold_log1p;
+    const Value yl = b().call(fn_ptr, mj::sig_of(&block_cold_exp), {xl}, true);
+    lane_st(yl, I.y, j);
+    if (pd.valid) {
+      const Value dl = b().div(cf(pd.num_c), b().add(cf(1.0), xl));
+      lane_st(dl, pd.out_tile, j);
+    }
+    b().br(cn, {});
+    b().set_block(cn);
+    b().br(ch, {b().add(j, ci(1))});
+
+    b().set_block(after);
+    return true;
+  }
+
   void chunk_run(Value s, mj::Block fail, mj::Block lanes) {
     emit_iv_tile(s, ci(blk::kTile));
     const int nacc = 8 / W;
@@ -1917,6 +2166,7 @@ struct BlockGen {
       return false;
     });
     DenseTileMap<std::pair<Value, Value>> sum_of;
+    std::vector<uint8_t> skip_instr(p.code.size(), 0);
     for (size_t ri = 0; ri < runs.size(); ++ri) {
       const Run& R = runs[ri];
       if (!R.fused) {
@@ -1933,6 +2183,19 @@ struct BlockGen {
           run_in_reg.push_back(&cs);
         else
           run_overflow.push_back(&cs);
+      }
+      if (R.last == R.first + 1 && run_in_reg.empty() && run_overflow.empty()) {
+        const Instr& I = p.code[R.first];
+        PairedDiv pd_inv;
+        if (I.k == K::Unary && (UnaryOp)I.sub == UnaryOp::Log1p)
+          pd_inv = find_paired_inv1p(ri + 1, I.a, I.y);
+        if (emit_unary_chunk_fast(I, pd_inv)) {
+          if (pd_inv.valid) {
+            skip_instr[pd_inv.add_idx] = 1;
+            skip_instr[pd_inv.div_idx] = 1;
+          }
+          continue;
+        }
       }
       DenseTileMap<Value> splats = collect_run_splats(R.first, R.last);
       // Tiles accumulated purely in registers inside this run and not read by
@@ -2012,7 +2275,8 @@ struct BlockGen {
           if (p.shadow_partial[(size_t)k]) it.cur[mask0 + k] = vsplat(0.0);
         }
         set_iv(it);
-        for (size_t k = R.first; k < R.last; ++k) lane_instr(it, p.code[k]);
+        for (size_t k = R.first; k < R.last; ++k)
+          if (!skip_instr[k]) lane_instr(it, p.code[k]);
         DenseTileSet stored;
         for (int32_t t : it.wrote)
           if (live_out(t, (int)ri) && !skip_store.count(t)) {
