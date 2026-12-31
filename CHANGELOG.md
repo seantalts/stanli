@@ -1,5 +1,108 @@
 # Changelog
 
+## 0.48.0
+
+`0.48.0` completes first-class dynamic containers in StanLIR and the `veclift`
+JIT (ranks 1..12, `kMatrixLeaf`, dynamic HOFs, and dynamic solver/Laplace
+callbacks), adds recursive Stan UDF lowering with an iterative activation
+dispatcher and Tarjan SCC discovery, lands full complex linear algebra and
+100% complex/tuple signature conformance (19,748 verified signatures on
+CmdStan/Stan/Stan Math/stanc3 v2.41), introduces High-stage tangent IR for
+general user-defined Laplace likelihoods and pure-double multi-path Pathfinder
+with PSIS resampling, lifts five performance cliffs across `veclift` SIMD,
+block math, and recursive UDFs, and hardens runtime, C API, bindings, and CI
+paths from a full-repo audit.
+
+### Performance
+
+- **Performance cliffs and `veclift` SIMD / block math (#1025, #1029, #1041, #1044, #1048, #1052):**
+  - Vectorized contiguous 1D `kDyn` `DynLoad`/`DynLoadPull` in `kForBlock` SIMD,
+    added bounded speculative inlining for data-known recursive UDFs and
+    solver-recursive SCCs, memoized distinct loop ops (`memo_distinct_loop_ops`),
+    and lifted `kSegMaxCarried` to 256 for segmented `parfor` loops (#1022, #1025, #1052, #1053).
+  - Unified `exp_tab_no_tail`, inlined `[0, 1]` `log1p` and block `Exp` with
+    runtime FMA detection, paired `Log1p + 1/(1+u)`, and matched `block_exp` /
+    `block_log1p_unchecked` across ARM64 NEON and x86-64 AVX2 (#1025, #1029, #1041).
+  - Collapsed duplicate `exp()` and introduced branchless `big_phi` selection in
+    `neg_binomial_2_log_lpmf`, while migrating `neg_binomial_2_log_glm_lpmf` to
+    `.stanfunctions` (#1038, #1044, #1048).
+  - Architectural consolidation wave deleting redundant runtime/lowering code
+    with flat x86-64 corpus parity (#1047; final end-to-end quiet Linux x86-64
+    paired ABBA across the release wave: median `1.0001×`, geomean `0.9997×`,
+    `0` regressions `> 10%`, `0` value diffs `> 1e-10`; M3 Ultra 415-model run
+    against CmdStan v2.41: `4.71×` median / `5.74×` geomean speedup with flat
+    `+0.36%` Stanli median vs prior baseline).
+
+### Features
+
+- **First-class dynamic containers (ranks 1..12) and solver callbacks (#1012, #1015, #1017, #1019, #1023, #1039, #1053):**
+  - Replaced legacy bounded container lowering with home-buffer first-class
+    `kDyn` IR, `veclift` JIT codegen, `kMatrixLeaf` support, dynamic HOFs,
+    dynamic container arguments for ODE/DAE/algebra/quadrature/Laplace
+    callbacks, and ranks 1..12 while preserving frozen `Type` (20B), `DynBuf`
+    (64B), and `KernelCtx` (328B) layouts.
+  - Closed all 63 implementable dynamic metamorphic refusals to reach full
+    dynamic-container parity (#1023).
+- **Recursive Stan UDFs and solver HOFs (#1042, #1053):**
+  - Added Tarjan SCC discovery and an iterative activation dispatcher
+    (`OpKind::CallUdf`) for self- and mutually-recursive Stan functions,
+    deferred cyclic solver callbacks, and enabled recursive UDFs calling solver
+    HOFs while speculatively inlining bounded analytical fast paths.
+- **Built-in and general user-defined Laplace marginalization + High-stage tangent IR (#1036, #1043, #1050):**
+  - Added pure-double built-in `laplace_marginal*` and `generate_laplace_options`
+    (#1036) plus High-stage tangent IR (`build_tangent_ir`) for general
+    user-defined Laplace likelihoods, including active `CallUdf`, `CallKernel`,
+    and `csr_extract` differentiation (#1043, #1050).
+- **Complex linear algebra, named complex operators, and 100% complex/tuple conformance (#1030, #1031, #1035, #1040, #1050, #1053):**
+  - Added pure-double complex linear algebra kernels (FFT/FFT2, complex Schur,
+    general/symmetric eigendecomposition, JacobiSVD, complex Sylvester/Lyapunov,
+    `mdivide_right`), `dot_self`, `add_diag`, `symmetrize_from_lower_tri`,
+    `to_vector_array`/`to_row_vector_array`, named complex operator aliases,
+    rank 4..7 `to_complex` broadcast, and tuple promotion.
+  - Expanded conformance probe generation to cover all 698 complex and tuple
+    signatures (`698/698` passing) and refreshed `conformance-baseline.json.gz`
+    to **19,748 verified** signatures (`+699`, `0` mismatches).
+- **Pure-double multi-path Pathfinder, WALNUTS diagnostics, and Stan v2.41 pins (#1021, #1032, #1033):**
+  - Enabled pure-double multi-path Pathfinder with PSIS resampling (#1032).
+  - Synced vendored `walnutpie`, raised default `max_error` to `2.0`, and
+    exposed WALNUTS diagnostics (#1033).
+  - Bumped pinned CmdStan, Stan, Stan Math, and `stanc3` to v2.41 (#1021).
+
+### Fixes
+
+- **Numerical stability and math hardening (#1009, #1013, #1020, #1028, #1053):**
+  - Switched `gaussian_dlm_obs` to the Joseph-form covariance update for PSD
+    stability (#1013).
+  - Hardened `matrix_gp.cpp` for subnormal/tiny-`rho` (`frexp`/`ldexp` scaling)
+    and aligned forward/backward scaled-difference guards, fixed dynamic
+    Dirichlet check order and tiny-`alpha` normalizer, fixed cancellation-free
+    dynamic `log_softmax` `+Inf` handling, fixed Laplace convergence and NB2
+    tails, and added `info()` checks across complex decompositions (#1053).
+  - Fixed data-only `logit` ±inf parity (#1028), fuzzer FMA cancellation
+    verification, and Windows ARM64 Bessel ULP handling (#1009).
+- **C API, bindings, IR, and AD hardening (#1051, #1053):**
+  - Normalized sized C-API options structs across C/R/JS headers, fixed Python
+    `bridgestan_data()` lifetime UAF, fixed JS worker `BigInt64Array` read of
+    Pathfinder `n_draws`, aligned streaming NUTS/WALNUTS stats gating, and
+    fixed `OpListRunner::executor()` thread-safety race.
+  - Fixed dynamic array callback `raw_dims`, per-function `contract_fma` after
+    recursive UDF AD, `write_array` stdlib density inlining on reachable
+    recursive UDFs, `CallUdf` `_lp` sinks, `diag_matrix(f(x))` recursion cycle,
+    tangent `DynStore`/signed-`Fma`/`TangentAbort` rollback, and `SnapshotGuard`.
+
+### Docs and Internal
+
+- **Test infrastructure, CI speed, and conformance baseline (#1011, #1024, #1026, #1045, #1049, #1051):**
+  - Consolidated 148 C++ test link units into 6 dispatchers + 14 standalone
+    binaries (#1024), split ASan core/models/signatures and fixed ccache
+    poisoning (#1011, #1049), added dynamic coverage checks and strict SKIP
+    reporting (#1026), hardened conformance oracle/reproducer checks (#1051),
+    and required E2E bindings checks in wheel CI (#1030).
+  - Refreshed `docs/internal/artifacts/conformance-baseline.json.gz` from live
+    pinned Linux conformance run `53012120668` (`19,748` verified, `0`
+    mismatches) with narrowly scoped `complex-pow-vjp-order` and
+    `solve-lyapunov-vjp-order` numeric gates in `harnesses/conformance/policy.toml`.
+
 ## 0.47.0
 
 `0.47.0` adds native `solve_lyapunov(A, C)` with an $O(d^3)$ Real Schur forward
