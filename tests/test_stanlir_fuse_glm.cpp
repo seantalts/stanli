@@ -86,9 +86,7 @@ struct Case {
   bool sorted_j = false;
 };
 
-bool has_aux(GlmFamily f) {
-  return f == GlmFamily::NormalId;
-}
+bool has_aux(GlmFamily f) { return f == GlmFamily::NormalId; }
 
 uint16_t opcode_of(GlmFamily f) {
   switch (f) {
@@ -1028,9 +1026,7 @@ double unit(uint64_t* s) {
   return (double)(*s >> 11) * 0x1.0p-53;
 }
 
-bool has_aux_arg(GlmFamily f) {
-  return f == GlmFamily::NormalId;
-}
+bool has_aux_arg(GlmFamily f) { return f == GlmFamily::NormalId; }
 
 GlmFn build_glm_fn(const IrCase& c) {
   GlmFn I;
@@ -2806,8 +2802,8 @@ int main() {
   family_matrix(GlmFamily::BernoulliLogit);
   family_matrix(GlmFamily::PoissonLog);
   family_matrix(GlmFamily::NormalId);
-  for (GlmFamily fam : {GlmFamily::BernoulliLogit, GlmFamily::PoissonLog,
-                        GlmFamily::NormalId})
+  for (GlmFamily fam :
+       {GlmFamily::BernoulliLogit, GlmFamily::PoissonLog, GlmFamily::NormalId})
     sorted_cases(fam);
   check_chunked();
   check_bernoulli_fused_tightening();

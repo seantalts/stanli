@@ -88,8 +88,7 @@ const char* glm_family_name(GlmFamily f) {
 
 const char* glm_function_name(GlmFamily f) {
   static constexpr const char* kNames[] = {
-      "bernoulli_logit_glm_lpmf", "normal_id_glm_lpdf",
-      "poisson_log_glm_lpmf"};
+      "bernoulli_logit_glm_lpmf", "normal_id_glm_lpdf", "poisson_log_glm_lpmf"};
   const int idx = static_cast<int>(f);
   return (idx >= 0 && idx < 3) ? kNames[idx] : "unknown";
 }
