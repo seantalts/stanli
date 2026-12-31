@@ -157,19 +157,6 @@
   "cause": "complex numbers are not supported yet (in variable d_cmatrix) | in: (SComplexMatrix ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))) ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
   "status": "unsupported"
  },
-<<<<<<< HEAD
- "function-signatures/math/matrix/to_row_vector_array.stan": {
-  "cause": "mir: malformed sized declaration type",
-  "status": "unsupported"
- },
- "function-signatures/math/matrix/to_vector_array.stan": {
-  "cause": "mir: malformed sized declaration type",
-=======
- "function-signatures/math/matrix/symmetrize_from_lower_tri.stan": {
-  "cause": "complex numbers are not supported yet (in variable d_cmatrix) | in: (SComplexMatrix ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))) ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
->>>>>>> origin/main
-  "status": "unsupported"
- },
  "laplace_deriv_check.stan": {
   "cause": "stanli write_array unsupported: unsupported call taking the function ll_function | in: (UFun (((AutoDiffable UVector) (AutoDiffable UReal) (AutoDiffable UVector) (AutoDiffable (UArray UInt))) (ReturnType UReal) FnPlain AoS))",
   "points": {
