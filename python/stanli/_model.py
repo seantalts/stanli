@@ -726,7 +726,6 @@ class Model:
         was constructed from an in-memory dict or JSON string, pass
         ``data=...`` explicitly.
         """
-        handle = self._handle
         meta = self._meta
         if data is not _UNSET:
             data_json = _data_to_json(data)
@@ -744,7 +743,9 @@ class Model:
         if name is None:
             name = (pathlib.Path(meta.label).stem if meta.label
                     else "stanli_model")
-        return _call_bridgestan_data(handle, data_json, meta.mir, name)
+        with self._native_call():
+            return _call_bridgestan_data(self._handle, data_json, meta.mir,
+                                         name)
 
     def bridgestan_model(self, name=None, data=_UNSET, **kw):
         """A ``bridgestan.StanModel`` over ``bridgestan_data(name, data=data)``."""

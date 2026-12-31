@@ -106,7 +106,7 @@ used (10).
 `sampler: "walnuts"` runs WALNUTS, NUTS with a step length that adapts within
 each trajectory ([arXiv:2506.18746](https://arxiv.org/abs/2506.18746)).
 `maxError` sets the largest log-density drift that it allows in each macro
-step (default 0.5).
+step (default 2.0).
 
 `sampler: "pathfinder"` fits a normal approximation along an L-BFGS path. It
 ignores `warmup` and `delta` and treats `samples` as its number of draws. It

@@ -583,8 +583,9 @@ std::vector<ChainResult> run_nuts_chains(
         write((int)c, row, q, rng, stats);
       };
     try {
-      out[c].draws = run_nuts(*execs[c], cc, &out[c].stats, DrawObserver{},
-                              one_progress, &out[c].report);
+      out[c].draws =
+          run_nuts(*execs[c], cc, cc.retain_draws ? &out[c].stats : nullptr,
+                   DrawObserver{}, one_progress, &out[c].report);
     } catch (const std::exception& e) {
       out[c].error = e.what();
     }

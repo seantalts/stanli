@@ -47,8 +47,8 @@ PathfinderResult run_pathfinder(Executor& ex, const PathfinderConfig& cfg,
   PathLogger logger;
   detail::ThrottledPoll poll(&cfg.poll);
 
-  int record = 0;
-  std::map<int, std::vector<double>> lp_by_record;
+  int selected = -1;
+  double selected_elbo = kNaN;
   std::vector<PathIterate> path;
   std::vector<std::vector<double>> draws;
   std::vector<double> lp_out;
@@ -66,9 +66,7 @@ PathfinderResult run_pathfinder(Executor& ex, const PathfinderConfig& cfg,
 
   detail::PathfinderHooks hooks;
   hooks.log_prob_elbo = [&](const Eigen::VectorXd& q) {
-    const double lp = model.log_prob_value(q);
-    lp_by_record[record].push_back(lp);
-    return lp;
+    return model.log_prob_value(q);
   };
   hooks.log_prob_value = [&](const Eigen::VectorXd& q) {
     return model.log_prob_value(q);
@@ -82,7 +80,10 @@ PathfinderResult run_pathfinder(Executor& ex, const PathfinderConfig& cfg,
   };
   hooks.n_columns = (size_t)ex.n_params();
   hooks.check_interrupt = [&] { poll.check(); };
-  hooks.on_record = [&](int r) { record = r; };
+  hooks.on_selection = [&](int best_iter, double best_elbo) {
+    selected = best_iter;
+    selected_elbo = best_elbo;
+  };
   hooks.on_iter = [&](int rec, const Eigen::VectorXd& q) {
     const int iter = rec > 0 ? rec - 1 : 0;
     if (iter != (int)path.size()) return;  // record 1 repeats record 0
@@ -123,25 +124,7 @@ PathfinderResult run_pathfinder(Executor& ex, const PathfinderConfig& cfg,
                        std::chrono::steady_clock::now() - start)
                        .count();
 
-  const size_t n_elbo = (size_t)std::max(cfg.num_elbo_draws, 0);
-  int selected = -1;
-  if (n_elbo > 0 && lp_out.size() >= n_elbo) {
-    Eigen::ArrayXd ratio((Eigen::Index)n_elbo);
-    for (size_t i = 0; i < n_elbo; ++i)
-      ratio((Eigen::Index)i) = lp_out[i] - lp_approx_out[i];
-    out.selected_elbo = ratio.mean();
-    const auto same = [](double a, double b) {
-      return std::memcmp(&a, &b, sizeof a) == 0;
-    };
-    for (const auto& [rec, lps] : lp_by_record) {
-      if (rec > 0 && lps.size() >= n_elbo &&
-          std::equal(lp_out.begin(), lp_out.begin() + (std::ptrdiff_t)n_elbo,
-                     lps.begin(), same)) {
-        selected = rec;
-        break;
-      }
-    }
-  }
+  if (std::isfinite(selected_elbo)) out.selected_elbo = selected_elbo;
   const size_t keep =
       std::min(draws.size(), (size_t)std::max(cfg.num_draws, 0));
   draws.resize(keep);
@@ -186,46 +169,10 @@ double pareto_khat(std::vector<double> log_ratios) {
     sum_x += x[i];
   }
 
-  const double N = (double)M;
-  const double mean_x = sum_x / N;
-  const size_t grid = 30 + (size_t)std::sqrt(N);
-  const double xstar = x[(size_t)std::floor(N / 4.0 + 0.5) - 1];
-  if (!(xstar > 0) || !(mean_x > 0)) return 0.0;
-  const double flat_profile = N * (-std::log(mean_x) - 1.0);
-  std::vector<double> theta(grid), profile(grid);
-  for (size_t j = 0; j < grid; ++j) {
-    theta[j] =
-        1.0 / x.back() +
-        (1.0 - std::sqrt((double)grid / ((double)j + 0.5))) / (3 * xstar);
-    if (theta[j] * x.back() >= 1.0) {
-      profile[j] = -std::numeric_limits<double>::infinity();
-      continue;
-    }
-    if (std::fabs(theta[j]) * x.back() < 1e-12) {
-      profile[j] = flat_profile;
-      continue;
-    }
-    double mean = 0;
-    for (double v : x) mean += std::log1p(-theta[j] * v);
-    const double kj = mean / N;
-    profile[j] =
-        !(kj != 0.0) ? flat_profile : N * (std::log(-theta[j] / kj) - kj - 1);
-  }
-  const double top = *std::max_element(profile.begin(), profile.end());
-  if (!std::isfinite(top)) return kNaN;
-  double norm = 0, theta_hat = 0;
-  for (size_t j = 0; j < grid; ++j) norm += std::exp(profile[j] - top);
-  if (!(norm > 0.0) || !std::isfinite(norm)) return kNaN;
-  for (size_t j = 0; j < grid; ++j)
-    theta_hat += theta[j] * std::exp(profile[j] - top) / norm;
-  if (!std::isfinite(theta_hat) || theta_hat * x.back() >= 1.0) return kNaN;
-
-  double khat = 0;
-  for (double v : x) khat += std::log1p(-theta_hat * v);
-  khat /= N;
-  const double prior_weight = 10.0;
-  return khat * N / (N + prior_weight) +
-         prior_weight * 0.5 / (N + prior_weight);
+  double khat = 0.0;
+  if (!detail::fit_generalized_pareto_tail(x, sum_x, &khat, nullptr))
+    return 0.0;
+  return khat;
 }
 
 int64_t finite_draw_mean(const std::vector<std::vector<double>>& draws,

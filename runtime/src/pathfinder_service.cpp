@@ -96,55 +96,7 @@ bool compute_psis_weights(const std::vector<double>& log_ratios,
       double k = std::numeric_limits<double>::quiet_NaN();
       double sigma = std::numeric_limits<double>::quiet_NaN();
       if (x_ok) {
-        const double N = static_cast<double>(tail_len);
-        const size_t q1_idx =
-            static_cast<size_t>(std::floor(N / 4.0 + 0.5)) - 1;
-        const double x_1st_qt = x[q1_idx];
-        if (x_1st_qt > x[0] && x.back() > 0.0 && sum_x > 0.0) {
-          const double mean_x = sum_x / N;
-          const double flat_profile = N * (-std::log(mean_x) - 1.0);
-          const size_t M = 30 + static_cast<size_t>(std::floor(std::sqrt(N)));
-          std::vector<double> theta(M), l_theta(M);
-          for (size_t j = 0; j < M; ++j) {
-            const double tj =
-                1.0 / x.back() +
-                (1.0 - std::sqrt(static_cast<double>(M) /
-                                 (static_cast<double>(j) + 0.5))) /
-                    (3.0 * x_1st_qt);
-            theta[j] = tj;
-            if (tj * x.back() >= 1.0) {
-              l_theta[j] = -std::numeric_limits<double>::infinity();
-              continue;
-            }
-            if (std::fabs(tj) * x.back() < 1e-12) {
-              l_theta[j] = flat_profile;
-              continue;
-            }
-            double sum_log = 0.0;
-            for (double v : x) sum_log += std::log1p(-tj * v);
-            const double kj = sum_log / N;
-            l_theta[j] = !(kj != 0.0) ? flat_profile
-                                      : N * (std::log(-tj / kj) - kj - 1.0);
-          }
-          const double top = *std::max_element(l_theta.begin(), l_theta.end());
-          if (std::isfinite(top)) {
-            double norm = 0.0, theta_hat = 0.0;
-            for (size_t j = 0; j < M; ++j) norm += std::exp(l_theta[j] - top);
-            if (norm > 0.0 && std::isfinite(norm)) {
-              for (size_t j = 0; j < M; ++j)
-                theta_hat += theta[j] * std::exp(l_theta[j] - top) / norm;
-              if (std::isfinite(theta_hat) && theta_hat * x.back() < 1.0 &&
-                  theta_hat != 0.0) {
-                double sum_log = 0.0;
-                for (double v : x) sum_log += std::log1p(-theta_hat * v);
-                const double k_raw = sum_log / N;
-                sigma = -k_raw / theta_hat;
-                const double a = 10.0;
-                k = k_raw * N / (N + a) + a * 0.5 / (N + a);
-              }
-            }
-          }
-        }
+        (void)detail::fit_generalized_pareto_tail(x, sum_x, &k, &sigma);
       }
       if (std::isfinite(k) && std::isfinite(sigma)) {
         khat_out = k;
@@ -356,6 +308,21 @@ AlgorithmResult run_pathfinder_paths(Executor& ex, const AlgorithmHost& host,
       cur.path_iter = iter;
       cur.stride_id = (unsigned int)cfg.chain_id + (unsigned int)iter;
       detail::PathfinderHooks ph = make_common_hooks();
+      size_t path_count = 0;
+      if (host.path && iter == 0) {
+        ph.on_iter = [&](int rec, const Eigen::VectorXd& q) {
+          const int it = rec > 0 ? rec - 1 : 0;
+          if ((size_t)it != path_count) return;
+          double lp = -std::numeric_limits<double>::infinity();
+          try {
+            lp = model.log_prob_value(q);
+          } catch (const std::exception& e) {
+            if (ends_run(e)) throw;
+          }
+          ++path_count;
+          host.path((int32_t)it, lp);
+        };
+      }
       ph.on_selection = [&](int sel_iter, double sel_elbo) {
         cur.best_iter = sel_iter;
         cur.best_elbo = sel_elbo;
