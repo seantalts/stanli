@@ -733,7 +733,16 @@ void gp_cov_replay_bwd(KernelCtx& ctx) {
           ctx.in_adj[0].data[i * D + k] += dx;
           ctx.in_adj[0].data[j * D + k] -= dx;
         }
-        if (rho_active) ctx.in_adj[2].data[0] += (factor * (u * u)) / rho;
+        if (rho_active) {
+          // Use mantissa/exponent separation on this cold tiny-rho path so
+          // neither factor*u*u underflows nor u/rho overflows.
+          int ef = 0, eu = 0, er = 0;
+          const double mf = std::frexp(factor, &ef);
+          const double mu = std::frexp(u, &eu);
+          const double mr = std::frexp(rho, &er);
+          ctx.in_adj[2].data[0] +=
+              std::ldexp((mf * mu * mu) / mr, ef + 2 * eu - er);
+        }
       }
     });
     if (sigma_active) ctx.in_adj[1].data[0] += s_adj * 2.0 * sigma;

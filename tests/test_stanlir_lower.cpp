@@ -6690,6 +6690,23 @@ void test_audit_regressions_source() {
       const double want_311 = (std::exp(-0.005) * 0.01) / 1e-310;
       if (r_311.grad.size() == 1)
         close("p1_2 rho_310 d/drho", r_311.grad[0], want_311, want_311 * 1e-12);
+      // Avoid underflow of factor * (u * u) at sigma=1e-100, x={0,1e-300},
+      // rho=1e-200 (true d/drho = 1e-200).
+      const std::string tiny_sigma_code = R"(
+        data { array[2] real xa; }
+        parameters { real rho; }
+        model {
+          matrix[2, 2] K = gp_exp_quad_cov(xa, 1e-100, rho);
+          target += K[1, 2];
+        }
+      )";
+      const SourceRun r_tiny_sig =
+          run_source("p1_2_gp_tiny_sigma", tiny_sigma_code,
+                     R"({"xa":[0.0,1e-300]})", {1e-200}, native != 0);
+      const double want_tiny_sig = 1e-200;
+      if (r_tiny_sig.grad.size() == 1)
+        close("p1_2 tiny_sigma d/drho", r_tiny_sig.grad[0], want_tiny_sig,
+              want_tiny_sig * 1e-12);
       // Tiny-rho forward early return still validates finiteness of x.
       const SourceRun r_inf = run_source(
           "p1_2_gp_inf_x", active_x_code, "{}",
