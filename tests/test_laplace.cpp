@@ -2527,6 +2527,121 @@ void test_p2b_tangent_ir() {
                             b.extract(x, {b.constant_i32(1)}));
           },
           {1e308, 1e308}, {1.0, 1.0}, std::sqrt(2.0), 1e-12);
+      run_tan1(
+          "BinaryOp::Atan2(4e-309, 4e-309) subnormal no overflow",
+          [](Builder& b, ValueId x) {
+            return b.binary(BinaryOp::Atan2, b.extract(x, {b.constant_i32(0)}),
+                            b.extract(x, {b.constant_i32(1)}));
+          },
+          {4e-309, 4e-309}, {1.0, 0.0}, 1.25e308, 1e-12);
+      run_tan1(
+          "BinaryOp::LogSumExp(x, +Inf) inactive Inf yields 0",
+          [](Builder& b, ValueId x) {
+            return b.binary(
+                BinaryOp::LogSumExp, b.extract(x, {b.constant_i32(0)}),
+                b.constant(std::numeric_limits<double>::infinity()));
+          },
+          {1.5}, {1.0}, 0.0, 1e-12);
+      run_tan1(
+          "BinaryOp::Hypot(x, +Inf) inactive Inf yields 0",
+          [](Builder& b, ValueId x) {
+            return b.binary(
+                BinaryOp::Hypot, b.extract(x, {b.constant_i32(0)}),
+                b.constant(std::numeric_limits<double>::infinity()));
+          },
+          {1.5}, {1.0}, 0.0, 1e-12);
+
+      // 2nd-order RoFoF on ReduceOp::LogSumExp and LogMix at p == 0 (no
+      // ReduceOp::Max refusal, exact -(e-1)^2 second derivative at p=0), plus
+      // RoF on LogMix(0.3, 1000, 1) (no eager exp(a-b) Inf poisoning).
+      {
+        // ReduceOp::LogSumExp 2nd-order directional derivative.
+        auto m = std::make_shared<Module>();
+        Builder b(*m);
+        const uint32_t fn = b.begin_function(FunctionRole::Callback);
+        const ValueId xv = b.param(Type::vec(3), true, true);
+        b.set_results({b.reduce(ReduceOp::LogSumExp, xv)});
+        TangentOptions to;
+        to.active_params = {0};
+        const TangentResult r1 = build_tangent_ir(*m, fn, to);
+        expect_true("ReduceOp::LogSumExp 1st tangent ok: " + r1.why, r1.ok);
+        if (r1.ok) {
+          TangentOptions to2;
+          to2.active_params = {0};
+          const TangentResult r2 = build_tangent_ir(*m, r1.fn_idx, to2);
+          expect_true("ReduceOp::LogSumExp 2nd tangent ok: " + r2.why, r2.ok);
+          if (r2.ok) {
+            auto p2 = make_program(m, r2.fn_idx, false, false);
+            p2->kind = ProgramKind::Callback;
+            p2->ins = {LiveIn{"x", 3, true, true},
+                       LiveIn{"dx1", 3, false, false},
+                       LiveIn{"dx2", 3, false, false}};
+            p2->outs = {LiveOut{"ddy", 1}};
+            StanLirRunner run2(p2, false);
+            // At x = [0, 0, 0], softmax p = [1/3, 1/3, 1/3];
+            // d2/dt2 lse(x + t*v) = Var_p(v) = E[v^2] - E[v]^2.
+            const double ins[9] = {0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 1.0, 2.0, 3.0};
+            double ddy = 0.0;
+            run2.callback_forward(ins, &ddy);
+            const double want = 2.0 / 3.0;
+            expect_true(
+                "ReduceOp::LogSumExp 2nd tangent got=" + std::to_string(ddy),
+                std::fabs(ddy - want) < 1e-12);
+          }
+        }
+      }
+      {
+        // LogMix(p, 1, 0) 2nd derivative wrt p at p = 0 equals -(e - 1)^2, and
+        // RoF at (0.3, 1000, 1) stays finite (no unselected Inf * 0 NaN).
+        auto m = std::make_shared<Module>();
+        Builder b(*m);
+        const uint32_t fn = b.begin_function(FunctionRole::Callback);
+        const ValueId pv = b.param(Type::vec(3), true, true);
+        const ValueId y =
+            b.emit1(OpKind::Ternary, static_cast<uint16_t>(TernaryOp::LogMix),
+                    {b.extract(pv, {b.constant_i32(0)}),
+                     b.extract(pv, {b.constant_i32(1)}),
+                     b.extract(pv, {b.constant_i32(2)})},
+                    Type::scalar());
+        b.set_results({y});
+        TangentOptions to;
+        to.active_params = {0};
+        const TangentResult r1 = build_tangent_ir(*m, fn, to);
+        expect_true("LogMix 1st tangent ok: " + r1.why, r1.ok);
+        if (r1.ok) {
+          auto p_rof = make_program(m, r1.fn_idx, /*do_ad=*/true, false);
+          p_rof->kind = ProgramKind::Callback;
+          p_rof->ins = {LiveIn{"x", 3, true, true},
+                        LiveIn{"dx", 3, false, false}};
+          p_rof->outs = {LiveOut{"dout", 1}};
+          StanLirRunner rrof(p_rof, false);
+          const double seed = 1.0;
+          // At p = 0, a = 1, b = 0, dx = [1, 0, 0]: d2/dp2 = -(e - 1)^2.
+          {
+            const double ins[6] = {0.0, 1.0, 0.0, 1.0, 0.0, 0.0};
+            double dout = 0.0, grad[3] = {};
+            rrof.callback_forward(ins, &dout);
+            rrof.callback_backward(&seed, grad);
+            const double e_m1 = std::exp(1.0) - 1.0;
+            const double want_d2 = -e_m1 * e_m1;
+            expect_true(
+                "LogMix(0,1,0) RoF d2/dp2 got=" + std::to_string(grad[0]) +
+                    " want=" + std::to_string(want_d2),
+                std::fabs(grad[0] - want_d2) < 1e-11);
+          }
+          // At p = 0.3, a = 1000, b = 1, dx = [1, 0, 0]: finite RoF grad.
+          {
+            const double ins[6] = {0.3, 1000.0, 1.0, 1.0, 0.0, 0.0};
+            double dout = 0.0, grad[3] = {};
+            rrof.callback_forward(ins, &dout);
+            rrof.callback_backward(&seed, grad);
+            expect_true("LogMix(0.3,1000,1) RoF finite d2/dp2 got=" +
+                            std::to_string(grad[0]),
+                        std::isfinite(grad[0]) &&
+                            std::fabs(grad[0] - (-1.0 / (0.3 * 0.3))) < 1e-9);
+          }
+        }
+      }
 
       // Dynamic kMatrixLeaf flag must be preserved on tangent DynAlloc.
       {

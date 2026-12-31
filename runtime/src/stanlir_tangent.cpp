@@ -568,9 +568,11 @@ class TangentCloner {
           return;
         }
         if (top == TernaryOp::LogMix) {
-          // Shift by m = fmax(a, b) so large equal inputs (e.g. 1e16) do not
-          // double weights when y rounds back to m; guard p == 0 / p == 1 so
-          // huge inactive branches do not underflow s to 0.
+          // Shift by m = fmax(a, b) so large equal inputs (e.g. 1e16) preserve
+          // exact weights when y rounds back to m; keep the smooth (ea-eb)/s
+          // formula whenever s > 0 (including p == 0 / p == 1 with finite
+          // exp(b-a)) so 2nd-order derivatives wrt p stay exact and no eager
+          // exp(a - b) overflows in unselected branches.
           const ValueId p = in_p[0], a = in_p[1], bb = in_p[2];
           const ValueId c0 = b_.constant(0.0), c1 = b_.constant(1.0);
           const ValueId m = b_.binary(BinaryOp::Fmax, a, bb);
@@ -584,32 +586,29 @@ class TangentCloner {
           const ValueId s = b_.binary(BinaryOp::Add, pea, qeb);
           const ValueId s_zero = b_.cmp(CmpOp::Eq, s, c0);
           const ValueId safe_s = b_.select(s_zero, c1, s);
-          const ValueId p_zero = b_.cmp(CmpOp::Eq, p, c0);
           const ValueId p_one = b_.cmp(CmpOp::Eq, p, c1);
           ValueId t;
           if (da.valid()) {
             const ValueId dp_mid = b_.binary(
                 BinaryOp::Div, b_.binary(BinaryOp::Sub, ea, eb), safe_s);
-            const ValueId dp_z = b_.binary(
-                BinaryOp::Sub,
-                b_.unary(UnaryOp::Exp, b_.binary(BinaryOp::Sub, a, bb)), c1);
-            const ValueId dp_o = b_.binary(
-                BinaryOp::Sub, c1,
-                b_.unary(UnaryOp::Exp, b_.binary(BinaryOp::Sub, bb, a)));
-            const ValueId dp_c =
-                b_.select(p_zero, dp_z, b_.select(p_one, dp_o, dp_mid));
+            const ValueId inf_v =
+                b_.constant(std::numeric_limits<double>::infinity());
+            const ValueId dp_deg = b_.select(
+                p_one, b_.constant(-std::numeric_limits<double>::infinity()),
+                inf_v);
+            const ValueId dp_c = b_.select(s_zero, dp_deg, dp_mid);
             t = add_opt(t, mul_t(dp_c, da));
           }
           if (db.valid()) {
-            const ValueId da_c = b_.select(
-                p_zero, c0,
-                b_.select(p_one, c1, b_.binary(BinaryOp::Div, pea, safe_s)));
+            const ValueId da_c =
+                b_.select(s_zero, b_.select(p_one, c1, c0),
+                          b_.binary(BinaryOp::Div, pea, safe_s));
             t = add_opt(t, mul_t(da_c, db));
           }
           if (dc.valid()) {
-            const ValueId db_c = b_.select(
-                p_zero, c1,
-                b_.select(p_one, c0, b_.binary(BinaryOp::Div, qeb, safe_s)));
+            const ValueId db_c =
+                b_.select(s_zero, b_.select(p_one, c0, c1),
+                          b_.binary(BinaryOp::Div, qeb, safe_s));
             t = add_opt(t, mul_t(db_c, dc));
           }
           set_t(src_out[0], broadcast_to_result(t, out_t, outs[0]));
@@ -730,13 +729,14 @@ class TangentCloner {
           return;
         }
         if (rop == ReduceOp::LogSumExp) {
-          // Shift by max(x) and normalize explicitly so large equal inputs
-          // (where lse(x) rounds back to max(x)) preserve unit weight sum.
-          const ValueId mx = b_.reduce(ReduceOp::Max, in_p[0]);
-          const ValueId mxb =
-              b_.broadcast(mx, inactive_copy(m_.type(src_in[0])));
+          // Shift by the already-computed primal y = lse(x) and normalize by
+          // sum(exp(x - y)) so large equal inputs (where lse(x) rounds back to
+          // max(x)) preserve unit weight sum while remaining 2nd-order RoFoF
+          // composable without ReduceOp::Max.
+          const ValueId yb =
+              b_.broadcast(outs[0], inactive_copy(m_.type(src_in[0])));
           const ValueId e =
-              b_.unary(UnaryOp::Exp, b_.binary(BinaryOp::Sub, in_p[0], mxb));
+              b_.unary(UnaryOp::Exp, b_.binary(BinaryOp::Sub, in_p[0], yb));
           const ValueId s = b_.reduce(ReduceOp::Sum, e);
           const ValueId num =
               b_.reduce(ReduceOp::Sum, b_.binary(BinaryOp::Mul, e, dx));
@@ -1531,7 +1531,8 @@ class TangentCloner {
       }
       case BinaryOp::Atan2: {
         // Scale by s = max(|a|, |b|) so a^2 + b^2 never overflows or
-        // underflows for extreme finite magnitudes (1e±200).
+        // underflows; multiply by bs/d (in [-1, 1]) before dividing by s so
+        // subnormal magnitudes like 4e-309 do not overflow prematurely.
         const ValueId s = b_.binary(BinaryOp::Fmax, b_.unary(UnaryOp::Abs, a),
                                     b_.unary(UnaryOp::Abs, bb));
         const ValueId safe_s = b_.select(b_.cmp(CmpOp::Eq, s, b_.constant(0.0)),
@@ -1541,49 +1542,63 @@ class TangentCloner {
         const ValueId d =
             b_.binary(BinaryOp::Add, b_.unary(UnaryOp::Square, as),
                       b_.unary(UnaryOp::Square, bs));
-        ValueId t;
-        if (da.valid())
-          t = b_.binary(BinaryOp::Mul, b_.binary(BinaryOp::Div, bs, d),
-                        b_.binary(BinaryOp::Div, da, safe_s));
-        if (db.valid())
-          t = sub_opt(t,
-                      b_.binary(BinaryOp::Mul, b_.binary(BinaryOp::Div, as, d),
-                                b_.binary(BinaryOp::Div, db, safe_s)));
-        return t;
+        const ValueId num = sub_opt(mul_t(b_.binary(BinaryOp::Div, bs, d), da),
+                                    mul_t(b_.binary(BinaryOp::Div, as, d), db));
+        return num.valid() ? b_.binary(BinaryOp::Div, num, safe_s) : ValueId{};
       }
       case BinaryOp::Hypot: {
-        // Scale by s = max(|a|, |b|) so extreme magnitudes (e.g. 1e308) do not
-        // overflow intermediate products or y = hypot(a, b).
-        const ValueId s = b_.binary(BinaryOp::Fmax, b_.unary(UnaryOp::Abs, a),
-                                    b_.unary(UnaryOp::Abs, bb));
-        const ValueId safe_s = b_.select(b_.cmp(CmpOp::Eq, s, b_.constant(0.0)),
-                                         b_.constant(1.0), s);
-        const ValueId as = b_.binary(BinaryOp::Div, a, safe_s);
-        const ValueId bs = b_.binary(BinaryOp::Div, bb, safe_s);
-        const ValueId ys =
+        // Scale by s = max(|a|, |b|) for extreme finite magnitudes (e.g.
+        // 1e308) and guard infinite operands so hypot(x, +Inf) yields 0.
+        const ValueId c0 = b_.constant(0.0), c1 = b_.constant(1.0);
+        const ValueId inf_v =
+            b_.constant(std::numeric_limits<double>::infinity());
+        const ValueId nan_v =
+            b_.constant(std::numeric_limits<double>::quiet_NaN());
+        const ValueId aa = b_.unary(UnaryOp::Abs, a);
+        const ValueId ab = b_.unary(UnaryOp::Abs, bb);
+        const ValueId s = b_.binary(BinaryOp::Fmax, aa, ab);
+        const ValueId a_inf = b_.cmp(CmpOp::Eq, aa, inf_v);
+        const ValueId b_inf = b_.cmp(CmpOp::Eq, ab, inf_v);
+        const ValueId s_inf = b_.binary(BinaryOp::Or, a_inf, b_inf);
+        const ValueId s_bad =
+            b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Eq, s, c0), s_inf);
+        const ValueId safe_s = b_.select(s_bad, c1, s);
+        const ValueId as =
+            b_.select(s_inf, c0, b_.binary(BinaryOp::Div, a, safe_s));
+        const ValueId bs =
+            b_.select(s_inf, c0, b_.binary(BinaryOp::Div, bb, safe_s));
+        const ValueId ys = b_.select(
+            s_inf, c1,
             b_.unary(UnaryOp::Sqrt,
                      b_.binary(BinaryOp::Add, b_.unary(UnaryOp::Square, as),
-                               b_.unary(UnaryOp::Square, bs)));
+                               b_.unary(UnaryOp::Square, bs))));
         ValueId t;
-        if (da.valid())
-          t = b_.binary(BinaryOp::Mul, b_.binary(BinaryOp::Div, as, ys), da);
-        if (db.valid())
-          t = add_opt(t, b_.binary(BinaryOp::Mul,
-                                   b_.binary(BinaryOp::Div, bs, ys), db));
+        if (da.valid()) {
+          const ValueId wa = b_.select(s_inf, b_.select(a_inf, nan_v, c0),
+                                       b_.binary(BinaryOp::Div, as, ys));
+          t = b_.binary(BinaryOp::Mul, wa, da);
+        }
+        if (db.valid()) {
+          const ValueId wb = b_.select(s_inf, b_.select(b_inf, nan_v, c0),
+                                       b_.binary(BinaryOp::Div, bs, ys));
+          t = add_opt(t, b_.binary(BinaryOp::Mul, wb, db));
+        }
         return t;
       }
       case BinaryOp::LogSumExp: {
-        // Shift by m = fmax(a, b) and normalize explicitly so large equal
-        // inputs (e.g. 1e16) do not double weights when y rounds back to m.
-        const ValueId m = b_.binary(BinaryOp::Fmax, a, bb);
-        const ValueId ea =
-            b_.unary(UnaryOp::Exp, b_.binary(BinaryOp::Sub, a, m));
-        const ValueId eb =
-            b_.unary(UnaryOp::Exp, b_.binary(BinaryOp::Sub, bb, m));
-        const ValueId s = b_.binary(BinaryOp::Add, ea, eb);
-        const ValueId wa = b_.binary(BinaryOp::Div, ea, s);
-        const ValueId wb = b_.binary(BinaryOp::Div, eb, s);
-        return add_opt(mul_t(wa, da), mul_t(wb, db));
+        // Exact 2-element softmax via inv_logit(a - b): handles equal 1e16
+        // inputs (0.5 each), +Inf inactive operands (0), and 2nd-order RoFoF.
+        ValueId t;
+        if (da.valid())
+          t = b_.binary(
+              BinaryOp::Mul,
+              b_.unary(UnaryOp::InvLogit, b_.binary(BinaryOp::Sub, a, bb)), da);
+        if (db.valid())
+          t = add_opt(t, b_.binary(BinaryOp::Mul,
+                                   b_.unary(UnaryOp::InvLogit,
+                                            b_.binary(BinaryOp::Sub, bb, a)),
+                                   db));
+        return t;
       }
       case BinaryOp::LogDiffExp: {
         const ValueId wa =
