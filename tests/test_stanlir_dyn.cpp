@@ -868,9 +868,9 @@ void suite_verify(EvidenceReporter& rep) {
     Module m;
     Builder b(m);
     (void)b.begin_function(FunctionRole::LogProb);
-    const ValueId mat = b.dyn_alloc({b.constant_i32(2), b.constant_i32(2)},
-                                    Elem::F64, DynInitKind::Zero, ValueId{},
-                                    true);
+    const ValueId mat =
+        b.dyn_alloc({b.constant_i32(2), b.constant_i32(2)}, Elem::F64,
+                    DynInitKind::Zero, ValueId{}, true);
     (void)b.emit1(OpKind::DynStore, 0,
                   {mat, b.constant_i32(0), b.constant_i32(0), b.constant(1.0)},
                   Type::dyn(2, Elem::F64));
@@ -880,9 +880,9 @@ void suite_verify(EvidenceReporter& rep) {
     Module m;
     Builder b(m);
     (void)b.begin_function(FunctionRole::LogProb);
-    const ValueId mat = b.dyn_alloc({b.constant_i32(2), b.constant_i32(2)},
-                                    Elem::F64, DynInitKind::Zero, ValueId{},
-                                    true);
+    const ValueId mat =
+        b.dyn_alloc({b.constant_i32(2), b.constant_i32(2)}, Elem::F64,
+                    DynInitKind::Zero, ValueId{}, true);
     const ValueId idx = b.constant_ivec({0});
     const ValueId vals = b.constant_vec({1.0});
     (void)b.emit1(OpKind::DynScatterAssign, 0, {mat, idx, vals},
@@ -2024,51 +2024,49 @@ void suite_kernels(EvidenceReporter& rep) {
                          out[2] == 2.0 && out[3] == 0.0 && out[4] == 3.0,
                      "zero-extent rank 2/3 DynView dims preserved");
   }
-  // P3-B: nested kDyn rank 3/4 matrix-leaf peel & outer range preserve kMatrixLeaf
+  // P3-B: nested kDyn rank 3/4 matrix-leaf peel & outer range preserve
+  // kMatrixLeaf
   {
     Module m;
     Builder b(m);
     const uint32_t fn = b.begin_function(FunctionRole::WriteArray);
-    ValueId ms = b.dyn_alloc(
-        {b.constant_i32(2), b.constant_i32(3), b.constant_i32(2),
-         b.constant_i32(2)},
-        Elem::F64, DynInitKind::Zero, ValueId{}, true);
-    ms = b.dyn_store(
-        ms,
-        {b.constant_i32(1), b.constant_i32(2), b.constant_i32(0),
-         b.constant_i32(1)},
-        b.constant(9.5));
+    ValueId ms = b.dyn_alloc({b.constant_i32(2), b.constant_i32(3),
+                              b.constant_i32(2), b.constant_i32(2)},
+                             Elem::F64, DynInitKind::Zero, ValueId{}, true);
+    ms = b.dyn_store(ms,
+                     {b.constant_i32(1), b.constant_i32(2), b.constant_i32(0),
+                      b.constant_i32(1)},
+                     b.constant(9.5));
     // Peel outer dim 1 -> rank 3 [3,2,2] with kMatrixLeaf
-    const ValueId slice3 = b.dyn_view_nd(
-        ms, b.constant_i32(12), b.constant_i32(12),
-        {b.constant_i32(3), b.constant_i32(2), b.constant_i32(2)}, Elem::F64,
-        true);
+    const ValueId slice3 =
+        b.dyn_view_nd(ms, b.constant_i32(12), b.constant_i32(12),
+                      {b.constant_i32(3), b.constant_i32(2), b.constant_i32(2)},
+                      Elem::F64, true);
     // Peel outer dim 2 -> rank 2 [2,2] with kMatrixLeaf (col-major BLAS leaf)
-    const ValueId mat2 = b.dyn_view_2d(slice3, b.constant_i32(8),
-                                       b.constant_i32(4), b.constant_i32(2),
-                                       b.constant_i32(2), Elem::F64);
-    rep.record_check(m.type(slice3).has(kMatrixLeaf) &&
-                         m.type(mat2).has(kMatrixLeaf),
-                     "P3-B nested peel preserves kMatrixLeaf");
+    const ValueId mat2 =
+        b.dyn_view_2d(slice3, b.constant_i32(8), b.constant_i32(4),
+                      b.constant_i32(2), b.constant_i32(2), Elem::F64);
+    rep.record_check(
+        m.type(slice3).has(kMatrixLeaf) && m.type(mat2).has(kMatrixLeaf),
+        "P3-B nested peel preserves kMatrixLeaf");
     const ValueId got =
         b.dyn_load(mat2, {b.constant_i32(0), b.constant_i32(1)});
     // Zero-extent nested slice [0,2,2] -> empty, preserves dims & kMatrixLeaf
-    const ValueId emp3 = b.dyn_view_nd(
-        ms, b.constant_i32(0), b.constant_i32(0),
-        {b.constant_i32(0), b.constant_i32(2), b.constant_i32(2)}, Elem::F64,
-        true);
+    const ValueId emp3 =
+        b.dyn_view_nd(ms, b.constant_i32(0), b.constant_i32(0),
+                      {b.constant_i32(0), b.constant_i32(2), b.constant_i32(2)},
+                      Elem::F64, true);
     b.set_results(std::vector<ValueId>{got, b.dyn_dim(emp3, 0),
-                                       b.dyn_dim(emp3, 1),
-                                       b.dyn_dim(emp3, 2)});
+                                       b.dyn_dim(emp3, 1), b.dyn_dim(emp3, 2)});
     lower_to_core(m);
     layout_values(m);
     AdResult ad;
     InterpRunner r(m, ad, UINT32_MAX, fn);
     std::vector<double> out(4, 0.0);
     r.write_array(nullptr, out.data());
-    rep.record_check(out[0] == 9.5 && out[1] == 0.0 && out[2] == 2.0 &&
-                         out[3] == 2.0,
-                     "P3-B nested rank-4->3->2 peel value & zero-extent dims");
+    rep.record_check(
+        out[0] == 9.5 && out[1] == 0.0 && out[2] == 2.0 && out[3] == 2.0,
+        "P3-B nested rank-4->3->2 peel value & zero-extent dims");
   }
   // P3-B: CallbackArgLayout / CallbackLayout::dyn_args contract
   {
