@@ -179,5 +179,10 @@ function(stanli_finalize_test_dispatcher BUCKET)
       stanli_test_stanc(${_exe})
     endif()
   endif()
+  if(MINGW)
+    # Match Linux/macOS/WASM's 8 MB default stack (MinGW defaults to 2 MB,
+    # which test_mir_decode's deep nested decode overflows via the dispatcher).
+    target_link_options(${_exe} PRIVATE "-Wl,--stack,8388608")
+  endif()
   stanli_maybe_split_mingw_debug(${_exe})
 endfunction()
