@@ -139,6 +139,13 @@ struct IrFrame {
   // Per-runner non-copyable pool of growable 64B-aligned home buffers for
   // dynamic container (DynBuf) primal storage roots and adjoint cells.
   DynStoragePool* dyn_pool = nullptr;
+  // Read-only inherited target() prefix for recursive _lp UDF activations.
+  // Inside a callee, target() == lp_prefix + lp + lp_comp; on return only the
+  // callee delta (lp + lp_comp) folds once into the caller.
+  double lp_prefix = 0.0;
+  // Per-runner UdfActivationPool* owned by InterpRunner for iterative CallUdf
+  // trampoline dispatch (never shared across threads).
+  void* udf_ctx = nullptr;
 };
 
 static_assert(std::is_standard_layout<TapeArena>::value,

@@ -931,6 +931,7 @@ class Reroller {
         case OpKind::DynScatterAssign:
         case OpKind::DynMaterialize:
         case OpKind::DynNarrowToStatic:
+        case OpKind::CallUdf:
         case OpKind::Count_:
           itself();
           break;

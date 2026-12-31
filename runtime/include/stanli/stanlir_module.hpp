@@ -55,6 +55,9 @@ AdjOpEffects decode_adj_op_effects(const Module& m, const Function& f,
 // (never as a runtime value, and never to be remapped by CSE/copy-prop).
 inline bool is_cell_operand(const Op& op, int k) {
   if (op.kind == OpKind::AdjZero || op.kind == OpKind::AdjRead) return k == 0;
+  if (op.kind == OpKind::CallUdf &&
+      op.sub == static_cast<uint16_t>(CallUdfMode::Backward))
+    return k >= 0 && k < op.n_in;
   if (op.kind == OpKind::AdjAccum) {
     switch (static_cast<AdjMode>(op.sub)) {
       case AdjMode::InsertPull:
@@ -121,6 +124,11 @@ struct Function {
   std::vector<ValueId> results;
   FunctionRole role = FunctionRole::LogProb;
   bool multi_sweep = false;
+  // True for recursive UDFs dispatched via the iterative activation trampoline
+  // (OpKind::CallUdf); acyclic UDFs stay inlined with zero overhead.
+  bool callable_udf = false;
+  // Companion reverse-mode Function index for callable_udf forward functions.
+  uint32_t udf_bwd_fn = kNone;
   // Per parameter: 0 when the caller holds it as data (an island live-in
   // that no parameter reaches yet). Such a parameter keeps its kStaticVar
   // (overloads and laws stay those of its MIR type) but gets no adjoint.

@@ -1169,7 +1169,7 @@ set(STANLI_TESTS_WITHOUT_PCH
   test_dyn_threaded test_rapidjson_ns test_reduce_sum test_rejectprint
   test_row_kernel test_sampling test_solve_reuse test_solver_runtime
   test_sparse_indicator_mv test_stanlir_background_jit
-  test_stanlir_dyn test_stanlir_dyn_fuzzer test_stanlir_dyn_jit
+  test_stanlir_dyn test_stanlir_dyn_fuzzer test_stanlir_dyn_jit test_stanlir_udf_recursion
   test_stanlir_fuse_glm test_stanlir_fuzzer test_stanlir_passes_algebra
   test_stanlir_passes_data test_stanlir_passes_dce
   test_stanlir_passes_loops test_stanlir_passes_sroa test_stanlir_reroll
@@ -1975,7 +1975,7 @@ set(STANLI_TESTS
   test_stanlir_passes_algebra test_stanlir_passes_inline
   test_stanlir_passes_dce test_stanlir_passes_sroa test_stanlir_passes_data
   test_stanlir_passes_loops test_stanlir_passes_stanc
-  test_stanlir_dyn test_stanlir_dyn_fuzzer test_stanlir_dyn_jit test_dyn_threaded
+  test_stanlir_dyn test_stanlir_dyn_fuzzer test_stanlir_dyn_jit test_dyn_threaded test_stanlir_udf_recursion
   test_stanlir_verify test_stanlir_lower test_stanlir_fuse_glm
   test_stanlir_small_matrix
   test_stanlir_fuzzer
@@ -3003,7 +3003,7 @@ set(STANLI_SAN_PR_TESTS
   test_stanlir_passes_algebra test_stanlir_passes_inline
   test_stanlir_passes_dce test_stanlir_passes_sroa test_stanlir_passes_data
   test_stanlir_passes_loops test_stanlir_passes_stanc
-  test_stanlir_stage test_stanlir_dyn test_stanlir_dyn_fuzzer test_stanlir_dyn_jit test_dyn_threaded test_stanlir_verify
+  test_stanlir_stage test_stanlir_dyn test_stanlir_dyn_fuzzer test_stanlir_dyn_jit test_dyn_threaded test_stanlir_verify test_stanlir_udf_recursion
   test_stanlir_lower test_stanlir_fuse_glm test_stanlir_small_matrix test_stanlir_fuzzer
   test_stanlir_background_jit test_stanlir_reroll
   test_stanli_jit test_row_kernel test_parfor_loops test_reduce_sum

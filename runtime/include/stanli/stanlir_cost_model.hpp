@@ -114,6 +114,7 @@ inline int64_t estimated_op_bytes(const Module& m, const Op& op) {
     case OpKind::DynScatterAssign:
     case OpKind::DynMaterialize:
     case OpKind::DynNarrowToStatic:
+    case OpKind::CallUdf:
     case OpKind::CustomVjp:
       return 16;
     case OpKind::Select:
