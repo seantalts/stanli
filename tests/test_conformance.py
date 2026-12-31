@@ -34,10 +34,10 @@ from conformance.construct_runner import (_apply_divergent_points,
                                           _profile_points,
                                           _stanli_transport_outcome)
 from conformance.evaluate import evaluate_generated_case
-from conformance.generate import (CompositeCaseSpec, composite_case_for,
-                                  generated_inventory, make_scalar_shards,
-                                  make_subshard_source, scalar_case_for,
-                                  scalar_inventory)
+from conformance.generate import (CompositeCaseSpec, StructuredCaseSpec,
+                                  composite_case_for, generated_inventory,
+                                  make_scalar_shards, make_subshard_source,
+                                  scalar_case_for, scalar_inventory)
 from conformance.policy import PolicyError, load_policy
 from conformance.protocol import (JsonLinesClient, ProtocolError,
                                   _exit_description)
@@ -1105,9 +1105,62 @@ class GeneratorTests(unittest.TestCase):
         self.assertIn("conformance_result[1]", body)
         self.assertIn("conformance_result[2]", body)
 
-    def test_structural_container_without_scalar_analogue_stays_a_gap(self):
-        inventory = inventory_from_dump("sum(vector) => real\n", "test")
-        self.assertEqual(generated_inventory(inventory), ())
+    def test_structural_container_generates_structured_probe_and_unknown_stays_gap(self):
+        inventory = inventory_from_dump(
+            "sum(vector) => real\nunknown_op(vector) => real\n", "test")
+        specs = generated_inventory(inventory)
+        self.assertEqual([s.inventory_id for s in specs], ["sum(vector)=>real"])
+        self.assertIsInstance(specs[0], StructuredCaseSpec)
+        self.assertEqual(specs[0].parameter_count, 2)
+
+    def test_structured_generator_covers_transforms_prob_linalg_and_hof(self):
+        inventory = inventory_from_dump(
+            "simplex_unconstrain(vector) => vector\n"
+            "sum_to_zero_jacobian(matrix) => matrix\n"
+            "normal_id_glm_lpdf(real, vector, real, vector, real) => real\n"
+            "multi_normal_cholesky_lpdf(vector, vector, matrix) => real\n"
+            "qr_Q(matrix) => matrix\n"
+            "log_determinant_spd(matrix) => real\n"
+            "min(matrix) => real\n"
+            "algebra_solver((vector, vector, data array[] real, data array[] int) => vector, "
+            "vector, vector, array[] real, array[] int) => vector\n"
+            "quantile(vector, real) => real\n"
+            "linspaced_vector(int, real, real) => vector\n"
+            "hmm_hidden_state_prob(matrix, matrix, vector) => matrix\n",
+            "test")
+        specs = {spec.inventory_id: spec for spec in generated_inventory(inventory)}
+        # Data-only signatures (quantile, linspaced_vector, hmm_hidden_state_prob)
+        # are semantically inapplicable and not generated.
+        self.assertEqual(len(specs), 8)
+        for spec in specs.values():
+            self.assertIsInstance(spec, StructuredCaseSpec)
+        self.assertEqual(specs["qr_Q(matrix)=>matrix"].parameter_count, 6)
+        self.assertEqual(specs["log_determinant_spd(matrix)=>real"].parameter_count, 3)
+        self.assertEqual(specs["min(matrix)=>real"].parameter_count, 2)
+        self.assertEqual(
+            specs["normal_id_glm_lpdf(real,vector,real,vector,real)=>real"].parameter_count,
+            6)
+        shard = make_scalar_shards(tuple(specs.values()), shard_size=16)[0]
+        self.assertIn("conformance_make_simplex3(", shard.source)
+        self.assertIn("conformance_make_sym_spd2(", shard.source)
+        self.assertIn("conformance_alg_sys", shard.source)
+        self.assertIn("square(", shard.source)
+        sub = make_subshard_source(shard.cases[:2], shard.parameter_count)
+        self.assertIn("conformance_", sub)
+
+    def test_structured_specs_do_not_alter_legacy_shard_hashes(self):
+        base_inv = inventory_from_dump(
+            "sin(real) => real\ncos(real) => real\nexp(real) => real\n", "test")
+        full_inv = inventory_from_dump(
+            "sin(real) => real\ncos(real) => real\nexp(real) => real\n"
+            "sum(vector) => real\nprod(vector) => real\n", "test")
+        base_shards = make_scalar_shards(generated_inventory(base_inv), shard_size=2)
+        full_shards = make_scalar_shards(generated_inventory(full_inv), shard_size=2)
+        self.assertEqual(len(full_shards), len(base_shards) + 1)
+        for before, after in zip(base_shards, full_shards[:len(base_shards)]):
+            self.assertEqual(before.id, after.id)
+            self.assertEqual(before.source_sha256, after.source_sha256)
+            self.assertEqual(before.source, after.source)
 
     def test_matrix_container_has_four_parameter_lanes(self):
         inventory = inventory_from_dump(

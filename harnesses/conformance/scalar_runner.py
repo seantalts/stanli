@@ -15,8 +15,9 @@ from .mpmath_arbitrate import (DEFAULT_MPMATH_DPS, MpmathEvaluator,
                                default_mpmath_evaluator, mpmath_available,
                                mpmath_unavailable_reason)
 from .generate import (CompositeCaseSpec, GeneratedCase, GeneratedShard,
-                       VectorizedCaseSpec, generated_inventory,
-                       make_scalar_shards, make_subshard_source)
+                       StructuredCaseSpec, VectorizedCaseSpec,
+                       generated_inventory, make_scalar_shards,
+                       make_subshard_source)
 from .oracle import (OracleError, ReferenceBuild, ToolchainVersions,
                      cached_reference_build, prepare_reference_runtime,
                      validate_toolchain)
@@ -29,7 +30,7 @@ from .transport import (TransportError, transport_identity,
                         worker_environment)
 
 
-SCALAR_GENERATOR_VERSION = "typed-shards-v5-complex-tuple"
+SCALAR_GENERATOR_VERSION = "typed-shards-v6-structured"
 
 
 def _failure(case, status: ResultStatus, reason: str,
@@ -350,6 +351,8 @@ def run_scalar_phase(report: ConformanceReport, inventory: Inventory,
                                  for spec in specs),
          "composite_cases": sum(isinstance(spec, CompositeCaseSpec)
                                 for spec in specs),
+         "structured_cases": sum(isinstance(spec, StructuredCaseSpec)
+                                 for spec in specs),
          "complex_cases": sum(spec.signature.contains_complex
                               for spec in specs),
          "tuple_cases": sum(

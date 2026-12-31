@@ -131,6 +131,17 @@ PROFILES = (
 NONDIFFERENTIABLE_NAMES = frozenset({"ceil", "floor", "round", "step",
                                      "trunc"})
 
+# Functions whose Stan signatures qualify every argument as `data` (which
+# stanc's --dump-stan-math-signatures omits at the top level), so no Stan
+# program can pass a parameter into them.
+DATA_ONLY_NAMES = frozenset({
+    "hmm_hidden_state_prob",
+    "linspaced_array",
+    "linspaced_row_vector",
+    "linspaced_vector",
+    "quantile",
+})
+
 
 # Outcome first, followed by distribution parameters.  These values are
 # deliberately away from support boundaries and symmetry points so each real
@@ -235,6 +246,8 @@ def semantic_inapplicability(signature: Signature) -> Optional[str]:
     """Named mathematical semantics which types alone cannot reveal."""
     if signature.name in NONDIFFERENTIABLE_NAMES:
         return "The function is piecewise constant with a zero Stan gradient."
+    if signature.name in DATA_ONLY_NAMES:
+        return "All arguments are data-only in Stan; no differentiable path exists."
     return None
 
 

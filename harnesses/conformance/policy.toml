@@ -1,5 +1,5 @@
 schema_version = 1
-policy_version = "2026-12-31.2"
+policy_version = "2026-12-31.3"
 
 # Two correct adaptive integrators at rtol 1e-6 each carry their own
 # O(rtol) discretization error, so their answers may legitimately differ
@@ -274,6 +274,8 @@ names = [
   "eigenvalues_sym",
   "eigenvectors",
   "eigenvectors_sym",
+  "qr_Q",
+  "qr_thin_Q",
   "singular_values",
   "svd",
   "svd_U",
@@ -305,3 +307,37 @@ reason = "Analytical complex Schur Bartels-Stewart Lyapunov pullback matches Cmd
 name = "solve_lyapunov"
 abs_tol = 1e-13
 rel_tol = 1e-12
+
+# Structured multivariate/GLM stdlib densities, GP covariance kernels, and
+# analytical Jacobian transforms evaluate partials in a different summation
+# order than Stan Math's templates. Measured against live CmdStan across all
+# 912 structured probes (2,736 points): every entry matches to <= 3.11e-15
+# absolute and <= 6.00e-14 relative. max_ulp = 10 keeps the strict 10-ULP
+# gate on larger magnitudes while abs_tol = 1e-14 covers near-zero gradient
+# cancellation with ~3x headroom (matching matrix-decomp-vjp-order).
+[[numeric_gate]]
+id = "structured-stdlib-and-vjp-order"
+reason = "Multivariate/GLM stdlib densities, GP kernels, and analytical Jacobian transforms match CmdStan to <= 3.11e-15 abs / <= 6.00e-14 rel; summation order shifts near-zero gradient lanes beyond 10 ULP."
+names = [
+  "binomial_logit_glm_lpmf",
+  "cholesky_factor_corr_jacobian",
+  "dirichlet_lpdf",
+  "dirichlet_multinomial_lpmf",
+  "gaussian_dlm_obs_lpdf",
+  "gp_matern32_cov",
+  "gp_matern52_cov",
+  "lkj_corr_cholesky_lpdf",
+  "lkj_corr_lpdf",
+  "log_mix",
+  "log_softmax",
+  "multi_normal_prec_lpdf",
+  "multi_student_t_cholesky_lpdf",
+  "multi_student_t_lpdf",
+  "neg_binomial_2_log_glm_lpmf",
+  "ordered_logistic_glm_lpmf",
+  "ordered_probit_lpmf",
+  "poisson_binomial_lpmf",
+  "unit_vector_jacobian",
+]
+max_ulp = 10
+abs_tol = 1e-14
