@@ -609,7 +609,8 @@ bool Emitter::lower_target_add(OpId oi, const Op& op) {
 
 namespace {
 mj::math::MathEmitter scalar_math(mj::Builder& b) {
-  return mj::math::MathEmitter::scalar(b, block_math::kBlockMathUseFma);
+  return mj::math::MathEmitter::scalar(b,
+                                       block_math::BlockMathPolicy::use_fma());
 }
 
 const void* vtable_fn(uint32_t aux, bool adj) noexcept {

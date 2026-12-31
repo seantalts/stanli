@@ -608,6 +608,15 @@ inline constexpr bool op_legal_in(OpKind kind, StageMask stage) {
   return (kOpTraits[static_cast<size_t>(kind)].stages &
           static_cast<uint8_t>(stage)) != 0;
 }
+inline constexpr bool op_is_control(OpKind kind) {
+  return op_has_trait(kind, kTraitHasRegions) && kind != OpKind::CustomVjp;
+}
+inline constexpr bool op_has_side_effect(OpKind kind) {
+  return op_has_trait(kind, kTraitSideEffect);
+}
+inline constexpr bool op_is_effect_or_throw(OpKind kind) {
+  return (op_traits(kind).traits & (kTraitSideEffect | kTraitMayThrow)) != 0;
+}
 
 struct BlockCalloutInfo {
   const char* name;

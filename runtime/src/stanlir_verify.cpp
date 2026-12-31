@@ -2075,16 +2075,15 @@ struct Verifier {
                                     m.in(y, k)))
               return false;
           // A reverse sweep runs the pullback: it computes, and only that.
-          if (!walk_subtree_ops(
-                  pb_id, [&](RegionId cur, OpId inner, const Op& x) {
-                    const uint16_t t = op_traits(x.kind).traits;
-                    return (x.kind != OpKind::CustomVjp &&
-                            (t & (kTraitSideEffect | kTraitWritesAdj |
-                                  kTraitReadsTape | kTraitNonDet)) == 0) ||
-                           failf(fn_id, cur, inner,
-                                 "CustomVjp pullback cannot hold %s",
-                                 op_kind_name(x.kind));
-                  }))
+          if (!walk_subtree_ops(pb_id, [&](RegionId cur, OpId inner,
+                                           const Op& x) {
+                const uint16_t eff = op_effects(m, inner);
+                return (eff & (kEffCustomVjp | kEffSideEffect | kEffWritesAdj |
+                               kEffReadsTape | kEffNonDet)) == 0 ||
+                       failf(fn_id, cur, inner,
+                             "CustomVjp pullback cannot hold %s",
+                             op_kind_name(x.kind));
+              }))
             return false;
           for (ValueId bv : branch_defs) record_branch_def(bv);
           break;

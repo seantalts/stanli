@@ -527,33 +527,189 @@ class LedgerTest(unittest.TestCase):
             "points", {"1": "mismatch", "2": "mismatch"}, entry))
         self.assertIn("improved", g.ledger_verdict("verified", {}, entry))
 
-    def test_non_darwin_arm64_points_scope(self):
-        from unittest import mock
-        entry = {
-            "points": {"2": "mismatch"},
-            "non_darwin_arm64_points": {"1": "mismatch"},
-            "cause": "basis drift outside macOS arm64",
+    def test_decomp_invariants_and_validate_ledger(self):
+        def pack(entries):
+            names = [k for k, _ in entries]
+            vals = [repr(float(v)) for _, v in entries]
+            return {"names": names, "values": vals}
+
+        def put_mat(prefix, M, is_complex):
+            out = []
+            for i, row in enumerate(M, 1):
+                for j, z in enumerate(row, 1):
+                    if is_complex:
+                        out.append((f"{prefix}.{i}.{j}.real", z.real))
+                        out.append((f"{prefix}.{i}.{j}.imag", z.imag))
+                    else:
+                        out.append((f"{prefix}.{i}.{j}", z.real))
+            return out
+
+        def put_vec(prefix, v, is_complex):
+            out = []
+            for i, z in enumerate(v, 1):
+                if is_complex:
+                    out.append((f"{prefix}.{i}.real", z.real))
+                    out.append((f"{prefix}.{i}.imag", z.imag))
+                else:
+                    out.append((f"{prefix}.{i}", z.real))
+            return out
+
+        # 1. schur: diagonal A = diag(2, 5); phase-rotated U is valid, corrupt T fails.
+        A = [[2 + 0j, 0j], [0j, 5 + 0j]]
+        I2 = [[1 + 0j, 0j], [0j, 1 + 0j]]
+        P2 = [[1j, 0j], [0j, -1 + 0j]]
+        ref = pack(put_mat("p_cmatrix", A, True)
+                   + put_mat("transformed_param_cmatrix_tuple:1", I2, True)
+                   + put_mat("transformed_param_cmatrix_tuple:2", A, True)
+                   + put_mat("transformed_param_cmatrix", I2, True))
+        good = pack(put_mat("p_cmatrix", A, True)
+                    + put_mat("transformed_param_cmatrix_tuple:1", P2, True)
+                    + put_mat("transformed_param_cmatrix_tuple:2", A, True)
+                    + put_mat("transformed_param_cmatrix", P2, True))
+        skip, errs = g.verify_decomp_invariant("schur", ref, good)
+        self.assertEqual(errs, [])
+        self.assertNotIn("p_cmatrix.1.1.real", skip)
+        bad_T = [[2 + 0j, 0j], [0.5 + 0j, 5 + 0j]]
+        bad = pack(put_mat("p_cmatrix", A, True)
+                   + put_mat("transformed_param_cmatrix_tuple:1", P2, True)
+                   + put_mat("transformed_param_cmatrix_tuple:2", bad_T, True)
+                   + put_mat("transformed_param_cmatrix", P2, True))
+        _, errs = g.verify_decomp_invariant("schur", ref, bad)
+        self.assertTrue(any("upper triangular" in e for e in errs), errs)
+
+        # 2. eigen: swapped & negated eigenpairs pass; perturbed eigenvalue fails.
+        V_swap = [[0j, -1 + 0j], [1j, 0j]]
+        ref_e = pack(put_mat("p_cmatrix", A, True)
+                     + put_mat("tp_eigendec:1", I2, True)
+                     + put_vec("tp_eigendec:2", [2 + 0j, 5 + 0j], True))
+        good_e = pack(put_mat("p_cmatrix", A, True)
+                      + put_mat("tp_eigendec:1", V_swap, True)
+                      + put_vec("tp_eigendec:2", [5 + 0j, 2 + 0j], True))
+        self.assertEqual(g.verify_decomp_invariant("eigen", ref_e, good_e)[1], [])
+        bad_e = pack(put_mat("p_cmatrix", A, True)
+                     + put_mat("tp_eigendec:1", V_swap, True)
+                     + put_vec("tp_eigendec:2", [5 + 0j, 3 + 0j], True))
+        self.assertTrue(g.verify_decomp_invariant("eigen", ref_e, bad_e)[1])
+
+        # 3. eigenvectors: rotated/phase-scaled columns pass; non-eigenvector fails.
+        ref_ev = pack(put_mat("p_cmatrix", A, True)
+                      + put_mat("transformed_param_matrix", I2, True))
+        good_ev = pack(put_mat("p_cmatrix", A, True)
+                       + put_mat("transformed_param_matrix", V_swap, True))
+        self.assertEqual(
+            g.verify_decomp_invariant("eigenvectors", ref_ev, good_ev)[1], [])
+        bad_ev = pack(put_mat("p_cmatrix", A, True)
+                      + put_mat("transformed_param_matrix",
+                                [[0.6 + 0j, 0j], [0.8 + 0j, 1 + 0j]], True))
+        self.assertTrue(
+            g.verify_decomp_invariant("eigenvectors", ref_ev, bad_ev)[1])
+        # Repeating column 0 across all columns must fail Rayleigh spectrum check.
+        rep_ev = pack(put_mat("p_cmatrix", A, True)
+                      + put_mat("transformed_param_matrix",
+                                [[1 + 0j, 1 + 0j], [0j, 0j]], True))
+        self.assertTrue(any(
+            "Rayleigh spectrum" in e
+            for e in g.verify_decomp_invariant("eigenvectors", ref_ev,
+                                               rep_ev)[1]))
+
+        # 4. svd: sign-flipped real & phase-flipped complex singular vectors pass;
+        # corrupted reconstruction fails.
+        Ar = [[3.0, 0.0], [0.0, 1.0]]
+        Ac = [[3 + 0j, 0j], [0j, 1 + 0j]]
+        Sr = [[ -1.0, 0.0], [0.0, -1.0]]
+        Sc = [[1j, 0j], [0j, -1j]]
+        ref_svd = pack(put_mat("p_matrix", Ar, False)
+                       + put_mat("p_cmatrix", Ac, True)
+                       + put_mat("transformed_param_svd_tuple:1", I2, False)
+                       + put_vec("transformed_param_svd_tuple:2", [3.0, 1.0], False)
+                       + put_mat("transformed_param_svd_tuple:3", I2, False)
+                       + put_mat("transformed_param_csvd_tuple:1", I2, True)
+                       + put_vec("transformed_param_csvd_tuple:2", [3.0, 1.0], False)
+                       + put_mat("transformed_param_csvd_tuple:3", I2, True))
+        good_svd = pack(put_mat("p_matrix", Ar, False)
+                        + put_mat("p_cmatrix", Ac, True)
+                        + put_mat("transformed_param_svd_tuple:1", Sr, False)
+                        + put_vec("transformed_param_svd_tuple:2", [3.0, 1.0], False)
+                        + put_mat("transformed_param_svd_tuple:3", Sr, False)
+                        + put_mat("transformed_param_csvd_tuple:1", Sc, True)
+                        + put_vec("transformed_param_csvd_tuple:2", [3.0, 1.0], False)
+                        + put_mat("transformed_param_csvd_tuple:3", Sc, True))
+        self.assertEqual(
+            g.verify_decomp_invariant("svd", ref_svd, good_svd)[1], [])
+        bad_svd = pack(put_mat("p_matrix", Ar, False)
+                       + put_mat("p_cmatrix", Ac, True)
+                       + put_mat("transformed_param_svd_tuple:1", Sr, False)
+                       + put_vec("transformed_param_svd_tuple:2", [3.0, 1.0], False)
+                       + put_mat("transformed_param_svd_tuple:3", I2, False)
+                       + put_mat("transformed_param_csvd_tuple:1", Sc, True)
+                       + put_vec("transformed_param_csvd_tuple:2", [3.0, 1.0], False)
+                       + put_mat("transformed_param_csvd_tuple:3", Sc, True))
+        self.assertTrue(
+            g.verify_decomp_invariant("svd", ref_svd, bad_svd)[1])
+
+        # 5 & 6. svd_U / svd_V: sign/phase flips pass; non-diagonal rotation fails.
+        rot = [[0.6, -0.8], [0.8, 0.6]]
+        ref_f = pack(put_mat("p_matrix", Ar, False)
+                     + put_mat("p_cmatrix", Ac, True)
+                     + put_mat("transformed_param_matrix", I2, False)
+                     + put_mat("transformed_param_cmatrix", I2, True))
+        good_f = pack(put_mat("p_matrix", Ar, False)
+                      + put_mat("p_cmatrix", Ac, True)
+                      + put_mat("transformed_param_matrix", Sr, False)
+                      + put_mat("transformed_param_cmatrix", Sc, True))
+        bad_f = pack(put_mat("p_matrix", Ar, False)
+                     + put_mat("p_cmatrix", Ac, True)
+                     + put_mat("transformed_param_matrix", rot, False)
+                     + put_mat("transformed_param_cmatrix", Sc, True))
+        for kind in ("svd_U", "svd_V"):
+            self.assertEqual(
+                g.verify_decomp_invariant(kind, ref_f, good_f)[1], [])
+            self.assertTrue(
+                g.verify_decomp_invariant(kind, ref_f, bad_f)[1])
+            # Swapping columns with distinct singular values must fail order check.
+            swap = [[0.0, 1.0], [1.0, 0.0]]
+            swap_f = pack(put_mat("p_matrix", Ar, False)
+                          + put_mat("p_cmatrix", Ac, True)
+                          + put_mat("transformed_param_matrix", swap, False)
+                          + put_mat("transformed_param_cmatrix", Sc, True))
+            self.assertTrue(any(
+                "order" in e or "non-increasing" in e
+                for e in g.verify_decomp_invariant(kind, ref_f, swap_f)[1]))
+
+        # Point-level grad exceptions must never swallow decomp_invariant failures.
+        svd_entry = {
+            "cause": "deg grad",
+            "decomp_invariant": "svd",
+            "points": {"1": "mismatch"},
+            "allowed_mismatches": ["lp_grad["],
         }
-        with mock.patch.object(g.platform, "system", return_value="Darwin"), \
-             mock.patch.object(g.platform, "machine", return_value="arm64"):
-            self.assertFalse(g._is_non_darwin_arm64())
-            self.assertIsNone(
-                g.ledger_verdict("points", {"2": "mismatch"}, entry))
-            self.assertIsNotNone(
-                g.ledger_verdict("points", {"1": "mismatch", "2": "mismatch"},
-                                 entry))
-        for sys_name, mach in (("Linux", "aarch64"), ("Linux", "x86_64"),
-                               ("Windows", "AMD64"), ("Darwin", "x86_64")):
-            with mock.patch.object(g.platform, "system", return_value=sys_name), \
-                 mock.patch.object(g.platform, "machine", return_value=mach):
-                self.assertTrue(g._is_non_darwin_arm64(), (sys_name, mach))
-                self.assertIsNone(
-                    g.ledger_verdict("points",
-                                     {"1": "mismatch", "2": "mismatch"}, entry),
-                    (sys_name, mach))
-                self.assertIsNotNone(
-                    g.ledger_verdict("points", {"2": "mismatch"}, entry),
-                    (sys_name, mach))
+        self.assertIsNone(g.ledger_verdict(
+            "points", {"1": "mismatch"}, svd_entry,
+            ["point 1: lp_grad[5] stanli=0 CmdStan=nan rel=nan"]))
+        self.assertIn("REGRESSED", g.ledger_verdict(
+            "points", {"1": "mismatch"}, svd_entry,
+            ["point 1: decomp svd_real.U not unitary (err=1.41)"]))
+
+        # Shared validate_ledger() contract.
+        known = {"m.stan"}
+        self.assertEqual(
+            g.validate_ledger(
+                {"m.stan": {"cause": "ok", "decomp_invariant": "schur"}},
+                known, g.DIVERGES[1:], g.POINT_VERDICTS[2:],
+                valid_points={"0", "1"}, check_cause=True), [])
+        self.assertEqual(
+            g.validate_ledger(
+                {"m.stan": {"cause": "ok", "decomp_invariant": "svd",
+                            "points": {"1": "mismatch"}}},
+                known, g.DIVERGES[1:], g.POINT_VERDICTS[2:],
+                valid_points={"0", "1"}, check_cause=True), [])
+        self.assertTrue(g.validate_ledger(
+            {"m.stan": {"cause": "bad", "decomp_invariant": "bogus"}},
+            known, g.DIVERGES[1:], g.POINT_VERDICTS[2:]))
+        self.assertTrue(g.validate_ledger(
+            {"m.stan": {"cause": "bad", "status": "timeout",
+                        "decomp_invariant": "schur"}},
+            known, g.DIVERGES[1:], g.POINT_VERDICTS[2:]))
 
     def test_untriaged_cause_fails(self):
         entry = {"status": "timeout", "cause": "UNTRIAGED: stanli hangs"}

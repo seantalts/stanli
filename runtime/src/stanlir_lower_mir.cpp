@@ -32,6 +32,8 @@
 #include <stanli/debug_switch.hpp>
 #include <stanli/density_registry.hpp>
 #include <tuple>
+#include "mir_builtin_tuples.hpp"
+
 #include <stanli/function_ref.hpp>
 #include <stanli/function_registry.hpp>
 #include <stanli/int_arith.hpp>
@@ -1945,157 +1947,8 @@ struct RecUdfState {
   std::map<std::string, uint32_t> fn_map;
 };
 
-static bool fun_name_is_lp(const std::string& name) {
-  auto ends = [&](const char* suf) {
-    const size_t n = std::strlen(suf);
-    return name.size() >= n && name.compare(name.size() - n, n, suf) == 0;
-  };
-  return ends("_lp") || ends("_jacobian");
-}
-
-static void collect_udf_calls_expr(
-    const Expr& e,
-    const std::function<void(const std::string&, size_t, const std::string&)>&
-        cb,
-    bool* has_solver) {
-  if (has_solver && mir::higher_order_call(e)) *has_solver = true;
-  if (e.kind == Expr::FunApp && e.fn_lib == Expr::Lib::UserDefined)
-    cb(e.name, e.args.size(), mir::function_key(e));
-  for (const Expr& a : e.args) collect_udf_calls_expr(a, cb, has_solver);
-}
-
-static void collect_udf_calls_stmt(
-    const Stmt& s,
-    const std::function<void(const std::string&, size_t, const std::string&)>&
-        cb,
-    bool* has_target, bool* has_solver) {
-  if (s.kind == Stmt::TargetPE && has_target) *has_target = true;
-  if (s.has_init) collect_udf_calls_expr(s.init, cb, has_solver);
-  for (const Expr& d : s.read_dims) collect_udf_calls_expr(d, cb, has_solver);
-  for (const Expr& i : s.lhs_idx) collect_udf_calls_expr(i, cb, has_solver);
-  collect_udf_calls_expr(s.rhs, cb, has_solver);
-  collect_udf_calls_expr(s.target, cb, has_solver);
-  for (const Expr& a : s.fn_args) collect_udf_calls_expr(a, cb, has_solver);
-  collect_udf_calls_expr(s.lower, cb, has_solver);
-  collect_udf_calls_expr(s.upper, cb, has_solver);
-  collect_udf_calls_expr(s.cond, cb, has_solver);
-  if (auto call = mir::user_defined_statement_call(s))
-    collect_udf_calls_expr(*call, cb, has_solver);
-  for (const Stmt& c : s.body)
-    collect_udf_calls_stmt(c, cb, has_target, has_solver);
-}
-
 static std::shared_ptr<RecUdfState> compute_recursive_udf_sccs(
-    const FunMap* funs) {
-  if (!funs || funs->empty()) return nullptr;
-  std::vector<const mir::FunDef*> nodes;
-  std::map<std::string, size_t> by_key;
-  std::map<std::pair<std::string, size_t>, std::vector<size_t>> by_name_arity;
-  std::set<const mir::FunDef*> seen_ptrs;
-  for (const auto& kv : *funs) {
-    const mir::FunDef* fp = kv.second;
-    if (!fp || !seen_ptrs.insert(fp).second) continue;
-    const size_t idx = nodes.size();
-    nodes.push_back(fp);
-    by_key[mir::function_key(*fp)] = idx;
-    by_name_arity[{fp->name, fp->arg_names.size()}].push_back(idx);
-  }
-  const size_t N = nodes.size();
-  std::vector<std::vector<size_t>> adj(N);
-  std::vector<bool> node_lp(N, false), node_solver(N, false);
-  for (size_t u = 0; u < N; ++u) {
-    const mir::FunDef* fp = nodes[u];
-    bool has_target = fun_name_is_lp(fp->name);
-    bool has_solver = false;
-    auto add_edge = [&](const std::string& name, size_t arity,
-                        const std::string& key) {
-      auto it = by_key.find(key);
-      if (it != by_key.end()) {
-        adj[u].push_back(it->second);
-        return;
-      }
-      auto nit = by_name_arity.find({name, arity});
-      if (nit != by_name_arity.end())
-        for (size_t v : nit->second) adj[u].push_back(v);
-    };
-    for (const Stmt& st : fp->body)
-      collect_udf_calls_stmt(st, add_edge, &has_target, &has_solver);
-    node_lp[u] = has_target;
-    node_solver[u] = has_solver;
-  }
-
-  std::vector<int> index(N, -1), lowlink(N, 0), on_stack(N, 0);
-  std::vector<size_t> st;
-  int next_idx = 0;
-  auto state = std::make_shared<RecUdfState>();
-  std::function<void(size_t)> dfs = [&](size_t u) {
-    index[u] = lowlink[u] = next_idx++;
-    st.push_back(u);
-    on_stack[u] = 1;
-    for (size_t v : adj[u]) {
-      if (index[v] == -1) {
-        dfs(v);
-        lowlink[u] = std::min(lowlink[u], lowlink[v]);
-      } else if (on_stack[v]) {
-        lowlink[u] = std::min(lowlink[u], index[v]);
-      }
-    }
-    if (lowlink[u] == index[u]) {
-      std::vector<size_t> scc;
-      while (true) {
-        const size_t w = st.back();
-        st.pop_back();
-        on_stack[w] = 0;
-        scc.push_back(w);
-        if (w == u) break;
-      }
-      bool is_rec = scc.size() > 1;
-      if (!is_rec) {
-        for (size_t v : adj[u])
-          if (v == u) {
-            is_rec = true;
-            break;
-          }
-      }
-      if (is_rec) {
-        bool any_lp = false;
-        bool any_solver = false;
-        for (size_t w : scc) {
-          any_lp = any_lp || node_lp[w];
-          any_solver = any_solver || node_solver[w];
-        }
-        // Higher-order solver callbacks (ODE/quadrature/algebraic) require
-        // static container shapes; leave SCCs containing them on the existing
-        // compile-time specialization/inlining path.
-        if (!any_solver) {
-          for (size_t w : scc) {
-            state->rec_fns.insert(nodes[w]);
-            if (any_lp) state->lp_fns.insert(nodes[w]);
-          }
-        }
-      }
-    }
-  };
-  for (size_t u = 0; u < N; ++u)
-    if (index[u] == -1) dfs(u);
-  if (state->rec_fns.empty()) return nullptr;
-  bool changed = true;
-  while (changed) {
-    changed = false;
-    for (size_t u = 0; u < N; ++u) {
-      if (state->lp_fns.count(nodes[u]) || !state->rec_fns.count(nodes[u]))
-        continue;
-      for (size_t v : adj[u]) {
-        if (state->lp_fns.count(nodes[v])) {
-          state->lp_fns.insert(nodes[u]);
-          changed = true;
-          break;
-        }
-      }
-    }
-  }
-  return state;
-}
+    const FunMap* funs);
 
 class Lowerer {
  public:
@@ -2360,6 +2213,7 @@ class Lowerer {
   ValueId concat_real_vals(const vector<Val>& parts, bool single_raw);
   ValueId materialize(const Val& x);
   Val complex_linalg(const Expr& e);
+  vector<Val> generate_laplace_options_tuple(const Expr& call);
   vector<Val> laplace_solve_multi(const Expr& call);
   ValueId as_real(const Val& x);
   ValueId as_i1(const Val& x);
@@ -5139,7 +4993,8 @@ void Lowerer::multi_assign(const Stmt& s) {
   vector<Val> values;
   if (call.name == "csr_extract" && call.fn_lib == Expr::Lib::StanLib &&
       call.args.size() == 1) {
-    if (s.fn_args.size() != 3)
+    const auto* tspec = mir::find_builtin_tuple(call.name);
+    if (!tspec || s.fn_args.size() != tspec->result_count)
       refuse("csr_extract returned the wrong number of values");
     if (optional<CsrTriple> csr = extract_csr_expr(call.args[0], call.name)) {
       values = {make_csr_part_val(std::move(csr->w), false),
@@ -5148,33 +5003,15 @@ void Lowerer::multi_assign(const Stmt& s) {
     }
   } else if (call.name == "generate_laplace_options" &&
              call.fn_lib == Expr::Lib::StanLib && call.args.size() == 1) {
-    if (s.fn_args.size() != 6)
+    const auto* tspec = mir::find_builtin_tuple(call.name);
+    if (!tspec || s.fn_args.size() != tspec->result_count)
       refuse("generate_laplace_options returned the wrong number of values");
-    const Val a0 = expr(call.args[0]);
-    Val theta0;
-    if (a0.is_int && a0.scalar()) {
-      if (!a0.known)
-        refuse("generate_laplace_options(int): size must be known");
-      const int64_t n = static_cast<int64_t>(a0.kv[0]);
-      if (n < 0) refuse("generate_laplace_options(int): size must be >= 0");
-      theta0.kind = ViewKind::Vector;
-      theta0.set_raw_len(n);
-      theta0.known = true;
-      theta0.kv.assign((size_t)n, 0.0);
-      if (n > 0)
-        theta0.v = b_.broadcast(b_.constant(0.0), Type::vec((int32_t)n));
-    } else if (!a0.is_int && a0.kind == ViewKind::Vector) {
-      theta0 = a0;
-    } else {
-      refuse("generate_laplace_options: expected int size or vector theta_0");
-    }
-    values = {std::move(theta0),        known_scalar(1.49012e-08, false),
-              known_scalar(500, true),  known_scalar(1, true),
-              known_scalar(1000, true), known_scalar(1, true)};
+    values = generate_laplace_options_tuple(call);
   } else if ((call.name == "laplace_latent_solve" ||
               call.name == "laplace_latent_solve_tol") &&
              call.fn_lib == Expr::Lib::StanLib) {
-    if (s.fn_args.size() != 2)
+    const auto* tspec = mir::find_builtin_tuple(call.name);
+    if (!tspec || s.fn_args.size() != tspec->result_count)
       refuse(call.name + " returned the wrong number of values");
     if (!opts.higher_order) refuse_cat("higher-order call ", call.name);
     values = laplace_solve_multi(call);
@@ -7683,479 +7520,6 @@ Val Lowerer::sub_range(const Val& base, int64_t at, int64_t len, Val shape) {
   return shape;
 }
 
-// Serial reduce_sum: one call of the partial sum over the whole slice, with
-// bounds 1 and size(slice), as CmdStan's serial path does.
-Val Lowerer::reduce_sum(const Expr& e) {
-  if (e.args.size() < 3)
-    refuse(
-        "reduce_sum: expected a partial-sum function, a sliced argument, "
-        "and a grainsize");
-  if (e.args[0].kind != Expr::Var)
-    refuse("reduce_sum: the partial-sum argument is not a function name");
-  if (e.unsized.depth != 0 || e.unsized.leaf != UnsizedLeaf::Real)
-    refuse("reduce_sum: result is not a real");
-  const mir::FunDef& f = lookup_callback_fn(e, "reduce_sum", "partial-sum");
-  if (f.arg_names.size() != e.args.size())
-    refuse("reduce_sum: partial-sum arity does not match the call");
-
-  const Val slice = expr(e.args[1]);
-  if (slice.kind != ViewKind::Array ||
-      (!slice.is_dyn() && slice.static_dims().empty()))
-    refuse("reduce_sum: the sliced argument is not an array");
-  const Val grainsize = expr(e.args[2]);
-  if (!is_int_scalar(grainsize))
-    refuse("reduce_sum: grainsize is not an integer scalar");
-  // The shared arguments are evaluated before the empty-slice return, as
-  // in C++.
-  vector<Val> args{slice, Val{}, Val{}};
-  vector<bool> vars{autodiff(e.args[1]), false, false};
-  for (size_t k = 3; k < e.args.size(); ++k) {
-    args.push_back(expr(e.args[k]));
-    vars.push_back(!args.back().is_int && autodiff(e.args[k]));
-  }
-  const string positive = "reduce_sum grainsize must be positive";
-  if (grainsize.known) {
-    if (grainsize.kv[0] < 1) defer_domain(positive);
-  } else {
-    runtime_if(
-        b_.cmp(CmpOp::Lt, materialize(grainsize), c1()),
-        [&] { defer_domain(positive); }, [] {});
-  }
-  // An _lupdf functor inherits the caller's normalization; an _lpdf one
-  // forces the normalized density.
-  const bool propto = frame().propto && e.args[0].fn_propto;
-  if (propto && opts.refuse_propto)
-    refuse_cat(e.name,
-               ": the terms propto drops depend on autodiff types that "
-               "compile-time evaluation does not know");
-  if (slice.is_dyn()) {
-    const ValueId n_v = b_.dyn_dim(slice.v, 0);
-    const ValueId total = if_one(
-        b_, b_.cmp(CmpOp::Eq, n_v, c0()), [&] { return b_.constant(0.0); },
-        [&] {
-          vector<Val> dargs = args;
-          dargs[1] = make_val(c1(), true);
-          dargs[2] = make_val(n_v, true);
-          check_inline_depth();
-          const optional<Val> out = callee_body(f, dargs, vars, propto);
-          if (!out || !out->scalar() || out->is_int)
-            refuse("reduce_sum: partial sum is not a real");
-          return as_real(*out);
-        });
-    if (opts.reduce_sum.enabled && opts.reduce_sum.thread_safe)
-      reduce_sum_note(e, "dynamic slice runs serially in order");
-    return make_val(total, false);
-  }
-  const int64_t n = slice.static_dims().front();
-  const ReduceSumPolicy& policy = opts.reduce_sum;
-  if (n == 0) {
-    if (policy.enabled && policy.thread_safe)
-      reduce_sum_fallbacks_.push_back("reduce_sum: empty slice");
-    return known_scalar(0.0, false);
-  }
-  if (n > std::numeric_limits<int32_t>::max())
-    refuse("reduce_sum: slice bound exceeds the Stan integer range");
-  if (optional<Val> chunked =
-          parallel_reduce_sum(e, f, args, vars, n, grainsize, propto))
-    return *chunked;
-  args[1] = known_scalar(1, true);
-  args[2] = known_scalar((double)n, true);
-  check_inline_depth();
-  const size_t first_op = m_.num_ops();
-  const optional<Val> out = callee_body(f, args, vars, propto);
-  if (!out || !out->scalar() || out->is_int)
-    refuse("reduce_sum: partial sum is not a real");
-  // A serial compile of a call that has work enough for two chunks says
-  // that threads would split it.
-  if (policy.enabled && policy.thread_safe && policy.threads <= 1 &&
-      reduce_sum_notice_.empty() && at_top_region() &&
-      !observable_effects(f, funs_) &&
-      ops_work_ns(m_, first_op, m_.num_ops()) >=
-          2.0 * double(policy.min_chunk_ns))
-    reduce_sum_notice_ = "reduce_sum over " + to_string(n) +
-                         " elements runs on one thread; threads_per_chain "
-                         "above 1 may split it across cores";
-  return *out;
-}
-
-// The note names the partial-sum function, as the graph lowering's did.
-void Lowerer::reduce_sum_note(const Expr& e, const string& why) {
-  const string note = e.args[0].name + ": " + why;
-  if (std::find(reduce_sum_fallbacks_.begin(), reduce_sum_fallbacks_.end(),
-                note) == reduce_sum_fallbacks_.end())
-    reduce_sum_fallbacks_.push_back(note);
-}
-
-Val Lowerer::chunk_view(const Val& v) const {
-  if (v.is_dyn() || v.known || v.static_len() == 0 || !v.v.valid()) return v;
-  const int64_t at = data_at_of(v.v.v);
-  if (at < 0) return v;
-  Val known = v;
-  known.known = true;
-  known.v = ValueId{};
-  const int64_t len = v.scalar() ? 1 : v.static_len();
-  known.kv.assign(m_.data_pool.begin() + at, m_.data_pool.begin() + at + len);
-  return known;
-}
-
-// The legacy graph lowering's partition and work rule
-// (try_lower_parallel_reduce_sum): reduce_sum_static cuts chunks of exactly
-// the grainsize; reduce_sum cuts parfor_partition's chunks, fewer when the
-// estimated work of a chunk is below policy.min_chunk_ns. Nothing reads the
-// thread count, so every threads_per_chain lowers the same program, and
-// one thread runs the same chunks in order (stanlir_parfor.hpp).
-optional<Val> Lowerer::parallel_reduce_sum(const Expr& e, const mir::FunDef& f,
-                                           const vector<Val>& args,
-                                           const vector<bool>& vars, int64_t n,
-                                           const Val& grainsize, bool propto) {
-  const ReduceSumPolicy& policy = opts.reduce_sum;
-  if (!policy.enabled) return nullopt;
-  const auto decline = [&](const string& why) -> optional<Val> {
-    reduce_sum_note(e, why);
-    return nullopt;
-  };
-  if (!policy.thread_safe) {
-    // Such a build only ever runs one thread per chain.
-    if (policy.threads <= 1) return nullopt;
-    return decline("within-chain workers require a TLS-safe native build");
-  }
-  if (opts.in_write_array || !passes_ || !at_top_region())
-    return decline("retained control-flow or write-array context");
-  if (n <= 1) return decline("slice has at most one element");
-  if (!grainsize.known || grainsize.kv[0] < 1 ||
-      grainsize.kv[0] > std::numeric_limits<int32_t>::max())
-    return decline("grainsize is not a known positive integer");
-  const int64_t grain = (int64_t)grainsize.kv[0];
-  if (observable_effects(f, funs_))
-    return decline("callback has observable effects");
-  if (std::any_of(args.begin(), args.end(),
-                  [](const Val& a) { return a.is_dyn(); }))
-    return decline("dynamic argument runs serially in order");
-
-  // The chunk programs' arguments: known values (data included) become
-  // constants of each chunk; the others are kernel operands, of which each
-  // chunk reads a window.
-  vector<Val> view(args.size());
-  vector<ValueId> operands;
-  vector<Val> inputs;
-  vector<int> operand_of(args.size(), -1);
-  for (size_t k = 0; k < args.size(); ++k) {
-    if (k == 1 || k == 2) continue;
-    view[k] = chunk_view(args[k]);
-    if (view[k].known || (!view[k].scalar() && view[k].static_len() == 0))
-      continue;
-    if (view[k].is_int)
-      return decline("an integer argument is not known at compile time");
-    if (!view[k].v.valid()) return decline("argument has no value");
-    const auto same = std::find(operands.begin(), operands.end(), view[k].v);
-    operand_of[k] = (int)(same - operands.begin());
-    if (same == operands.end()) {
-      operands.push_back(view[k].v);
-      inputs.push_back(view[k]);
-    }
-  }
-  const Val& slice = view[0];
-  const int64_t elem = slice.static_len() / n;
-
-  const bool fixed = e.name == "reduce_sum_static";
-  const auto dynamic_chunks = [&](int64_t cap) {
-    return std::min<int64_t>(parfor_partition(n, grain, cap).chunks,
-                             policy.max_chunks);
-  };
-  int64_t chunks =
-      fixed ? 1 + (n - 1) / grain : dynamic_chunks(kParForMaxChunks);
-  if (chunks <= 1) return decline("grainsize selects one chunk");
-  if (chunks > policy.max_chunks)
-    return decline("partition exceeds reduce_sum_max_chunks");
-
-  struct Chunk {
-    LowerResult r;
-    vector<ReduceSumSpec::Window> windows;
-  };
-  string why;
-  const auto lower_chunk = [&](int64_t c, int64_t total) -> optional<Chunk> {
-    const ParForPartition partition{n, total};
-    const int64_t first = fixed ? c * grain : partition.begin(c);
-    const int64_t last = fixed ? std::min(n, first + grain) : partition.end(c);
-    vector<Val> chunk_args = view;
-    vector<bool> live(args.size(), false);
-    Val& part = chunk_args[0];
-    part.mut_raw_dims()[0] = last - first;
-    part.set_raw_len((last - first) * elem);
-    if (slice.known)
-      part.kv.assign(slice.kv.begin() + first * elem,
-                     slice.kv.begin() + last * elem);
-    chunk_args[1] = known_scalar((double)(first + 1), true);
-    chunk_args[2] = known_scalar((double)last, true);
-    Chunk out;
-    int64_t at = 0;
-    for (size_t k = 0; k < args.size(); ++k) {
-      if (operand_of[k] < 0) continue;
-      const Val& a = chunk_args[k];
-      const int64_t len = a.scalar() ? 1 : a.static_len();
-      if (len == 0) continue;
-      live[k] = true;
-      out.windows.push_back(
-          {operand_of[k], k == 0 ? first * elem : 0, len, at, (bool)vars[k]});
-      at += len;
-    }
-    out.r =
-        lower_reduce_chunk(funs_, f, chunk_args, live, vars, propto,
-                           pullback_depth_ > 0, *passes_, opts.higher_order);
-    if (!out.r.ok) {
-      why = out.r.why;
-      return nullopt;
-    }
-    return out;
-  };
-  optional<Chunk> first_chunk = lower_chunk(0, chunks);
-  if (!first_chunk) return decline("child lowering: " + why);
-  if (policy.min_chunk_ns > 0) {
-    const double min_ns = double(policy.min_chunk_ns);
-    const double chunk_ns = program_work_ns(*first_chunk->r.program);
-    const int64_t affordable =
-        fixed ? (chunk_ns >= min_ns ? chunks : 0)
-              : std::min<int64_t>(chunks, int64_t(chunk_ns * chunks / min_ns));
-    if (affordable < 2)
-      return decline("estimated work is below the dispatch cost (" +
-                     to_string(int64_t(chunk_ns * chunks / 1000)) +
-                     " us for the slice)");
-    // Fewer, longer chunks for cheap work, but none longer than
-    // kParForMaxChunkLen.
-    const int64_t affordable_chunks =
-        fixed ? chunks : dynamic_chunks(affordable);
-    if (affordable_chunks != chunks) {
-      chunks = affordable_chunks;
-      first_chunk = lower_chunk(0, chunks);
-      if (!first_chunk) return decline("child lowering: " + why);
-    }
-  }
-  auto spec = std::make_shared<ReduceSumSpec>();
-  vector<bool> active(operands.size(), false);
-  const auto add_child = [&](Chunk& chunk) {
-    ReduceSumSpec::Child child;
-    child.program = chunk.r.program;
-    for (const auto& w : chunk.windows) {
-      if (w.active) active[(size_t)w.input] = true;
-      child.windows.push_back(w);
-    }
-    spec->children.push_back(std::move(child));
-  };
-  add_child(*first_chunk);
-  for (int64_t c = 1; c < chunks; ++c) {
-    optional<Chunk> chunk = lower_chunk(c, chunks);
-    if (!chunk) return decline("child lowering: " + why);
-    add_child(*chunk);
-  }
-
-  // At most six operands: the first ones pack into one vector.
-  if (inputs.size() > 6) {
-    const size_t packed = inputs.size() - 5;
-    vector<int64_t> offset(packed, 0);
-    vector<ValueId> parts;
-    int64_t len = 0;
-    bool any = false;
-    for (size_t k = 0; k < packed; ++k) {
-      offset[k] = len;
-      len += inputs[k].scalar() ? 1 : inputs[k].static_len();
-      parts.push_back(inputs[k].v);
-      any = any || active[k];
-    }
-    Val joined = make_vec_val(ViewKind::Vector, len);
-    joined.v = b_.concat(parts);
-    for (auto& child : spec->children)
-      for (auto& w : child.windows) {
-        if ((size_t)w.input < packed) {
-          w.offset += offset[(size_t)w.input];
-          w.input = 0;
-        } else {
-          w.input -= (int)packed - 1;
-        }
-      }
-    inputs.erase(inputs.begin(), inputs.begin() + (ptrdiff_t)packed);
-    inputs.insert(inputs.begin(), joined);
-    vector<bool> kept{any};
-    kept.insert(kept.end(), active.begin() + (ptrdiff_t)packed, active.end());
-    active = std::move(kept);
-  }
-  uint8_t mask = ad_mask_of(active);
-  reduce_sum_chunks_.push_back(chunks);
-  if (policy.threads <= 1 && reduce_sum_notice_.empty())
-    reduce_sum_notice_ =
-        "reduce_sum over " + to_string(n) + " elements runs its " +
-        to_string(chunks) +
-        " chunks on one thread; threads_per_chain above 1 may run them "
-        "across cores with the same results";
-  return kernel(OP_REDUCE_SUM, inputs, known_scalar(0.0, false), 0, mask, {},
-                e.name, std::move(spec));
-}
-
-Val Lowerer::map_rect(const Expr& e) {
-  if (e.args.size() != 5)
-    refuse(
-        "map_rect: expected function, shared parameters, job parameters, "
-        "real data, and integer data");
-  if (e.args[0].kind != Expr::Var)
-    refuse("map_rect: callback argument is not a function name");
-  if (e.unsized.depth != 0 || e.unsized.leaf != UnsizedLeaf::Vector)
-    refuse("map_rect: result is not a vector");
-  const mir::FunDef& f = lookup_callback_fn(e, "map_rect", "callback");
-  if (f.arg_names.size() != 4)
-    refuse("map_rect: callback arity does not match the call");
-
-  const Val shared = expr(e.args[1]);
-  const Val jobs = expr(e.args[2]);
-  const Val real_data = expr(e.args[3]);
-  const Val ints = expr(e.args[4]);
-  if (shared.kind != ViewKind::Vector)
-    refuse("map_rect: shared parameters are not a vector");
-  if (jobs.kind != ViewKind::Array || jobs.leaf != ViewKind::Vector)
-    refuse("map_rect: job parameters are not an array of vectors");
-  if (real_data.kind != ViewKind::Array || real_data.leaf != ViewKind::Flat)
-    refuse("map_rect: real data are not a two-dimensional array");
-  if (!ints.is_int || ints.kind != ViewKind::Array ||
-      e.args[4].unsized.depth != 2)
-    refuse("map_rect: integer data are not a two-dimensional array");
-  if (jobs.is_dyn() || real_data.is_dyn() || ints.is_dyn()) {
-    const Val jd = to_dyn(jobs, 2, Elem::F64);
-    const Val rd = to_dyn(real_data, 2, Elem::F64);
-    const Val id = to_dyn(ints, 2, Elem::I32);
-    const ValueId n = b_.dyn_dim(jd.v, 0);
-    reject_if_args(b_, b_.cmp(CmpOp::Ne, n, b_.dyn_dim(rd.v, 0)),
-                   MessageError::InvalidArgument,
-                   {"map_rect: job parameters and real data sizes mismatch"});
-    reject_if_args(b_, b_.cmp(CmpOp::Ne, n, b_.dyn_dim(id.v, 0)),
-                   MessageError::InvalidArgument,
-                   {"map_rect: job parameters and int data sizes mismatch"});
-    const bool shared_var = autodiff(e.args[1]);
-    const bool jobs_var = autodiff(e.args[2]);
-    const ValueId acc0 =
-        b_.dyn_alloc({c0()}, Elem::F64, DynInitKind::Zero, ValueId{}, false);
-    const ValueId res = dyn_1d_loop(b_, acc0, n, [&](ValueId j, ValueId acc) {
-      const ValueId j1 = i32_add(b_, j, c1());
-      Expr j_idx;
-      j_idx.kind = Expr::IndexSingle;
-      j_idx.args.push_back(make_temp_var_expr("__mr_j", true, false, false));
-      TempBindingGuard guard(*this);
-      guard.bind("__mr_j", Binding{make_val(j1, true), false}, false);
-      const optional<Val> j_arg = try_dyn_indexed(jd, {j_idx});
-      const optional<Val> r_arg = try_dyn_indexed(rd, {j_idx});
-      const optional<Val> i_arg = try_dyn_indexed(id, {j_idx});
-      if (!j_arg || !r_arg || !i_arg)
-        refuse("map_rect: failed to slice dynamic shard");
-      check_inline_depth();
-      const optional<Val> out =
-          callee_body(f, {shared, *j_arg, *r_arg, *i_arg},
-                      {shared_var, jobs_var, false, false}, frame().propto);
-      if (!out || out->kind != ViewKind::Vector)
-        refuse("map_rect: callback result is not a vector");
-      const Val sv = to_dyn(to_real(*out), 1, Elem::F64);
-      const ValueId cur_n = b_.dyn_dim(acc, 0);
-      const ValueId add_n = b_.dyn_dim(sv.v, 0);
-      const ValueId new_n = i32_add(b_, cur_n, add_n);
-      ValueId next =
-          b_.dyn_alloc({new_n}, Elem::F64, DynInitKind::Zero, ValueId{}, false);
-      next = dyn_1d_loop(b_, next, cur_n, [&](ValueId k, ValueId a) {
-        return b_.dyn_store(a, {k}, b_.dyn_load(acc, {k}));
-      });
-      next = dyn_1d_loop(b_, next, add_n, [&](ValueId k, ValueId a) {
-        return b_.dyn_store(a, {i32_add(b_, cur_n, k)}, b_.dyn_load(sv.v, {k}));
-      });
-      return next;
-    });
-    return make_dyn_val(res, ViewKind::Vector, ViewKind::Flat, 1, false, 0);
-  }
-  const vector<int64_t> job_dims = array_dims(jobs);
-  const vector<int64_t> real_dims = array_dims(real_data);
-  if (job_dims.size() != 2)
-    refuse("map_rect: job parameters are not an array of vectors");
-  if (real_dims.size() != 2)
-    refuse("map_rect: real data are not a two-dimensional array");
-  const vector<int64_t> int_dims = array_dims(ints);
-  const int64_t n = job_dims[0];
-  // A stored integer array may omit a trailing singleton dimension; the
-  // value count recovers it.
-  const int64_t int_width =
-      int_dims.size() == 2
-          ? int_dims[1]
-          : (ints.known && n != 0 ? (int64_t)ints.kv.size() / n : 0);
-  if (n != real_dims[0] || (int_dims.size() == 2 && n != int_dims[0]) ||
-      (ints.known && (int64_t)ints.kv.size() != n * int_width))
-    refuse("map_rect: job parameters and job data sizes do not match");
-  const int64_t job_width = job_dims[1];
-  const int64_t real_width = real_dims[1];
-
-  const auto append_dyn_vec = [&](ValueId acc, const Val& chunk) {
-    const Val sv = to_dyn(to_real(chunk), 1, Elem::F64);
-    const ValueId cur_n = b_.dyn_dim(acc, 0);
-    const ValueId add_n = b_.dyn_dim(sv.v, 0);
-    const ValueId new_n = i32_add(b_, cur_n, add_n);
-    ValueId next =
-        b_.dyn_alloc({new_n}, Elem::F64, DynInitKind::Zero, ValueId{}, false);
-    next = dyn_1d_loop(b_, next, cur_n, [&](ValueId k, ValueId a) {
-      return b_.dyn_store(a, {k}, b_.dyn_load(acc, {k}));
-    });
-    next = dyn_1d_loop(b_, next, add_n, [&](ValueId k, ValueId a) {
-      return b_.dyn_store(a, {i32_add(b_, cur_n, k)}, b_.dyn_load(sv.v, {k}));
-    });
-    return next;
-  };
-  const bool shared_var = autodiff(e.args[1]);
-  const bool jobs_var = autodiff(e.args[2]);
-  vector<Val> outs;
-  outs.reserve((size_t)n);
-  bool any_dyn_out = false;
-  for (int64_t job = 0; job < n; ++job) {
-    Val job_shape;
-    job_shape.kind = ViewKind::Vector;
-    Val real_shape;
-    real_shape.kind = ViewKind::Array;
-    real_shape.set_raw_dims({real_width});
-    vector<Val> args{
-        shared, sub_range(jobs, job * job_width, job_width, job_shape),
-        sub_range(real_data, job * real_width, real_width, real_shape)};
-    // Arrays are stored outer-major, so one job's integers are contiguous.
-    if (ints.known) {
-      vector<long> row(ints.kv.begin() + job * int_width,
-                       ints.kv.begin() + (job + 1) * int_width);
-      args.push_back(known_int_array(row, {int_width}));
-    } else {
-      Val int_shape;
-      int_shape.kind = ViewKind::Array;
-      int_shape.set_raw_dims({int_width});
-      int_shape.is_int = true;
-      args.push_back(sub_range(ints, job * int_width, int_width, int_shape));
-    }
-    check_inline_depth();
-    const optional<Val> out = callee_body(
-        f, args, {shared_var, jobs_var, false, false}, frame().propto);
-    if (!out || out->kind != ViewKind::Vector)
-      refuse("map_rect: callback result is not a vector");
-    if (out->is_dyn()) any_dyn_out = true;
-    outs.push_back(*out);
-  }
-  if (any_dyn_out) {
-    ValueId acc =
-        b_.dyn_alloc({c0()}, Elem::F64, DynInitKind::Zero, ValueId{}, false);
-    for (const Val& out : outs) acc = append_dyn_vec(acc, out);
-    return make_dyn_val(acc, ViewKind::Vector, ViewKind::Flat, 1, false, 0);
-  }
-  vector<ValueId> parts;
-  int64_t total = 0;
-  for (const Val& out : outs) {
-    if (out.static_len() == 0) continue;
-    parts.push_back(as_real(out));
-    total += out.static_len();
-  }
-  Val r = make_vec_val(ViewKind::Vector, total);
-  if (total == 0) {
-    r.known = true;
-    return r;
-  }
-  r.v = parts.size() == 1 ? parts[0] : b_.concat(parts);
-  return r;
-}
-
 optional<Val> Lowerer::ranged_reduction(const Expr& e) {
   if (e.fn_lib != Expr::Lib::StanLib || e.args.size() != 1) return nullopt;
   const string& name = e.name;
@@ -9784,8 +9148,7 @@ ValueId prune_additive_terms(Module& m, Builder& b, size_t start_op,
       if (eff) return;
       const Op op = m.op(oi);
       if ((op.flags & (kEffect | kKeepUnread | kMayThrow)) != 0 ||
-          (op_traits(op.kind).traits & (kTraitSideEffect | kTraitMayThrow)) !=
-              0) {
+          op_is_effect_or_throw(op.kind)) {
         eff = true;
         return;
       }
@@ -10393,474 +9756,6 @@ Val Lowerer::make_rec_param_val(ValueId dv, const Type& t,
   }
   return make_dyn_val(dv, ekind, eleaf, t.rank, t.elem == Elem::I32,
                       ekind == ViewKind::Array ? t.rank : 0);
-}
-
-optional<Val> Lowerer::try_recursive_udf_call(const Expr& e,
-                                              const mir::FunDef& f,
-                                              bool void_call) {
-  if (in_prepare_data_) return nullopt;
-  if (!rec_udfs_checked_) {
-    rec_udfs_checked_ = true;
-    if (!rec_udfs_) rec_udfs_ = compute_recursive_udf_sccs(funs_);
-  }
-  if (!rec_udfs_ || !rec_udfs_->rec_fns.count(&f)) return nullopt;
-  if (f.vjp_fn() || f.grad_fn())
-    refuse_cat(f.name, ": @vjp/@grad is unsupported on recursive UDFs");
-  if (f.results.size() > 1)
-    refuse_cat(f.name, ": tuple return is unsupported on recursive UDFs");
-  if (f.arg_names.size() != e.args.size())
-    refuse_cat("call of ", f.name, " with the wrong number of arguments");
-
-  const bool propto = frame().propto && mir::inherits_propto(e);
-  vector<Type> param_types;
-  vector<ValueId> arg_ids;
-  vector<bool> vars;
-  param_types.reserve(e.args.size());
-  arg_ids.reserve(e.args.size());
-  vars.reserve(e.args.size());
-  std::string sig_key = mir::function_key(f);
-  sig_key += propto ? "|p1|" : "|p0|";
-
-  for (size_t k = 0; k < e.args.size(); ++k) {
-    const Expr& a = e.args[k];
-    Val av = expr(a);
-    const mir::UnsizedView& view = f.arg_views[k];
-    const Type pt = canonical_rec_view_type(view);
-    const bool act = pt.elem != Elem::I32 && autodiff(a);
-    ValueId aid;
-    if (pt.is_dyn()) {
-      Val dv = to_dyn(av, pt.rank, pt.elem);
-      aid = dv.v;
-    } else if (pt.elem == Elem::I32) {
-      aid = av.known ? b_.constant_i32(static_cast<int32_t>(av.kv[0]))
-                     : materialize(av);
-    } else {
-      av = to_real(av);
-      aid = av.known ? b_.constant(av.kv[0]) : materialize(av);
-    }
-    param_types.push_back(pt);
-    arg_ids.push_back(aid);
-    vars.push_back(act);
-    sig_key += (act ? '1' : '0');
-    sig_key += ':';
-    sig_key += std::to_string(static_cast<int>(pt.elem));
-    sig_key += ':';
-    sig_key += std::to_string(pt.rank);
-    sig_key += ':';
-    sig_key += std::to_string(pt.has(kMatrixLeaf) ? 1 : 0);
-    sig_key += ';';
-  }
-
-  vector<Type> out_types;
-  if (!f.results.empty())
-    out_types.push_back(canonical_rec_view_type(f.results[0]));
-
-  uint32_t ufn = kNone;
-  auto it = rec_udfs_->fn_map.find(sig_key);
-  if (it != rec_udfs_->fn_map.end() && it->second < m_.functions.size() &&
-      m_.functions[it->second].callable_udf) {
-    ufn = it->second;
-  } else {
-    Lowerer sub(m_, funs_);
-    sub.opts = opts;
-    sub.rec_udfs_ = rec_udfs_;
-    sub.rec_udfs_checked_ = true;
-    sub.whole_model_ = false;
-    sub.begin(FunctionRole::LogProb);
-    ufn = sub.fn_;
-    m_.functions[ufn].callable_udf = true;
-    rec_udfs_->fn_map[sig_key] = ufn;
-
-    try {
-      vector<Val> pvals;
-      pvals.reserve(param_types.size());
-      for (size_t k = 0; k < param_types.size(); ++k) {
-        const Type& pt = param_types[k];
-        const bool act = vars[k];
-        const ValueId pv = sub.b_.param(pt, act, act);
-        pvals.push_back(sub.make_rec_param_val(pv, pt, f.arg_views[k]));
-      }
-      optional<Val> out = sub.function_body(f, pvals, vars, propto);
-      if (!out_types.empty()) {
-        if (!out) refuse_cat(f.name, " returned no value");
-        const Type& rt = out_types[0];
-        ValueId rv;
-        if (rt.is_dyn()) {
-          rv = sub.to_dyn(rt.elem == Elem::I32 ? *out : sub.to_real(*out),
-                          rt.rank, rt.elem)
-                   .v;
-        } else if (rt.elem == Elem::I32) {
-          rv = out->known
-                   ? sub.b_.constant_i32(static_cast<int32_t>(out->kv[0]))
-                   : sub.materialize(*out);
-        } else {
-          Val rr = sub.to_real(*out);
-          rv = rr.known ? sub.b_.constant(rr.kv[0]) : sub.materialize(rr);
-        }
-        sub.b_.set_results({rv});
-      } else {
-        sub.b_.set_results({});
-      }
-    } catch (...) {
-      rec_udfs_->fn_map.erase(sig_key);
-      throw;
-    }
-  }
-
-  vector<ValueId> outs;
-  outs.reserve(out_types.size());
-  for (const Type& rt : out_types) outs.push_back(b_.new_value(rt));
-  const bool is_lp = rec_udfs_->lp_fns.count(&f) != 0;
-  const uint8_t law = is_lp ? kCallUdfLp : 0;
-  b_.emit(OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::Forward), arg_ids,
-          outs, ufn, law, kEffect | kMayThrow);
-  if (void_call || outs.empty()) return known_scalar(0, true);
-  return make_rec_param_val(outs[0], out_types[0], f.results[0]);
-}
-
-Val Lowerer::user_call(const Expr& e, const mir::FunDef& f, bool void_call) {
-  if (optional<Val> rec = try_recursive_udf_call(e, f, void_call)) return *rec;
-  if (f.arg_names.size() != e.args.size())
-    refuse_cat("call of ", f.name, " with the wrong number of arguments");
-  check_inline_depth();
-  vector<Val> args;
-  vector<bool> vars;
-  std::map<string, Expr> formal_exprs;
-  for (size_t k = 0; k < e.args.size(); ++k) {
-    const Expr& a = e.args[k];
-    args.push_back(expr(a));
-    vars.push_back(!args.back().is_int && autodiff(a));
-    // A data actual: a data name, or an expression of the caller's data
-    // formals (`2 * c` where c is one), which literalize_locals rewrites
-    // into data names.
-    if (a.data_only || !autodiff(a)) {
-      Expr literal = a;
-      if (literalize_locals(&literal))
-        formal_exprs.emplace(f.arg_names[k], std::move(literal));
-    }
-  }
-  pending_formal_exprs_ = std::move(formal_exprs);
-  const bool propto = frame().propto && mir::inherits_propto(e);
-  const bool any_var =
-      std::any_of(vars.begin(), vars.end(), [](bool v) { return v; });
-  optional<mir::FunDef> check_only;
-  if (stdlib_depth_ > 0 && propto && !any_var && !void_call && !f.grad_fn())
-    check_only = mir::density_check_only_prefix(f);
-  // A @vectorize density with propto runs its lowered SSA body through
-  // prune_additive_terms to drop additive terms that read no autodiff argument
-  // while preserving non-finite support guards and throwing/side-effect checks.
-  const bool prune_user = !check_only && propto && e.fn_propto &&
-                          stdlib_depth_ == 0 && mir::propto_user_density(f) &&
-                          vars.size() <= 32;
-  const size_t start_op = m_.region(b_.current_region()).ops.size();
-  bool used_custom = false;
-  optional<Val> out =
-      eval_function_with_vjp(f, args, vars, propto, check_only, &used_custom);
-  if (!used_custom && prune_user && !void_call && out)
-    prune_propto_scalar(start_op, args, vars, &*out);
-  if (void_call) return known_scalar(0, true);
-  if (!out) refuse_cat(f.name, " returned no value");
-  return *out;
-}
-
-Val Lowerer::grad_call(const mir::FunDef& f, const string& vg_name,
-                       const vector<Val>& args, const vector<bool>& vars,
-                       bool propto) {
-  // stanc3's rule: the arguments that are neither data nor integers take a
-  // partial, and vg returns the value and then one partial per such
-  // argument, in order.
-  bool any_var = false;
-  const vector<size_t> diff = collect_diff_args(f, vars, &any_var);
-  const mir::FunDef* vg = find_matching_fun(*funs_, vg_name, f.arg_views);
-  if (vg == nullptr || vg->results.size() != 1 + diff.size())
-    refuse_cat(f.name, ": no definition of its @grad function ", vg_name,
-               " takes these argument types");
-  // The derivative leaves through the CustomVjp. write_array, a call inside
-  // a @vjp primal or pullback (pullback_depth_), and a call with no active
-  // argument need only the value. So does a user function in a solver
-  // callback, whose reverse sweeps then differentiate vg's value, as
-  // CmdStan does (a user @vjp is refused there).
-  const bool pullback =
-      any_var && !opts.in_write_array && pullback_depth_ == 0 &&
-      !(m_.functions[fn_].role == FunctionRole::Callback && stdlib_depth_ == 0);
-  // vg's formals may have other names than f's.
-  std::map<string, Expr> formal_exprs;
-  for (size_t k = 0; k < f.arg_names.size(); ++k) {
-    auto it = pending_formal_exprs_.find(f.arg_names[k]);
-    if (it != pending_formal_exprs_.end())
-      formal_exprs.emplace(vg->arg_names[k], std::move(it->second));
-  }
-  pending_formal_exprs_ = std::move(formal_exprs);
-  {
-    const DepthGuard depth(pullback_depth_, pullback);
-    const uint32_t first = (uint32_t)m_.num_ops();
-    function_body(*vg, args, vars, propto);
-    grad_values_.bodies.emplace_back(first, (uint32_t)m_.num_ops());
-  }
-  vector<Val> out = results_;
-  if (out.size() != 1 + diff.size())
-    refuse_cat(vg_name, ", the @grad function of ", f.name,
-               ", returned no tuple");
-  if (out[0].is_int) refuse_cat(f.name, ": @grad of an integer result");
-  const auto lowered = [](const Val& v) { return !v.known && v.v.valid(); };
-  if (lowered(out[0])) grad_values_.values.push_back(out[0].v);
-  for (size_t j = 1; j < out.size(); ++j)
-    if (lowered(out[j])) grad_values_.partials.push_back(out[j].v);
-  if (!pullback) return out[0];
-
-  // The CustomVjp takes only the active arguments, and its pullback
-  // captures only their partials. An inactive argument gets no adjoint, and
-  // the CustomVjp does not read it: an argument that nothing else reads is
-  // then unread, and its checks still run (mark_unread_ops).
-  const ValueId z = materialize(out[0]);
-  vector<ValueId> ins, partial;
-  for (size_t j = 0; j < diff.size(); ++j) {
-    if (!vars[diff[j]]) continue;
-    ValueId x = materialize(args[diff[j]]);
-    if (m_.type(x).elem != Elem::F64) x = to_f64(b_, x);
-    ins.push_back(x);
-    partial.push_back(materialize(out[1 + j]));
-  }
-  const RegionId parent = b_.current_region();
-  const RegionId pr = begin_region(b_);
-  Type t = m_.type(z);
-  t.flags = 0;
-  const ValueId dy = b_.new_value(t);
-  m_.region(pr).args.push_back(dy);
-  b_.set_region(pr);
-  // Each adjoint is dy * p, except that dy = 0 gives 0 whatever p is (no
-  // NaN from 0 * inf): the gradient does not depend on whether the passes
-  // removed a call whose value nothing reads.
-  vector<ValueId> dx;
-  const ValueId zero = b_.constant(0.0);
-  for (const ValueId p : partial) {
-    // A 0-element container partial keeps its empty shape (wider() would
-    // otherwise widen an empty tensor against the scalar 0.0 / dy).
-    if (m_.type(p).size() == 0) {
-      dx.push_back(m_.type(p).elem == Elem::F64 ? p : to_f64(b_, p));
-      continue;
-    }
-    const ValueId product = b_.binary(BinaryOp::Mul, dy, p);
-    const ValueId dy_zero = b_.cmp(CmpOp::Eq, dy, zero);
-    dx.push_back(b_.select(dy_zero, zero, product));
-  }
-  b_.emit(OpKind::Yield, 0, dx, {});
-  b_.set_region(parent);
-  const uint32_t n_active = (uint32_t)ins.size();
-  ins.push_back(z);
-  t.flags = kStaticVar;
-  const ValueId y = b_.new_value(t);
-  b_.emit(OpKind::CustomVjp, 0, ins, {y}, n_active, 0, 0, 1, pr);
-  return with_value(out[0], y);
-}
-
-optional<Val> Lowerer::custom_vjp_call(const mir::FunDef& f,
-                                       const vector<Val>& args,
-                                       const vector<bool>& vars, bool propto) {
-  if (const string* vg_name = f.grad_fn())
-    return grad_call(f, *vg_name, args, vars, propto);
-  const string* g_name = f.vjp_fn();
-  // write_array and a pullback take no derivative, so the primal alone
-  // serves; so does a primal that another primal calls, whose results no
-  // derivative leaves.
-  if (g_name == nullptr || opts.in_write_array || pullback_depth_ > 0 ||
-      f.results.empty())
-    return nullopt;
-  // A primal that adds to target or to the Jacobian would have those terms
-  // differentiated through its body, while its result takes the pullback.
-  const auto ends_with = [&](string_view suffix) {
-    return f.name.size() >= suffix.size() &&
-           string_view(f.name).substr(f.name.size() - suffix.size()) == suffix;
-  };
-  if (ends_with("_lp") || ends_with("_jacobian"))
-    refuse_cat("@vjp function '", f.name,
-               "' adds to target or to the Jacobian, which a pullback cannot "
-               "differentiate");
-  // stanc3's rule: the arguments that are neither data nor integers take
-  // an adjoint, and g returns one per such argument, in order.
-  bool any_var = false;
-  const vector<size_t> diff = collect_diff_args(f, vars, &any_var);
-  if (!any_var) return nullopt;
-  // A user @vjp stays refused in a solver callback. A stdlib density that
-  // reaches @vjp (normal_lcdf, std_normal_lcdf) is inlined there like any
-  // other call, and the callback's reverse sweeps run its pullback, so it
-  // keeps Stan Math's derivative (test_stdlib_custom_vjp's ODE case).
-  if (m_.functions[fn_].role == FunctionRole::Callback && stdlib_depth_ == 0 &&
-      callback_values_only_)
-    return nullopt;
-  vector<mir::UnsizedView> g_views = f.arg_views;
-  g_views.insert(g_views.end(), f.results.begin(), f.results.end());
-  g_views.insert(g_views.end(), f.results.begin(), f.results.end());
-  const mir::FunDef* g = find_matching_fun(*funs_, *g_name, g_views);
-  if (g == nullptr || g->results.size() != diff.size())
-    refuse_cat(f.name, ": no definition of its @vjp function ", *g_name,
-               " takes these argument types");
-
-  // The primal, inline: its values, which the model reads, and no
-  // derivative (the CustomVjp's activity starts at its arguments). It keeps
-  // the formal expressions that user_call found, as a plain call would.
-  // A @vjp call inside it takes no pullback: no derivative leaves z.
-  const auto collect_fn_results = [&](const mir::FunDef& fn,
-                                      const optional<Val>& ret) {
-    if (fn.results.size() > 1) return results_;
-    if (!ret) refuse_cat(fn.name, " returned no value");
-    return vector<Val>{*ret};
-  };
-  optional<Val> primal;
-  {
-    const DepthGuard depth(pullback_depth_);
-    primal = function_body(f, args, vars, propto);
-  }
-  const vector<Val> z = collect_fn_results(f, primal);
-  vector<ValueId> zv;
-  for (const Val& v : z) {
-    if (v.is_int) refuse_cat(f.name, ": @vjp of an integer result");
-    zv.push_back(materialize(v));
-  }
-
-  // The pullback: g(args..., z..., dy...) over the outputs' adjoints, as
-  // plain values.
-  const RegionId parent = b_.current_region();
-  const RegionId pr = begin_region(b_);
-  vector<Val> g_args = args;
-  for (const Val& v : z) g_args.push_back(with_value(v, materialize(v)));
-  for (size_t k = 0; k < z.size(); ++k) {
-    Type t = m_.type(zv[k]);
-    t.flags = 0;
-    const ValueId dy = b_.new_value(t);
-    m_.region(pr).args.push_back(dy);
-    g_args.push_back(with_value(z[k], dy));
-  }
-  b_.set_region(pr);
-  optional<Val> g_out;
-  {
-    const DepthGuard depth(pullback_depth_);
-    pending_formal_exprs_.clear();
-    g_out =
-        function_body(*g, g_args, vector<bool>(g_args.size(), false), false);
-  }
-  const vector<Val> dx = collect_fn_results(*g, g_out);
-  vector<ValueId> dxv;
-  for (const Val& v : dx) dxv.push_back(materialize(v));
-  b_.emit(OpKind::Yield, 0, dxv, {});
-  b_.set_region(parent);
-  // The reverse sweep runs the pullback once for each gradient: it may
-  // compute, and nothing else.
-  vector<RegionId> stack{pr};
-  while (!stack.empty()) {
-    const RegionId cur = stack.back();
-    stack.pop_back();
-    for (OpId oi : m_.region(cur).ops) {
-      const Op op = m_.op(oi);
-      if (op_traits(op.kind).traits & kTraitSideEffect)
-        refuse(*g_name + ", the @vjp function of " + f.name + ", may " +
-               (op.kind == OpKind::Print ? "print" : "raise an error") +
-               " for this model's data, and a pullback cannot");
-      for (int k = 0; k < op.n_regions; ++k) stack.push_back(op.region_id(k));
-    }
-  }
-
-  // An int actual of a real formal (`f(2, theta)`, an int array for a real
-  // array) takes its adjoint as a real.
-  vector<ValueId> ins;
-  for (size_t k : diff) {
-    ValueId x = materialize(args[k]);
-    if (m_.type(x).elem != Elem::F64) x = to_f64(b_, x);
-    ins.push_back(x);
-  }
-  ins.insert(ins.end(), zv.begin(), zv.end());
-  vector<ValueId> outs;
-  vector<Val> ys;
-  for (size_t k = 0; k < z.size(); ++k) {
-    Type t = m_.type(zv[k]);
-    t.flags = kStaticVar;
-    outs.push_back(b_.new_value(t));
-    ys.push_back(with_value(z[k], outs.back()));
-  }
-  b_.emit(OpKind::CustomVjp, 0, ins, outs, (uint32_t)diff.size(), 0, 0, 1, pr);
-  if (f.results.size() > 1) results_ = ys;
-  return ys.front();
-}
-
-void Lowerer::lower_body_with_seeding(const mir::FunDef& f, size_t scope_base) {
-  OpenSnapshot snap{*this, std::make_unique<LoopSnapshot>(take_snapshot())};
-  ++open_snapshots_;
-  vector<optional<Val>> seeded(f.results.size());
-  while (true) {
-    for (size_t k = 0; k < seeded.size(); ++k)
-      if (seeded[k]) bind(result_key(k), filler(*seeded[k]), false);
-    try {
-      stmts(f.body);
-      break;
-    } catch (const SeedResult& sr) {
-      if (!snap.at || sr.scope_base != scope_base) throw;
-      bool progressed = false;
-      for (const auto& [slot, shape] : sr.seeds) {
-        if (slot >= seeded.size() || seeded[slot].has_value())
-          refuse_cat("could not determine return shape of ", f.name);
-        seeded[slot] = shape;
-        progressed = true;
-      }
-      if (!progressed)
-        refuse_cat("could not determine return shape of ", f.name);
-      restore_snapshot(*snap.at);
-    }
-  }
-}
-
-optional<Val> Lowerer::function_body(const mir::FunDef& f,
-                                     const vector<Val>& args,
-                                     const vector<bool>& arg_var, bool propto,
-                                     const Val* result) {
-  ActiveUdfGuard active_udf(active_udfs_, f);
-  Frame fr;
-  fr.scope_base = scopes_.size();
-  fr.typed = true;
-  fr.locals = false;
-  fr.formal_exprs = std::move(pending_formal_exprs_);
-  pending_formal_exprs_.clear();
-  for (size_t k = 0; k < f.arg_names.size(); ++k) {
-    fr.formals[f.arg_names[k]] = arg_var[k];
-    fr.locals = fr.locals || arg_var[k];
-  }
-  fr.propto = propto;
-  if (!f.results.empty()) fr.result_view = f.results[0];
-  fr.result_views = f.results;
-  frames_.push_back(fr);
-  push_scope();
-  for (size_t k = 0; k < f.arg_names.size(); ++k)
-    bind(f.arg_names[k], args[k], arg_var[k]);
-  bind(kReturn, known_scalar(0, true), false);
-  for (size_t k = 0; k < f.results.size(); ++k) {
-    const mir::UnsizedView& view = f.results[k];
-    if (view.depth == 0 &&
-        (view.leaf == UnsizedLeaf::Real || view.leaf == UnsizedLeaf::Int))
-      bind(result_key(k),
-           filler(known_scalar(0, view.leaf == UnsizedLeaf::Int)), false);
-    else if (k == 0 && result && f.results.size() == 1) {
-      bind(kResult, filler(*result), false);
-      frames_.back().seeded_region = b_.current_region();
-    }
-  }
-  bool need_seed_snap = false;
-  for (size_t k = 0; k < f.results.size(); ++k)
-    if (!find_local(result_key(k))) need_seed_snap = true;
-  if (!need_seed_snap)
-    stmts(f.body);
-  else
-    lower_body_with_seeding(f, fr.scope_base);
-  optional<Val> out;
-  if (const Binding* r = find_local(kResult)) out = r->val;
-  results_.clear();
-  for (size_t k = 0; f.results.size() > 1 && k < f.results.size(); ++k) {
-    const Binding* r = find_local(result_key(k));
-    if (!r) refuse_cat(f.name, " returned no value");
-    results_.push_back(r->val);
-  }
-  scopes_.resize(fr.scope_base);
-  trim_scope_decls(scopes_.size());
-  frames_.pop_back();
-  return out;
 }
 
 // min and max. An int pair selects; a container reduces as extremum_value
@@ -11957,29 +10852,6 @@ optional<Val> Lowerer::matrix_function(const Expr& e) {
                                 b_.constant_ivec(gather)));
   }
   return nullopt;
-}
-
-vector<Val> Lowerer::laplace_solve_multi(const Expr& call) {
-  LowererCalls calls(*this);
-  RegionValue packed_out;
-  if (!opts.higher_order(call, calls, &packed_out))
-    refuse_cat("higher-order call ", call.name);
-  const Val packed = from_region(packed_out);
-  if (packed.raw_len() < 0) refuse(call.name + ": invalid packed output size");
-  int64_t n = 0;
-  while (n + n * n < packed.raw_len()) ++n;
-  if (n + n * n != packed.raw_len())
-    refuse(call.name + ": malformed packed solve result");
-  Val mean_v;
-  mean_v.kind = ViewKind::Vector;
-  mean_v.set_raw_len(n);
-  if (n > 0) mean_v.v = b_.gather_run(packed.v, b_.constant_i32(0), (int32_t)n);
-  Val chol_v = make_matrix_val(n, n);
-  if (n > 0)
-    chol_v.v = b_.reshape(
-        b_.gather_run(packed.v, b_.constant_i32((int32_t)n), (int32_t)(n * n)),
-        Type::mat((int32_t)n, (int32_t)n));
-  return {std::move(mean_v), std::move(chol_v)};
 }
 
 Val Lowerer::call(const Expr& e) {
@@ -13386,8 +12258,6 @@ Val callback_view(const mir::UnsizedView& view, int64_t len,
   return v;
 }
 
-enum class CallbackFamily { Ode, Dae, Algebra, Quadrature, Covariance };
-
 Val make_known_callback_int(const CallbackArg& a, const mir::UnsizedView& view,
                             bool use_reals) {
   const size_t n_vals = use_reals ? a.reals.size() : a.ints.size();
@@ -13411,6 +12281,65 @@ Val make_known_callback_int(const CallbackArg& a, const mir::UnsizedView& view,
   return known_scalar(use_reals ? a.reals[0] : a.ints[0], true);
 }
 
+std::string validate_callback_signature(const mir::FunDef& f, size_t n_args,
+                                        const CallbackContract& spec) {
+  if (f.arg_names.size() != n_args + spec.real_lead_formals)
+    return string(spec.what) + " takes " + to_string(f.arg_names.size()) +
+           " arguments, the call passes " +
+           to_string(n_args + spec.real_lead_formals);
+  if (f.arg_views.size() != f.arg_names.size())
+    return string(spec.what) + " has incomplete argument metadata";
+  for (size_t i = 0; i < f.arg_views.size(); ++i)
+    if (!supported_callback_view(f.arg_views[i]))
+      return string(spec.what) + " argument " + to_string(i + 1) +
+             " has an unsupported logical view";
+  return {};
+}
+
+void unpack_callback_args(Builder& b, const mir::FunDef& f, size_t lead,
+                          const vector<CallbackArg>& args, ValueId param_v,
+                          ValueId xr_v, int64_t n_param, int64_t n_xr,
+                          vector<Val>& vals, vector<bool>& vars) {
+  int64_t param_at = 0, xr_at = 0;
+  for (size_t k = 0; k < args.size(); ++k) {
+    const CallbackArg& a = args[k];
+    const mir::UnsizedView& view = f.arg_views[k + lead];
+    if (a.is_dyn) refuse("dynamic callback arguments are not supported yet");
+    if (a.is_int && !a.is_param) {
+      vals.push_back(make_known_callback_int(a, view, false));
+      vars.push_back(false);
+      continue;
+    }
+    if (binds_as_constant(a)) {
+      Val v = callback_view(view, a.len, &a);
+      if (v.scalar()) v = known_scalar(a.reals[0], false);
+      v.known = true;
+      v.kv = a.reals;
+      vals.push_back(std::move(v));
+      vars.push_back(false);
+      continue;
+    }
+    const ValueId src = a.is_param ? param_v : xr_v;
+    int64_t& at = a.is_param ? param_at : xr_at;
+    Val v = callback_view(view, a.len, &a);
+    v.is_int = a.is_int;
+    ValueId x;
+    if (v.scalar()) {
+      x = b.extract(src, {b.constant_i32((int32_t)at)});
+    } else if (a.len == 0) {
+      v.known = true;
+    } else if (at == 0 && a.len == (a.is_param ? n_param : n_xr)) {
+      x = src;
+    } else {
+      x = b.gather_run(src, b.constant_i32((int32_t)at), (int32_t)a.len);
+    }
+    if (x.valid()) v.v = a.is_int ? b.cast(CastOp::ToI32, x) : x;
+    at += a.len;
+    vals.push_back(std::move(v));
+    vars.push_back(a.is_param && !a.is_int);
+  }
+}
+
 void append_live_out(Lowerer& L, const Val& v, const string& name,
                      vector<ValueId>* results, vector<LiveOut>* outs) {
   if (v.is_dyn())
@@ -13432,25 +12361,13 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
                            const vector<CallbackArg>& args,
                            CallbackFamily family, bool values_only,
                            const HigherOrderFn& higher_order = {}) {
-  const bool dae = family == CallbackFamily::Dae;
+  const CallbackContract spec = callback_contract(family);
+  const bool dae = spec.abi_has_yp;
   const bool quadrature = family == CallbackFamily::Quadrature;
   const bool covariance = family == CallbackFamily::Covariance;
-  const char* what = dae                                 ? "DAE residual"
-                     : quadrature                        ? "integrand"
-                     : covariance                        ? "covariance function"
-                     : family == CallbackFamily::Algebra ? "algebra system"
-                                                         : "right-hand side";
-  const size_t lead = dae ? 3 : 2;
-  if (f.arg_names.size() != args.size() + lead)
-    return refused(string(what) + " takes " + to_string(f.arg_names.size()) +
-                   " arguments, the call passes " +
-                   to_string(args.size() + lead));
-  if (f.arg_views.size() != f.arg_names.size())
-    return refused(string(what) + " has incomplete argument metadata");
-  for (size_t i = 0; i < f.arg_views.size(); ++i)
-    if (!supported_callback_view(f.arg_views[i]))
-      return refused(string(what) + " argument " + to_string(i + 1) +
-                     " has an unsupported logical view");
+  if (string sig_err = validate_callback_signature(f, args.size(), spec);
+      !sig_err.empty())
+    return refused(std::move(sig_err));
   RetryState retry;
   return with_lower_restarts(
       &retry, /*allow_unroll=*/false, /*allow_version=*/false,
@@ -13486,11 +12403,9 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
         };
         // t: the solvers never need its derivative.
         const ValueId t = add_in("t", 1, false, true);
-        const int64_t y_len = (quadrature || covariance) ? 1 : n_y;
-        const ValueId y =
-            add_in("y", y_len, !covariance, quadrature || covariance);
-        const ValueId yp =
-            dae ? add_in("yp", y_len, true, quadrature) : ValueId{};
+        const int64_t y_len = spec.y_scalar ? 1 : n_y;
+        const ValueId y = add_in("y", y_len, spec.y_active, spec.y_scalar);
+        const ValueId yp = dae ? add_in("yp", y_len, true, false) : ValueId{};
         const ValueId th =
             n_th ? add_in("theta", n_th, true, false) : ValueId{};
         const ValueId xr = n_xr ? add_in("x_r", n_xr, false, false) : ValueId{};
@@ -13501,54 +12416,22 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
           vals.push_back(std::move(v));
           vars.push_back(is_var);
         };
-        push_arg(make_val(t), false);
-        Val yv = (quadrature || covariance)
-                     ? Val{}
-                     : callback_view(f.arg_views[1], n_y, nullptr);
-        yv.v = y;
-        push_arg(yv, !covariance);
+        if (spec.real_lead_formals >= 2) push_arg(make_val(t), false);
+        if (spec.real_lead_formals >= 1) {
+          const size_t y_idx = spec.real_lead_formals >= 2 ? 1 : 0;
+          Val yv = spec.y_scalar
+                       ? make_val(y)
+                       : callback_view(f.arg_views[y_idx], n_y, nullptr);
+          yv.v = y;
+          push_arg(std::move(yv), spec.y_active);
+        }
         if (dae) {
           Val ypv = callback_view(f.arg_views[2], n_y, nullptr);
           ypv.v = yp;
-          push_arg(ypv, true);
+          push_arg(std::move(ypv), true);
         }
-        int64_t th_at = 0, xr_at = 0;
-        for (size_t k = 0; k < args.size(); ++k) {
-          const CallbackArg& a = args[k];
-          const mir::UnsizedView& view = f.arg_views[k + lead];
-          if (a.is_dyn)
-            refuse("dynamic callback arguments are not supported yet");
-          if (a.is_int && !a.is_param) {
-            push_arg(make_known_callback_int(a, view, false), false);
-            continue;
-          }
-          if (binds_as_constant(a)) {
-            Val v = callback_view(view, a.len, &a);
-            if (v.scalar()) v = known_scalar(a.reals[0], false);
-            v.known = true;
-            v.kv = a.reals;
-            push_arg(std::move(v), false);
-            continue;
-          }
-          const ValueId src = a.is_param ? th : xr;
-          int64_t& at = a.is_param ? th_at : xr_at;
-          Val v = callback_view(view, a.len, &a);
-          v.is_int = a.is_int;
-          ValueId x;
-          if (v.scalar()) {
-            x = b.extract(src, {b.constant_i32((int32_t)at)});
-          } else if (a.len == 0) {
-            v.known = true;
-          } else if (at == 0 && a.len == (a.is_param ? n_th : n_xr)) {
-            x = src;
-          } else {
-            x = b.gather_run(src, b.constant_i32((int32_t)at), (int32_t)a.len);
-          }
-          if (x.valid()) v.v = a.is_int ? b.cast(CastOp::ToI32, x) : x;
-          at += a.len;
-          push_arg(std::move(v), a.is_param && !a.is_int);
-        }
-        if (quadrature) vals[1].v = y;
+        unpack_callback_args(b, f, spec.real_lead_formals, args, th, xr, n_th,
+                             n_xr, vals, vars);
         // f returns n_y values, as its state does: a vector, or an array of
         // reals in the integrate_ode_* interface (an integrand returns a real;
         // a covariance function returns an n_y x n_y matrix).
@@ -13565,48 +12448,14 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
                      f.results[0].leaf == UnsizedLeaf::Real))) {
           shape = callback_view(f.results[0], n_y, nullptr);
         }
-        optional<Val> out;
-        if (covariance && f.arg_names.size() >= 2 &&
-            f.arg_names[0] == "__stanli_unused_t" &&
-            f.arg_names[1] == "__stanli_unused_y") {
-          mir::FunDef orig = f;
-          orig.arg_names.erase(orig.arg_names.begin(),
-                               orig.arg_names.begin() + 2);
-          if (orig.arg_views.size() >= 2)
-            orig.arg_views.erase(orig.arg_views.begin(),
-                                 orig.arg_views.begin() + 2);
-          if (orig.arg_data_only.size() >= 2)
-            orig.arg_data_only.erase(orig.arg_data_only.begin(),
-                                     orig.arg_data_only.begin() + 2);
-          vector<Val> orig_vals(vals.begin() + 2, vals.end());
-          vector<bool> orig_vars(vars.begin() + 2, vars.end());
-          out = L.callee_body(orig, orig_vals, orig_vars, false,
-                              shape ? &*shape : nullptr);
-        } else if (family == CallbackFamily::Algebra && !f.arg_names.empty() &&
-                   f.arg_names[0] == "__stanli_unused_time") {
-          // Strip the synthetic leading time formal before lowering so @vjp /
-          // @grad lookup sees the original algebraic system signature.
-          mir::FunDef orig = f;
-          orig.arg_names.erase(orig.arg_names.begin());
-          if (!orig.arg_views.empty())
-            orig.arg_views.erase(orig.arg_views.begin());
-          if (!orig.arg_data_only.empty())
-            orig.arg_data_only.erase(orig.arg_data_only.begin());
-          vector<Val> orig_vals(vals.begin() + 1, vals.end());
-          vector<bool> orig_vars(vars.begin() + 1, vars.end());
-          out = L.callee_body(orig, orig_vals, orig_vars, false,
-                              shape ? &*shape : nullptr);
-        } else {
-          out = L.callee_body(f, vals, vars, false, shape ? &*shape : nullptr);
-        }
-        if (!out) refuse_cat(string(what), " returns no value");
+        optional<Val> out =
+            L.callee_body(f, vals, vars, false, shape ? &*shape : nullptr);
+        if (!out) refuse_cat(string(spec.what), " returns no value");
         const int64_t n_out = out->scalar() ? 1 : out->static_len();
         const int64_t want =
             quadrature ? 1 : (covariance ? (int64_t)n_y * n_y : n_y);
         // An ODE right-hand side or an algebraic system of the wrong size
         // compiles: the solver, as Stan Math's, rejects the size when it runs.
-        const bool solver_checks =
-            family == CallbackFamily::Ode || family == CallbackFamily::Algebra;
         if (covariance && n_y == 0) {
           if (out->kind != ViewKind::Matrix || out->static_rows() <= 0 ||
               out->static_rows() != out->static_cols())
@@ -13616,8 +12465,8 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
               out->static_cols() != n_y)
             refuse("covariance function must return a " + to_string(n_y) + "x" +
                    to_string(n_y) + " matrix");
-        } else if (n_out != want && !solver_checks) {
-          refuse(string(what) + " returns " + to_string(n_out) +
+        } else if (n_out != want && !spec.solver_checks_size) {
+          refuse(string(spec.what) + " returns " + to_string(n_out) +
                  " values for " + to_string(want) + " states");
         }
         b.set_results({L.as_real(*out)});
@@ -13627,7 +12476,7 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
         p->kind = ProgramKind::Callback;
         p->ins = std::move(ins);
         p->outs = {LiveOut{"f", n_out, false}};
-        p->callback.n_y = (quadrature || covariance) ? 1 : n_y;
+        p->callback.n_y = y_len;
         p->callback.n_yp = dae ? n_y : 0;
         p->callback.n_theta = n_th;
         p->callback.n_xr = n_xr;
@@ -13836,54 +12685,12 @@ LowerResult lower_mir_model(const std::vector<mir::Stmt>& body,
   return lower_model(body, options, passes, kUnrollMax);
 }
 
-LowerResult compile_ode_callback(const mir::FunDef& f, const FunMap& funs,
-                                 int n_y, const std::vector<CallbackArg>& args,
-                                 bool values_only,
-                                 const HigherOrderFn& higher_order) {
-  return lower_callback(f, funs, n_y, args, CallbackFamily::Ode, values_only,
-                        higher_order);
-}
-
-LowerResult compile_dae_callback(const mir::FunDef& f, const FunMap& funs,
-                                 int n_y, const std::vector<CallbackArg>& args,
-                                 bool values_only,
-                                 const HigherOrderFn& higher_order) {
-  return lower_callback(f, funs, n_y, args, CallbackFamily::Dae, values_only,
-                        higher_order);
-}
-
-LowerResult compile_algebra_callback(const mir::FunDef& f_with_time,
-                                     const FunMap& funs, int n_x,
-                                     const std::vector<CallbackArg>& args,
-                                     bool values_only,
-                                     const HigherOrderFn& higher_order) {
-  return lower_callback(f_with_time, funs, n_x, args, CallbackFamily::Algebra,
-                        values_only, higher_order);
-}
-
-LowerResult compile_quadrature_callback(const mir::FunDef& f,
-                                        const FunMap& funs,
-                                        const std::vector<CallbackArg>& args,
-                                        bool values_only,
-                                        const HigherOrderFn& higher_order) {
-  return lower_callback(f, funs, 1, args, CallbackFamily::Quadrature,
-                        values_only, higher_order);
-}
-
-LowerResult compile_covariance_callback(const mir::FunDef& f,
-                                        const FunMap& funs, int n_theta,
-                                        const std::vector<CallbackArg>& args,
-                                        bool values_only,
-                                        const HigherOrderFn& higher_order) {
-  mir::FunDef wrapped = f;
-  wrapped.arg_names.insert(wrapped.arg_names.begin(),
-                           {"__stanli_unused_t", "__stanli_unused_y"});
-  wrapped.arg_views.insert(wrapped.arg_views.begin(),
-                           {mir::UnsizedView{0, mir::UnsizedLeaf::Real},
-                            mir::UnsizedView{0, mir::UnsizedLeaf::Real}});
-  wrapped.arg_data_only.insert(wrapped.arg_data_only.begin(), {true, true});
-  return lower_callback(wrapped, funs, n_theta, args,
-                        CallbackFamily::Covariance, values_only, higher_order);
+LowerResult compile_callback(CallbackFamily family, const mir::FunDef& f,
+                             const FunMap& funs, int n_y,
+                             const std::vector<CallbackArg>& args,
+                             bool values_only,
+                             const HigherOrderFn& higher_order) {
+  return lower_callback(f, funs, n_y, args, family, values_only, higher_order);
 }
 
 LaplaceLlResult compile_laplace_ll_programs(
@@ -13891,53 +12698,23 @@ LaplaceLlResult compile_laplace_ll_programs(
     const std::vector<CallbackArg>& args, const std::vector<double>& x_r_in,
     bool need_h2, const HigherOrderFn& higher_order) {
   LaplaceLlResult out;
+  const CallbackContract spec = callback_contract(CallbackFamily::LaplaceLl);
   if (n_theta <= 0) {
     out.why = "Laplace likelihood requires n_theta > 0";
     return out;
   }
-  if (f.arg_names.size() != args.size() + 1) {
-    out.why = "Laplace likelihood takes " + to_string(f.arg_names.size()) +
-              " arguments, the call passes " + to_string(args.size() + 1);
+  if (string sig_err = validate_callback_signature(f, args.size(), spec);
+      !sig_err.empty()) {
+    out.why = std::move(sig_err);
     return out;
-  }
-  if (f.arg_views.size() != f.arg_names.size()) {
-    out.why = "Laplace likelihood has incomplete argument metadata";
-    return out;
-  }
-  for (size_t i = 0; i < f.arg_views.size(); ++i) {
-    if (!supported_callback_view(f.arg_views[i])) {
-      out.why = "Laplace likelihood argument " + to_string(i + 1) +
-                " has an unsupported logical view";
-      return out;
-    }
   }
 
-  // Pack runtime x_r (skipping data args bound as constants).
+  // Pack runtime x_r (skipping data args bound as constants) and reject dyn.
   int64_t n_eta = 0, n_xr = 0;
   std::vector<double> packed_xr;
-  size_t xr_src_at = 0;
-  for (const CallbackArg& a : args) {
-    if (a.is_int && !a.is_param) continue;
-    if (a.is_param) {
-      n_eta += a.len;
-      continue;
-    }
-    const size_t len = static_cast<size_t>(a.len);
-    if (xr_src_at + len > x_r_in.size()) {
-      out.why = "Laplace likelihood data arguments overrun x_r";
-      return out;
-    }
-    if (!binds_as_constant(a)) {
-      packed_xr.insert(packed_xr.end(), x_r_in.begin() + xr_src_at,
-                       x_r_in.begin() + xr_src_at + len);
-      n_xr += a.len;
-    }
-    xr_src_at += len;
-  }
-  if (xr_src_at != x_r_in.size()) {
-    out.why = "Laplace likelihood data arguments do not cover x_r";
+  if (!filter_callback_xr(args, x_r_in, &n_eta, &n_xr, &packed_xr, &out.why,
+                          spec.what))
     return out;
-  }
 
   out.n_theta = n_theta;
   out.n_eta = n_eta;
@@ -13986,49 +12763,12 @@ LaplaceLlResult compile_laplace_ll_programs(
 
           vector<Val> vals;
           vector<bool> vars;
-          const auto push_arg = [&](Val v, bool is_var) {
-            vals.push_back(std::move(v));
-            vars.push_back(is_var);
-          };
           Val tv = callback_view(f.arg_views[0], n_theta, nullptr);
           tv.v = th_p;
-          push_arg(std::move(tv), true);
-
-          int64_t eta_at = 0, xr_at = 0;
-          for (size_t k = 0; k < args.size(); ++k) {
-            const CallbackArg& a = args[k];
-            const mir::UnsizedView& view = f.arg_views[k + 1];
-            if (a.is_int && !a.is_param) {
-              push_arg(make_known_callback_int(a, view, false), false);
-              continue;
-            }
-            if (binds_as_constant(a)) {
-              Val v = callback_view(view, a.len, &a);
-              if (v.scalar()) v = known_scalar(a.reals[0], false);
-              v.known = true;
-              v.kv = a.reals;
-              push_arg(std::move(v), false);
-              continue;
-            }
-            const ValueId src = a.is_param ? eta_p : xr_p;
-            int64_t& at = a.is_param ? eta_at : xr_at;
-            Val v = callback_view(view, a.len, &a);
-            v.is_int = a.is_int;
-            ValueId x;
-            if (v.scalar()) {
-              x = b.extract(src, {b.constant_i32((int32_t)at)});
-            } else if (a.len == 0) {
-              v.known = true;
-            } else if (at == 0 && a.len == (a.is_param ? n_eta : n_xr)) {
-              x = src;
-            } else {
-              x = b.gather_run(src, b.constant_i32((int32_t)at),
-                               (int32_t)a.len);
-            }
-            v.v = x;
-            at += a.len;
-            push_arg(std::move(v), a.is_param);
-          }
+          vals.push_back(std::move(tv));
+          vars.push_back(true);
+          unpack_callback_args(b, f, spec.real_lead_formals, args, eta_p, xr_p,
+                               n_eta, n_xr, vals, vars);
 
           const std::optional<Val> r = L.callee_body(f, vals, vars, false);
           if (!r || !r->scalar())

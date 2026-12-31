@@ -23,6 +23,7 @@ paths and hashes in raw records unchanged.
 | [Documentation](../README.md) | Human reading map by task: use, understand, validate or contribute. |
 | [2026-09-11 · Performance measurements](../../notes/performance/2026-09-11-posteriordb-benchmark.md) | Human-facing guide or maintained technical contract. |
 | [Historical benchmark experiments](../../notes/performance/benchmark-history.md) | Human-facing guide or maintained technical contract. |
+| [Failed and abandoned performance experiments](../../notes/performance/failed-experiments.md) | Lookup table of rejected/abandoned perf experiments, root causes, and re-test triggers. |
 | [Corpus benchmark protocol, version 4](../benchmarks.md#how-we-measure) | Timed boundaries, numerical gate, repetition and publication rules. |
 | [Benchmarks](../benchmarks.md) | Published model comparisons; accepted pairs, incomplete cases and limits. |
 | [brms performance and numerics](../../notes/performance/2026-09-16-brms-performance.md) | Human-facing guide or maintained technical contract. |

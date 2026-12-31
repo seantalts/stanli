@@ -66,6 +66,19 @@ struct BoolGuard {
 
 constexpr int kMaxCallbackDepth = 8;
 
+const mir::FunDef* resolve_callback_fn(
+    const std::map<std::string, const mir::FunDef*>& fun_defs,
+    ir::RegionCalls& c, const mir::Expr& e, size_t idx, const char* role,
+    bool check_var = true, bool use_key = false) {
+  if (check_var && e.args[idx].kind != mir::Expr::Var)
+    c.refuse(e.name + ": " + role + " is not a function name");
+  const mir::FunDef* fn = mir::find_function(fun_defs, e.args[idx]);
+  if (fn == nullptr)
+    c.refuse(e.name + ": unknown " + role + " " +
+             (use_key ? mir::function_key(e.args[idx]) : e.args[idx].name));
+  return fn;
+}
+
 }  // namespace
 
 ir::HigherOrderFn Lowering::higher_order_hook() {
@@ -222,9 +235,8 @@ LSH_COLD bool Lowering::region_variadic_algebra(const mir::Expr& e,
     c.refuse(e.name + ": expected a callback and an initial guess");
   if (e.unsized.depth != 0 || e.unsized.leaf != mir::UnsizedLeaf::Vector)
     c.refuse(e.name + ": result must be a vector");
-  const mir::FunDef* system = mir::find_function(fun_defs, e.args[0]);
-  if (system == nullptr)
-    c.refuse(e.name + ": unknown algebraic system " + e.args[0].name);
+  const mir::FunDef* system =
+      resolve_callback_fn(fun_defs, c, e, 0, "algebraic system", false);
 
   auto spec = std::make_shared<AlgebraSpec>();
   spec->system_name = mir::function_key(*system);
@@ -287,10 +299,8 @@ LSH_COLD bool Lowering::region_quadrature(const mir::Expr& e,
   } else if (e.args.size() < 3) {
     c.refuse(e.name + ": expected callback and integration bounds");
   }
-  if (e.args[0].kind != mir::Expr::Var)
-    c.refuse(e.name + ": integrand is not a function name");
-  const mir::FunDef* integrand = mir::find_function(fun_defs, e.args[0]);
-  if (!integrand) c.refuse(e.name + ": unknown integrand " + e.args[0].name);
+  const mir::FunDef* integrand =
+      resolve_callback_fn(fun_defs, c, e, 0, "integrand");
 
   auto spec = std::make_shared<QuadratureSpec>();
   spec->callback_name = mir::function_key(*integrand);
@@ -363,11 +373,8 @@ LSH_COLD bool Lowering::region_laplace(const mir::Expr& e, ir::RegionCalls& c,
     //   K_args... [, options...])
     const size_t tol_count = call->with_tol ? 6 : 0;
     if (e.args.size() < 4 + tol_count) c.refuse(e.name + ": too few arguments");
-    if (e.args[0].kind != mir::Expr::Var)
-      c.refuse(e.name + ": likelihood function is not a function name");
-    const mir::FunDef* ll_fun = mir::find_function(fun_defs, e.args[0]);
-    if (ll_fun == nullptr)
-      c.refuse(e.name + ": unknown likelihood function " + e.args[0].name);
+    const mir::FunDef* ll_fun =
+        resolve_callback_fn(fun_defs, c, e, 0, "likelihood function");
     if (ll_fun->arg_names.empty())
       c.refuse(e.name + ": likelihood function must take latent theta first");
 
@@ -378,12 +385,8 @@ LSH_COLD bool Lowering::region_laplace(const mir::Expr& e, ir::RegionCalls& c,
     if (e.args.size() < cov_begin + tol_count)
       c.refuse(e.name + ": argument count does not match likelihood signature");
     const size_t cov_end = e.args.size() - tol_count;
-    if (e.args[k_fun_idx].kind != mir::Expr::Var)
-      c.refuse(e.name + ": covariance function is not a function name");
-    const mir::FunDef* k_fun = mir::find_function(fun_defs, e.args[k_fun_idx]);
-    if (k_fun == nullptr)
-      c.refuse(e.name + ": unknown covariance function " +
-               e.args[k_fun_idx].name);
+    const mir::FunDef* k_fun =
+        resolve_callback_fn(fun_defs, c, e, k_fun_idx, "covariance function");
 
     auto as_f64 = [&](const ir::RegionValue& rv) {
       ir::RegionValue r = rv;
@@ -542,12 +545,8 @@ LSH_COLD bool Lowering::region_laplace(const mir::Expr& e, ir::RegionCalls& c,
   if (e.args.size() < cov_begin + tol_count)
     c.refuse(e.name + ": too few arguments");
   const size_t cov_end = e.args.size() - tol_count;
-  if (e.args[k_fun_idx].kind != mir::Expr::Var)
-    c.refuse(e.name + ": covariance function is not a function name");
-  const mir::FunDef* k_fun = mir::find_function(fun_defs, e.args[k_fun_idx]);
-  if (k_fun == nullptr)
-    c.refuse(e.name + ": unknown covariance function " +
-             e.args[k_fun_idx].name);
+  const mir::FunDef* k_fun =
+      resolve_callback_fn(fun_defs, c, e, k_fun_idx, "covariance function");
 
   auto as_f64 = [&](const ir::RegionValue& rv) {
     ir::RegionValue r = rv;
@@ -686,10 +685,8 @@ LSH_COLD bool Lowering::region_ode(const mir::Expr& e, ir::RegionCalls& c,
       e.args[0].kind != mir::Expr::Var)
     c.refuse(e.name + ": expected a right-hand side, state, and times");
 
-  const mir::FunDef* rhs = mir::find_function(fun_defs, e.args[0]);
-  if (!rhs)
-    c.refuse(e.name + ": unknown right-hand side " +
-             mir::function_key(e.args[0]));
+  const mir::FunDef* rhs =
+      resolve_callback_fn(fun_defs, c, e, 0, "right-hand side", false, true);
 
   auto spec = std::make_shared<OdeSpec>();
   spec->rhs_name = mir::function_key(*rhs);
@@ -842,10 +839,8 @@ LSH_COLD bool Lowering::region_ode_adjoint(const mir::Expr& e,
       e.args[0].kind != mir::Expr::Var)
     c.refuse(e.name + ": expected a right-hand side and solver controls");
 
-  const mir::FunDef* rhs = mir::find_function(fun_defs, e.args[0]);
-  if (!rhs)
-    c.refuse(e.name + ": unknown right-hand side " +
-             mir::function_key(e.args[0]));
+  const mir::FunDef* rhs =
+      resolve_callback_fn(fun_defs, c, e, 0, "right-hand side", false, true);
 
   auto spec = std::make_shared<OdeAdjointSpec>();
   spec->rhs_name = mir::function_key(*rhs);
@@ -950,9 +945,8 @@ LSH_COLD bool Lowering::region_dae(const mir::Expr& e, ir::RegionCalls& c,
       e.args[0].kind != mir::Expr::Var)
     c.refuse(e.name + ": expected a residual, initial conditions, and times");
 
-  const mir::FunDef* residual = mir::find_function(fun_defs, e.args[0]);
-  if (!residual)
-    c.refuse(e.name + ": unknown residual " + mir::function_key(e.args[0]));
+  const mir::FunDef* residual =
+      resolve_callback_fn(fun_defs, c, e, 0, "residual", false, true);
 
   auto spec = std::make_shared<DaeSpec>();
   spec->residual_name = mir::function_key(*residual);
@@ -1041,9 +1035,8 @@ LSH_COLD bool Lowering::region_higher_order(const mir::Expr& e,
     c.refuse("algebra_solver: system is not a function name");
   if (e.unsized.depth != 0 || e.unsized.leaf != mir::UnsizedLeaf::Vector)
     c.refuse("algebra_solver: result must be a vector");
-  const mir::FunDef* system = mir::find_function(fun_defs, e.args[0]);
-  if (system == nullptr)
-    c.refuse("algebra_solver: unknown algebraic system " + e.args[0].name);
+  const mir::FunDef* system =
+      resolve_callback_fn(fun_defs, c, e, 0, "algebraic system", false);
   if (system->arg_names.size() != 4)
     c.refuse("algebra_solver: system argument metadata is incomplete");
 

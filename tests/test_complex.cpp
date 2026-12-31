@@ -2308,6 +2308,102 @@ void test_p1b_complex_linalg_dispatch() {
       expect_near("p1b_zero_adj grad[" + std::to_string(i) + "]", res.grad[i],
                   0.0, 1e-15);
   }
+
+  // 7. Complex solve_lyapunov: all 3 complex overloads, residual
+  //    A * X + X * conj(A') - C == 0, empty 0x0, dim mismatch throw, and FD.
+  {
+    const std::string code = R"(
+      parameters {
+        complex_matrix[2, 2] Ac;
+        complex_matrix[2, 2] Cc;
+        matrix[2, 2] Ar;
+        matrix[2, 2] Cr;
+      }
+      transformed parameters {
+        complex_matrix[2, 2] Xcc = solve_lyapunov(Ac, Cc);
+        complex_matrix[2, 2] Xcr = solve_lyapunov(Ac, Cr);
+        complex_matrix[2, 2] Xrc = solve_lyapunov(Ar, Cc);
+        complex_matrix[2, 2] res_cc = Ac * Xcc + Xcc * conj(Ac') - Cc;
+        complex_matrix[2, 2] res_cr = Ac * Xcr + Xcr * conj(Ac') - Cr;
+        complex_matrix[2, 2] res_rc = Ar * Xrc + Xrc * Ar' - Cc;
+        complex_matrix[0, 0] e00 = solve_lyapunov(
+            rep_matrix(to_complex(0, 0), 0, 0),
+            rep_matrix(to_complex(0, 0), 0, 0));
+      }
+      model {
+        target += get_real(Xcc[1, 1]) + 0.5 * get_imag(Xcc[1, 2])
+                - 0.3 * get_real(Xcc[2, 1]) + 0.8 * get_imag(Xcc[2, 2])
+                + 0.4 * get_real(Xcr[1, 2]) - 0.6 * get_imag(Xcr[2, 1])
+                - 0.2 * get_real(Xrc[1, 1]) + 0.7 * get_imag(Xrc[2, 2]);
+      }
+    )";
+    CompiledModel cm = compile_stan_model("cx_solve_lyapunov_e2e", code);
+    const std::vector<double> q = {
+        2.0, 0.3,  0.4,  -0.2, -0.3, 0.5, 2.6, -0.4,  // Ac (8)
+        0.5, -0.4, 0.7,  0.2,  -0.3, 0.6, 1.0, -0.5,  // Cc (8)
+        1.8, -0.3, 0.2,  2.3,                         // Ar (4)
+        0.6, -0.2, -0.1, 0.9,                         // Cr (4)
+    };
+    EvalResult res = check_fd("cx_solve_lyapunov_e2e", cm, q, 1e-6, 1e-6);
+    const std::size_t off_res = q.size() + 8 + 8 + 8;
+    for (std::size_t i = 0; i < 24; ++i)
+      expect_near("cx_solve_lyapunov_e2e residual[" + std::to_string(i) + "]",
+                  res.write_array[off_res + i], 0.0, 1e-12);
+    auto expect_compile_throws = [](const std::string& label,
+                                    const std::string& code,
+                                    const std::string& want_substr) {
+      bool threw = false;
+      std::string msg;
+      try {
+        (void)compile_stan_model(label, code);
+      } catch (const std::exception& e) {
+        threw = true;
+        msg = e.what();
+      }
+      expect_true(label + ": compile throws", threw);
+      if (threw)
+        expect_true(label + ": message contains '" + want_substr + "', got '" +
+                        msg + "'",
+                    msg.find(want_substr) != std::string::npos);
+    };
+    expect_compile_throws("cx_solve_lyapunov_dim_mismatch",
+                          R"(
+          parameters { real a; }
+          model {
+            complex_matrix[2, 2] A = [[to_complex(2.0, 0.1), to_complex(0.0, 0.0)],
+                                      [to_complex(0.0, 0.0), to_complex(3.0, -0.2)]];
+            complex_matrix[2, 1] C = [[to_complex(1.0, 0.0)],
+                                      [to_complex(0.0, 1.0)]];
+            complex_matrix[2, 2] X = solve_lyapunov(A, C);
+            target += a + get_real(X[1, 1]);
+          }
+        )",
+                          "incompatible matrix dimensions");
+    expect_compile_throws("cx_solve_lyapunov_non_square",
+                          R"(
+          parameters { real a; }
+          model {
+            complex_matrix[2, 3] A = rep_matrix(to_complex(1.0, 0.2), 2, 3);
+            complex_matrix[2, 2] C = rep_matrix(to_complex(1.0, 0.0), 2, 2);
+            complex_matrix[2, 2] X = solve_lyapunov(A, C);
+            target += a + get_real(X[1, 1]);
+          }
+        )",
+                          "incompatible matrix dimensions");
+    expect_eval_throws("cx_solve_lyapunov_singular",
+                       R"(
+          parameters { real a; }
+          model {
+            complex_matrix[2, 2] A = [[to_complex(0.0, 1.0), to_complex(0.0, 0.0)],
+                                      [to_complex(0.0, 0.0), to_complex(2.0, 0.0)]];
+            complex_matrix[2, 2] C = [[to_complex(1.0, 0.0), to_complex(0.0, 0.0)],
+                                      [to_complex(0.0, 0.0), to_complex(1.0, 0.0)]];
+            complex_matrix[2, 2] X = solve_lyapunov(A, C);
+            target += a + get_real(X[1, 1]);
+          }
+        )",
+                       "{}", {0.0}, "singular");
+  }
 }
 
 }  // namespace

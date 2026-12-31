@@ -378,7 +378,6 @@ STANLI_BLOCK_ALWAYS_INLINE void run_exp_log1p_chunked(
   }
 }
 
-#if !STANLI_BLOCK_POLY
 template <typename OpFn>
 STANLI_BLOCK_ALWAYS_INLINE void eigen_unary_map(const double* in, double* out,
                                                 int nb, OpFn op) noexcept {
@@ -390,7 +389,6 @@ STANLI_BLOCK_ALWAYS_INLINE void eigen_unary_map(const double* in, double* out,
   Eigen::Map<Eigen::ArrayXd> y(out, nb);
   y = op(Eigen::Map<const Eigen::ArrayXd>(in, nb));
 }
-#endif
 
 double neg_erfc_slope(double x) noexcept { return -erfc_slope(x); }
 
@@ -465,25 +463,25 @@ STANLI_BLOCK_ALWAYS_INLINE bool binary_preamble(const double* a,
 
 inline void run_span(BlockFn fn, const double* in, double* out,
                      int64_t n) noexcept {
-#if STANLI_BLOCK_POLY
-  for (int64_t off = 0; off < n; off += kB) {
-    const int m = static_cast<int>(n - off < kB ? n - off : kB);
-    fn(in + off, out + off, m);
+  if constexpr (BlockMathPolicy::use_poly_all()) {
+    for (int64_t off = 0; off < n; off += kB) {
+      const int m = static_cast<int>(n - off < kB ? n - off : kB);
+      fn(in + off, out + off, m);
+    }
+  } else {
+    constexpr int kPacket = Eigen::internal::packet_traits<double>::size;
+    static_assert(kB % kPacket == 0, "a block holds whole packets");
+    alignas(64) double a[kB];
+    alignas(64) double b[kB];
+    for (int64_t off = 0; off < n; off += kB) {
+      const int m = static_cast<int>(n - off < kB ? n - off : kB);
+      const int padded = (m + kPacket - 1) / kPacket * kPacket;
+      std::memcpy(a, in + off, static_cast<size_t>(m) * sizeof(double));
+      for (int i = m; i < padded; ++i) a[i] = 1.0;
+      fn(a, b, padded);
+      std::memcpy(out + off, b, static_cast<size_t>(m) * sizeof(double));
+    }
   }
-#else
-  constexpr int kPacket = Eigen::internal::packet_traits<double>::size;
-  static_assert(kB % kPacket == 0, "a block holds whole packets");
-  alignas(64) double a[kB];
-  alignas(64) double b[kB];
-  for (int64_t off = 0; off < n; off += kB) {
-    const int m = static_cast<int>(n - off < kB ? n - off : kB);
-    const int padded = (m + kPacket - 1) / kPacket * kPacket;
-    std::memcpy(a, in + off, static_cast<size_t>(m) * sizeof(double));
-    for (int i = m; i < padded; ++i) a[i] = 1.0;
-    fn(a, b, padded);
-    std::memcpy(out + off, b, static_cast<size_t>(m) * sizeof(double));
-  }
-#endif
 }
 
 }  // namespace
@@ -513,28 +511,28 @@ const double* stan_lgamma_int_table() noexcept {
 STANLI_BLOCK_NOINLINE void block_log(const double* in, double* out,
                                      int nb) noexcept {
   if (unary_preamble(in, out, nb, jit_tier1::Op::block_log, block_log)) return;
-#if STANLI_BLOCK_POLY
-  run_unary_checked(
-      in, out, nb,
-      [](double x) {
-        return static_cast<bool>((x >= kMinNorm) & (x <= kMaxNorm));
-      },
-      log_normal, [](double x) { return std::log(x); }, 1.0);
-#else
-  eigen_unary_map(in, out, nb, [](const auto& x) { return x.log(); });
-#endif
+  if constexpr (BlockMathPolicy::use_poly(BlockMathOp::Log)) {
+    run_unary_checked(
+        in, out, nb,
+        [](double x) {
+          return static_cast<bool>((x >= kMinNorm) & (x <= kMaxNorm));
+        },
+        log_normal, [](double x) { return std::log(x); }, 1.0);
+  } else {
+    eigen_unary_map(in, out, nb, [](const auto& x) { return x.log(); });
+  }
 }
 
 STANLI_BLOCK_NOINLINE void block_exp(const double* in, double* out,
                                      int nb) noexcept {
   if (unary_preamble(in, out, nb, jit_tier1::Op::block_exp, block_exp)) return;
-#if STANLI_BLOCK_POLY_EXP_LOG1P
-  run_unary_checked(
-      in, out, nb, [](double x) { return std::fabs(x) <= 700.0; },
-      exp_tab_no_tail, [](double x) { return std::exp(x); });
-#else
-  eigen_unary_map(in, out, nb, [](const auto& x) { return x.exp(); });
-#endif
+  if constexpr (BlockMathPolicy::use_poly(BlockMathOp::Exp)) {
+    run_unary_checked(
+        in, out, nb, [](double x) { return std::fabs(x) <= 700.0; },
+        exp_tab_no_tail, [](double x) { return std::exp(x); });
+  } else {
+    eigen_unary_map(in, out, nb, [](const auto& x) { return x.exp(); });
+  }
 }
 
 STANLI_BLOCK_NOINLINE void block_log1p_unchecked(const double* in, double* out,
@@ -542,30 +540,30 @@ STANLI_BLOCK_NOINLINE void block_log1p_unchecked(const double* in, double* out,
   if (unary_preamble(in, out, nb, jit_tier1::Op::block_log1p_unchecked,
                      block_log1p_unchecked))
     return;
-#if STANLI_BLOCK_POLY_EXP_LOG1P
-  int special = 0;
-  for (int i = 0; i < nb; ++i) {
-    const double u = in[i];
-    special |= ((u >= 0.0) & (u <= 1.0)) ? 0 : 1;
-  }
-  if (special) [[unlikely]] {
+  if constexpr (BlockMathPolicy::use_poly(BlockMathOp::Log1p)) {
+    int special = 0;
     for (int i = 0; i < nb; ++i) {
       const double u = in[i];
-      out[i] = !(u >= 0.0 && u <= 1.0) ? std::log1p(u)
-               : u == 0.0              ? u
-                                       : log1p_unit(u);
+      special |= ((u >= 0.0) & (u <= 1.0)) ? 0 : 1;
     }
-    return;
+    if (special) [[unlikely]] {
+      for (int i = 0; i < nb; ++i) {
+        const double u = in[i];
+        out[i] = !(u >= 0.0 && u <= 1.0) ? std::log1p(u)
+                 : u == 0.0              ? u
+                                         : log1p_unit(u);
+      }
+      return;
+    }
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      const double u = in[i];
+      const double r = log1p_unit(u);
+      out[i] = (u == 0.0) ? u : r;
+    }
+  } else {
+    eigen_unary_map(in, out, nb, [](const auto& x) { return x.log1p(); });
   }
-  STANLI_LANES
-  for (int i = 0; i < nb; ++i) {
-    const double u = in[i];
-    const double r = log1p_unit(u);
-    out[i] = (u == 0.0) ? u : r;
-  }
-#else
-  eigen_unary_map(in, out, nb, [](const auto& x) { return x.log1p(); });
-#endif
 }
 
 STANLI_BLOCK_NOINLINE void block_log1m_unchecked(const double* in, double* out,
@@ -590,26 +588,29 @@ STANLI_BLOCK_NOINLINE void block_log1m_unchecked(const double* in, double* out,
       if (!(x >= -1.0 && x < 1.0)) out[i] = std::isnan(x) ? -x : std::log1p(-x);
     }
   }
-#elif STANLI_BLOCK_POLY
-  for (int i = 0; i < nb; ++i) {
-    const double x = in[i];
-    out[i] = std::isnan(x) ? -x : std::log1p(-x);
-  }
 #else
-  alignas(64) double neg[kB];
-  for (int off = 0; off < nb; off += kB) {
-    const int m = (nb - off) < kB ? (nb - off) : kB;
-    int has_nan = 0;
-    STANLI_LANES
-    for (int i = 0; i < m; ++i) {
-      const double nx = -in[off + i];
-      neg[i] = nx;
-      has_nan |= std::isnan(nx) ? 1 : 0;
+  if constexpr (BlockMathPolicy::use_poly(BlockMathOp::Log1m)) {
+    for (int i = 0; i < nb; ++i) {
+      const double x = in[i];
+      out[i] = std::isnan(x) ? -x : std::log1p(-x);
     }
-    eigen_unary_map(neg, out + off, m, [](const auto& x) { return x.log1p(); });
-    if (has_nan) [[unlikely]] {
+  } else {
+    alignas(64) double neg[kB];
+    for (int off = 0; off < nb; off += kB) {
+      const int m = (nb - off) < kB ? (nb - off) : kB;
+      int has_nan = 0;
+      STANLI_LANES
       for (int i = 0; i < m; ++i) {
-        if (std::isnan(neg[i])) out[off + i] = neg[i];
+        const double nx = -in[off + i];
+        neg[i] = nx;
+        has_nan |= std::isnan(nx) ? 1 : 0;
+      }
+      eigen_unary_map(neg, out + off, m,
+                      [](const auto& x) { return x.log1p(); });
+      if (has_nan) [[unlikely]] {
+        for (int i = 0; i < m; ++i) {
+          if (std::isnan(neg[i])) out[off + i] = neg[i];
+        }
       }
     }
   }

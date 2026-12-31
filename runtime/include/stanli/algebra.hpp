@@ -36,18 +36,6 @@ struct AlgebraSpec : RetainedCallback {
   }
 };
 
-// Algebra systems take (unknown, ...) while the callback convention leads
-// with a scalar time. A synthetic, unused time formal lets the callback
-// compiler take the system unchanged.
-inline mir::FunDef with_leading_time(const mir::FunDef& system) {
-  mir::FunDef adapted = system;
-  adapted.arg_names.insert(adapted.arg_names.begin(), "__stanli_unused_time");
-  adapted.arg_views.insert(adapted.arg_views.begin(),
-                           mir::UnsizedView{0, mir::UnsizedLeaf::Real});
-  adapted.arg_data_only.insert(adapted.arg_data_only.begin(), true);
-  return adapted;
-}
-
 }  // namespace stanli
 
 #endif

@@ -131,7 +131,7 @@ struct VecKit {
   using F = Value;
   using I = Value;
   using M = Value;
-  static constexpr bool kUseFma = bm::kBlockMathUseFma;
+  static constexpr bool kUseFma = bm::BlockMathPolicy::use_fma();
 
   Builder& b;
   bool use_fma;
@@ -842,7 +842,7 @@ bool build_unary_hyp(const Target& target, mj::OwnedExecMem& mem,
                      Value (*tiny_fn)(VecKit&, Value),
                      Value (*tab_fn)(VecKit&, Value), const void* cold_fn) {
   return build_block_unary(
-      target, mem, bm::kBlockMathUseFma,
+      target, mem, bm::BlockMathPolicy::use_fma(),
       [=](VecKit& vk, Value out, Value i, Value xv) {
         auto& b = vk.b;
         const Value a = b.abs(xv);
@@ -883,7 +883,7 @@ bool build_unary_trig(const Target& target, mj::OwnedExecMem& mem,
                       Value (*ok_extra_fn)(VecKit&, const TrigRedV&),
                       const void* cold_fn) {
   return build_block_unary(
-      target, mem, bm::kBlockMathUseFma,
+      target, mem, bm::BlockMathPolicy::use_fma(),
       [=](VecKit& vk, Value out, Value i, Value xv) {
         auto& b = vk.b;
         const Value small = b.cmp(Cond::Le, b.abs(xv), vk.vf(bm::kTrigPiO4));
@@ -929,8 +929,8 @@ Value ok_logit(Builder& b, Value x) {
 
 bool build_block_exp(const Target& t, mj::OwnedExecMem& m) {
   return build_unary_simple(
-      t, m, bm::kBlockMathUseFma, false, 0.0, ok_exp_abs,
-      [](VecKit& v, Value x) { return v.exp_tab_no_tail_v(x); },
+      t, m, bm::BlockMathPolicy::use_fma(bm::BlockMathOp::Exp), false, 0.0,
+      ok_exp_abs, [](VecKit& v, Value x) { return v.exp_tab_no_tail_v(x); },
       reinterpret_cast<const void*>(&cold_exp));
 }
 bool build_block_log(const Target& t, mj::OwnedExecMem& m) {
@@ -953,7 +953,8 @@ bool build_block_log1p_exp(const Target& t, mj::OwnedExecMem& m) {
 }
 bool build_block_log1m_unchecked(const Target& t, mj::OwnedExecMem& m) {
   return build_unary_simple(
-      t, m, bm::kBlockMathUseFma, false, 0.0, ok_log1m,
+      t, m, bm::BlockMathPolicy::use_fma(bm::BlockMathOp::Log1m), false, 0.0,
+      ok_log1m,
       [](VecKit& v, Value x) { return bm::formulas::log1m_fast(v, x); },
       reinterpret_cast<const void*>(&cold_log1m));
 }
@@ -972,19 +973,19 @@ bool build_block_expm1(const Target& t, mj::OwnedExecMem& m) {
       reinterpret_cast<const void*>(&cold_expm1));
 }
 bool build_block_erfc_slope(const Target& t, mj::OwnedExecMem& m) {
-  return build_unary_total(t, m, bm::kBlockMathUseFma, [](VecKit& v, Value x) {
-    return bm::formulas::erfc_slope(v, x);
-  });
+  return build_unary_total(
+      t, m, bm::BlockMathPolicy::use_fma(),
+      [](VecKit& v, Value x) { return bm::formulas::erfc_slope(v, x); });
 }
 bool build_block_erf_slope(const Target& t, mj::OwnedExecMem& m) {
-  return build_unary_total(t, m, bm::kBlockMathUseFma, [](VecKit& v, Value x) {
-    return bm::formulas::erf_slope(v, x);
-  });
+  return build_unary_total(
+      t, m, bm::BlockMathPolicy::use_fma(),
+      [](VecKit& v, Value x) { return bm::formulas::erf_slope(v, x); });
 }
 bool build_block_atan(const Target& t, mj::OwnedExecMem& m) {
-  return build_unary_total(t, m, bm::kBlockMathUseFma, [](VecKit& v, Value x) {
-    return bm::formulas::atan_full(v, x);
-  });
+  return build_unary_total(
+      t, m, bm::BlockMathPolicy::use_fma(),
+      [](VecKit& v, Value x) { return bm::formulas::atan_full(v, x); });
 }
 
 Value ok_log1p_unit(Builder& b, Value x) {
@@ -996,7 +997,8 @@ bool build_block_log1p_unchecked(const Target& target, mj::OwnedExecMem& mem) {
   // Use loop-level ok_acc (build_unary_simple) so the hot vector loop has zero
   // per-vector branches, matching build_block_exp / build_block_log.
   return build_unary_simple(
-      target, mem, bm::kBlockMathUseFma, false, 0.0, ok_log1p_unit,
+      target, mem, bm::BlockMathPolicy::use_fma(bm::BlockMathOp::Log1p), false,
+      0.0, ok_log1p_unit,
       [](VecKit& vk, Value x) {
         const Value r = vk.log1p_unit_v(x);
         return vk.b.vselect(vk.b.cmp(Cond::Eq, x, vk.vf(0.0)), x, r);
@@ -1006,7 +1008,7 @@ bool build_block_log1p_unchecked(const Target& target, mj::OwnedExecMem& mem) {
 
 bool build_block_erfc(const Target& target, mj::OwnedExecMem& mem) {
   return build_block_unary(
-      target, mem, bm::kBlockMathUseFma,
+      target, mem, bm::BlockMathPolicy::use_fma(),
       [](VecKit& vk, Value out, Value i, Value xv) {
         const Value is_near =
             vk.b.cmp(Cond::Lt, vk.b.abs(xv), vk.vf(bm::kErfcNearMax));
@@ -1114,7 +1116,7 @@ bool build_block_lgamma(const Target& target, mj::OwnedExecMem& mem) {
 
 bool build_block_erf(const Target& target, mj::OwnedExecMem& mem) {
   return build_block_unary(
-      target, mem, bm::kBlockMathUseFma,
+      target, mem, bm::BlockMathPolicy::use_fma(),
       [](VecKit& vk, Value out, Value i, Value xv) {
         auto& b = vk.b;
         const Value a = b.abs(xv);
@@ -1171,7 +1173,7 @@ bool build_block_digamma(const Target& target, mj::OwnedExecMem& mem) {
     return ok;
   };
   return build_block_ok(
-      target, mem, bm::kBlockMathUseFma, BlockMode{},
+      target, mem, bm::BlockMathPolicy::use_fma(), BlockMode{},
       [=](VecKit& vk, Value out, Value i, Value xv, Value) {
         return fast_v(vk, out, i, xv);
       },
@@ -1226,7 +1228,7 @@ bool build_block_lbeta(const Target& target, mj::OwnedExecMem& mem) {
   BlockMode mode;
   mode.arity = 2;
   return build_block_ok(
-      target, mem, bm::kBlockMathUseFma, mode, fast_v,
+      target, mem, bm::BlockMathPolicy::use_fma(), mode, fast_v,
       [=](VecKit& vk, Value out, Value i, Value av, Value bv, Value, Value) {
         emit_cold_lanes_libm2(vk, out, i, av, bv, ok_v(vk, av, bv),
                               reinterpret_cast<const void*>(&cold_lbeta));
@@ -1239,7 +1241,7 @@ bool build_block_lbeta(const Target& target, mj::OwnedExecMem& mem) {
 
 bool build_block_tanh(const Target& target, mj::OwnedExecMem& mem) {
   return build_block_unary(
-      target, mem, bm::kBlockMathUseFma,
+      target, mem, bm::BlockMathPolicy::use_fma(),
       [](VecKit& vk, Value out, Value i, Value xv) {
         auto& b = vk.b;
         const Value a = b.abs(xv);
@@ -1285,7 +1287,7 @@ bool build_block_tanh_slope(const Target& target, mj::OwnedExecMem& mem) {
   };
   const void* cold_fn = reinterpret_cast<const void*>(&cold_tanh_slope);
   return build_block_ok(
-      target, mem, bm::kBlockMathUseFma, BlockMode{},
+      target, mem, bm::BlockMathPolicy::use_fma(), BlockMode{},
       [=](VecKit& vk, Value out, Value i, Value xv, Value) {
         return fast_v(vk, out, i, xv);
       },
@@ -1299,7 +1301,7 @@ bool build_block_tanh_slope(const Target& target, mj::OwnedExecMem& mem) {
 
 bool build_block_pow(const Target& target, mj::OwnedExecMem& mem) {
   return build_block_binary(
-      target, mem, bm::kBlockMathUseFma,
+      target, mem, bm::BlockMathPolicy::use_fma(),
       [](VecKit& vk, Value out, Value i, Value av, Value bv) {
         Value ok;
         vk.b.store_idx(vk.pow_fast_v(av, bv, ok), out, i, 3, kOutTag);
@@ -1310,7 +1312,7 @@ bool build_block_pow(const Target& target, mj::OwnedExecMem& mem) {
 
 bool build_block_phi(const Target& target, mj::OwnedExecMem& mem) {
   return build_block_unary(
-      target, mem, bm::kBlockMathUseFma,
+      target, mem, bm::BlockMathPolicy::use_fma(),
       [](VecKit& vk, Value out, Value i, Value xv) {
         auto& b = vk.b;
         const Value arg = b.mul(vk.vf(-bm::kPhiInvSqrtTwo), xv);
@@ -1413,7 +1415,7 @@ bool build_block_atan2(const Target& target, mj::OwnedExecMem& mem) {
   BlockMode mode;
   mode.arity = 2;
   return build_block_ok(
-      target, mem, bm::kBlockMathUseFma, mode, fast_v,
+      target, mem, bm::BlockMathPolicy::use_fma(), mode, fast_v,
       [=](VecKit& vk, Value out, Value i, Value yv, Value xv, Value, Value) {
         emit_cold_lanes_libm2(vk, out, i, yv, xv, ok_v(vk, yv, xv),
                               reinterpret_cast<const void*>(&cold_atan2));

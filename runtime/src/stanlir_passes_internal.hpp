@@ -44,9 +44,7 @@ std::pair<ValueId, ValueId> pass_detail_emit_twosum_step(Builder& b,
 
 namespace pass_detail {
 
-inline bool is_control(OpKind k) {
-  return k == OpKind::For || k == OpKind::While || k == OpKind::If;
-}
+inline bool is_control(OpKind k) { return op_is_control(k); }
 inline bool is_loop(OpKind k) { return k == OpKind::For || k == OpKind::While; }
 
 inline std::optional<Op> yield_of(const Module& m, const Region& r) {

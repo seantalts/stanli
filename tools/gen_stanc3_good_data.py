@@ -38,6 +38,7 @@ import time
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tools"))
 import check_status  # noqa: E402
+from check_stanc3_good import validate_ledger  # noqa: E402
 from cmdstan_ref import (compile_cmd, compile_driver_object,  # noqa: E402
                          driver_digest, link_prebuilt_exe)
 from corpus_inventory import stanc3_good_models  # noqa: E402
@@ -576,40 +577,10 @@ def static_errors(out=OUT, ledger_path=LEDGER, overrides_path=OVERRIDES,
 
     if ledger_path and ledger_path.exists():
         ledger = json.loads(ledger_path.read_text())
-        if not isinstance(ledger, dict):
-            errors.append(f"{ledger_path.name} is not a JSON object")
-        else:
-            for rel in sorted(ledger.keys() - recorded.keys()):
-                errors.append(f"ledger entry for unknown model: {rel}")
-            for rel, entry in sorted(ledger.items()):
-                if not isinstance(entry, dict):
-                    errors.append(f"ledger entry {rel} is not an object")
-                    continue
-                cause = entry.get("cause")
-                if not isinstance(cause, str) or not cause.strip():
-                    errors.append(f"ledger entry {rel} needs a non-empty cause")
-                elif cause.startswith("UNTRIAGED"):
-                    errors.append(f"ledger entry {rel} has UNTRIAGED cause")
-                has_status = "status" in entry
-                has_points = "points" in entry
-                has_non_darwin_arm64 = "non_darwin_arm64_points" in entry
-                if (has_status and (has_points or has_non_darwin_arm64)) or not (
-                        has_status or has_points or has_non_darwin_arm64):
-                    errors.append(f"ledger entry {rel} needs status or "
-                                  "points/non_darwin_arm64_points")
-                elif has_status and entry["status"] not in LEDGER_STATUSES:
-                    errors.append(f"ledger entry {rel}: unknown status "
-                                  f"{entry['status']!r}")
-                else:
-                    for field in ("points", "non_darwin_arm64_points"):
-                        if field not in entry:
-                            continue
-                        pts = entry[field]
-                        if (not isinstance(pts, dict) or not pts
-                                or not set(pts) <= VALID_POINT_KEYS
-                                or not set(pts.values()) <= LEDGER_POINT_VERDICTS):
-                            errors.append(
-                                f"ledger entry {rel}: invalid {field} {pts!r}")
+        errors.extend(validate_ledger(
+            ledger, set(recorded.keys()), LEDGER_STATUSES,
+            LEDGER_POINT_VERDICTS, valid_points=VALID_POINT_KEYS,
+            check_cause=True))
 
     if overrides_path and overrides_path.exists():
         overrides = json.loads(overrides_path.read_text())

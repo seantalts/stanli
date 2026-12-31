@@ -3798,6 +3798,106 @@ void test_poison_scratch_catches_uninit_and_passes_clean() {
   }
 }
 
+void test_op_effects_and_callee_effects() {
+  // Pure mutually recursive UDFs terminate cleanly with no side effects.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fa = b.begin_function(FunctionRole::LogProb);
+    const ValueId xa = b.param(Type::scalar());
+    m.functions[fa].callable_udf = true;
+    const uint32_t fb = b.begin_function(FunctionRole::LogProb);
+    const ValueId xb = b.param(Type::scalar());
+    m.functions[fb].callable_udf = true;
+
+    b.set_region(m.functions[fa].body);
+    const ValueId ya = b.new_value(Type::scalar());
+    b.emit(OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::Forward), {xa},
+           {ya}, fb, 0, kEffect | kMayThrow);
+    b.set_results({ya});
+
+    b.set_region(m.functions[fb].body);
+    const ValueId yb = b.new_value(Type::scalar());
+    b.emit(OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::Forward), {xb},
+           {yb}, fa, 0, kEffect | kMayThrow);
+    b.set_results({yb});
+
+    const uint16_t eff_a = callee_effects(m, fa);
+    const uint16_t eff_b = callee_effects(m, fb);
+    expect((eff_a & kEffSideEffect) == 0 && (eff_b & kEffSideEffect) == 0,
+           "pure mutual recursion has no kEffSideEffect");
+    expect((eff_a & (kEffTargetAdd | kEffRng | kEffCustomVjp)) == 0,
+           "pure mutual recursion has no TargetAdd/Rng/CustomVjp");
+    expect((eff_a & kEffMayThrow) != 0,
+           "CallUdf propagates kEffMayThrow across mutual recursion");
+  }
+
+  // Transitive TargetAdd inside a recursive callee propagates via op_effects
+  // and is rejected inside a CustomVjp pullback by the verifier.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t helper = b.begin_function(FunctionRole::LogProb);
+    const ValueId hx = b.param(Type::scalar());
+    m.functions[helper].callable_udf = true;
+    b.target_add(hx);
+    b.set_results({hx});
+
+    const uint32_t caller = b.begin_function(FunctionRole::LogProb);
+    const ValueId cx = b.param(Type::scalar());
+    m.functions[caller].callable_udf = true;
+    const ValueId cy = b.new_value(Type::scalar());
+    b.emit(OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::Forward), {cx},
+           {cy}, helper, 0, kEffect | kMayThrow);
+    b.set_results({cy});
+
+    const OpId call_op = m.region(m.functions[caller].body).ops.back();
+    const uint16_t eff = op_effects(m, call_op);
+    expect((eff & kEffTargetAdd) != 0 && (eff & kEffSideEffect) != 0,
+           "op_effects propagates TargetAdd and SideEffect through CallUdf");
+
+    build_custom_vjp(m, [&](Builder& bb, ValueId, ValueId dy) {
+      const ValueId dx = bb.new_value(Type::scalar());
+      bb.emit(OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::Forward),
+              {dy}, {dx}, caller, 0, kEffect | kMayThrow);
+    });
+    expect_invalid(m, IrStage::High,
+                   "CustomVjp pullback calling TargetAdd UDF rejected",
+                   "CustomVjp pullback cannot hold CallUdf");
+  }
+
+  // CallUdfMode::Backward resolves udf_bwd_fn rather than the pure primal.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fwd = b.begin_function(FunctionRole::LogProb);
+    const ValueId fx = b.param(Type::scalar());
+    m.functions[fwd].callable_udf = true;
+    b.set_results({fx});
+
+    const uint32_t bwd = b.begin_function(FunctionRole::Bwd);
+    const ValueId bx = b.param(Type::scalar());
+    b.emit(OpKind::TapePopF64, 0, {}, {b.new_value(Type::scalar())}, 0, 0,
+           kEffect);
+    b.emit(OpKind::AdjZero, 0, {bx}, {}, 0, 0, kEffect);
+    m.functions[fwd].udf_bwd_fn = bwd;
+
+    const uint32_t root = b.begin_function(FunctionRole::Bwd);
+    const ValueId rx = b.param(Type::scalar());
+    b.emit(OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::Backward), {rx},
+           {}, fwd, 0, kEffect | kMayThrow);
+    const OpId bwd_call = m.region(m.functions[root].body).ops.back();
+    const uint16_t op_eff = op_effects(m, bwd_call);
+    const uint16_t fn_eff = callee_effects(m, root);
+    expect((op_eff & (kEffReadsTape | kEffWritesAdj)) ==
+               (kEffReadsTape | kEffWritesAdj),
+           "op_effects follows udf_bwd_fn for CallUdfMode::Backward");
+    expect((fn_eff & (kEffReadsTape | kEffWritesAdj)) ==
+               (kEffReadsTape | kEffWritesAdj),
+           "callee_effects follows udf_bwd_fn for CallUdfMode::Backward");
+  }
+}
+
 int main() {
   test_structural_bounds();
   test_stage_and_arity();
@@ -3827,6 +3927,7 @@ int main() {
   test_storage_layout_and_copy_alias_checks();
   test_zero_length_for_carry_and_entry_cell();
   test_poison_scratch_catches_uninit_and_passes_clean();
+  test_op_effects_and_callee_effects();
   if (g_failed == 0) {
     std::printf("test_stanlir_verify: PASS\n");
     return 0;

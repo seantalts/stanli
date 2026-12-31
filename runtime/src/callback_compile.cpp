@@ -14,54 +14,61 @@
 
 namespace stanli {
 
+bool filter_callback_xr(const std::vector<RhsArg>& args,
+                        const std::vector<double>& src_xr, int64_t* n_param,
+                        int64_t* n_xr, std::vector<double>* packed_xr,
+                        std::string* why, const char* what) {
+  int64_t th = 0, xr = 0;
+  std::vector<double> out;
+  size_t at = 0;
+  for (const RhsArg& a : args) {
+    if (a.is_dyn) {
+      if (why) *why = "dynamic callback arguments are not supported yet";
+      return false;
+    }
+    if (a.is_int && !a.is_param) continue;
+    if (a.is_param) {
+      th += a.len;
+      continue;
+    }
+    const size_t len = static_cast<size_t>(a.len);
+    if (at + len > src_xr.size()) {
+      if (why) *why = std::string(what) + " data arguments overrun x_r";
+      return false;
+    }
+    if (!binds_as_constant(a)) {
+      out.insert(out.end(), src_xr.begin() + at, src_xr.begin() + at + len);
+      xr += a.len;
+    }
+    at += len;
+  }
+  if (at != src_xr.size()) {
+    if (why) *why = std::string(what) + " data arguments do not cover x_r";
+    return false;
+  }
+  if (n_param) *n_param = th;
+  if (n_xr) *n_xr = xr;
+  if (packed_xr) *packed_xr = std::move(out);
+  return true;
+}
+
 bool compile_callback_program(
     RetainedCallback& spec, CallbackFamily family, const mir::FunDef& f,
     const std::map<std::string, const mir::FunDef*>& funs, int n_y,
     const std::vector<RhsArg>& args, bool values_only,
     const std::function<bool(const mir::Expr&, ir::RegionCalls&,
                              ir::RegionValue*)>& higher_order) {
-  ir::LowerResult r;
-  switch (family) {
-    case CallbackFamily::Ode:
-      r = ir::compile_ode_callback(f, funs, n_y, args, values_only,
-                                   higher_order);
-      break;
-    case CallbackFamily::Dae:
-      r = ir::compile_dae_callback(f, funs, n_y, args, values_only,
-                                   higher_order);
-      break;
-    case CallbackFamily::Algebra:
-      r = ir::compile_algebra_callback(with_leading_time(f), funs, n_y, args,
-                                       values_only, higher_order);
-      break;
-    case CallbackFamily::Quadrature:
-      r = ir::compile_quadrature_callback(f, funs, args, values_only,
-                                          higher_order);
-      break;
-    case CallbackFamily::Covariance:
-      r = ir::compile_covariance_callback(f, funs, n_y, args, values_only,
-                                          higher_order);
-      break;
-  }
+  ir::LowerResult r = ir::compile_callback(family, f, funs, n_y, args,
+                                           values_only, higher_order);
   if (r.ok) {
     spec.prog = std::move(r.program);
     spec.prog_why.clear();
     // x_r keeps the data arguments that the program reads at run time, in
     // order. The ones bound as constants (binds_as_constant) leave it.
     std::vector<double> x_r;
-    size_t at = 0;
-    for (const RhsArg& a : args) {
-      if (a.is_param || a.is_int || a.is_dyn) continue;
-      const size_t len = static_cast<size_t>(a.len);
-      if (at + len > spec.x_r.size())
-        throw std::logic_error("callback data arguments overrun x_r");
-      if (!binds_as_constant(a))
-        x_r.insert(x_r.end(), spec.x_r.begin() + at,
-                   spec.x_r.begin() + at + len);
-      at += len;
-    }
-    if (at != spec.x_r.size())
-      throw std::logic_error("callback data arguments do not cover x_r");
+    std::string why;
+    if (!filter_callback_xr(args, spec.x_r, nullptr, nullptr, &x_r, &why))
+      throw std::logic_error(why);
     if (x_r.size() != static_cast<size_t>(spec.prog->callback.n_xr))
       throw std::logic_error("callback x_r does not match its program");
     spec.x_r = std::move(x_r);

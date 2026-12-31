@@ -304,20 +304,31 @@ def veclift_sources(cmake: str) -> list[str]:
 
 
 def bundled_sources(repo: pathlib.Path, compiled: list[str]) -> list[str]:
-    """The .cpp files that the compiled unity bundles #include.
-
-    A bundle (runtime/*/unity_*.cpp) compiles several sources as one
-    translation unit, so CMake lists the bundle and not its members.
+    """The .cpp files that compiled translation units #include directly or
+    transitively (unity_*.cpp bundles and split .cpp fragments included by
+    ordinary translation units).
     """
-    out = []
-    for path in compiled:
+    repo_root = repo.resolve()
+    out: list[str] = []
+    seen: set[str] = set()
+    visited: set[str] = set()
+    stack = list(reversed(compiled))
+    while stack:
+        path = stack.pop()
+        if path in visited:
+            continue
+        visited.add(path)
         source = repo / path
-        if not source.name.startswith("unity_"):
+        if not source.is_file():
             continue
         for member in re.findall(r'^#include "([^"]+\.cpp)"',
                                  source.read_text(), re.MULTILINE):
             resolved = (source.parent / member).resolve()
-            out.append(resolved.relative_to(repo.resolve()).as_posix())
+            rel = resolved.relative_to(repo_root).as_posix()
+            if rel not in seen:
+                seen.add(rel)
+                out.append(rel)
+                stack.append(rel)
     return out
 
 

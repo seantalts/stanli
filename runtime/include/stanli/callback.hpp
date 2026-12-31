@@ -76,7 +76,51 @@ struct RetainedCallback {
   std::string prog_why;
 };
 
-enum class CallbackFamily { Ode, Dae, Algebra, Quadrature, Covariance };
+enum class CallbackFamily {
+  Ode,
+  Dae,
+  Algebra,
+  Quadrature,
+  Covariance,
+  LaplaceLl
+};
+
+struct CallbackContract {
+  const char* what;
+  size_t real_lead_formals;
+  bool abi_has_t;
+  bool abi_has_y;
+  bool abi_has_yp;
+  bool y_scalar;
+  bool y_active;
+  bool solver_checks_size;
+};
+
+inline constexpr CallbackContract callback_contract(CallbackFamily family) {
+  switch (family) {
+    case CallbackFamily::Ode:
+      return {"right-hand side", 2, true, true, false, false, true, true};
+    case CallbackFamily::Dae:
+      return {"DAE residual", 3, true, true, true, false, true, false};
+    case CallbackFamily::Algebra:
+      return {"algebra system", 1, true, true, false, false, true, true};
+    case CallbackFamily::Quadrature:
+      return {"integrand", 2, true, true, false, true, true, false};
+    case CallbackFamily::Covariance:
+      return {"covariance function", 0, true, true, false, true, false, false};
+    case CallbackFamily::LaplaceLl:
+      return {"Laplace likelihood", 1, false, false, false, false, true, false};
+  }
+  return {"callback", 0, false, false, false, false, false, false};
+}
+
+// Filters runtime x_r entries matching non-constant, non-integer, non-param
+// bindings in `args` and computes total packed param and x_r element counts.
+// Returns false with an explanatory message in *why on contract violation.
+bool filter_callback_xr(const std::vector<RhsArg>& args,
+                        const std::vector<double>& src_xr, int64_t* n_param,
+                        int64_t* n_xr, std::vector<double>* packed_xr,
+                        std::string* why, const char* what = "callback");
 
 namespace ir {
 class RegionCalls;
@@ -85,9 +129,8 @@ struct RegionValue;
 
 // Compile `f` for `spec` into spec.prog, or leave it null and say why in
 // spec.prog_why. `funs` supplies the user-function table `f` may call into.
-// `args` are the callback's bound arguments after its leading formals; an
-// algebra system gets its synthetic leading time formal here
-// (with_leading_time). `values_only`: no derivative of the solve leaves it
+// `args` are the callback's bound arguments after its leading formals.
+// `values_only`: no derivative of the solve leaves it
 // (ir::compile_ode_callback). Returns whether it compiled.
 bool compile_callback_program(
     RetainedCallback& spec, CallbackFamily family, const mir::FunDef& f,

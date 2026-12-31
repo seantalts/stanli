@@ -216,11 +216,59 @@ struct CompensatedSum {
 // Shared branch-free polynomial primitives (WASM SIMD128 & portable scalar).
 // ---------------------------------------------------------------------------
 
+// Canonical block-math operation families governed by BlockMathPolicy.
+enum class BlockMathOp : uint8_t {
+  Exp,
+  Log,
+  Log1p,
+  Log1m,
+  Other,
+};
+
+// Single source of truth for whether block_math.cpp and veclift JIT share
+// branch-free polynomial formulas vs Eigen packet functions, and whether they
+// emit fused multiply-add instructions.
+struct BlockMathPolicy {
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__FMA__)
+  static constexpr bool kUseFma = true;
+#else
+  static constexpr bool kUseFma = false;
+#endif
+#if defined(__wasm_simd128__) || (defined(__x86_64__) && !defined(__AVX2__))
+  static constexpr bool kUsePolyAll = true;
+#else
+  static constexpr bool kUsePolyAll = false;
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+  static constexpr bool kIsArm64 = true;
+#else
+  static constexpr bool kIsArm64 = false;
+#endif
+
+  static constexpr bool use_fma(BlockMathOp = BlockMathOp::Other) noexcept {
+    return kUseFma;
+  }
+
+  static constexpr bool use_poly_all() noexcept { return kUsePolyAll; }
+
+  static constexpr bool use_poly(BlockMathOp op) noexcept {
+    switch (op) {
+      case BlockMathOp::Exp:
+      case BlockMathOp::Log1p:
+        return kUsePolyAll || kIsArm64;
+      case BlockMathOp::Log:
+      case BlockMathOp::Log1m:
+      case BlockMathOp::Other:
+        return kUsePolyAll;
+    }
+    return kUsePolyAll;
+  }
+};
+
 // A fused multiply-add where the hardware has one. Baseline x86-64 has none,
 // and std::fma is then a library call; the unfused form costs at most about
 // one more rounding in the polynomials.
 #if defined(__aarch64__) || defined(_M_ARM64) || defined(__FMA__)
-inline constexpr bool kBlockMathUseFma = true;
 STANLI_BLOCK_ALWAYS_INLINE double madd(double a, double b, double c) noexcept {
 #if defined(__clang__) && __has_builtin(__builtin_elementwise_fma)
   return __builtin_elementwise_fma(a, b, c);
@@ -229,15 +277,15 @@ STANLI_BLOCK_ALWAYS_INLINE double madd(double a, double b, double c) noexcept {
 #endif
 }
 #else
-inline constexpr bool kBlockMathUseFma = false;
 STANLI_BLOCK_ALWAYS_INLINE double madd(double a, double b, double c) noexcept {
   return a * b + c;
 }
 #endif
 
 // ---------------------------------------------------------------------------
-// Double-double (Dd) arithmetic built on TwoSum and kBlockMathUseFma-guarded
-// TwoProd (Veltkamp-Dekker fallback keeps baseline x86-64 free of FMA/libm).
+// Double-double (Dd) arithmetic built on TwoSum and
+// BlockMathPolicy::use_fma()-guarded TwoProd (Veltkamp-Dekker fallback keeps
+// baseline x86-64 free of FMA/libm).
 // ---------------------------------------------------------------------------
 
 // kTwoOverSqrtPi lives in block_math_formulas.hpp.
@@ -405,7 +453,7 @@ struct CoreScalarOps {
   using F = double;
   using I = uint64_t;
   using M = bool;
-  static constexpr bool kUseFma = kBlockMathUseFma;
+  static constexpr bool kUseFma = BlockMathPolicy::use_fma();
   static constexpr bool kScalarShortCircuit = true;
   STANLI_BLOCK_ALWAYS_INLINE static constexpr bool has_fma() noexcept {
     return kUseFma;
@@ -773,7 +821,7 @@ STANLI_BLOCK_ALWAYS_INLINE Dd two_prod_dekker(double a, double b) noexcept {
 }
 
 STANLI_BLOCK_ALWAYS_INLINE Dd two_prod(double a, double b) noexcept {
-  if constexpr (kBlockMathUseFma) {
+  if constexpr (BlockMathPolicy::use_fma()) {
     formulas::ScalarOpsBase ops;
     const auto r = formulas::two_prod(ops, a, b);
     return {r.hi, r.lo};

@@ -37,6 +37,7 @@
 
 #include <stanli/data.hpp>
 #include <stanli/function_view_shape.hpp>
+#include <stanli/callback.hpp>
 #include <stanli/mir.hpp>
 #include <stanli/rhs_arg.hpp>
 #include <stanli/stanlir_runner.hpp>
@@ -332,37 +333,54 @@ using CallbackArg = RhsArg;
 using HigherOrderFn =
     std::function<bool(const mir::Expr&, RegionCalls&, RegionValue*)>;
 
-LowerResult compile_ode_callback(const mir::FunDef& f, const FunMap& funs,
-                                 int n_y, const std::vector<CallbackArg>& args,
-                                 bool values_only = false,
-                                 const HigherOrderFn& higher_order = {});
+LowerResult compile_callback(CallbackFamily family, const mir::FunDef& f,
+                             const FunMap& funs, int n_y,
+                             const std::vector<CallbackArg>& args,
+                             bool values_only = false,
+                             const HigherOrderFn& higher_order = {});
+
+inline LowerResult compile_ode_callback(
+    const mir::FunDef& f, const FunMap& funs, int n_y,
+    const std::vector<CallbackArg>& args, bool values_only = false,
+    const HigherOrderFn& higher_order = {}) {
+  return compile_callback(CallbackFamily::Ode, f, funs, n_y, args, values_only,
+                          higher_order);
+}
 // f(t, y, y', args...) -> vector[n_y]: inputs t, y, y', theta, x_r.
-LowerResult compile_dae_callback(const mir::FunDef& f, const FunMap& funs,
-                                 int n_y, const std::vector<CallbackArg>& args,
-                                 bool values_only = false,
-                                 const HigherOrderFn& higher_order = {});
-// f(x, args...) -> vector[n_x], called through the ODE convention on a
-// definition with a leading time formal (algebra.hpp's
-// with_leading_time). `f` must already have that formal.
-LowerResult compile_algebra_callback(const mir::FunDef& f_with_time,
-                                     const FunMap& funs, int n_x,
-                                     const std::vector<CallbackArg>& args,
-                                     bool values_only = false,
-                                     const HigherOrderFn& higher_order = {});
+inline LowerResult compile_dae_callback(
+    const mir::FunDef& f, const FunMap& funs, int n_y,
+    const std::vector<CallbackArg>& args, bool values_only = false,
+    const HigherOrderFn& higher_order = {}) {
+  return compile_callback(CallbackFamily::Dae, f, funs, n_y, args, values_only,
+                          higher_order);
+}
+// f(x, args...) -> vector[n_x]: solver ABI leads with dummy scalar t, then y
+// (x), theta, x_r.
+inline LowerResult compile_algebra_callback(
+    const mir::FunDef& f, const FunMap& funs, int n_x,
+    const std::vector<CallbackArg>& args, bool values_only = false,
+    const HigherOrderFn& higher_order = {}) {
+  return compile_callback(CallbackFamily::Algebra, f, funs, n_x, args,
+                          values_only, higher_order);
+}
 // integrand(x, xc, args...) -> real: inputs x (as t), xc (as y, length 1),
 // theta, x_r.
-LowerResult compile_quadrature_callback(const mir::FunDef& f,
-                                        const FunMap& funs,
-                                        const std::vector<CallbackArg>& args,
-                                        bool values_only = false,
-                                        const HigherOrderFn& higher_order = {});
+inline LowerResult compile_quadrature_callback(
+    const mir::FunDef& f, const FunMap& funs,
+    const std::vector<CallbackArg>& args, bool values_only = false,
+    const HigherOrderFn& higher_order = {}) {
+  return compile_callback(CallbackFamily::Quadrature, f, funs, 1, args,
+                          values_only, higher_order);
+}
 // K_fun(args...) -> matrix[n, n]: dummy leading t, y (length 1 each),
 // followed by theta, x_r.
-LowerResult compile_covariance_callback(const mir::FunDef& f,
-                                        const FunMap& funs, int n_theta,
-                                        const std::vector<CallbackArg>& args,
-                                        bool values_only = false,
-                                        const HigherOrderFn& higher_order = {});
+inline LowerResult compile_covariance_callback(
+    const mir::FunDef& f, const FunMap& funs, int n_theta,
+    const std::vector<CallbackArg>& args, bool values_only = false,
+    const HigherOrderFn& higher_order = {}) {
+  return compile_callback(CallbackFamily::Covariance, f, funs, n_theta, args,
+                          values_only, higher_order);
+}
 
 // Compiles a general user-defined Laplace likelihood ll_fun(theta, args...) ->
 // real into preserved High-stage primal, JVP (RoF), and 2nd-order tangent
