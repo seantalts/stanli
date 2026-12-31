@@ -1643,12 +1643,14 @@ class ReverseAd {
   std::vector<uint32_t> pending_recip_keys_;
   size_t pending_recip_count_ = 0;
   // Deferred scalar contributions to non-va adjoint cells in the current
-  // straight-line region, coalesced into one SSA sum and flushed once via
-  // accum(AdjMode::Whole, {v, sum}). Turns k compensated TwoSum + memory
-  // round-trips per loop iteration into 1 and unlocks FMA contraction.
+  // straight-line region, coalesced into one local SSA sum (or a compensated
+  // Knuth TwoSum (sum, comp) pair when the cell folds across a retained loop)
+  // and flushed once via accum(AdjMode::Whole, ...).
   struct PendingScalarAdj {
     ValueId sum;
+    ValueId comp;
     uint16_t count = 0;
+    bool compensated = false;
   };
   std::vector<PendingScalarAdj> pending_scalar_adj_;
   std::vector<uint8_t> has_pending_scalar_adj_;
@@ -3663,7 +3665,28 @@ void ReverseAd::flush_recips_if(Pred&& pred, bool clear_keys) {
 void ReverseAd::add_pending_scalar_adj(ValueId v, ValueId c, bool neg) {
   if (v.v < has_pending_scalar_adj_.size() && has_pending_scalar_adj_[v.v]) {
     auto& ps = pending_scalar_adj_[v.v];
-    ps.sum = b_.binary(neg ? BinaryOp::Sub : BinaryOp::Add, ps.sum, c);
+    if (!ps.compensated) {
+      ps.sum = b_.binary(neg ? BinaryOp::Sub : BinaryOp::Add, ps.sum, c);
+    } else {
+      const ValueId term = neg ? neg_v(c) : c;
+      const ValueId s = b_.binary(BinaryOp::Add, ps.sum, term, kNoContract);
+      const ValueId bb = b_.binary(BinaryOp::Sub, s, ps.sum, kNoContract);
+      const ValueId e1 =
+          b_.binary(BinaryOp::Sub, ps.sum,
+                    b_.binary(BinaryOp::Sub, s, bb, kNoContract), kNoContract);
+      const ValueId e2 = b_.binary(BinaryOp::Sub, term, bb, kNoContract);
+      const ValueId err = b_.binary(BinaryOp::Add, e1, e2, kNoContract);
+      const ValueId zero = b_.constant(0.0);
+      const ValueId ok = b_.cmp(
+          CmpOp::Eq, b_.binary(BinaryOp::Sub, err, err, kNoContract), zero);
+      if (!ps.comp.valid()) {
+        ps.comp = b_.select(ok, err, zero);
+      } else {
+        const ValueId nc = b_.binary(BinaryOp::Add, ps.comp, err, kNoContract);
+        ps.comp = b_.select(ok, nc, ps.comp);
+      }
+      ps.sum = s;
+    }
     if (++ps.count >= 64) flush_scalar_adj(v);
     return;
   }
@@ -3671,8 +3694,9 @@ void ReverseAd::add_pending_scalar_adj(ValueId v, ValueId c, bool neg) {
     has_pending_scalar_adj_.resize(v.v + 1, 0);
     pending_scalar_adj_.resize(v.v + 1);
   }
+  const bool comp = fold(v, 1);
   has_pending_scalar_adj_[v.v] = 1;
-  pending_scalar_adj_[v.v] = {neg ? neg_v(c) : c, 1};
+  pending_scalar_adj_[v.v] = {neg ? neg_v(c) : c, ValueId{}, 1, comp};
   pending_scalar_adj_keys_.push_back(v.v);
   ++pending_scalar_adj_count_;
 }
@@ -3680,10 +3704,18 @@ void ReverseAd::add_pending_scalar_adj(ValueId v, ValueId c, bool neg) {
 void ReverseAd::flush_scalar_adj(ValueId v) {
   if (v.v >= has_pending_scalar_adj_.size() || !has_pending_scalar_adj_[v.v])
     return;
-  const ValueId sum = pending_scalar_adj_[v.v].sum;
+  const PendingScalarAdj ps = pending_scalar_adj_[v.v];
   has_pending_scalar_adj_[v.v] = 0;
   --pending_scalar_adj_count_;
-  accum(AdjMode::Whole, {v, sum});
+  accum(AdjMode::Whole, {v, ps.sum});
+  if (ps.comp.valid()) {
+    const ValueId cv = comp_value(v);
+    if (cv.v != kNone)
+      b_.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Whole, {cv, ps.comp}, {}, 0,
+              0, kEffect);
+    else
+      accum(AdjMode::Whole, {v, ps.comp});
+  }
 }
 
 template <typename Pred>

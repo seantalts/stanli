@@ -6918,6 +6918,42 @@ void test_audit_regressions_source() {
       close("b6 tiny alpha lp", ok.lp, expected, 1e-9);
     }
   }
+
+  // Compensated coalesced scalar adjoints inside a retained loop (>= 256
+  // trips): per-trip contributions +1e16, +1.0, -1e16 to the same scalar x
+  // must preserve the +1.0 term via Knuth TwoSum (grad[0] == 300.0, not 0.0).
+  {
+    const int T = 300;
+    const std::string code = R"(
+      data { int T; vector[T] big; vector[T] mid; }
+      parameters { real x; }
+      model {
+        for (t in 1:T) {
+          real a = big[t] * x;
+          real b = mid[t] * x;
+          real c = -big[t] * x;
+          target += a + b + c;
+        }
+      }
+    )";
+    std::string data = "{\"T\": " + std::to_string(T) + ", \"big\": [";
+    for (int i = 0; i < T; ++i) data += (i ? "," : "") + std::string("1e16");
+    data += "], \"mid\": [";
+    for (int i = 0; i < T; ++i) data += (i ? "," : "") + std::string("1.0");
+    data += "]}";
+    for (int native = 0; native <= 1; ++native) {
+      if (native && !jit_available()) break;
+      const std::string tag =
+          native ? "comp_scalar_adj (native)" : "comp_scalar_adj (interp)";
+      const SourceRun r =
+          run_source("comp_scalar_adj", code, data, {0.7}, native != 0);
+      expect_true(tag + " runs: " + r.error, r.error.empty());
+      expect_eq(tag + " engine", r.native, native != 0);
+      expect_true(tag + " retains loop", r.loops >= 1);
+      if (r.error.empty() && !r.grad.empty())
+        close(tag + " grad[0]", r.grad[0], static_cast<double>(T), 1e-10);
+    }
+  }
 }
 #endif
 

@@ -505,9 +505,8 @@ void derivative_edges(const Module& m, const FnInfo& info, F&& edge_any) {
         bool pure_pb = true;
         for (OpId poi : pr.ops) {
           const Op pop = m.op(poi);
-          if ((pop.flags & (kEffect | kMayThrow)) != 0 || pop.n_regions != 0 ||
-              pop.kind == OpKind::CallKernel || pop.kind == OpKind::CallUdf ||
-              pop.kind == OpKind::Reject || pop.kind == OpKind::Rng) {
+          if (op_effects(m, poi) != kEffNone || (pop.flags & kEffect) != 0 ||
+              pop.n_regions != 0) {
             pure_pb = false;
             break;
           }
