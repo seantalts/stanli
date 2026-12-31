@@ -34,7 +34,8 @@ from conformance.construct_runner import (_apply_divergent_points,
                                           _profile_points,
                                           _stanli_transport_outcome)
 from conformance.evaluate import evaluate_generated_case
-from conformance.generate import (generated_inventory, make_scalar_shards,
+from conformance.generate import (CompositeCaseSpec, composite_case_for,
+                                  generated_inventory, make_scalar_shards,
                                   make_subshard_source, scalar_case_for,
                                   scalar_inventory)
 from conformance.policy import PolicyError, load_policy
@@ -200,10 +201,10 @@ names = [
         complex_sig = parse_signature("abs(complex) => real")
         tuple_sig = parse_signature("qr(matrix) => tuple(matrix, matrix)")
         self.assertIsNone(policy.classification_for(ordinary))
-        self.assertEqual(policy.classification_for(complex_sig).id,
-                         "complex-types")
-        self.assertEqual(policy.classification_for(tuple_sig).id,
-                         "tuple-results")
+        # Complex and tuple signatures are now probed directly rather than
+        # classified as expected_unsupported by default.
+        self.assertIsNone(policy.classification_for(complex_sig))
+        self.assertIsNone(policy.classification_for(tuple_sig))
 
     def test_broad_rules_cannot_swallow_ordinary_real_signatures(self):
         mutations = {
@@ -1203,6 +1204,73 @@ class GeneratorTests(unittest.TestCase):
                     if spec.inventory_id.startswith("uniform_lpdf(array"))
         self.assertEqual(spec.expected_zero_lanes, (0, 1))
 
+    def test_composite_complex_scalars_containers_and_rank8_arrays(self):
+        inventory = inventory_from_dump(
+            "abs(complex) => real\n"
+            "acos(complex) => complex\n"
+            "get_real(complex_vector) => vector\n"
+            "get_imag(complex_vector) => vector\n"
+            "fft2(complex_matrix) => complex_matrix\n"
+            "to_matrix(complex_vector, int, int, int) => complex_matrix\n"
+            "to_complex(array[,,,,,,,] real, array[,,,,,,,] real) => array[,,,,,,,] complex\n",
+            "test")
+        specs = {spec.inventory_id: spec for spec in generated_inventory(inventory)}
+        self.assertEqual(len(specs), 7)
+        self.assertIsInstance(specs["abs(complex)=>real"], CompositeCaseSpec)
+        self.assertEqual(specs["abs(complex)=>real"].parameter_count, 2)
+        self.assertEqual(specs["get_real(complex_vector)=>vector"].expected_zero_lanes,
+                         (1, 3))
+        self.assertEqual(specs["get_imag(complex_vector)=>vector"].expected_zero_lanes,
+                         (0, 2))
+        self.assertEqual(
+            specs["to_matrix(complex_vector,int,int,int)=>complex_matrix"].dimensions,
+            (4,))
+        self.assertEqual(
+            specs["to_matrix(complex_vector,int,int,int)=>complex_matrix"].parameter_count,
+            8)
+        shard = make_scalar_shards(tuple(specs.values()), shard_size=16)[0]
+        # Rank-8 arrays must use range-based `for` loops (stanc3 `size()` stops at rank 7).
+        self.assertIn("for (el_0_0 in x)", shard.source)
+        self.assertNotIn("size(x)", shard.source)
+        self.assertIn("to_complex(", shard.source)
+        self.assertIn("get_real(", shard.source)
+        self.assertIn("get_imag(", shard.source)
+
+    def test_composite_tuple_results_and_tuple_arguments(self):
+        inventory = inventory_from_dump(
+            "qr(matrix) => tuple(matrix, matrix)\n"
+            "svd(complex_matrix) => tuple(complex_matrix, vector, complex_matrix)\n"
+            "eigendecompose_sym(complex_matrix) => tuple(complex_matrix, complex_vector)\n"
+            "csr_extract(matrix) => tuple(vector, array[] int, array[] int)\n"
+            "generate_laplace_options(vector) => tuple(vector, real, int, int, int, int)\n"
+            "pair_mix(tuple(real, complex)) => tuple(real, complex)\n",
+            "test")
+        specs = {spec.inventory_id: spec for spec in generated_inventory(inventory)}
+        self.assertEqual(len(specs), 6)
+        self.assertEqual(
+            specs["eigendecompose_sym(complex_matrix)=>tuple(complex_matrix,complex_vector)"].parameter_count,
+            3)
+        self.assertEqual(
+            specs["pair_mix(tuple(real,complex))=>tuple(real,complex)"].parameter_count,
+            3)
+        shard = make_scalar_shards(tuple(specs.values()), shard_size=16)[0]
+        # Gauge-invariant helpers for QR, SVD, and eigendecompose_sym.
+        self.assertIn("conformance_reduce_qr(", shard.source)
+        self.assertIn("conformance_reduce_col_proj_complex(", shard.source)
+        # Generic tuple reduction accesses .1, .2, .3 fields cleanly.
+        self.assertIn("x.1", shard.source)
+        self.assertIn("x.2", shard.source)
+        # Subshard retry preserves helper definitions cleanly.
+        sub = make_subshard_source(shard.cases[:2], shard.parameter_count)
+        self.assertIn("real conformance_reduce_", sub)
+
+    def test_ordinary_real_shards_emit_no_composite_helpers(self):
+        inventory = inventory_from_dump(
+            "sin(real) => real\n"
+            "cos(real) => real\n", "test")
+        shard = make_scalar_shards(generated_inventory(inventory), shard_size=8)[0]
+        self.assertNotIn("conformance_reduce_", shard.source)
+
 
 class GeneratedEvaluationTests(unittest.TestCase):
     class Client:
@@ -1585,9 +1653,24 @@ class RunnerAndAggregateTests(unittest.TestCase):
             created_at="2026-08-12T00:00:00Z")
         statuses = {result.family: result.status for result in report.results}
         self.assertEqual(statuses["f"], ResultStatus.GENERATOR_GAP)
-        self.assertEqual(statuses["abs"], ResultStatus.EXPECTED_UNSUPPORTED)
+        self.assertEqual(statuses["abs"], ResultStatus.GENERATOR_GAP)
         self.assertEqual(statuses["normal_rng"], ResultStatus.INAPPLICABLE)
         self.assertEqual(sum(report.status_counts.values()), 3)
+        with tempfile.TemporaryDirectory() as raw:
+            policy_path = _write_policy(pathlib.Path(raw), """
+[[classification]]
+id = "complex-types"
+status = "expected_unsupported"
+reason = "synthetic policy test"
+contains_complex = true
+""")
+            report_pol = run_inventory(
+                self.inventory, load_policy(policy_path), Selection(),
+                pathlib.Path("stanc"), None, pathlib.Path("build"), REPO,
+                created_at="2026-08-12T00:00:00Z")
+            pol_statuses = {r.family: r.status for r in report_pol.results}
+            self.assertEqual(pol_statuses["abs"],
+                             ResultStatus.EXPECTED_UNSUPPORTED)
 
     def test_selection_and_partitions_are_stable_and_exhaustive(self):
         ids = [signature.case_id for signature in self.inventory.signatures]
