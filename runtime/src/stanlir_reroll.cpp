@@ -763,12 +763,13 @@ class Reroller {
   // (ignoring site id for CallKernel when same_call holds, if `allow_call`).
   bool lanes_match_op(const vector<ValueId>& xs, const Op& first,
                       bool allow_call) const {
+    if (op_tree_has_dyn(m_, first, reg_dyn_)) return false;
     for (ValueId x : xs) {
       const std::optional<Op> op = def(x);
       if (!op || def_pos_of(x) < 0 || uses_of(x) != 1 ||
-          op->kind != first.kind || op->sub != first.sub ||
-          op->law != first.law || op->flags != first.flags ||
-          op->n_in != first.n_in ||
+          op_tree_has_dyn(m_, *op, reg_dyn_) || op->kind != first.kind ||
+          op->sub != first.sub || op->law != first.law ||
+          op->flags != first.flags || op->n_in != first.n_in ||
           (allow_call && op->kind == OpKind::CallKernel
                ? !same_call(op->aux, first.aux)
                : op->aux != first.aux))

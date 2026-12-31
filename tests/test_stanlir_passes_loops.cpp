@@ -6099,6 +6099,28 @@ void test_mixed_static_and_dyn_loop_tables() {
               std::fabs(got.first - want.first) <= 1e-12);
   expect_true("mixed static+dyn loop_tables: grad parity",
               std::fabs(got.second - want.second) <= 1e-12);
+
+  // Also exercise run_staged_loop_partial_eval() directly on a fresh copy so
+  // the per-loop gate at stanlir_loop_tables.cpp:4580 is covered.
+  Prog staged = unopt;
+  pass_detail::StagedLoopEvalOptions sopt;
+  sopt.slice_and_gather = true;
+  sopt.hoist_and_spec = true;
+  sopt.partition_selects = true;
+  sopt.fold_target_terms = true;
+  const pass_detail::StagedLoopEvalResult sr =
+      pass_detail::run_staged_loop_partial_eval(staged.m, staged.fn,
+                                                PassOptions{}, sopt, nullptr);
+  const int sr_total = sr.slice_and_gather_rewrites +
+                       sr.hoist_and_spec_rewrites + sr.partition_rewrites +
+                       sr.target_fold_rewrites;
+  expect_true("mixed static+dyn staged_loop_eval: static loop optimized",
+              sr_total > 0);
+  const auto got_staged = eval_mod(staged.m);
+  expect_true("mixed static+dyn staged_loop_eval: lp parity",
+              std::fabs(got_staged.first - want.first) <= 1e-12);
+  expect_true("mixed static+dyn staged_loop_eval: grad parity",
+              std::fabs(got_staged.second - want.second) <= 1e-12);
 }
 
 int main() {

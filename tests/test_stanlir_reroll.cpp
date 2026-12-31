@@ -1041,6 +1041,39 @@ void test_mixed_static_and_dyn() {
               count(p, OpKind::Insert) < before_ins);
 }
 
+void test_dyn_narrow_wide_density_no_crash() {
+  constexpr int N = 40;
+  Prog p = build([&](Builder& b) {
+    const ValueId mu = b.param(Type::vec(2));
+    const ValueId n_dyn = b.constant_i32(2);
+    const ValueId sig = b.constant(1.0);
+    for (int i = 0; i < N; ++i) {
+      const ValueId buf = b.dyn_alloc({n_dyn}, Elem::F64, DynInitKind::Zero);
+      const ValueId filled =
+          b.dyn_store(buf, {b.constant_i32(0)}, b.constant(0.1 * i));
+      const ValueId y = b.dyn_narrow_to_static(filled, Type::vec(2));
+      KernelSite site;
+      if (!bind_kernel_site(OP_NORMAL_LPDF,
+                            DensityMode{0x2, false, false}.byte(), {2, 2, 1}, 1,
+                            {}, nullptr, &site))
+        throw std::runtime_error("no normal_lpdf kernel");
+      site.adjoint_mask = 0x2;
+      const ValueId term = b.call_kernel(b.add_site(std::move(site)),
+                                         {y, mu, sig}, {Type::scalar()})[0];
+      b.target_add(term);
+    }
+  });
+  expect_true("dyn_narrow wide density has dyn types",
+              has_dyn_types(p.m, p.fn));
+  Prog after = p;
+  // Must not throw Type::size() inside lanes_match_op when producers are
+  // DynNarrowToStatic; falls back to concat or skips cleanly.
+  const int runs = pass_reroll_densities(after.m, after.fn);
+  (void)runs;
+  check_parity("dyn_narrow wide density", p, after, {{0.2, -0.3}}, 1e-12,
+               1e-12);
+}
+
 }  // namespace
 
 int main() {
@@ -1065,6 +1098,8 @@ int main() {
       {"sequential_chains_rewritten_value",
        test_sequential_chains_rewritten_value},
       {"mixed_static_and_dyn", test_mixed_static_and_dyn},
+      {"dyn_narrow_wide_density_no_crash",
+       test_dyn_narrow_wide_density_no_crash},
   };
   for (const auto& c : cases) {
     const int before = failures;
