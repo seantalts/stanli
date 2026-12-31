@@ -8,6 +8,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -56,6 +57,11 @@ enum TypeFlags : uint8_t {
   kStaticVar = 1u << 0,
   kNeedsAdjoint = 1u << 1,
   kData = 1u << 2,
+  // Structural layout bit for dynamic containers: trailing 2 dims are a
+  // column-major matrix leaf (outer dims remain row-major), matching
+  // message_offset(). Never cleared by plain(); preserved on copies/stores
+  // and outer-array peels, cleared on single-column matrix peels.
+  kMatrixLeaf = 1u << 3,
 };
 
 inline constexpr int32_t kDyn = -1;
@@ -91,6 +97,44 @@ inline int64_t checked_dyn_product(uint32_t rank, const int32_t* dims) {
     total *= d;
   }
   return total;
+}
+
+// Checked byte count safe on both 64-bit and WASM32 (32-bit size_t).
+inline size_t checked_dyn_bytes(int64_t n_elems) {
+  if (n_elems < 0)
+    throw std::domain_error("DynBuf: negative element count");
+  constexpr uint64_t kMaxBytes =
+      sizeof(size_t) < sizeof(int64_t)
+          ? static_cast<uint64_t>(std::numeric_limits<size_t>::max())
+          : static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+  if (static_cast<uint64_t>(n_elems) > kMaxBytes / sizeof(double))
+    throw std::length_error("DynBuf: byte size overflow");
+  return static_cast<size_t>(n_elems) * sizeof(double);
+}
+
+// Canonical checked logical-index -> flat storage offset (0-based indices).
+// Matches message_offset() in message.hpp: outer dims row-major, optional
+// trailing matrix leaf column-major.
+inline int64_t dyn_storage_offset(uint32_t rank, const int32_t* dims,
+                                  const int64_t* idx, bool matrix_leaf) {
+  if (rank < 1 || rank > 4)
+    throw std::invalid_argument("DynBuf: rank out of range");
+  if (matrix_leaf && rank < 2)
+    throw std::logic_error("DynBuf: kMatrixLeaf requires rank >= 2");
+  for (uint32_t d = 0; d < rank; ++d) {
+    if (idx[d] < 0 || idx[d] >= static_cast<int64_t>(dims[d]))
+      throw std::out_of_range("StanLIR: dynamic index out of bounds");
+  }
+  const uint32_t outer = matrix_leaf ? (rank - 2) : rank;
+  int64_t off = 0;
+  for (uint32_t d = 0; d < outer; ++d)
+    off = off * static_cast<int64_t>(dims[d]) + idx[d];
+  if (matrix_leaf) {
+    const int64_t r = static_cast<int64_t>(dims[rank - 2]);
+    const int64_t c = static_cast<int64_t>(dims[rank - 1]);
+    off = off * (r * c) + idx[rank - 1] * r + idx[rank - 2];
+  }
+  return off;
 }
 
 // Fixed 64-byte trivially-copyable standard-layout descriptor for a dynamic
@@ -170,6 +214,12 @@ struct DynBuf {
       if (dims_[k] != o.dims_[k]) return false;
     return true;
   }
+  // Frozen ABI offsets shared with interpreter and veclift JIT.
+  static constexpr bool check_frozen_layout() noexcept {
+    return offsetof(DynBuf, val_bits_) == 0 && offsetof(DynBuf, dims_) == 8 &&
+           offsetof(DynBuf, rank_) == 24 && offsetof(DynBuf, home_) == 28 &&
+           offsetof(DynBuf, reserved_) == 32;
+  }
 };
 static_assert(
     sizeof(DynBuf) == 64 && std::is_standard_layout_v<DynBuf> &&
@@ -177,6 +227,8 @@ static_assert(
     "DynBuf must be a 64-byte trivially-copyable standard-layout struct");
 static_assert(sizeof(DynBuf) == kDynBufDoubles * sizeof(double),
               "DynBuf occupies exactly kDynBufDoubles doubles");
+static_assert(DynBuf::check_frozen_layout(),
+              "DynBuf field offsets are frozen (rank_ must stay at byte 24)");
 
 inline DynBuf load_dyn_buf(const double* slot) noexcept {
   DynBuf b;
@@ -242,7 +294,11 @@ struct Type {
     return t;
   }
   static Type dyn_vec(Elem e = Elem::F64) { return dyn(1, e); }
-  static Type dyn_mat(Elem e = Elem::F64) { return dyn(2, e); }
+  static Type dyn_mat(Elem e = Elem::F64) {
+    Type t = dyn(2, e);
+    t.flags = kMatrixLeaf;
+    return t;
+  }
 };
 static_assert(sizeof(Type) == 20, "Type must remain compact (20 bytes)");
 

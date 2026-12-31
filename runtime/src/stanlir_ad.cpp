@@ -1236,7 +1236,7 @@ class ReverseAd {
   }
   Type plain_type(ValueId v) const {
     Type t = m_.type(v);
-    t.flags = 0;
+    t.flags = static_cast<uint8_t>(t.flags & kMatrixLeaf);
     return t;
   }
   ValueId mul_v(ValueId a, ValueId b) { return b_.binary(BinaryOp::Mul, a, b); }

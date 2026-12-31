@@ -6071,9 +6071,13 @@ void Lowerer::message(const Stmt& s, MessageAction action) {
         shape.fixed6 = fixed6;
         shape.integer = message_integer(argument);
         if (!v.scalar()) {
-          shape.dims = dims_of_val(v);
           shape.matrix_leaf =
               (v.kind == ViewKind::Array ? v.leaf : v.kind) == ViewKind::Matrix;
+          if (v.is_dyn()) {
+            shape.is_dyn = true;
+          } else {
+            shape.dims = dims_of_val(v);
+          }
         }
         shapes.push_back(std::move(shape));
       });

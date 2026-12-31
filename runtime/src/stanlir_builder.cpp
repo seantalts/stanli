@@ -35,7 +35,8 @@ ValueId Builder::new_value(Type t) {
 }
 
 ValueId Builder::param(Type t, bool static_var, bool active) {
-  t.flags = static_var ? kStaticVar : kNoTypeFlags;
+  t.flags = static_cast<uint8_t>((t.flags & kMatrixLeaf) |
+                                 (static_var ? kStaticVar : kNoTypeFlags));
   const ValueId v = new_value(t);
   Function& f = m_.functions[fn_];
   if (!active && f.param_active.empty())
@@ -146,7 +147,8 @@ uint8_t Builder::static_var_of(std::initializer_list<ValueId> ins) const {
 namespace {
 Type plain(Type t, Elem e, uint8_t flags) {
   t.elem = e;
-  t.flags = flags;
+  t.flags = static_cast<uint8_t>((t.flags & kMatrixLeaf) |
+                                 (flags & ~kMatrixLeaf));
   return t;
 }
 Type wider_type(const Type& a, const Type& b) {
@@ -376,9 +378,13 @@ ValueId Builder::scatter_add(ValueId base, ValueId idx, ValueId v) {
 }
 
 ValueId Builder::dyn_alloc(const std::vector<ValueId>& dims, Elem e,
-                           DynInitKind init, ValueId fill_scalar) {
+                           DynInitKind init, ValueId fill_scalar,
+                           bool matrix_leaf) {
   if (dims.empty() || dims.size() > 4)
     throw std::invalid_argument("Builder::dyn_alloc: rank must be in 1..4");
+  if (matrix_leaf && dims.size() < 2)
+    throw std::invalid_argument(
+        "Builder::dyn_alloc: matrix_leaf requires rank >= 2");
   if (init == DynInitKind::SentinelNaN && e != Elem::F64)
     throw std::invalid_argument(
         "Builder::dyn_alloc: SentinelNaN requires Elem::F64");
@@ -393,9 +399,11 @@ ValueId Builder::dyn_alloc(const std::vector<ValueId>& dims, Elem e,
     ins.push_back(fill_scalar);
   }
   Type out = Type::dyn(static_cast<uint8_t>(dims.size()), e);
-  out.flags = (e == Elem::F64 && init == DynInitKind::ScalarFill)
-                  ? static_var_of({fill_scalar})
-                  : uint8_t{0};
+  out.flags = static_cast<uint8_t>(
+      ((e == Elem::F64 && init == DynInitKind::ScalarFill)
+           ? static_var_of({fill_scalar})
+           : uint8_t{0}) |
+      (matrix_leaf ? kMatrixLeaf : uint8_t{0}));
   return emit1(OpKind::DynAlloc, 0, ins, out, static_cast<uint32_t>(init),
                static_cast<uint8_t>(dims.size()), kMayThrow);
 }
@@ -406,12 +414,30 @@ ValueId Builder::dyn_view(ValueId base, ValueId lo0, ValueId len0, Elem e) {
   return emit1(OpKind::DynView, 0, {base, lo0, len0}, out, 0, 0, kMayThrow);
 }
 
+ValueId Builder::dyn_view_nd(ValueId base, ValueId lo0, ValueId len0,
+                             const std::vector<ValueId>& dims, Elem e,
+                             bool matrix_leaf) {
+  if (dims.empty() || dims.size() > 4)
+    throw std::invalid_argument("Builder::dyn_view_nd: rank must be in 1..4");
+  if (matrix_leaf && dims.size() < 2)
+    throw std::invalid_argument(
+        "Builder::dyn_view_nd: matrix_leaf requires rank >= 2");
+  if (dims.size() == 1) return dyn_view(base, lo0, len0, e);
+  std::vector<ValueId> ins;
+  ins.reserve(3 + dims.size());
+  ins.push_back(base);
+  ins.push_back(lo0);
+  ins.push_back(len0);
+  ins.insert(ins.end(), dims.begin(), dims.end());
+  Type out = Type::dyn(static_cast<uint8_t>(dims.size()), e);
+  out.flags = static_cast<uint8_t>(static_var_of({base}) |
+                                   (matrix_leaf ? kMatrixLeaf : uint8_t{0}));
+  return emit1(OpKind::DynView, 0, ins, out, 0, 0, kMayThrow);
+}
+
 ValueId Builder::dyn_view_2d(ValueId base, ValueId lo0, ValueId len0,
                              ValueId d0, ValueId d1, Elem e) {
-  Type out = Type::dyn_mat(e);
-  out.flags = static_var_of({base});
-  return emit1(OpKind::DynView, 0, {base, lo0, len0, d0, d1}, out, 0, 0,
-               kMayThrow);
+  return dyn_view_nd(base, lo0, len0, {d0, d1}, e, true);
 }
 
 ValueId Builder::dyn_dim(ValueId buf, uint32_t axis) {
@@ -442,7 +468,8 @@ ValueId Builder::dyn_store(ValueId buf, const std::vector<ValueId>& idx0,
   ins.insert(ins.end(), idx0.begin(), idx0.end());
   ins.push_back(val);
   Type out = m_.type(buf);
-  out.flags = static_var_of({buf, val});
+  out.flags = static_cast<uint8_t>((out.flags & kMatrixLeaf) |
+                                   static_var_of({buf, val}));
   return emit1(OpKind::DynStore, 0, ins, out, 0, 0, kMayThrow);
 }
 
@@ -454,25 +481,31 @@ ValueId Builder::dyn_gather(ValueId base, ValueId idx0) {
 
 ValueId Builder::dyn_scatter_add(ValueId base, ValueId idx0, ValueId vals) {
   Type out = m_.type(base);
-  out.flags = static_var_of({base, vals});
+  out.flags = static_cast<uint8_t>((out.flags & kMatrixLeaf) |
+                                   static_var_of({base, vals}));
   return emit1(OpKind::DynScatterAdd, 0, {base, idx0, vals}, out, 0, 0,
                kMayThrow);
 }
 
 ValueId Builder::dyn_scatter_assign(ValueId base, ValueId idx0, ValueId vals) {
   Type out = m_.type(base);
-  out.flags = static_var_of({base, vals});
+  out.flags = static_cast<uint8_t>((out.flags & kMatrixLeaf) |
+                                   static_var_of({base, vals}));
   return emit1(OpKind::DynScatterAssign, 0, {base, idx0, vals}, out, 0, 0,
                kMayThrow);
 }
 
-ValueId Builder::dyn_materialize(ValueId static_src, Elem e) {
+ValueId Builder::dyn_materialize(ValueId static_src, Elem e, bool matrix_leaf) {
   const Type& st = m_.type(static_src);
   if (st.is_dyn() || st.rank < 1)
     throw std::invalid_argument(
         "Builder::dyn_materialize: source must be a static container");
+  if (matrix_leaf && st.rank < 2)
+    throw std::invalid_argument(
+        "Builder::dyn_materialize: matrix_leaf requires rank >= 2");
   Type out = Type::dyn(st.rank, e);
-  out.flags = static_var_of({static_src});
+  out.flags = static_cast<uint8_t>(static_var_of({static_src}) |
+                                   (matrix_leaf ? kMatrixLeaf : uint8_t{0}));
   return emit1(OpKind::DynMaterialize, 0, {static_src}, out, 0, 0, kMayThrow);
 }
 
@@ -634,7 +667,8 @@ std::vector<ValueId> Builder::if_else(ValueId c, Branch then_branch,
   std::vector<ValueId> outs;
   for (size_t k = 0; k < yt.size(); ++k) {
     Type t = m_.type(yt[k]);
-    t.flags = (uint8_t)((t.flags | m_.type(ye[k]).flags) & kStaticVar);
+    t.flags = (uint8_t)((t.flags | m_.type(ye[k]).flags) &
+                        (kStaticVar | kMatrixLeaf));
     outs.push_back(new_value(t));
   }
   emit(OpKind::If, 0, {c}, outs, 0, 0, 0, 2, rt);
