@@ -460,39 +460,6 @@ void test_fail_closed_refusals() {
     expect_true(name + ": refused with CompileError", threw);
   };
 
-  expect_compile_refused("refuse_fft",
-                         R"(
-        data { complex_vector[4] x; }
-        parameters { real a; }
-        model {
-          complex_vector[4] y = fft(x);
-          target += -0.5 * a * a - sum(abs(y));
-        }
-      )",
-                         R"({"x": [[1,0],[0,1],[-1,0],[0,-1]]})");
-
-  expect_compile_refused("refuse_eigendecompose",
-                         R"(
-        data { matrix[2, 2] A; }
-        parameters { real a; }
-        model {
-          complex_vector[2] ev = eigenvalues(A);
-          target += -0.5 * a * a - sum(abs(ev));
-        }
-      )",
-                         R"({"A": [[1, 2], [3, 4]]})");
-
-  expect_compile_refused("refuse_eigendecompose_tuple",
-                         R"(
-        data { matrix[2, 2] A; }
-        parameters { real a; }
-        model {
-          tuple(complex_matrix[2, 2], complex_vector[2]) ev = eigendecompose(A);
-          target += -0.5 * a * a - sum(abs(ev.2));
-        }
-      )",
-                         R"({"A": [[1, 2], [3, 4]]})");
-
   expect_compile_refused("refuse_udf_overload_collision",
                          R"(
         functions {
@@ -1968,6 +1935,310 @@ void test_p1a_hermitian_add_diag_symmetrize_and_print() {
   }
 }
 
+void test_p1b_complex_linalg_dispatch() {
+  auto check_fd = [](const std::string& label, const CompiledModel& cm,
+                     const std::vector<double>& q, double eps = 1e-6,
+                     double tol = 1e-6) {
+    EvalResult res = eval_both_engines(label, cm, q);
+    ir::StanLirRunner runner(cm.program.program, /*allow_native=*/false);
+    for (std::size_t i = 0; i < q.size(); ++i) {
+      std::vector<double> qp = q, qm = q;
+      qp[i] += eps;
+      qm[i] -= eps;
+      std::vector<double> gp(q.size(), 0.0), gm(q.size(), 0.0);
+      double lp = runner.gradient(nullptr, qp.data(), nullptr, gp.data());
+      double lm = runner.gradient(nullptr, qm.data(), nullptr, gm.data());
+      double fd = (lp - lm) / (2.0 * eps);
+      expect_near(label + " fd[" + std::to_string(i) + "]", res.grad[i], fd,
+                  tol);
+    }
+    return res;
+  };
+
+  auto expect_eval_throws =
+      [](const std::string& label, const std::string& code,
+         const std::string& data_json, const std::vector<double>& q) {
+        bool threw = false;
+        try {
+          CompiledModel cm = compile_stan_model(label, code, data_json);
+          ir::StanLirRunner runner(cm.program.program, /*allow_native=*/false);
+          std::vector<double> g(q.size(), 0.0);
+          (void)runner.gradient(nullptr, q.data(), nullptr, g.data());
+        } catch (const std::exception&) {
+          threw = true;
+        }
+        expect_true(label + ": throws", threw);
+      };
+
+  // 1. fft / inv_fft / fft2 / inv_fft2: round-trip, empty shapes, active FD.
+  {
+    const std::string code = R"(
+      parameters {
+        complex_vector[3] x;
+        complex_matrix[2, 2] M;
+      }
+      transformed parameters {
+        complex_vector[3] fx = fft(x);
+        complex_vector[3] rx = inv_fft(fx);
+        complex_matrix[2, 2] fm = fft2(M);
+        complex_matrix[2, 2] rm = inv_fft2(fm);
+        complex_vector[0] e0 = fft(rep_vector(to_complex(0, 0), 0));
+        complex_matrix[0, 2] e2 = fft2(rep_matrix(to_complex(0, 0), 0, 2));
+      }
+      model {
+        target += get_real(fx[1]) + 0.5 * get_imag(fx[2]) - 0.3 * get_real(fx[3])
+                + get_real(fm[1, 2]) - 0.7 * get_imag(fm[2, 1])
+                + 0.2 * get_real(rx[2]) + 0.4 * get_imag(rm[1, 1]);
+      }
+    )";
+    CompiledModel cm = compile_stan_model("p1b_fft_e2e", code);
+    const std::vector<double> q = {0.4,  -0.2, 1.1, 0.3, -0.5, 0.8, 0.2,
+                                   -0.3, 0.7,  0.5, 1.2, -0.4, 0.6, 0.9};
+    EvalResult res = check_fd("p1b_fft_e2e", cm, q, 1e-6, 1e-6);
+    // wa starts with x(6), M(8), fx(6), rx(6), fm(8), rm(8)
+    for (int i = 0; i < 6; ++i)
+      expect_near("p1b_fft_e2e rx roundtrip", res.write_array[20 + i], q[i],
+                  1e-12);
+    for (int i = 0; i < 8; ++i)
+      expect_near("p1b_fft_e2e rm roundtrip", res.write_array[34 + i], q[6 + i],
+                  1e-12);
+  }
+
+  // 2. mdivide_right & Divide__: mixed real/complex, matrix & row_vector,
+  //    empty 0x2 / 2x2, and FD gradients.
+  {
+    const std::string code = R"(
+      parameters {
+        complex_matrix[2, 2] B;
+        complex_matrix[2, 2] A;
+        matrix[2, 2] Br;
+        row_vector[2] rr;
+        complex_row_vector[2] rc;
+      }
+      transformed parameters {
+        complex_matrix[2, 2] X1 = mdivide_right(B, A);
+        complex_matrix[2, 2] X2 = Br / A;
+        complex_matrix[2, 2] X3 = B / to_matrix(get_real(A));
+        complex_row_vector[2] xr1 = rr / A;
+        complex_row_vector[2] xr2 = mdivide_right(rc, A);
+        complex_matrix[2, 2] res1 = X1 * A - B;
+        complex_matrix[2, 2] res2 = X2 * A - Br;
+        complex_matrix[0, 2] e0 = mdivide_right(rep_matrix(to_complex(0, 0), 0, 2), A);
+      }
+      model {
+        target += get_real(X1[1, 1]) - 0.4 * get_imag(X1[2, 1])
+                + 0.3 * get_real(X2[1, 2]) + 0.5 * get_imag(X3[2, 2])
+                + 0.2 * get_real(xr1[1]) - 0.6 * get_imag(xr2[2]);
+      }
+    )";
+    CompiledModel cm = compile_stan_model("p1b_mdivide_right_e2e", code);
+    const std::vector<double> q = {
+        0.5, -0.2, 0.3,  0.7, -0.4, 0.6,  0.8, 0.1,   // B (8)
+        2.1, 0.3,  -0.2, 0.4, 0.5,  -0.1, 1.8, -0.2,  // A (8)
+        0.4, -0.3, 0.9,  0.2,                         // Br (4)
+        0.6, -0.5,                                    // rr (2)
+        0.2, 0.8,  -0.3, 0.4,                         // rc (4)
+    };
+    EvalResult res = check_fd("p1b_mdivide_right_e2e", cm, q, 1e-6, 1e-6);
+    // Residual checks: X1(8), X2(8), X3(8), xr1(4), xr2(4), res1(8), res2(8)
+    const std::size_t off_res1 = q.size() + 8 + 8 + 8 + 4 + 4;
+    for (std::size_t i = 0; i < 16; ++i)
+      expect_near("p1b_mdivide_right_e2e residual",
+                  res.write_array[off_res1 + i], 0.0, 1e-12);
+  }
+
+  // 3. solve_sylvester: mixed real/complex, residual, empty, singular throw.
+  {
+    const std::string code = R"(
+      parameters {
+        complex_matrix[2, 2] A;
+        matrix[2, 2] B;
+        complex_matrix[2, 2] C;
+      }
+      transformed parameters {
+        complex_matrix[2, 2] X = solve_sylvester(A, B, C);
+        complex_matrix[2, 2] resid = A * X + X * B - C;
+        complex_matrix[2, 0] e20 = solve_sylvester(A, rep_matrix(0, 0, 0),
+                                                   rep_matrix(to_complex(0, 0), 2, 0));
+      }
+      model {
+        target += get_real(X[1, 1]) + 0.5 * get_imag(X[1, 2])
+                - 0.3 * get_real(X[2, 1]) + 0.8 * get_imag(X[2, 2]);
+      }
+    )";
+    CompiledModel cm = compile_stan_model("p1b_sylvester_e2e", code);
+    const std::vector<double> q = {
+        2.0, 0.2,  0.3, -0.1, -0.2, 0.4, 2.5, 0.3,   // A (8)
+        1.5, -0.3, 0.2, 2.2,                         // B (4)
+        0.5, -0.4, 0.7, 0.2,  -0.3, 0.6, 1.0, -0.5,  // C (8)
+    };
+    EvalResult res = check_fd("p1b_sylvester_e2e", cm, q, 1e-6, 1e-6);
+    const std::size_t off_resid = q.size() + 8;
+    for (std::size_t i = 0; i < 8; ++i)
+      expect_near("p1b_sylvester_e2e residual", res.write_array[off_resid + i],
+                  0.0, 1e-12);
+    expect_eval_throws("p1b_sylvester_singular",
+                       R"(
+          parameters { real a; }
+          model {
+            matrix[2, 2] A = [[1.0, 0.0], [0.0, 2.0]];
+            matrix[2, 2] B = [[-1.0, 0.0], [0.0, 3.0]];
+            complex_matrix[2, 2] X = solve_sylvester(A, B, to_complex(A, 0));
+            target += a + get_real(X[1, 1]);
+          }
+        )",
+                       "{}", {0.0});
+  }
+
+  // 4. complex_schur_decompose / _t / _u: real & complex, identity, FD, empty.
+  {
+    const std::string code = R"(
+      parameters {
+        complex_matrix[2, 2] A;
+        matrix[2, 2] Ar;
+      }
+      transformed parameters {
+        tuple(complex_matrix[2, 2], complex_matrix[2, 2]) sc = complex_schur_decompose(A);
+        complex_matrix[2, 2] Tc = complex_schur_decompose_t(A);
+        complex_matrix[2, 2] Uc = complex_schur_decompose_u(A);
+        complex_matrix[2, 2] Tr = complex_schur_decompose_t(Ar);
+        complex_matrix[2, 2] resid = sc.1 * sc.2 * conj(sc.1') - A;
+        complex_matrix[0, 2] e02 = complex_schur_decompose_t(rep_matrix(0, 0, 2));
+      }
+      model {
+        // Gauge-invariant loss in diagonal(T) and |T_12|^2 + |U_11|^2
+        target += get_real(Tc[1, 1]) - 0.5 * get_imag(Tc[2, 2])
+                + 0.4 * norm(sc.2[1, 2]) + 0.3 * norm(Uc[1, 1])
+                + get_real(Tr[1, 1]) + 0.6 * get_real(Tr[2, 2]);
+      }
+    )";
+    CompiledModel cm = compile_stan_model("p1b_schur_e2e", code);
+    const std::vector<double> q = {
+        1.2, 0.3,  -0.4, 0.5, 0.6, -0.2, 2.7, -0.4,  // A (8)
+        1.0, -0.5, 0.4,  2.3,                        // Ar (4)
+    };
+    EvalResult res = check_fd("p1b_schur_e2e", cm, q, 1e-6, 1e-5);
+    // sc.1(8), sc.2(8), Tc(8), Uc(8), Tr(8), resid(8)
+    const std::size_t off_resid = q.size() + 40;
+    for (std::size_t i = 0; i < 8; ++i)
+      expect_near("p1b_schur_e2e residual", res.write_array[off_resid + i], 0.0,
+                  1e-11);
+  }
+
+  // 5. eigendecompose / eigenvalues / eigenvectors: real & complex, FD, empty.
+  {
+    const std::string code = R"(
+      parameters {
+        complex_matrix[2, 2] A;
+        matrix[2, 2] Ar;
+      }
+      transformed parameters {
+        tuple(complex_matrix[2, 2], complex_vector[2]) ec = eigendecompose(A);
+        complex_vector[2] lc = eigenvalues(A);
+        complex_matrix[2, 2] vc = eigenvectors(A);
+        complex_vector[2] lr = eigenvalues(Ar);
+        complex_matrix[2, 2] resid = A * ec.1 - ec.1 * diag_matrix(ec.2);
+        complex_vector[0] e0 = eigenvalues(rep_matrix(0, 0, 0));
+      }
+      model {
+        // Gauge-invariant loss (|V_ij|^2 and eigenvalues).
+        target += get_real(lc[1]) + 0.4 * get_imag(lc[2])
+                + 0.3 * norm(ec.1[1, 1]) - 0.2 * norm(vc[2, 1])
+                + get_real(lr[1]) + 0.5 * get_real(lr[2]);
+      }
+    )";
+    CompiledModel cm = compile_stan_model("p1b_eigen_e2e", code);
+    const std::vector<double> q = {
+        1.1, 0.2, 0.3,  -0.2, -0.4, 0.5, 2.8, -0.3,  // A (8)
+        1.2, 0.4, -0.3, 2.6,                         // Ar (4)
+    };
+    EvalResult res = check_fd("p1b_eigen_e2e", cm, q, 1e-6, 1e-5);
+    // ec.1(8), ec.2(4), lc(4), vc(8), lr(4), resid(8)
+    const std::size_t off_resid = q.size() + 28;
+    for (std::size_t i = 0; i < 8; ++i)
+      expect_near("p1b_eigen_e2e residual", res.write_array[off_resid + i], 0.0,
+                  1e-11);
+  }
+
+  // 6. eigendecompose_sym / eigenvalues_sym / eigenvectors_sym:
+  //    complex-symmetric input, zero-imag eigenvalues, non-symmetric throws.
+  {
+    const std::string code = R"(
+      parameters {
+        real d1;
+        real d2;
+        complex off;
+      }
+      transformed parameters {
+        complex_matrix[2, 2] A;
+        A[1, 1] = to_complex(d1, 0.0);
+        A[2, 2] = to_complex(d2, 0.0);
+        A[1, 2] = off;
+        A[2, 1] = off;
+        tuple(complex_matrix[2, 2], complex_vector[2]) es = eigendecompose_sym(A);
+        complex_vector[2] ls = eigenvalues_sym(A);
+        complex_matrix[2, 2] vs = eigenvectors_sym(A);
+      }
+      model {
+        target += get_real(ls[1]) + 0.7 * get_real(ls[2])
+                + 0.4 * norm(es.1[1, 1]) + 0.2 * norm(vs[1, 2]);
+      }
+    )";
+    CompiledModel cm = compile_stan_model("p1b_eigen_sym_e2e", code);
+    const std::vector<double> q = {1.0, 3.1, 0.5, 0.3};
+    EvalResult res = check_fd("p1b_eigen_sym_e2e", cm, q, 1e-6, 1e-5);
+    // wa: params(4), A(8), es.1(8), es.2(4), ls(4), vs(8)
+    expect_near("p1b_eigen_sym_e2e imag(ls[1]) == 0",
+                res.write_array[4 + 8 + 8 + 4 + 1], 0.0, 1e-15);
+    expect_near("p1b_eigen_sym_e2e imag(ls[2]) == 0",
+                res.write_array[4 + 8 + 8 + 4 + 3], 0.0, 1e-15);
+    expect_eval_throws("p1b_eigen_sym_nonsym",
+                       R"(
+          parameters { real a; }
+          model {
+            complex_matrix[2, 2] A;
+            A[1, 1] = to_complex(1.0, 0.0);
+            A[2, 2] = to_complex(2.0, 0.0);
+            A[1, 2] = to_complex(0.0, 1.0);
+            A[2, 1] = to_complex(0.0, -1.0); // Hermitian, NOT symmetric!
+            complex_vector[2] l = eigenvalues_sym(A);
+            target += a + get_real(l[1]);
+          }
+        )",
+                       "{}", {0.0});
+  }
+
+  // 7. svd / svd_U / svd_V / singular_values: rectangular 3x2, REAL d, FD.
+  {
+    const std::string code = R"(
+      parameters {
+        complex_matrix[3, 2] A;
+      }
+      transformed parameters {
+        tuple(complex_matrix[3, 2], vector[2], complex_matrix[2, 2]) s = svd(A);
+        complex_matrix[3, 2] U = svd_U(A);
+        complex_matrix[2, 2] V = svd_V(A);
+        vector[2] sv = singular_values(A);
+        complex_matrix[3, 2] resid = s.1 * diag_matrix(to_complex(s.2, 0)) * conj(s.3') - A;
+        vector[0] e0 = singular_values(rep_matrix(to_complex(0, 0), 0, 2));
+      }
+      model {
+        target += sv[1] + 0.6 * sv[2] + 0.3 * norm(s.1[1, 1])
+                + 0.2 * norm(U[2, 2]) + 0.5 * norm(V[1, 2]);
+      }
+    )";
+    CompiledModel cm = compile_stan_model("p1b_svd_e2e", code);
+    const std::vector<double> q = {1.2,  0.3, -0.4, 0.7, 0.5, -0.2,
+                                   -0.3, 0.8, 1.5,  0.2, 0.4, -0.6};
+    EvalResult res = check_fd("p1b_svd_e2e", cm, q, 1e-6, 1e-5);
+    // s.1(12), s.2(2), s.3(8), U(12), V(8), sv(2), resid(12)
+    const std::size_t off_resid = q.size() + 12 + 2 + 8 + 12 + 8 + 2;
+    for (std::size_t i = 0; i < 12; ++i)
+      expect_near("p1b_svd_e2e residual", res.write_array[off_resid + i], 0.0,
+                  1e-11);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1989,5 +2260,6 @@ int main() {
   test_fail_closed_refusals();
   test_user_udf_solve_lyapunov();
   test_p1a_hermitian_add_diag_symmetrize_and_print();
+  test_p1b_complex_linalg_dispatch();
   return finish("test_complex");
 }

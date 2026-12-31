@@ -9,7 +9,7 @@
     "fun-return-typ5.stan": "CmdStan 2.40 stanc rejected return-type checking edge case in this fixture.",
     "function-signatures/math/matrix/diag_matrix.stan": "CmdStan 2.40 predates diag_matrix(row_vector).",
     "function-signatures/math/matrix/solve_lyapunov.stan": "CmdStan 2.40 predates solve_lyapunov; now supported natively in stanli via OP_SOLVE_LYAPUNOV.",
-    "function-signatures/math/matrix/solve_sylvester.stan": "CmdStan 2.40 predates solve_sylvester; complex Sylvester solver not yet implemented.",
+    "function-signatures/math/matrix/solve_sylvester.stan": "CmdStan 2.40 predates solve_sylvester; now supported natively in stanli via OP_SOLVE_SYLVESTER.",
     "function-signatures/math/matrix/zip_index.stan": "CmdStan 2.40 predates zip_index; now supported natively in stanli via bounds-checked gather loop.",
     "lang/good_annotations.stan": "CmdStan 2.40 stanc predates @annotation syntax.",
     "warning/unknown_annotation.stan": "CmdStan 2.40 stanc predates @annotation syntax."
