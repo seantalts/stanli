@@ -1844,13 +1844,31 @@ void test_post_ad_cse_and_licm() {
       ValueId l = b.unary(UnaryOp::Log1p, z);
       b.target_add(add(b, mul(b, l, y), mul(b, one_plus_z, y)));
     });
+    auto count_one_plus_z = [](const Module& m,
+                               std::initializer_list<RegionId> rids) {
+      std::vector<uint8_t> is_one(m.types.size(), 0);
+      for (RegionId rid : rids)
+        for (OpId oi : m.region(rid).ops) {
+          const Op op = m.op(oi);
+          if (op.kind == OpKind::Const && op.n_out == 1 &&
+              m.pool[op.aux] == 1.0)
+            is_one[m.out(op, 0).v] = 1;
+        }
+      int n = 0;
+      for (RegionId rid : rids)
+        for (OpId oi : m.region(rid).ops) {
+          const Op op = m.op(oi);
+          if (op.kind == OpKind::Binary && op.sub == (uint16_t)BinaryOp::Add &&
+              op.n_in == 2 && (is_one[m.in(op, 0).v] || is_one[m.in(op, 1).v]))
+            ++n;
+        }
+      return n;
+    };
     Module ms = p.m;
     const AdResult ads = build_reverse_ad(ms, p.fn);
-    const int split_adds = count_in_region(ms, ms.functions[ads.fwd_fn].body,
-                                           OpKind::Binary, (int)BinaryOp::Add) +
-                           count_in_region(ms, ms.functions[ads.bwd_fn].body,
-                                           OpKind::Binary, (int)BinaryOp::Add);
-    expect_count("split Fwd+Bwd has duplicate Add(1.0, z)", split_adds, 3);
+    const int split_adds = count_one_plus_z(
+        ms, {ms.functions[ads.fwd_fn].body, ms.functions[ads.bwd_fn].body});
+    expect_count("split Fwd+Bwd has duplicate Add(1.0, z)", split_adds, 2);
 
     Module mj = p.m;
     AdOptions opt;
@@ -1858,10 +1876,9 @@ void test_post_ad_cse_and_licm() {
     const AdResult adj = build_reverse_ad(mj, p.fn, opt);
     const RegionId fb_body = mj.functions[adj.fwdbwd_fn].body;
     // Fwd computes (1 + z) and Bwd of log1p(z) also needs (1 + z): Post-AD
-    // CSE merges them so the duplicate Add(1.0, z) disappears (3 -> 2).
-    expect_count(
-        "post_ad_cse merges duplicate Add(1.0, z)",
-        count_in_region(mj, fb_body, OpKind::Binary, (int)BinaryOp::Add), 2);
+    // CSE merges them so the duplicate Add(1.0, z) disappears (2 -> 1).
+    expect_count("post_ad_cse merges duplicate Add(1.0, z)",
+                 count_one_plus_z(mj, {fb_body}), 1);
     check_joint_matches_split("post_ad_cse log1p", p,
                               {{0.5, 2.0}, {-0.25, -1.5}, {3.0, 0.75}});
   }
