@@ -1209,14 +1209,14 @@ int stanli_laplace_sample(stanli_model* m, const stanli_laplace_opts* opts,
                           const stanli_run_callbacks* callbacks, char* err,
                           size_t err_len);
 
-/* Single-path Pathfinder with constrained rows. */
+/* Single-path and multi-path Pathfinder with constrained rows. */
 typedef struct {
   size_t struct_size;
   uint32_t seed;
   int chain_id;
-  int num_paths;      /* must be 1 */
-  int num_draws;      /* draws taken from the approximation */
-  int num_psis_draws; /* unused: multi-path only */
+  int num_paths;      /* >= 1 */
+  int num_draws;      /* draws taken from each path's approximation */
+  int num_psis_draws; /* resampled draws when num_paths > 1 and psis_resample */
   int num_elbo_draws;
   int max_lbfgs_iters;
   int history_size;
@@ -1228,7 +1228,7 @@ typedef struct {
   double tol_param;
   double init_radius;
   const double* inits; /* n_unconstrained, or null */
-  int psis_resample;   /* unused: multi-path only */
+  int psis_resample;   /* multi-path PSIS resampling toggle */
   int calculate_lp;    /* 0 leaves lp as NaN beyond the first
                         * num_elbo_draws draws, which Stan has scored */
   int refresh;

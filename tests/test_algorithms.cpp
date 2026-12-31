@@ -224,13 +224,162 @@ static void test_pathfinder_single_only() {
                                  r.lp.size() == 300 && r.path.size() == 300);
 
   cfg.num_paths = 4;
-  expect("multi-path capacity is zero", pathfinder_max_draws(cfg) == 0);
+  cfg.num_psis_draws = 250;
+  cfg.psis_resample = true;
+  expect("multi-path capacity (psis)", pathfinder_max_draws(cfg) == 250);
+  const AlgorithmResult mp1 = run_pathfinder_paths(ex.executor(), host, cfg);
+  const AlgorithmResult mp2 = run_pathfinder_paths(ex.executor(), host, cfg);
+  expect("multi-path runs: " + mp1.message, mp1.return_code == 0);
+  expect("multi-path rows", mp1.rows() == 250 && mp1.n_columns == D &&
+                                mp1.lp.size() == 250 && mp1.path.size() == 250);
+  bool all_finite = true;
+  for (double v : mp1.values) all_finite = all_finite && std::isfinite(v);
+  for (double v : mp1.lp) all_finite = all_finite && std::isfinite(v);
+  expect("multi-path draws finite", all_finite);
+  expect("multi-path reproducible by seed",
+         mp1.values == mp2.values && mp1.lp == mp2.lp && mp1.path == mp2.path);
+
+  cfg.psis_resample = false;
+  expect("multi-path capacity (no psis)", pathfinder_max_draws(cfg) == 4 * 300);
+  const AlgorithmResult mp_raw = run_pathfinder_paths(ex.executor(), host, cfg);
+  expect("multi-path no-psis runs: " + mp_raw.message,
+         mp_raw.return_code == 0 && mp_raw.rows() == 4 * 300);
+
+  // calculate_lp = false skips PSIS resampling even when psis_resample = true
+  // and routes through ordinary single-path emission (retaining num_elbo_draws
+  // finite-lp draws per path and emitting NaN lp for the remaining fresh
+  // draws).
+  cfg.psis_resample = true;
+  cfg.calculate_lp = false;
+  cfg.num_draws = 15;
+  cfg.num_elbo_draws = 5;
+  expect("multi-path capacity (calculate_lp=false)",
+         pathfinder_max_draws(cfg) == 4 * 15);
+  const AlgorithmResult mp_nolp =
+      run_pathfinder_paths(ex.executor(), host, cfg);
+  expect("multi-path calculate_lp=false runs: " + mp_nolp.message,
+         mp_nolp.return_code == 0 && mp_nolp.rows() == 4 * 15);
+  int finite_lp = 0;
+  int nan_lp = 0;
+  for (double v : mp_nolp.lp) {
+    if (std::isfinite(v))
+      ++finite_lp;
+    else if (std::isnan(v))
+      ++nan_lp;
+  }
+  expect("multi-path calculate_lp=false retains ELBO draws and emits NaN extra",
+         finite_lp == 4 * 5 && nan_lp == 4 * 10);
+
+  // num_draws <= num_elbo_draws emits only retained ELBO draws.
+  cfg.num_draws = 5;
+  cfg.num_elbo_draws = 10;
+  const AlgorithmResult mp_le = run_pathfinder_paths(ex.executor(), host, cfg);
+  bool le_all_finite = true;
+  for (double v : mp_le.lp) le_all_finite = le_all_finite && std::isfinite(v);
+  expect("multi-path num_draws <= num_elbo_draws runs with finite lp",
+         mp_le.return_code == 0 && mp_le.rows() == 4 * 5 && le_all_finite);
+
+  // Stochastic GQ duplicate reuse: oversample draws so duplicate picks occur,
+  // verify duplicate (path, lp_approx, lp) picks reuse the cached row without
+  // re-consuming the GQ RNG stream.
+  {
+    int gq_calls = 0;
+    AlgorithmHost gq_host;
+    gq_host.names = {"gq_draw"};
+    gq_host.row = [&](const double*, double* out_row, WaRng& rng) {
+      ++gq_calls;
+      out_row[0] = stan::math::normal_rng(0.0, 1.0, rng.gen());
+    };
+    PathfinderRunConfig gcfg;
+    gcfg.seed = 123;
+    gcfg.num_paths = 2;
+    gcfg.num_draws = 5;
+    gcfg.num_elbo_draws = 5;
+    gcfg.psis_resample = true;
+    gcfg.calculate_lp = true;
+    gcfg.num_psis_draws = 40;
+    const AlgorithmResult gr =
+        run_pathfinder_paths(ex.executor(), gq_host, gcfg);
+    bool dup_consistent = true;
+    int dup_pairs = 0;
+    for (size_t i = 0; i < gr.rows(); ++i) {
+      for (size_t j = i + 1; j < gr.rows(); ++j) {
+        if (gr.path[i] == gr.path[j] && gr.lp_approx[i] == gr.lp_approx[j] &&
+            gr.lp[i] == gr.lp[j]) {
+          ++dup_pairs;
+          dup_consistent = dup_consistent && (gr.values[i] == gr.values[j]);
+        }
+      }
+    }
+    expect("multi-path stochastic GQ duplicate reuse",
+           gr.return_code == 0 && gr.rows() == 40 && dup_pairs > 0 &&
+               dup_consistent && gq_calls <= 2 * 5);
+  }
+
+  // 0-parameter model refuses cleanly (no crash or undefined behavior).
+  {
+    DataMap np_data =
+        DataMap::from_json(slurp("tests/fixtures/alg_noparam.json"));
+    CompiledModel np_cm =
+        compile_model(slurp("tests/fixtures/alg_noparam.mir"), np_data);
+    Executor np_ex(std::move(np_cm.program));
+    PathfinderRunConfig zcfg;
+    zcfg.seed = 11;
+    zcfg.num_paths = 2;
+    zcfg.num_draws = 5;
+    zcfg.num_psis_draws = 5;
+    const AlgorithmResult zr = run_pathfinder_paths(np_ex, host, zcfg);
+    expect("multi-path 0-parameter model refuses cleanly",
+           zr.return_code != 0 && zr.rows() == 0);
+  }
+
+  // Original stride_id preserved in path__ (chain_id + iter offset).
+  {
+    PathfinderRunConfig pcfg;
+    pcfg.seed = 77;
+    pcfg.chain_id = 10;
+    pcfg.num_paths = 3;
+    pcfg.num_draws = 5;
+    pcfg.num_elbo_draws = 5;
+    pcfg.psis_resample = false;
+    pcfg.calculate_lp = false;
+    const AlgorithmResult pr = run_pathfinder_paths(ex.executor(), host, pcfg);
+    bool ids_ok = true;
+    for (double pid : pr.path)
+      ids_ok = ids_ok && (pid == 10.0 || pid == 11.0 || pid == 12.0);
+    expect("multi-path stride_id preserves chain_id + iter offset",
+           pr.return_code == 0 && ids_ok && pr.rows() == 3 * 5);
+  }
+
+  // All-paths-failed returns nonzero error (starting directly at the mode).
+  cfg.calculate_lp = true;
+  cfg.num_draws = 50;
+  cfg.num_psis_draws = 25;
+  const double at_mode[D] = {0.0, 0.0};
+  cfg.inits = at_mode;
+  const AlgorithmResult all_fail =
+      run_pathfinder_paths(ex.executor(), host, cfg);
+  expect("multi-path all-fail errors cleanly",
+         all_fail.return_code != 0 && all_fail.rows() == 0);
+  cfg.inits = nullptr;
+
+  cfg.psis_resample = true;
+  cfg.num_psis_draws = 0;
+  expect("multi-path zero psis capacity", pathfinder_max_draws(cfg) == 0);
   const AlgorithmResult refused =
       run_pathfinder_paths(ex.executor(), host, cfg);
-  expect("multi-path is refused",
+  expect("multi-path zero psis refused",
          refused.return_code != 0 && refused.rows() == 0 &&
-             refused.message.find("multi-path Pathfinder is not available") !=
-                 std::string::npos);
+             refused.message.find("num_psis_draws") != std::string::npos);
+
+  // Check overflow-safe multiplication for large int32 inputs.
+  cfg.psis_resample = false;
+  cfg.num_paths = std::numeric_limits<int>::max();
+  cfg.num_draws = std::numeric_limits<int>::max();
+  expect("multi-path large int64 capacity",
+         pathfinder_max_draws(cfg) ==
+             (int64_t)std::numeric_limits<int>::max() *
+                 (int64_t)std::numeric_limits<int>::max());
 }
 
 // Initialization must poll for cancellation before evaluating the point,

@@ -1106,22 +1106,56 @@ void test_pathfinder(stanli_model* m) {
          rc != 0 && stuck.errors > 0 && std::strstr(err, "LBFGS") != nullptr);
   o.inits = nullptr;
 
-  // Multi-path is held: Stan 2.40's multi-path service reads past the end
-  // of an array, so more than one path is refused before anything runs.
+  // Multi-path runs without save_single_paths (Stan 2.41's multi.hpp still
+  // reads out of bounds when save_single_paths is enabled, and this API never
+  // exposes separate single-path outputs).
   for (int paths : {2, 4}) {
     o.num_paths = paths;
-    expect("multi-path has no capacity", stanli_pathfinder_max_draws(&o) == 0);
-    Log refused;
+    o.num_psis_draws = 150;
+    o.psis_resample = 1;
+    expect("multi-path psis capacity", stanli_pathfinder_max_draws(&o) == 150);
+    std::vector<double> mp1((size_t)150 * kWidth), mp2((size_t)150 * kWidth);
+    std::vector<double> lp1(150), lp2(150), lpa1(150), lpa2(150);
+    std::vector<double> path1(150), path2(150);
     n = -1;
-    rc = call_pathfinder(m, &o, from_b.data(), nullptr, nullptr, nullptr, &n,
-                         on_log, &refused, nullptr, nullptr, nullptr, err,
-                         sizeof err);
-    expect("multi-path pathfinder is refused",
-           rc != 0 && n == 0 && refused.info == 0 &&
-               std::strstr(err, "multi-path Pathfinder is not available") !=
-                   nullptr &&
-               std::strstr(err, "num_paths = 1") != nullptr);
+    rc = call_pathfinder(m, &o, mp1.data(), lp1.data(), lpa1.data(),
+                         path1.data(), &n, nullptr, nullptr, nullptr, nullptr,
+                         nullptr, err, sizeof err);
+    expect("multi-path psis runs", rc == 0 && n == 150);
+    int64_t n2 = -1;
+    rc = call_pathfinder(m, &o, mp2.data(), lp2.data(), lpa2.data(),
+                         path2.data(), &n2, nullptr, nullptr, nullptr, nullptr,
+                         nullptr, err, sizeof err);
+    expect("multi-path psis reproducible",
+           rc == 0 && n2 == 150 && mp1 == mp2 && lp1 == lp2 && path1 == path2);
+    bool finite = true;
+    for (double v : mp1) finite = finite && std::isfinite(v);
+    for (double v : lp1) finite = finite && std::isfinite(v);
+    expect("multi-path psis finite", finite);
   }
+  o.num_paths = 2;
+  o.psis_resample = 0;
+  expect("multi-path no-psis capacity",
+         stanli_pathfinder_max_draws(&o) == 2 * o.num_draws);
+  {
+    const int64_t cap_raw = stanli_pathfinder_max_draws(&o);
+    std::vector<double> raw((size_t)cap_raw * kWidth);
+    n = -1;
+    rc = call_pathfinder(m, &o, raw.data(), nullptr, nullptr, nullptr, &n,
+                         nullptr, nullptr, nullptr, nullptr, nullptr, err,
+                         sizeof err);
+    expect("multi-path no-psis runs", rc == 0 && n == cap_raw);
+  }
+  o.psis_resample = 1;
+  o.num_psis_draws = 0;
+  expect("multi-path zero psis capacity is 0",
+         stanli_pathfinder_max_draws(&o) == 0);
+  rc = call_pathfinder(m, &o, from_b.data(), nullptr, nullptr, nullptr, &n,
+                       nullptr, nullptr, nullptr, nullptr, nullptr, err,
+                       sizeof err);
+  expect("multi-path refuses zero num_psis_draws",
+         rc != 0 && n == 0 && std::strstr(err, "num_psis_draws") != nullptr);
+  o.num_psis_draws = o.num_draws;
 
   // Errors and interrupts.
   o.num_paths = 0;

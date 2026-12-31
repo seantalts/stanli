@@ -1725,12 +1725,6 @@ class Model:
             psis_resample=1,
             calculate_lp=1 if calculate_lp else 0,
             refresh=refresh)
-        if opts.num_paths != 1:
-            raise ValueError(
-                "multi-path Pathfinder is not available in this version: "
-                "Stan 2.40's multi-path service reads past the end of an "
-                "array while resampling. Use num_paths=1 for single-path "
-                "Pathfinder.")
         with self._for_run(resolved_seed, show_messages=show_messages) as target:
             init_arr, names, variables = target._prepare_service(
                 opts, inits=init, field="inits")
