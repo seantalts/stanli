@@ -4,10 +4,11 @@
 Runs real `.stan` fixtures from tests/fixtures/dyn_e2e/ through:
   1. `stanli_check --cross` (JIT vs Interp vs Unopt + write_array)
   2. `stanli_run` (short NUTS sampling + CSV schema & posterior sanity)
-  3. Python `stanli` package (graceful skip unless installed, or strict with
-     STANLI_REQUIRE_E2E_BINDINGS=1)
-  4. Optional R (`Rscript`) and JS/WASM (`node`) hooks using the exact same
-     fixtures (strict with STANLI_REQUIRE_E2E_BINDINGS=1).
+  3. Python `stanli` package via `stanli.Model(stan_code=..., data=...)`
+     (graceful skip unless installed, or strict with STANLI_REQUIRE_E2E_BINDINGS=1)
+
+R and WASM32 dynamic E2E tests live directly in their always-run suites
+(`r/tests/testthat/test-dyn-containers.R` and `tests/test_wasm.cjs`).
 
 Zero mocks: every enabled lane compiles and executes real dynamic models.
 """
@@ -19,7 +20,6 @@ import json
 import math
 import os
 import pathlib
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -139,7 +139,7 @@ def run_python_binding(models: tuple[str, ...], strict: bool) -> tuple[int, int,
         stan = FIXTURES_DIR / f"{name}.stan"
         data = json.loads((FIXTURES_DIR / f"{name}.json").read_text(encoding="utf-8"))
         try:
-            m = stanli.compile(stan.read_text(encoding="utf-8"), data=data)
+            m = stanli.Model(stan_code=stan.read_text(encoding="utf-8"), data=data)
             p = [0.1] * m.n_unconstrained
             lp, grad = m.log_prob_grad(p)
             if not math.isfinite(lp) or any(not math.isfinite(g) for g in grad):
@@ -150,35 +150,6 @@ def run_python_binding(models: tuple[str, ...], strict: bool) -> tuple[int, int,
             print(f"  FAIL python:{name} {str(exc)[:140]}")
             failed += 1
     return passed, failed, 0
-
-
-def run_external_binding_hook(label: str, env_var: str, binary: str,
-                              models: tuple[str, ...], strict: bool) -> tuple[int, int, int]:
-    script = os.environ.get(env_var, "").strip()
-    if not script:
-        if strict:
-            print(f"  FAIL {label}: {env_var} not set (STANLI_REQUIRE_E2E_BINDINGS=1)")
-            return 0, 1, 0
-        print(f"  SKIP {label}: set {env_var} to enable")
-        return 0, 0, 1
-    exe = shutil.which(binary)
-    if not exe:
-        if strict:
-            print(f"  FAIL {label}: {binary} not found")
-            return 0, 1, 0
-        print(f"  SKIP {label}: {binary} not found")
-        return 0, 0, 1
-    proc = subprocess.run(
-        [exe, script, str(FIXTURES_DIR), *models],
-        capture_output=True, text=True, timeout=180,
-    )
-    if proc.returncode == 0:
-        print(f"  PASS {label}")
-        return 1, 0, 0
-    tail = (proc.stderr.strip() or proc.stdout.strip()).splitlines()
-    msg = tail[-1][:140] if tail else f"rc={proc.returncode}"
-    print(f"  FAIL {label}: {msg}")
-    return 0, 1, 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -210,16 +181,6 @@ def main(argv: list[str] | None = None) -> int:
         failed += 1
 
     p, f, s = run_python_binding(models, strict)
-    passed += p
-    failed += f
-    skipped += s
-
-    p, f, s = run_external_binding_hook("r", "STANLI_DYN_R_SCRIPT", "Rscript", models, strict)
-    passed += p
-    failed += f
-    skipped += s
-
-    p, f, s = run_external_binding_hook("js_wasm", "STANLI_DYN_JS_SCRIPT", "node", models, strict)
     passed += p
     failed += f
     skipped += s

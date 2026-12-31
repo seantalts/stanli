@@ -958,6 +958,61 @@ def check_cmdstanr(work, sample_files):
     print("PASS cmdstanr::read_cmdstan_csv reads every method's CSV")
 
 
+def check_dyn_method_matrix(work):
+    fixtures = ROOT / "tests" / "fixtures" / "dyn_e2e"
+    for name in ("issue1010_nk3", "all_four_blocks_wa_rng"):
+        stan = fixtures / f"{name}.stan"
+        data = fixtures / f"{name}.json"
+        dwork = work / f"dyn_{name}"
+        dwork.mkdir(exist_ok=True)
+        draws = dwork / "sample.csv"
+        run(stan, data, "sample", "num_warmup=20", "num_samples=15",
+            "random", "seed=17", "output", f"file={draws}")
+        assert draws.is_file() and draws.stat().st_size > 0, f"{name}: sample"
+        run(stan, data, "sample", "algorithm=fixed_param", "num_samples=5",
+            "random", "seed=17", "output", f"file={dwork / 'fp.csv'}")
+        # issue1010_nk3 has an unbounded sigma -> 0 ridge (y[i] == mu[i]), so
+        # only run L-BFGS optimize on finite-MAP models.
+        if name != "issue1010_nk3":
+            mode = dwork / "opt.csv"
+            run(stan, data, "optimize", "iter=200", "random", "seed=17",
+                "output", f"file={mode}")
+            assert mode.is_file() and mode.stat().st_size > 0, f"{name}: optimize"
+        run(stan, data, "variational", "output_samples=10", "random", "seed=17",
+            "output", f"file={dwork / 'vi.csv'}")
+        run(stan, data, "pathfinder", "num_draws=10", "random", "seed=17",
+            "output", f"file={dwork / 'pf.csv'}")
+        if name == "all_four_blocks_wa_rng":
+            run(stan, data, "generate_quantities", f"fitted_params={draws}",
+                "random", "seed=17", "output", f"file={dwork / 'gq.csv'}")
+    # Dynamic-slice model with a strictly interior log-concave MAP for laplace.
+    lap_stan = work / "dyn_laplace.stan"
+    lap_data = work / "dyn_laplace.json"
+    lap_stan.write_text(
+        "data { int N; vector[N] y; array[N] int cond; }\n"
+        "parameters { real mu; real<lower=0> sigma; }\n"
+        "model {\n"
+        "  array[N] int keep = rep_array(0, N);\n"
+        "  int nk = 0;\n"
+        "  for (i in 1:N) if (cond[i] || mu > 1e9) { nk += 1; keep[nk] = i; }\n"
+        "  y[keep[1:nk]] ~ normal(mu, sigma);\n"
+        "  mu ~ normal(0, 5);\n"
+        "  sigma ~ lognormal(0, 1);\n"
+        "}\n"
+    )
+    lap_data.write_text(json.dumps({
+        "N": 6,
+        "y": [0.2, 1.1, -0.5, 2.3, 0.9, -1.2],
+        "cond": [1, 0, 1, 1, 0, 1],
+    }))
+    lap_mode = work / "dyn_laplace_opt.csv"
+    run(lap_stan, lap_data, "optimize", "jacobian=1", "iter=200",
+        "random", "seed=17", "output", f"file={lap_mode}")
+    run(lap_stan, lap_data, "laplace", f"mode={lap_mode}", "draws=10",
+        "random", "seed=17", "output", f"file={work / 'dyn_laplace.csv'}")
+    print("PASS dynamic-container CLI method matrix (sample, fixed_param, optimize, variational, pathfinder, laplace, gq)")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="stanli_cli_") as directory:
         work = Path(directory)
@@ -989,6 +1044,7 @@ def main():
         check_clock_seed(work)
         check_cmdstanpy(work, files)
         check_cmdstanr(work, files)
+        check_dyn_method_matrix(work)
 
 
 if __name__ == "__main__":

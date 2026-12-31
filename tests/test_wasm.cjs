@@ -505,6 +505,42 @@ createStanli().then((M) => {
     M._stanli_model_free(defaultModel);
   }
 
+  if (portableCompile) {
+    const dynDir = path.join(fixtures, "dyn_e2e");
+    for (const name of ["issue1010_nk3", "all_four_blocks_wa_rng"]) {
+      const dCode = fs.readFileSync(path.join(dynDir, name + ".stan"), "utf8");
+      const dData = fs.readFileSync(path.join(dynDir, name + ".json"), "utf8");
+      const dComp = portableCompile(name, dCode);
+      if (dComp.errors)
+        fail("dyn wasm compile " + name + ": " + Array.from(dComp.errors).join("\n"));
+      const dMir = String(dComp.result);
+      const mp = M.stringToNewUTF8(dMir);
+      const dp = M.stringToNewUTF8(dData);
+      const dm = M._stanli_model_new_with_opts(mp, dp, 0, errPtr, errLen);
+      M._free(mp);
+      M._free(dp);
+      if (!dm) fail("dyn wasm model_new " + name + ": " + M.UTF8ToString(errPtr));
+      const dn = Number(M._stanli_n_unconstrained(dm));
+      if (!(dn > 0)) fail("dyn wasm n_unconstrained " + name + ": " + dn);
+      const dq = M._malloc(8 * dn);
+      const dl = M._malloc(8);
+      const dg = M._malloc(8 * dn);
+      for (let k = 0; k < dn; k++) M.HEAPF64[dq / 8 + k] = 0.1;
+      if (M._stanli_grad(dm, dq, 1, dl, dg, errPtr, errLen) !== 0)
+        fail("dyn wasm grad " + name + ": " + M.UTF8ToString(errPtr));
+      const dlp = M.HEAPF64[dl / 8];
+      if (!Number.isFinite(dlp)) fail("dyn wasm non-finite lp " + name + ": " + dlp);
+      for (let k = 0; k < dn; k++) {
+        if (!Number.isFinite(M.HEAPF64[dg / 8 + k]))
+          fail("dyn wasm non-finite grad[" + k + "] " + name);
+      }
+      M._free(dq);
+      M._free(dl);
+      M._free(dg);
+      M._stanli_model_free(dm);
+    }
+  }
+
   console.log("test_wasm OK  lp(0) = " + lp.toFixed(6) + "  mean(mu) = " +
               mu.toFixed(3) + "  walnuts mean(mu) = " + muW.toFixed(3) +
               "  pathfinder mean(mu) = " + muP.toFixed(3) +

@@ -6055,6 +6055,36 @@ void test_post_stdlib_unswitch_von_mises() {
   }
 }
 
+void test_dyn_declare_extent_effect_once() {
+  // Direct MIR (no stanc3 hoisting): an effectful extent helper that adds
+  // 10*x to target and returns statically known 3 forces try_dyn_declare() to
+  // fall back to static declaration. It must roll back emitted IR so the
+  // effect executes exactly once (grad == 10.0, not 20.0).
+  FunDef ext_fn;
+  ext_fn.name = "extent_lp";
+  ext_fn.arg_names = {"x"};
+  ext_fn.arg_views = {kReal};
+  ext_fn.arg_data_only = {false};
+  ext_fn.results = {kInt};
+  ext_fn.body = {target(mul(lit_real(10.0), var("x"))), ret(lit_int(3))};
+  FunMap funs{{"extent_lp", &ext_fn}};
+  const Expr call_ext =
+      fun("extent_lp", {var("x")}, kInt, Expr::Lib::UserDefined);
+  std::vector<Stmt> body = {
+      decl("v", "SVector", {call_ext}),
+      assign("v", fun("rep_vector", {lit_real(2.0), lit_int(3)}, kVec)),
+      target(fun("sum", {var("v", kVec)}))};
+  ModelPasses passes;
+  passes.enabled = false;
+  Island is = lower_model_body(body, {{"x", scalar_in()}}, {{"x", {1.5}}}, {},
+                               &funs, passes);
+  if (lowered("dyn_declare_extent_effect_once", is)) {
+    const Run r = run(is, is.inputs(), {});
+    close("dyn_declare_extent_effect_once lp", r.lp, 21.0);
+    close("dyn_declare_extent_effect_once grad", grad_of(is, r, "x"), 10.0);
+  }
+}
+
 void test_m3_shipped_pipeline_parity() {
   // Exercise the shipped lower_mir_model pipeline for:
   //   1) Fast Rule C: safe Select(i <= 3, log(p), log1m(p)) folds and matches
@@ -6280,6 +6310,7 @@ int main() {
       {"post_stdlib_target_fold", test_post_stdlib_target_fold},
       {"post_stdlib_unswitch_von_mises", test_post_stdlib_unswitch_von_mises},
       {"m3_shipped_pipeline_parity", test_m3_shipped_pipeline_parity},
+      {"dyn_declare_extent_effect_once", test_dyn_declare_extent_effect_once},
   };
   for (const auto& c : cases) {
     const int before = failures;

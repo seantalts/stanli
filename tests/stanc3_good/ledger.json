@@ -13,19 +13,6 @@
   "cause": "Both throw the same transformed-data array assignment size mismatch (2 vs 3), but stanli names the desugared real component td_complex_array.real instead of td_complex_array.",
   "status": "data_message_mismatch"
  },
- "code-gen/cpp-reserved-words.stan": {
-  "allowed_mismatches": [
-   "write_array names differ:"
-  ],
-  "cause": "CmdStan's C++ codegen emits mangled _stan_not.real/_stan_not.imag for complex parameters named with C++ reserved words (not, nullptr), while stanli emits the unmangled Stan names not.real/not.imag.",
-  "points": {
-   "0": "mismatch",
-   "1": "mismatch",
-   "2": "mismatch",
-   "3": "mismatch",
-   "4": "mismatch"
-  }
- },
  "code-gen/laplace_bernoulli_logit.stan": {
   "cause": "unsupported function laplace_marginal_bernoulli_logit_lpmf",
   "status": "unsupported"
