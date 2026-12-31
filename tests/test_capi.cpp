@@ -2791,10 +2791,10 @@ void expect_walnuts_parallel_chains() {
     if (pad_off < kLegacySize)
       std::memset(raw_opts + pad_off, 0xFF, kLegacySize - pad_off);
     err[0] = '\0';
-    expect_true("walnuts ignores nonzero legacy trailing padding",
-                stanli_sample_walnuts(model, pad_wo, dr.data(), st.data(),
-                                      nullptr, nullptr, nullptr, err,
-                                      sizeof err) == 0);
+    expect_true(
+        "walnuts ignores nonzero legacy trailing padding",
+        stanli_sample_walnuts(model, pad_wo, dr.data(), st.data(), nullptr,
+                              nullptr, nullptr, err, sizeof err) == 0);
 
     // Extended outputs via stanli_sample_walnuts_ex().
     stanli_walnuts_opts wo;

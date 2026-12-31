@@ -2492,9 +2492,7 @@ void stanli_walnuts_opts_init(stanli_walnuts_opts* o) {
   o->refresh = 0;
 }
 
-void stanli_walnuts_outputs_init(stanli_walnuts_outputs* o) {
-  reset_sized(o);
-}
+void stanli_walnuts_outputs_init(stanli_walnuts_outputs* o) { reset_sized(o); }
 
 int stanli_sample_walnuts_ex(stanli_model* m, const stanli_walnuts_opts* opts,
                              double* draws, double* stats, double* values,

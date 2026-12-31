@@ -356,11 +356,11 @@ static const stanli_field_layout k_layouts[] = {
   LAYOUT(stanli_model_opts, parallel_blas),
 };
 static const stanli_field_layout k_walnuts_out_layouts[] = {
-  LAYOUT(stanli_walnuts_outputs, struct_size),
-  LAYOUT(stanli_walnuts_outputs, inv_metric),
-  LAYOUT(stanli_walnuts_outputs, warmup_seconds),
-  LAYOUT(stanli_walnuts_outputs, sampling_seconds),
-  LAYOUT(stanli_walnuts_outputs, walnuts_stats),
+    LAYOUT(stanli_walnuts_outputs, struct_size),
+    LAYOUT(stanli_walnuts_outputs, inv_metric),
+    LAYOUT(stanli_walnuts_outputs, warmup_seconds),
+    LAYOUT(stanli_walnuts_outputs, sampling_seconds),
+    LAYOUT(stanli_walnuts_outputs, walnuts_stats),
 };
 #undef LAYOUT
 
