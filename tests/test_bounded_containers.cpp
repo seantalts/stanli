@@ -1471,6 +1471,50 @@ void test_option2_acceptance() {
     check_throws("opt2__issue1010_oob_elem", src,
                  R"({"N":4,"nk_in":2,"keep":[1,5,1,1]})", p);
   });
+  opt2_check_case("opt2__issue1010_keep_multi_index_sweep", [] {
+    // Native C++ counterpart to tests/regressions/issue1010_keep_multi_index
+    // (runs under ASan/UBSan where Python cannot dlopen libstanli).
+    const std::string src = R"(
+      data {
+        int<lower=1> N;
+        vector[N] y;
+      }
+      parameters {
+        real m;
+      }
+      model {
+        array[N] int keep = rep_array(0, N);
+        int nk = 0;
+        for (k in 1:N) {
+          if (y[k] > m) {
+            nk += 1;
+            keep[nk] = k;
+          }
+        }
+        target += sum(y[keep[1:nk]] - m);
+      }
+    )";
+    const std::vector<double> ys = {3.0, 1.0, 4.0, 2.0};
+    for (double m_val : {0.5, 1.5, 2.5, 3.5, 4.5}) {
+      double want_lp = 0.0;
+      double nk = 0.0;
+      for (double v : ys) {
+        if (v > m_val) {
+          want_lp += v - m_val;
+          nk += 1.0;
+        }
+      }
+      const std::string label =
+          "opt2__issue1010_sweep_m" + std::to_string((int)(m_val * 10));
+      check_eval(
+          label, src, R"({"N":4,"y":[3,1,4,2]})", {m_val},
+          [&](const Eval& e) {
+            check_close(label + " lp", e.lp, want_lp, 1e-11);
+            check_close(label + " g0", e.grad[0], -nk, 1e-11);
+          },
+          /*check_fd=*/true);
+    }
+  });
 
   // 2. Sentinel tests (Codex + Fable P1): uninitialized dynamic locals MUST
   //    read NaN (real containers) or INT_MIN (int arrays), NOT 0.0.
