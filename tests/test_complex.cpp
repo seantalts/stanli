@@ -1920,6 +1920,44 @@ void test_p1a_hermitian_add_diag_symmetrize_and_print() {
     expect_near("cx_tuple_nested_promote: dx[2]", res.grad[2], 1.0 + 1.0,
                 1e-12);
   }
+
+  // 7. Argument evaluation order in print() with real + complex side effects.
+  {
+    const std::string code = R"(
+      functions {
+        real first_eff(real x) {
+          print("FIRST");
+          return x + 1.0;
+        }
+        complex_vector second_eff(real x) {
+          print("SECOND");
+          complex_vector[2] v;
+          v[1] = to_complex(x, 2.0);
+          v[2] = to_complex(3.0, -x);
+          return v;
+        }
+      }
+      parameters { real a; }
+      model {
+        print("res=", first_eff(a), " ", second_eff(a));
+        target += -0.5 * a * a;
+      }
+    )";
+    CompiledModel cm = compile_stan_model("cx_print_eval_order", code, "{}");
+    std::string printed;
+    set_message_sink(
+        [&](const char* text, std::size_t len) { printed.append(text, len); });
+    EvalResult res = eval_both_engines("cx_print_eval_order", cm, {0.5});
+    set_message_sink(nullptr);
+    expect_near("cx_print_eval_order: lp", res.lp, -0.125, 1e-12);
+    const std::size_t p1 = printed.find("FIRST");
+    const std::size_t p2 = printed.find("SECOND");
+    const std::size_t p3 = printed.find("res=1.5 [(0.5,2),(3,-0.5)]");
+    expect_true("cx_print_eval_order: FIRST before SECOND",
+                p1 != std::string::npos && p2 != std::string::npos && p1 < p2);
+    expect_true("cx_print_eval_order: formatted result after effects",
+                p3 != std::string::npos && p2 < p3);
+  }
 }
 
 }  // namespace

@@ -1439,7 +1439,14 @@ class Desugarer {
               throw CompileError("print layout takes too many arguments");
             const Expr& a = s.fn_args[next++];
             if (!is_complex_expr(a)) {
-              new_args.push_back(desugar_real_expr(a, out));
+              Expr ra = desugar_real_expr(a, out);
+              // Materialize non-trivial real arguments before later complex
+              // arguments emit pre-statements so side effects stay
+              // left-to-right.
+              if (ra.kind != Expr::LitStr &&
+                  ra.unsized.leaf != UnsizedLeaf::Unknown)
+                ra = bind_temp(ra, out);
+              new_args.push_back(std::move(ra));
               return PrintItem{PrintItem::Kind::Argument, 0, {}};
             }
             const UnsizedView rv = to_real_view(a.unsized);
@@ -1452,7 +1459,7 @@ class Desugarer {
             if (total_depth < encl_depth)
               throw CompileError(
                   "complex print depth smaller than enclosing tuple depth");
-            Pair p = desugar_complex_expr(a, out);
+            Pair p = bind_pair(desugar_complex_expr(a, out), out);
             new_args.push_back(std::move(p.re));
             new_args.push_back(std::move(p.im));
             PrintItem tup;
