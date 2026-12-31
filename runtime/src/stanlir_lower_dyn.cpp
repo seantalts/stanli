@@ -334,19 +334,19 @@ Val Lowerer::dyn_narrow_to_static(const Val& src, const Val& target_shape,
               src.leaf == ViewKind::Matrix || m_.type(src.v).has(kMatrixLeaf);
           if (ds.size() == 3) {
             const ValueId off =
-                mat_leaf ? i32_add(b_,
-                                   b_.binary(BinaryOp::IMul, i0,
-                                             b_.binary(BinaryOp::IMul, d1, d2)),
-                                   i32_add(b_, i1,
-                                           b_.binary(BinaryOp::IMul, i2, d1)))
-                         : i32_add(b_,
-                                   b_.binary(BinaryOp::IMul,
-                                             i32_add(b_,
-                                                     b_.binary(BinaryOp::IMul,
-                                                               i0, d1),
-                                                     i1),
-                                             d2),
-                                   i2);
+                mat_leaf
+                    ? i32_add(
+                          b_,
+                          b_.binary(BinaryOp::IMul, i0,
+                                    b_.binary(BinaryOp::IMul, d1, d2)),
+                          i32_add(b_, i1, b_.binary(BinaryOp::IMul, i2, d1)))
+                    : i32_add(b_,
+                              b_.binary(
+                                  BinaryOp::IMul,
+                                  i32_add(b_, b_.binary(BinaryOp::IMul, i0, d1),
+                                          i1),
+                                  d2),
+                              i2);
             ValueId e = b_.dyn_load(src.v, {i0, i1, i2});
             if (src.is_int) e = to_f64(b_, e);
             return b_.insert(a2, {off}, e);
@@ -355,19 +355,20 @@ Val Lowerer::dyn_narrow_to_static(const Val& src, const Val& target_shape,
             const ValueId o01 =
                 i32_add(b_, b_.binary(BinaryOp::IMul, i0, d1), i1);
             const ValueId off =
-                mat_leaf ? i32_add(b_,
-                                   b_.binary(BinaryOp::IMul, o01,
-                                             b_.binary(BinaryOp::IMul, d2, d3)),
-                                   i32_add(b_, i2,
-                                           b_.binary(BinaryOp::IMul, i3, d2)))
-                         : i32_add(b_,
-                                   b_.binary(BinaryOp::IMul,
-                                             i32_add(b_,
-                                                     b_.binary(BinaryOp::IMul,
-                                                               o01, d2),
-                                                     i2),
-                                             d3),
-                                   i3);
+                mat_leaf
+                    ? i32_add(
+                          b_,
+                          b_.binary(BinaryOp::IMul, o01,
+                                    b_.binary(BinaryOp::IMul, d2, d3)),
+                          i32_add(b_, i2, b_.binary(BinaryOp::IMul, i3, d2)))
+                    : i32_add(
+                          b_,
+                          b_.binary(
+                              BinaryOp::IMul,
+                              i32_add(b_, b_.binary(BinaryOp::IMul, o01, d2),
+                                      i2),
+                              d3),
+                          i3);
             ValueId e = b_.dyn_load(src.v, {i0, i1, i2, i3});
             if (src.is_int) e = to_f64(b_, e);
             return b_.insert(a3, {off}, e);
@@ -776,8 +777,8 @@ optional<Val> Lowerer::try_dyn_indexed(const Val& base, const vector<Expr>& idx,
   // Dynamic rectangular array (flat rank >= 2 or nested): peel leading
   // outer indices via contiguous DynView preserving kMatrixLeaf for matrix
   // leaves.
-  if (base.is_dyn() && base.kind == ViewKind::Array &&
-      base.dyn_rank() >= 2 && !idx.empty()) {
+  if (base.is_dyn() && base.kind == ViewKind::Array && base.dyn_rank() >= 2 &&
+      !idx.empty()) {
     const uint8_t rk = base.dyn_rank();
     const size_t lr = leaf_rank(base.leaf);
     if (rk > lr) {
@@ -798,18 +799,18 @@ optional<Val> Lowerer::try_dyn_indexed(const Val& base, const vector<Expr>& idx,
           elem_dims.push_back(dd);
           stride = b_.binary(BinaryOp::IMul, stride, dd);
         }
-        const ValueId lo0 = b_.binary(BinaryOp::IMul, i32_sub1(b_, c_i), stride);
-        const ViewKind ekind =
-            (base.leaf == ViewKind::Flat || ad > 1) ? ViewKind::Array
-                                                    : base.leaf;
-        const ViewKind eleaf =
-            (base.leaf == ViewKind::Flat || ad == 1) ? ViewKind::Flat
-                                                     : base.leaf;
-        const ValueId vv =
-            elem_dims.size() == 1
-                ? b_.dyn_view(base.v, lo0, stride, elem)
-                : b_.dyn_view_nd(base.v, lo0, stride, elem_dims, elem,
-                                 mat_leaf);
+        const ValueId lo0 =
+            b_.binary(BinaryOp::IMul, i32_sub1(b_, c_i), stride);
+        const ViewKind ekind = (base.leaf == ViewKind::Flat || ad > 1)
+                                   ? ViewKind::Array
+                                   : base.leaf;
+        const ViewKind eleaf = (base.leaf == ViewKind::Flat || ad == 1)
+                                   ? ViewKind::Flat
+                                   : base.leaf;
+        const ValueId vv = elem_dims.size() == 1
+                               ? b_.dyn_view(base.v, lo0, stride, elem)
+                               : b_.dyn_view_nd(base.v, lo0, stride, elem_dims,
+                                                elem, mat_leaf);
         Val elem_v = make_dyn_val(
             vv, ekind, eleaf, static_cast<uint8_t>(elem_dims.size()),
             base.is_int, ekind == ViewKind::Array ? elem_dims.size() : 0);

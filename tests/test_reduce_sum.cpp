@@ -1150,8 +1150,8 @@ int main() {
     const uint32_t pfn = pb.begin_function(FunctionRole::LogProb);
     const ValueId px = pb.param(Type::vec(8), true, true);
     KernelSite rs;
-    const bool bound = bind_kernel_site(stanli::OP_REDUCE_SUM, 0, {8}, 1, {},
-                                        spec, &rs);
+    const bool bound =
+        bind_kernel_site(stanli::OP_REDUCE_SUM, 0, {8}, 1, {}, spec, &rs);
     expect_true("DynWindow bind OP_REDUCE_SUM", bound);
     if (bound) {
       rs.adjoint_mask = 1u;
