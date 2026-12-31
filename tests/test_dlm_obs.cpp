@@ -566,6 +566,57 @@ void test_joseph_vector_v_scalar_and_small_n() {
   }
 }
 
+void test_joseph_matrix_v_small_n() {
+  // With C0 = 1e16 * I, W = 0, V = I, F = I, G = I, m0 = 0, y = 0, T = 2:
+  // After t=1, true posterior covariance is C = (1e16 / (1e16 + 1)) * I ~= I,
+  // so at t=2 Q2 = 2 * I. A subtractive update cancels C to 0 (shifting Q2 to
+  // I and lp by +0.5 * n * log(2)). Exercises the exact scalar identity (n=1)
+  // and envelope-theorem stop_grad Joseph paths (n=2, 3) with active F, G, V,
+  // W.
+  for (int n : {1, 2, 3}) {
+    const int T = 2;
+    const double C0val = 1e16;
+    const std::string tag = "joseph_mat_v_n" + std::to_string(n);
+    const std::string src =
+        dlm_model_src(n, T, n, /*v_matrix=*/true, /*propto=*/true);
+    CompiledModel cm = compile_model(stanc(tag, src), DataMap{}, 1);
+    Executor ex(std::move(cm.program));
+
+    std::vector<double> theta;
+    theta.insert(theta.end(), n * T, 0.0);  // y
+    auto push_diag = [&](double d) {
+      for (int col = 0; col < n; ++col)
+        for (int row = 0; row < n; ++row) theta.push_back(row == col ? d : 0.0);
+    };
+    push_diag(1.0);                     // F = I
+    push_diag(1.0);                     // G = I
+    push_diag(1.0);                     // V = I
+    push_diag(0.0);                     // W = 0
+    theta.insert(theta.end(), n, 0.0);  // m0 = 0
+    push_diag(C0val);                   // C0 = 1e16 * I
+
+    expect_eq(tag + ": n_params", ex.n_params(), (int64_t)theta.size());
+    std::copy(theta.begin(), theta.end(), ex.params_data());
+    std::vector<double> grad(theta.size(), 0.0);
+    const double lp = ex.gradient(grad.data());
+    const double vo = ex.forward_value_only();
+    check_close(tag + ": vo==lp", vo, lp, 0.0);
+    const double expected_lp =
+        -0.5 * static_cast<double>(n) * (std::log(C0val + 1.0) + std::log(2.0));
+    check_close(tag + ": lp", lp, expected_lp, 1e-12);
+    // At t=1: d(-0.5*log|Q1|)/dV_ii = -0.5/(C0+1) ~= 0; at t=2: C1 ~= V, so
+    // Q2 = C1 + V ~= 2*V => d(-0.5*log|Q2|)/dV_ii = -0.5 * (1 + 1)/2 = -0.5.
+    const size_t v_off = static_cast<size_t>(n * T + 2 * n * n);
+    for (int i = 0; i < n; ++i)
+      check_close(
+          tag + ": dV(" + std::to_string(i) + "," + std::to_string(i) + ")",
+          grad[v_off + static_cast<size_t>(i * n + i)], -0.5, 1e-12);
+    for (size_t i = 0; i < grad.size(); ++i)
+      expect_true(tag + ": finite grad[" + std::to_string(i) + "]",
+                  std::isfinite(grad[i]));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -573,5 +624,6 @@ int main() {
   test_empty_and_errors();
   test_executor_reuse_and_threads();
   test_joseph_vector_v_scalar_and_small_n();
+  test_joseph_matrix_v_small_n();
   return finish("test_dlm_obs");
 }

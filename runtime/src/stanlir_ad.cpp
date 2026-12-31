@@ -470,7 +470,7 @@ std::vector<RegionId> collect_reachable_regions_fma(const Module& m,
 }
 
 void contract_fma_impl(Module& m, const std::vector<uint8_t>* skip_ops,
-                       uint32_t fn_idx = kNone) {
+                       uint32_t fn_idx = kNone, bool scalar_only = false) {
   // m.regions is append-only and can retain unreachable orphan regions that
   // share an OpId moved into a live region. Walk only reachable regions.
   const std::vector<RegionId> reachable =
@@ -487,7 +487,7 @@ void contract_fma_impl(Module& m, const std::vector<uint8_t>* skip_ops,
   } else if (!m.storage_of.empty()) {
     auto check_v = [&](ValueId v) {
       if (v.valid() && v.v < m.storage_of.size() && m.storage_of[v.v] != v.v &&
-          m.type(v).elem == Elem::F64)
+          m.type(v).elem == Elem::F64 && (!scalar_only || m.type(v).rank == 0))
         throw std::logic_error("StanLIR: contract_fma after storage sharing");
     };
     for (RegionId rid : reachable)
@@ -535,7 +535,7 @@ void contract_fma_impl(Module& m, const std::vector<uint8_t>* skip_ops,
       const bool is_add = add.sub == (uint16_t)BinaryOp::Add;
       if (add.kind != OpKind::Binary || add.n_in != 2 || add.n_out != 1 ||
           (!is_add && add.sub != (uint16_t)BinaryOp::Sub) || add.law != 0 ||
-          !real(m.out(add)))
+          !real(m.out(add)) || (scalar_only && m.type(m.out(add)).rank != 0))
         continue;
       // The operand that a single-use multiply of this region defines
       // earlier (the first such for an add, either for a subtract).
@@ -545,7 +545,11 @@ void contract_fma_impl(Module& m, const std::vector<uint8_t>* skip_ops,
         const uint32_t at = def_pos[v.v];
         if (at == kNone || at >= i || fused[at] || uses[v.v] != 1) continue;
         const Op mul = m.op(r.ops[at]);
-        if (mul.law == 0 && real(v) && real(m.in(mul, 0)) && real(m.in(mul, 1)))
+        if (mul.law == 0 && real(v) && real(m.in(mul, 0)) &&
+            real(m.in(mul, 1)) &&
+            (!scalar_only ||
+             (m.type(v).rank == 0 && m.type(m.in(mul, 0)).rank == 0 &&
+              m.type(m.in(mul, 1)).rank == 0)))
           which = k;
       }
       if (which < 0) continue;
@@ -1278,6 +1282,7 @@ class ReverseAd {
     if (versioned_[v.v]) emit_adj_zero(v);
   }
   void emit_adj_zero(ValueId v) {
+    flush_scalar_adj_cell(v);
     b_.emit(OpKind::AdjZero, 0, {v}, {}, 0, 0, kEffect);
   }
   Type plain_type(ValueId v) const {
@@ -1323,6 +1328,17 @@ class ReverseAd {
   void flush_all_recips();
   template <typename Pred>
   void flush_recips_if(Pred&& pred, bool clear_keys);
+  void add_pending_scalar_adj(ValueId v, ValueId c, bool neg = false);
+  void count_region_scalar_uses(const std::vector<OpId>& ops,
+                                const std::vector<uint8_t>* skip = nullptr);
+  bool can_coalesce_scalar_adj(ValueId v) const {
+    return v.v < region_scalar_uses_.size() && region_scalar_uses_[v.v] >= 2 &&
+           m_.type(v).elem == Elem::F64 && m_.type(v).rank == 0;
+  }
+  void flush_scalar_adj(ValueId v);
+  void flush_scalar_adj_cell(ValueId v);
+  template <typename Pred>
+  void flush_scalar_adjs_if(Pred&& pred, bool clear_keys);
   void build_class_owners(size_t n, std::vector<RegionId>& owner,
                           std::vector<uint32_t>* roots,
                           const std::vector<uint32_t>* val_ord,
@@ -1430,12 +1446,16 @@ class ReverseAd {
     loops_.push_back({body, static_trips(m_, info_.def_op, op), {}});
     emit_owned_zeros(body, red_skip.second);
     emit_seeds();
+    std::vector<uint16_t> prev_scalar_uses;
+    prev_scalar_uses.swap(region_scalar_uses_);
+    count_region_scalar_uses(ops, &red_skip.first);
     for (size_t k = ops.size(); k-- > 0;) {
       if (red_skip.first[ops[k].v]) continue;
       if (rev_[ops[k].v]) gen_op(ops[k], map);
       release_defs(ops[k]);
     }
     flush_all_recips();
+    region_scalar_uses_.swap(prev_scalar_uses);
     settle_all();
     post_body();
     b_.emit(OpKind::Yield, 0, {}, {});
@@ -1490,6 +1510,7 @@ class ReverseAd {
   void accum(AdjMode mode, const std::vector<ValueId>& ins, uint32_t aux = 0,
              uint8_t law = 0) {
     uint8_t flags = kEffect;
+    if (mode == AdjMode::Assign && !ins.empty()) flush_scalar_adj_cell(ins[0]);
     if (mode == AdjMode::InsertPull) {
       flush_recip_cell(ins[1]);
       settle(ins[1]);  // it reads that cell
@@ -1621,6 +1642,19 @@ class ReverseAd {
   std::vector<uint8_t> has_pending_recip_;
   std::vector<uint32_t> pending_recip_keys_;
   size_t pending_recip_count_ = 0;
+  // Deferred scalar contributions to non-va adjoint cells in the current
+  // straight-line region, coalesced into one SSA sum and flushed once via
+  // accum(AdjMode::Whole, {v, sum}). Turns k compensated TwoSum + memory
+  // round-trips per loop iteration into 1 and unlocks FMA contraction.
+  struct PendingScalarAdj {
+    ValueId sum;
+    uint16_t count = 0;
+  };
+  std::vector<PendingScalarAdj> pending_scalar_adj_;
+  std::vector<uint8_t> has_pending_scalar_adj_;
+  std::vector<uint32_t> pending_scalar_adj_keys_;
+  size_t pending_scalar_adj_count_ = 0;
+  std::vector<uint16_t> region_scalar_uses_;
 };
 
 ValueId ReverseAd::comp_value(ValueId v) {
@@ -3626,12 +3660,79 @@ void ReverseAd::flush_recips_if(Pred&& pred, bool clear_keys) {
   for (uint32_t k : hits) flush_recip(ValueId{k});
 }
 
+void ReverseAd::add_pending_scalar_adj(ValueId v, ValueId c, bool neg) {
+  if (v.v < has_pending_scalar_adj_.size() && has_pending_scalar_adj_[v.v]) {
+    auto& ps = pending_scalar_adj_[v.v];
+    ps.sum = b_.binary(neg ? BinaryOp::Sub : BinaryOp::Add, ps.sum, c);
+    if (++ps.count >= 64) flush_scalar_adj(v);
+    return;
+  }
+  if (v.v >= has_pending_scalar_adj_.size()) {
+    has_pending_scalar_adj_.resize(v.v + 1, 0);
+    pending_scalar_adj_.resize(v.v + 1);
+  }
+  has_pending_scalar_adj_[v.v] = 1;
+  pending_scalar_adj_[v.v] = {neg ? neg_v(c) : c, 1};
+  pending_scalar_adj_keys_.push_back(v.v);
+  ++pending_scalar_adj_count_;
+}
+
+void ReverseAd::flush_scalar_adj(ValueId v) {
+  if (v.v >= has_pending_scalar_adj_.size() || !has_pending_scalar_adj_[v.v])
+    return;
+  const ValueId sum = pending_scalar_adj_[v.v].sum;
+  has_pending_scalar_adj_[v.v] = 0;
+  --pending_scalar_adj_count_;
+  accum(AdjMode::Whole, {v, sum});
+}
+
+template <typename Pred>
+void ReverseAd::flush_scalar_adjs_if(Pred&& pred, bool clear_keys) {
+  if (pending_scalar_adj_count_ == 0) {
+    if (clear_keys) pending_scalar_adj_keys_.clear();
+    return;
+  }
+  std::vector<uint32_t> hits;
+  if (clear_keys) hits.reserve(pending_scalar_adj_count_);
+  for (uint32_t kv : pending_scalar_adj_keys_)
+    if (has_pending_scalar_adj_[kv] && pred(ValueId{kv})) hits.push_back(kv);
+  if (clear_keys) pending_scalar_adj_keys_.clear();
+  std::sort(hits.begin(), hits.end());
+  hits.erase(std::unique(hits.begin(), hits.end()), hits.end());
+  for (uint32_t k : hits) flush_scalar_adj(ValueId{k});
+}
+
+void ReverseAd::count_region_scalar_uses(const std::vector<OpId>& ops,
+                                         const std::vector<uint8_t>* skip) {
+  region_scalar_uses_.assign(m_.types.size(), 0);
+  for (OpId oi : ops) {
+    if ((skip && oi.v < skip->size() && (*skip)[oi.v]) || !rev_[oi.v]) continue;
+    const Op op = m_.op(oi);
+    if (is_control(op.kind) || op.kind == OpKind::CallKernel ||
+        op.kind == OpKind::CallUdf || op.kind == OpKind::CustomVjp)
+      continue;
+    for (int k = 0; k < op.n_in; ++k) {
+      const ValueId x = m_.in(op, k);
+      if (active(m_, x) && !va(x) && m_.type(x).elem == Elem::F64 &&
+          m_.type(x).rank == 0 && region_scalar_uses_[x.v] < 65535)
+        ++region_scalar_uses_[x.v];
+    }
+  }
+}
+
+void ReverseAd::flush_scalar_adj_cell(ValueId v) {
+  flush_scalar_adjs_if([&](ValueId k) { return k == v || same_cell(k, v); },
+                       false);
+}
+
 void ReverseAd::flush_recip_cell(ValueId v) {
   flush_recips_if([&](ValueId k) { return k == v || same_cell(k, v); }, false);
+  flush_scalar_adj_cell(v);
 }
 
 void ReverseAd::flush_all_recips() {
   flush_recips_if([](ValueId) { return true; }, true);
+  flush_scalar_adjs_if([](ValueId) { return true; }, true);
 }
 
 void ReverseAd::gen_region(RegionId r, const std::vector<Transfer>& transfers,
@@ -3690,11 +3791,15 @@ void ReverseAd::gen_region(RegionId r, const std::vector<Transfer>& transfers,
   for (const auto& p : pending) accum(AdjMode::Whole, {p.first, p.second});
   // A copy: emitting the reverse grows m_.regions.
   const std::vector<OpId> ops = m_.region(r).ops;
+  std::vector<uint16_t> prev_scalar_uses;
+  prev_scalar_uses.swap(region_scalar_uses_);
+  count_region_scalar_uses(ops);
   for (size_t k = ops.size(); k-- > 0;) {
     if (rev_[ops[k].v]) gen_op(ops[k], map);
     release_defs(ops[k]);
   }
   flush_all_recips();
+  region_scalar_uses_.swap(prev_scalar_uses);
   settle_all();
 }
 
@@ -3738,10 +3843,16 @@ void ReverseAd::gen_insert_op(OpId oi, const Op& op, ValueMap& map) {
 }
 
 void ReverseAd::add_adj(ValueId v, ValueId c) {
-  if (va(v))
+  if (va(v)) {
     contribute(v, c);
-  else
-    accum(AdjMode::Whole, {v, c});
+    return;
+  }
+  if (can_coalesce_scalar_adj(v) && m_.type(c).elem == Elem::F64 &&
+      m_.type(c).rank == 0) {
+    add_pending_scalar_adj(v, c);
+    return;
+  }
+  accum(AdjMode::Whole, {v, c});
 }
 
 void ReverseAd::emit_owned_zeros(RegionId body,
@@ -3847,8 +3958,20 @@ void ReverseAd::gen_binary_op(OpId oi, const Op& op, ValueId y, ValueId seed,
     contribute(bv, c);
   }
   const bool inplace_lhs = is_inplace_linear_op(m_, op) && same_cell(a, y);
-  uint32_t act =
-      (!inplace_lhs && aa && !va(a) ? 1u : 0u) | (ab && !va(bv) ? 2u : 0u);
+  const bool scalar_plain =
+      m_.type(y).rank == 0 &&
+      (bop == BinaryOp::Add || bop == BinaryOp::Sub || bop == BinaryOp::Mul);
+  const bool coal_a = scalar_plain && !inplace_lhs && aa && !va(a) &&
+                      can_coalesce_scalar_adj(a);
+  const bool coal_b =
+      scalar_plain && ab && !va(bv) && can_coalesce_scalar_adj(bv);
+  if (coal_a)
+    add_pending_scalar_adj(a, bop == BinaryOp::Mul ? mul_v(seed, P(bv)) : seed);
+  if (coal_b)
+    add_pending_scalar_adj(bv, bop == BinaryOp::Mul ? mul_v(seed, P(a)) : seed,
+                           bop == BinaryOp::Sub);
+  uint32_t act = (!inplace_lhs && aa && !va(a) && !coal_a ? 1u : 0u) |
+                 (ab && !va(bv) && !coal_b ? 2u : 0u);
   if (act == 0) return;
   const bool is_mul = bop == BinaryOp::Mul;
   const std::vector<ValueId> ins{
@@ -3883,9 +4006,19 @@ void ReverseAd::gen_ternary_op(const Op& op, ValueId y, ValueId seed,
       contribute(x1, np ? neg_v(mul_v(seed, P(x0))) : mul_v(seed, P(x0)));
     if (active(m_, x2) && va(x2)) contribute(x2, na ? neg_v(seed) : seed);
   }
+  const bool fma_s = fma && m_.type(y).rank == 0;
+  auto coal_fma = [&](ValueId x) {
+    return fma_s && active(m_, x) && !va(x) && can_coalesce_scalar_adj(x);
+  };
+  const bool coal0 = coal_fma(x0), coal1 = coal_fma(x1), coal2 = coal_fma(x2);
+  if (coal0) add_pending_scalar_adj(x0, mul_v(seed, P(x1)), np);
+  if (coal1) add_pending_scalar_adj(x1, mul_v(seed, P(x0)), np);
+  if (coal2) add_pending_scalar_adj(x2, seed, na);
+  const bool coalesced[3] = {coal0, coal1, coal2};
   uint32_t act = 0;
   for (int k = 0; k < 3; ++k)
-    if (active(m_, m_.in(op, k)) && !va(m_.in(op, k))) act |= 1u << k;
+    if (active(m_, m_.in(op, k)) && !va(m_.in(op, k)) && !coalesced[k])
+      act |= 1u << k;
   if (act == 0) return;
   const std::vector<ValueId> ins{
       x0,
@@ -5076,6 +5209,8 @@ AdResult ReverseAd::run() {
     finalize_adj(res.fwdbwd_fn);
     run_post_ad_passes(m_, res.fwdbwd_fn);
     pass_optimize_adj_zeroing(m_, res.fwdbwd_fn, src.params, src.results);
+    if (opt_.contract_fma)
+      contract_fma_impl(m_, nullptr, res.fwdbwd_fn, /*scalar_only=*/true);
     for (uint32_t f : {fn_idx_, res.fwdbwd_fn}) optimize_seq_insert_lse(m_, f);
     layout_values(m_);
     mark_chunk_reduce(res.fwdbwd_fn, res.fwdbwd_fn);
@@ -5101,6 +5236,8 @@ AdResult ReverseAd::run() {
   finalize_adj(res.bwd_fn);
   if (!opt_.multi_sweep)
     pass_optimize_adj_zeroing(m_, res.bwd_fn, src.params, src.results);
+  if (opt_.contract_fma)
+    contract_fma_impl(m_, nullptr, res.bwd_fn, /*scalar_only=*/true);
   for (uint32_t f : {fn_idx_, res.fwd_fn, res.bwd_fn})
     optimize_seq_insert_lse(m_, f);
   copy_adj_meta(m_.functions[res.fwd_fn], m_.functions[res.bwd_fn]);

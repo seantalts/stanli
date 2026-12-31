@@ -112,9 +112,10 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, matrix V, matrix W,
       real e = y[1, t] - f;
       real A = p * Q_inv;
       m = a + A * e;
-      // Joseph form: avoids catastrophic cancellation when R >> V.
-      real k = 1.0 - A * F1;
-      C = k * R * k + A * V1 * A;
+      // Exact subtraction-free Joseph form for scalar state & observation:
+      // (1 - A*F1)^2 * R + A^2 * V1 = (V1 / Q)^2 * R + (R*F1 / Q)^2 * V1
+      // = R * V1 * (V1 + F1^2 * R) / Q^2 = R * (V1 * Q_inv).
+      C = R * (V1 * Q_inv);
       acc += log(Q) + e * e * Q_inv;
     }
     lp = -0.5 * acc;
@@ -180,10 +181,13 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, matrix V, matrix W,
       m0_s = a0 + u00 * wz0 + u10 * wz1;
       m1_s = a1 + u01 * wz0 + u11 * wz1;
       // Joseph form in pivoted observation coordinates: A_perm * L = U' * D^{-1}.
-      real ap01 = iu10;
-      real ap11 = iu11;
-      real ap00 = iu00 - ap01 * l10;
-      real ap10 = iu01 - ap11 * l10;
+      // By the envelope theorem (dC/dA = 2*(A*Q - R*F) == 0 at A = R*F*Q^{-1}),
+      // detaching A_perm with stop_grad keeps reverse-mode AD exact while
+      // skipping dead adjoints through the gain solve.
+      real ap01 = stop_grad(iu10);
+      real ap11 = stop_grad(iu11);
+      real ap00 = stop_grad(iu00 - ap01 * l10);
+      real ap10 = stop_grad(iu01 - ap11 * l10);
       real fa0 = sw ? f01 : f00; real fa1 = sw ? f11 : f10;
       real fb0 = sw ? f00 : f01; real fb1 = sw ? f10 : f11;
       real k00 = 1.0 - (ap00 * fa0 + ap01 * fb0);
@@ -327,13 +331,18 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, matrix V, matrix W,
       m1_s = a1 + u01 * wz0 + u11 * wz1 + u21 * wz2;
       m2_s = a2 + u02 * wz0 + u12 * wz1 + u22 * wz2;
       // Joseph form: A * L = U' * D^{-1}, K = I - A * F', C = K R K' + A V A'.
-      real a02 = u20 * id2; real a12 = u21 * id2; real a22 = u22 * id2;
-      real a01 = u10 * id1 - a02 * l21;
-      real a11 = u11 * id1 - a12 * l21;
-      real a21 = u12 * id1 - a22 * l21;
-      real a00 = u00 * id0 - a01 * l10 - a02 * l20;
-      real a10 = u01 * id0 - a11 * l10 - a12 * l20;
-      real a20 = u02 * id0 - a21 * l10 - a22 * l20;
+      // By the envelope theorem (dC/dA = 2*(A*Q - R*F) == 0 at A = R*F*Q^{-1}),
+      // detaching A with stop_grad keeps reverse-mode AD exact while skipping
+      // dead adjoints through A and K.
+      real a02 = stop_grad(u20 * id2);
+      real a12 = stop_grad(u21 * id2);
+      real a22 = stop_grad(u22 * id2);
+      real a01 = stop_grad(u10 * id1 - a02 * l21);
+      real a11 = stop_grad(u11 * id1 - a12 * l21);
+      real a21 = stop_grad(u12 * id1 - a22 * l21);
+      real a00 = stop_grad(u00 * id0 - a01 * l10 - a02 * l20);
+      real a10 = stop_grad(u01 * id0 - a11 * l10 - a12 * l20);
+      real a20 = stop_grad(u02 * id0 - a21 * l10 - a22 * l20);
       real k00 = 1.0 - (a00 * f00 + a01 * f01 + a02 * f02);
       real k01 = -(a00 * f10 + a01 * f11 + a02 * f12);
       real k02 = -(a00 * f20 + a01 * f21 + a02 * f22);
@@ -503,8 +512,7 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, vector V, matrix W,
       real e = y[j, 1] - f;
       real A = p * Q_inv;
       m += A * e;
-      real k = 1.0 - A * Fj;
-      C = k * C * k + A * V[j] * A;
+      C = C * (V[j] * Q_inv);
       acc += log(Q) + e * e * Q_inv;
     }
     for (t in 2:T) {
@@ -519,8 +527,7 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, vector V, matrix W,
         real e = y[j, t] - f;
         real A = p * Q_inv;
         m += A * e;
-        real k = 1.0 - A * Fj;
-        C = k * C * k + A * V[j] * A;
+        C = C * (V[j] * Q_inv);
         acc += log(Q) + e * e * Q_inv;
       }
     }
@@ -553,14 +560,15 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, vector V, matrix W,
       real e = y[j, 1] - f;
       real A0 = p0 * Q_inv; real A1 = p1 * Q_inv;
       m0_s += A0 * e; m1_s += A1 * e;
-      real k00 = 1.0 - A0 * fj0; real k01 = -A0 * fj1;
-      real k10 = -A1 * fj0; real k11 = 1.0 - A1 * fj1;
+      real as0 = stop_grad(A0); real as1 = stop_grad(A1);
+      real k00 = 1.0 - as0 * fj0; real k01 = -as0 * fj1;
+      real k10 = -as1 * fj0; real k11 = 1.0 - as1 * fj1;
       real kc00 = k00 * c00 + k01 * c10; real kc01 = k00 * c10 + k01 * c11;
       real kc10 = k10 * c00 + k11 * c10; real kc11 = k10 * c10 + k11 * c11;
       real vj = V[j];
-      c00 = kc00 * k00 + kc01 * k01 + vj * A0 * A0;
-      c10 = kc10 * k00 + kc11 * k01 + vj * A1 * A0;
-      c11 = kc10 * k10 + kc11 * k11 + vj * A1 * A1;
+      c00 = kc00 * k00 + kc01 * k01 + vj * as0 * as0;
+      c10 = kc10 * k00 + kc11 * k01 + vj * as1 * as0;
+      c11 = kc10 * k10 + kc11 * k11 + vj * as1 * as1;
       acc += log(Q) + e * e * Q_inv;
     }
     for (t in 2:T) {
@@ -584,14 +592,15 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, vector V, matrix W,
         real e = y[j, t] - f;
         real A0 = p0 * Q_inv; real A1 = p1 * Q_inv;
         m0_s += A0 * e; m1_s += A1 * e;
-        real k00 = 1.0 - A0 * fj0; real k01 = -A0 * fj1;
-        real k10 = -A1 * fj0; real k11 = 1.0 - A1 * fj1;
+        real as0 = stop_grad(A0); real as1 = stop_grad(A1);
+        real k00 = 1.0 - as0 * fj0; real k01 = -as0 * fj1;
+        real k10 = -as1 * fj0; real k11 = 1.0 - as1 * fj1;
         real kc00 = k00 * c00 + k01 * c10; real kc01 = k00 * c10 + k01 * c11;
         real kc10 = k10 * c00 + k11 * c10; real kc11 = k10 * c10 + k11 * c11;
         real vj = V[j];
-        c00 = kc00 * k00 + kc01 * k01 + vj * A0 * A0;
-        c10 = kc10 * k00 + kc11 * k01 + vj * A1 * A0;
-        c11 = kc10 * k10 + kc11 * k11 + vj * A1 * A1;
+        c00 = kc00 * k00 + kc01 * k01 + vj * as0 * as0;
+        c10 = kc10 * k00 + kc11 * k01 + vj * as1 * as0;
+        c11 = kc10 * k10 + kc11 * k11 + vj * as1 * as1;
         acc += log(Q) + e * e * Q_inv;
       }
     }
@@ -639,9 +648,10 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, vector V, matrix W,
       real e = y[j, 1] - f;
       real A0 = p0 * Q_inv; real A1 = p1 * Q_inv; real A2 = p2 * Q_inv;
       m0_s += A0 * e; m1_s += A1 * e; m2_s += A2 * e;
-      real k00 = 1.0 - A0 * fj0; real k01 = -A0 * fj1; real k02 = -A0 * fj2;
-      real k10 = -A1 * fj0; real k11 = 1.0 - A1 * fj1; real k12 = -A1 * fj2;
-      real k20 = -A2 * fj0; real k21 = -A2 * fj1; real k22 = 1.0 - A2 * fj2;
+      real as0 = stop_grad(A0); real as1 = stop_grad(A1); real as2 = stop_grad(A2);
+      real k00 = 1.0 - as0 * fj0; real k01 = -as0 * fj1; real k02 = -as0 * fj2;
+      real k10 = -as1 * fj0; real k11 = 1.0 - as1 * fj1; real k12 = -as1 * fj2;
+      real k20 = -as2 * fj0; real k21 = -as2 * fj1; real k22 = 1.0 - as2 * fj2;
       real kc00 = k00 * c00 + k01 * c10 + k02 * c20;
       real kc01 = k00 * c10 + k01 * c11 + k02 * c21;
       real kc02 = k00 * c20 + k01 * c21 + k02 * c22;
@@ -652,12 +662,12 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, vector V, matrix W,
       real kc21 = k20 * c10 + k21 * c11 + k22 * c21;
       real kc22 = k20 * c20 + k21 * c21 + k22 * c22;
       real vj = V[j];
-      c00 = kc00 * k00 + kc01 * k01 + kc02 * k02 + vj * A0 * A0;
-      c10 = kc10 * k00 + kc11 * k01 + kc12 * k02 + vj * A1 * A0;
-      c20 = kc20 * k00 + kc21 * k01 + kc22 * k02 + vj * A2 * A0;
-      c11 = kc10 * k10 + kc11 * k11 + kc12 * k12 + vj * A1 * A1;
-      c21 = kc20 * k10 + kc21 * k11 + kc22 * k12 + vj * A2 * A1;
-      c22 = kc20 * k20 + kc21 * k21 + kc22 * k22 + vj * A2 * A2;
+      c00 = kc00 * k00 + kc01 * k01 + kc02 * k02 + vj * as0 * as0;
+      c10 = kc10 * k00 + kc11 * k01 + kc12 * k02 + vj * as1 * as0;
+      c20 = kc20 * k00 + kc21 * k01 + kc22 * k02 + vj * as2 * as0;
+      c11 = kc10 * k10 + kc11 * k11 + kc12 * k12 + vj * as1 * as1;
+      c21 = kc20 * k10 + kc21 * k11 + kc22 * k12 + vj * as2 * as1;
+      c22 = kc20 * k20 + kc21 * k21 + kc22 * k22 + vj * as2 * as2;
       acc += log(Q) + e * e * Q_inv;
     }
     for (t in 2:T) {
@@ -691,9 +701,10 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, vector V, matrix W,
         real e = y[j, t] - f;
         real A0 = p0 * Q_inv; real A1 = p1 * Q_inv; real A2 = p2 * Q_inv;
         m0_s += A0 * e; m1_s += A1 * e; m2_s += A2 * e;
-        real k00 = 1.0 - A0 * fj0; real k01 = -A0 * fj1; real k02 = -A0 * fj2;
-        real k10 = -A1 * fj0; real k11 = 1.0 - A1 * fj1; real k12 = -A1 * fj2;
-        real k20 = -A2 * fj0; real k21 = -A2 * fj1; real k22 = 1.0 - A2 * fj2;
+        real as0 = stop_grad(A0); real as1 = stop_grad(A1); real as2 = stop_grad(A2);
+        real k00 = 1.0 - as0 * fj0; real k01 = -as0 * fj1; real k02 = -as0 * fj2;
+        real k10 = -as1 * fj0; real k11 = 1.0 - as1 * fj1; real k12 = -as1 * fj2;
+        real k20 = -as2 * fj0; real k21 = -as2 * fj1; real k22 = 1.0 - as2 * fj2;
         real kc00 = k00 * c00 + k01 * c10 + k02 * c20;
         real kc01 = k00 * c10 + k01 * c11 + k02 * c21;
         real kc02 = k00 * c20 + k01 * c21 + k02 * c22;
@@ -704,12 +715,12 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, vector V, matrix W,
         real kc21 = k20 * c10 + k21 * c11 + k22 * c21;
         real kc22 = k20 * c20 + k21 * c21 + k22 * c22;
         real vj = V[j];
-        c00 = kc00 * k00 + kc01 * k01 + kc02 * k02 + vj * A0 * A0;
-        c10 = kc10 * k00 + kc11 * k01 + kc12 * k02 + vj * A1 * A0;
-        c20 = kc20 * k00 + kc21 * k01 + kc22 * k02 + vj * A2 * A0;
-        c11 = kc10 * k10 + kc11 * k11 + kc12 * k12 + vj * A1 * A1;
-        c21 = kc20 * k10 + kc21 * k11 + kc22 * k12 + vj * A2 * A1;
-        c22 = kc20 * k20 + kc21 * k21 + kc22 * k22 + vj * A2 * A2;
+        c00 = kc00 * k00 + kc01 * k01 + kc02 * k02 + vj * as0 * as0;
+        c10 = kc10 * k00 + kc11 * k01 + kc12 * k02 + vj * as1 * as0;
+        c20 = kc20 * k00 + kc21 * k01 + kc22 * k02 + vj * as2 * as0;
+        c11 = kc10 * k10 + kc11 * k11 + kc12 * k12 + vj * as1 * as1;
+        c21 = kc20 * k10 + kc21 * k11 + kc22 * k12 + vj * as2 * as1;
+        c22 = kc20 * k20 + kc21 * k21 + kc22 * k22 + vj * as2 * as2;
         acc += log(Q) + e * e * Q_inv;
       }
     }
