@@ -624,6 +624,23 @@ class ConstructCatalogTests(unittest.TestCase):
             _apply_divergent_points(grad_case, [bad_nan])[0].status,
             ResultStatus.MISMATCH)
 
+        # 4. Mixed finite + NaN/Inf failure on allowed lanes MUST stay MISMATCH
+        # even though the first failing lane is finite and worst_ulp is numeric.
+        for bad_val_nonfinite in (float("nan"), float("inf")):
+            with self.subTest(bad_val=bad_val_nonfinite):
+                ref_obs = Observation(True, 0.0, (1.0, 1.0))
+                got_obs = Observation(True, 0.0, (2.0, bad_val_nonfinite))
+                mixed = compare_observations(
+                    got_obs, ref_obs, Expectation(), Gate(max_ulp=10))
+                self.assertEqual(mixed.status, ResultStatus.MISMATCH)
+                self.assertTrue(mixed.details["comparison"]["nonfinite_mismatch"])
+                self.assertIsNotNone(mixed.details["comparison"]["worst_ulp"])
+                mixed = dataclasses.replace(
+                    mixed, details={**mixed.details, "point_index": 1})
+                res_mixed = _apply_divergent_points(grad_case, [mixed])[0]
+                self.assertEqual(res_mixed.status, ResultStatus.MISMATCH)
+                self.assertIn("non-finite", res_mixed.reason)
+
         # 4. In-scope finite divergence on gradient[0]/gradient[1] passes.
         ok_grad = OutcomeComparison(
             ResultStatus.MISMATCH,

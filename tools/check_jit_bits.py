@@ -257,6 +257,10 @@ def compare_pair(case, expected, jit, jit_status, interp, interp_status):
                 f"(exit {jit.returncode} vs {interp.returncode}):\n"
                 f"  jit:    {json.dumps(jit_norm, sort_keys=True)[:320]}\n"
                 f"  interp: {json.dumps(interp_norm, sort_keys=True)[:320]}"]
+    if interp.returncode < 0:
+        return [f"{at}: killed by signal {-interp.returncode}"]
+    if interp_status.torn or jit_status.torn:
+        return [f"{at}: torn status record (exit {interp.returncode})"]
     rejected = expected["rejected"].get(case.name)
     compile_rec = interp_status.compile or {}
     fail_msg = (compile_rec.get("message", "").split("\n")[0]
@@ -271,9 +275,7 @@ def compare_pair(case, expected, jit, jit_status, interp, interp_status):
         why = fail_msg if fail_msg is not None else (
             interp.stderr.strip()[-160:] or "-")
         return [f"{at}: exit {interp.returncode}: {why}"]
-    if (interp_status.torn or jit_status.torn
-            or not (interp_status.compile or {}).get("ok")
-            or not interp_status.points):
+    if not (interp_status.compile or {}).get("ok") or not interp_status.points:
         return [f"{at}: empty or torn status record on exit 0"]
     problems = []
     stats = SUMMARY.search(jit.stderr)

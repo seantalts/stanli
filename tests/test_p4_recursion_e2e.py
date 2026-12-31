@@ -326,6 +326,10 @@ model {
                 capture_output=True,
                 text=True,
             )
+            assert r.returncode == 0, (
+                f"recover (jit={int(jit)}): non-zero exit {r.returncode}:\n"
+                f"{r.stdout}\n{r.stderr}"
+            )
             lines = [
                 ln for ln in r.stdout.splitlines()
                 if ln.startswith("OK ") or ln.startswith("EVAL_FAIL")

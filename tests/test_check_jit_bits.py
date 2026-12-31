@@ -170,6 +170,38 @@ class ComparePair(unittest.TestCase):
             [],
         )
 
+    def test_expected_rejection_still_fails_on_signal_or_torn_status(self):
+        import check_status
+        expected = {"rejected": {"m": "unsupported op"}, "drift": {}}
+        fail_status = check_status.CheckStatus(
+            compile={"record": "compile", "ok": False, "message": "unsupported op"},
+            points={},
+        )
+        torn_fail_status = check_status.CheckStatus(
+            compile={"record": "compile", "ok": False, "message": "unsupported op"},
+            points={},
+            torn=True,
+        )
+        sig_proc = subprocess.CompletedProcess([], -11, "", "")
+        exit1_proc = subprocess.CompletedProcess([], 1, "", "")
+
+        probs_sig = check_jit_bits.compare_pair(
+            Case(), expected, sig_proc, fail_status, sig_proc, fail_status
+        )
+        self.assertTrue(any("signal 11" in p for p in probs_sig), probs_sig)
+
+        probs_torn = check_jit_bits.compare_pair(
+            Case(), expected, exit1_proc, torn_fail_status, exit1_proc, torn_fail_status
+        )
+        self.assertTrue(any("torn status" in p for p in probs_torn), probs_torn)
+
+        self.assertEqual(
+            check_jit_bits.compare_pair(
+                Case(), expected, exit1_proc, fail_status, exit1_proc, fail_status
+            ),
+            [],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -80,7 +80,7 @@ def _divergent_mismatch_in_scope(case: ConstructCase, index: int,
     if any(tok in reason for tok in (
             "shape mismatch", "NaN outside", "nonfinite", "signed-infinity")):
         return f"mismatch is outside finite numeric scope ({reason})"
-    if comp.get("worst_ulp") is None:
+    if comp.get("nonfinite_mismatch") or comp.get("worst_ulp") is None:
         return "mismatch involves non-finite lanes"
     stanli = outcome.details.get("stanli")
     reference = outcome.details.get("reference")

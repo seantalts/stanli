@@ -733,15 +733,17 @@ def batch_points(stan, dj, check_bin, wanted, timeout, args=(), no_wa=False,
             failure.append(("CRASH", f"batch status error: {exc}"))
         return {}
     compile_ok = bool((status.compile or {}).get("ok"))
-    clean_compile_fail = (status.compile is not None and not compile_ok
-                          and proc.returncode in (0, 1) and not status.torn)
     if (proc.returncode != 0 or status.torn or not compile_ok
             or set(status.points) != set(points)):
-        if failure is not None and not clean_compile_fail:
+        if failure is not None:
             if proc.returncode < 0:
                 detail = f"batch killed by signal {-proc.returncode}"
             elif status.torn:
                 detail = f"batch left torn status record (exit {proc.returncode})"
+            elif status.compile is not None and not compile_ok:
+                msg = (status.compile.get("message") or "").splitlines()[:1]
+                why = f": {msg[0]}" if msg and msg[0] else ""
+                detail = f"batch compile failed (exit {proc.returncode}){why}"
             elif proc.returncode != 0:
                 detail = f"batch exited {proc.returncode}"
             elif not compile_ok:

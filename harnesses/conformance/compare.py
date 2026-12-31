@@ -58,6 +58,7 @@ class NumericComparison:
     reason: str
     failed_paths: Tuple[str, ...] = ()
     shape_mismatch: bool = False
+    nonfinite_mismatch: bool = False
 
     def to_dict(self) -> Dict[str, object]:
         data = dataclasses.asdict(self)
@@ -206,6 +207,7 @@ def compare_numeric(got: NumericValue, reference: NumericValue, gate: Gate,
     worst_path: Optional[str] = None
     first_failure: Optional[str] = None
     failed_paths: List[str] = []
+    nonfinite_mismatch = False
     for (path, actual), (_, expected) in zip(got_values, reference_values):
         if math.isnan(actual) or math.isnan(expected):
             lane_agrees = (math.isnan(actual) and math.isnan(expected)
@@ -235,13 +237,15 @@ def compare_numeric(got: NumericValue, reference: NumericValue, gate: Gate,
         if not lane_agrees:
             agrees = False
             failed_paths.append(path)
+            if ulp is None:
+                nonfinite_mismatch = True
             if first_failure is None:
                 first_failure = f"{path}: {lane_reason}"
     reason = ("all numeric lanes satisfy the gate" if agrees
               else first_failure or "numeric mismatch")
     return NumericComparison(agrees, len(got_values), worst_abs,
                              worst_relative, worst_ulp, worst_path, reason,
-                             tuple(failed_paths), False)
+                             tuple(failed_paths), False, nonfinite_mismatch)
 
 
 def compare_observations(got: Observation, reference: Observation,
@@ -363,6 +367,7 @@ def _combine(comparisons: Sequence[NumericComparison]) -> NumericComparison:
                 else first_failure or "numeric mismatch"),
         failed_paths=tuple(p for item in comparisons for p in item.failed_paths),
         shape_mismatch=any(item.shape_mismatch for item in comparisons),
+        nonfinite_mismatch=any(item.nonfinite_mismatch for item in comparisons),
     )
 
 

@@ -801,6 +801,25 @@ class BatchedPointsTest(unittest.TestCase):
                     self.kinds(runs),
                     ["batch 0,1,2", "point 0", "point 1", "point 2"])
 
+    def test_batch_only_compile_failure_is_never_erased(self):
+        # Batch exits 1 with compile.ok=False, while isolated single-point runs
+        # compile and succeed: check_model must surface the batch failure.
+        head = (
+            'if [ -n "$points" ]; then\n'
+            '  printf \'{"record": "compile", "ok": false, "stage": "model", '
+            '"error": "compile_error", "message": "batch-only compile fail"}\\n\' > "$status"\n'
+            '  exit 1\n'
+            'fi\n'
+        )
+        result, runs = self.replay('echo "OK -3.5 1 -2"', head=head)
+        self.assertEqual(result[1], "CRASH")
+        self.assertIn("batch compile failed", result[5])
+        self.assertIn("batch-only compile fail", result[5])
+        self.assertIn("isolated single-point retries succeeded", result[5])
+        self.assertEqual(
+            self.kinds(runs),
+            ["batch 0,1,2", "point 0", "point 1", "point 2"])
+
     def test_a_torn_status_record_reruns_every_point_alone(self):
         # The run dies at point 2 while it writes a status record, and
         # leaves the file ending in `{`. That is a crash, reported as one.
