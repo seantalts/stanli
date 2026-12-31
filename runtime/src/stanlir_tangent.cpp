@@ -1,11 +1,13 @@
-#include <stanli/stanlir_tangent.hpp>
-
 #include <stanli/stanlir_builder.hpp>
+#include <stanli/stanlir_kernels.hpp>
+#include <stanli/stanlir_tangent.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -35,10 +37,40 @@ inline Type inactive_copy(Type t) {
   return t;
 }
 
+struct UdfTanKey {
+  uint32_t src_fn = 0;
+  std::vector<uint32_t> active_params;
+  bool operator==(const UdfTanKey& o) const {
+    return src_fn == o.src_fn && active_params == o.active_params;
+  }
+};
+
+struct UdfTanKeyHash {
+  size_t operator()(const UdfTanKey& k) const {
+    size_t h = std::hash<uint32_t>{}(k.src_fn);
+    for (uint32_t p : k.active_params)
+      h ^= std::hash<uint32_t>{}(p) + 0x9e3779b9u + (h << 6) + (h >> 2);
+    return h;
+  }
+};
+
+struct UdfTanEntry {
+  uint32_t tan_fn = kNone;
+  std::vector<uint8_t> act_out;
+};
+
+using UdfTanMemo = std::unordered_map<UdfTanKey, UdfTanEntry, UdfTanKeyHash>;
+
 class TangentCloner {
  public:
-  TangentCloner(Module& m, const Function& src, const TangentOptions& opts)
-      : m_(m), src_(src), opts_(opts), b_(m) {}
+  TangentCloner(Module& m, const Function& src, const TangentOptions& opts,
+                std::shared_ptr<UdfTanMemo> udf_memo = nullptr)
+      : m_(m),
+        src_(src),
+        opts_(opts),
+        b_(m),
+        udf_memo_(udf_memo ? std::move(udf_memo)
+                           : std::make_shared<UdfTanMemo>()) {}
 
   TangentResult run() {
     if (opts_.result_index >= src_.results.size())
@@ -51,42 +83,9 @@ class TangentCloner {
     const std::vector<ValueId> src_results = src_.results;
 
     const uint32_t fn_idx = b_.begin_function(opts_.role);
-    m_.functions[fn_idx].params.reserve(src_params.size() +
-                                        opts_.active_params.size());
-    m_.functions[fn_idx].param_active.reserve(src_params.size() +
-                                              opts_.active_params.size());
-
-    // Clone original parameters in place with exact types and activity flags.
-    for (size_t i = 0; i < src_params.size(); ++i) {
-      const ValueId sp = src_params[i];
-      const Type st = m_.type(sp);
-      const bool sv = st.has(kStaticVar);
-      const bool act =
-          src_active.empty() ? sv : (i < src_active.size() && src_active[i]);
-      const ValueId np = b_.param(st, sv, act);
-      pmap_[sp.v] = np;
-    }
-
-    // Append tangent parameters aligned with opts_.active_params.
-    std::vector<uint32_t> tan_param_indices;
-    std::vector<ValueId> tan_param_values;
-    for (uint32_t pi : opts_.active_params) {
-      if (pi >= src_params.size())
-        fail("build_tangent_ir: active_params index out of range");
-      const ValueId sp = src_params[pi];
-      const Type st = m_.type(sp);
-      if (!is_f64_type(st))
-        fail("build_tangent_ir: active parameter must have F64 element type");
-      Type tt = st;
-      if (!opts_.tangent_params_active) tt = inactive_copy(tt);
-      const uint32_t new_idx =
-          static_cast<uint32_t>(m_.functions[fn_idx].params.size());
-      const ValueId tp = b_.param(tt, opts_.tangent_params_active,
-                                  opts_.tangent_params_active);
-      tmap_[sp.v] = tp;
-      tan_param_indices.push_back(new_idx);
-      tan_param_values.push_back(tp);
-    }
+    init_params(fn_idx, src_params, src_active, opts_.active_params,
+                opts_.tangent_params_active, &tan_param_indices_,
+                &tan_param_values_);
 
     clone_region_body(src_body);
 
@@ -99,13 +98,81 @@ class TangentCloner {
     TangentResult res;
     res.ok = true;
     res.fn_idx = fn_idx;
-    res.tangent_param_indices = std::move(tan_param_indices);
-    res.tangent_param_values = std::move(tan_param_values);
+    res.tangent_param_indices = std::move(tan_param_indices_);
+    res.tangent_param_values = std::move(tan_param_values_);
     res.out_tangent = out_t;
     return res;
   }
 
+  // Differentiate a callable_udf into a pre-allocated function returning
+  // [primal_results..., active_tangent_results...]. Safe under recursion.
+  void run_udf(uint32_t prealloc_fn, const std::vector<uint8_t>& act_out) {
+    const Region src_body = m_.region(src_.body);
+    const std::vector<ValueId> src_params = src_.params;
+    const std::vector<uint8_t> src_active = src_.param_active;
+    const std::vector<ValueId> src_results = src_.results;
+
+    b_.set_region(m_.functions[prealloc_fn].body);
+    // Attach builder's active function index to prealloc_fn.
+    b_.resume_function(prealloc_fn);
+    init_params(prealloc_fn, src_params, src_active, opts_.active_params,
+                opts_.tangent_params_active, &tan_param_indices_,
+                &tan_param_values_);
+
+    clone_region_body(src_body);
+
+    std::vector<ValueId> res_vals;
+    res_vals.reserve(src_results.size() * 2);
+    for (ValueId sr : src_results) res_vals.push_back(lookup_p(sr));
+    for (size_t j = 0; j < src_results.size(); ++j) {
+      if (j < act_out.size() && act_out[j]) {
+        const ValueId sr = src_results[j];
+        ValueId ot = lookup_t(sr);
+        if (!ot.valid()) ot = zero_of(m_.type(sr), lookup_p(sr));
+        res_vals.push_back(ot);
+      }
+    }
+    b_.set_results(res_vals);
+  }
+
  private:
+  void init_params(uint32_t fn_idx, const std::vector<ValueId>& src_params,
+                   const std::vector<uint8_t>& src_active,
+                   const std::vector<uint32_t>& active_params,
+                   bool tangent_params_active,
+                   std::vector<uint32_t>* tan_param_indices,
+                   std::vector<ValueId>* tan_param_values) {
+    m_.functions[fn_idx].params.reserve(src_params.size() +
+                                        active_params.size());
+    m_.functions[fn_idx].param_active.reserve(src_params.size() +
+                                              active_params.size());
+    for (size_t i = 0; i < src_params.size(); ++i) {
+      const ValueId sp = src_params[i];
+      const Type st = m_.type(sp);
+      const bool sv = st.has(kStaticVar);
+      const bool act =
+          src_active.empty() ? sv : (i < src_active.size() && src_active[i]);
+      const ValueId np = b_.param(st, sv, act);
+      pmap_[sp.v] = np;
+    }
+    for (uint32_t pi : active_params) {
+      if (pi >= src_params.size())
+        fail("build_tangent_ir: active_params index out of range");
+      const ValueId sp = src_params[pi];
+      const Type st = m_.type(sp);
+      if (!is_f64_type(st))
+        fail("build_tangent_ir: active parameter must have F64 element type");
+      Type tt = st;
+      if (!tangent_params_active) tt = inactive_copy(tt);
+      const uint32_t new_idx =
+          static_cast<uint32_t>(m_.functions[fn_idx].params.size());
+      const ValueId tp =
+          b_.param(tt, tangent_params_active, tangent_params_active);
+      tmap_[sp.v] = tp;
+      tan_param_indices->push_back(new_idx);
+      tan_param_values->push_back(tp);
+    }
+  }
   ValueId lookup_p(ValueId sv) const {
     if (!sv.valid()) return ValueId{};
     auto it = pmap_.find(sv.v);
@@ -833,10 +900,10 @@ class TangentCloner {
             break;
           }
         }
-        clone_op_primal(op, in_p, src_out);
+        const std::vector<ValueId> out_p = clone_op_primal(op, in_p, src_out);
         if (!any_active) return;
-        fail("build_tangent_ir: unsupported active CallKernel opcode " +
-             std::to_string(site.opcode));
+        emit_kernel_tangent(site, src_in, src_out, in_p, out_p);
+        return;
       }
 
       case OpKind::CallUdf: {
@@ -846,15 +913,34 @@ class TangentCloner {
         if (op.aux >= m_.functions.size())
           fail("build_tangent_ir: CallUdf callee FuncId out of range");
         if (const char* why = check_udf_forbidden_effects(op.aux)) fail(why);
-        bool any_active = false;
+        std::vector<uint32_t> act_in;
         for (size_t k = 0; k < src_in.size(); ++k) {
-          if (is_f64_type(m_.type(src_in[k])) && lookup_t(src_in[k]).valid()) {
-            any_active = true;
-            break;
+          if (is_f64_type(m_.type(src_in[k])) && lookup_t(src_in[k]).valid())
+            act_in.push_back(static_cast<uint32_t>(k));
+        }
+        if (act_in.empty()) {
+          clone_op_primal(op, in_p, src_out);
+          return;
+        }
+        const UdfTanEntry entry = get_or_build_udf_tangent(op.aux, act_in);
+        std::vector<ValueId> call_ins = in_p;
+        for (uint32_t k : act_in) call_ins.push_back(lookup_t(src_in[k]));
+        std::vector<ValueId> outs;
+        outs.reserve(src_out.size() * 2);
+        for (ValueId so : src_out) {
+          const ValueId np = b_.new_value(m_.type(so));
+          set_p(so, np);
+          outs.push_back(np);
+        }
+        for (size_t j = 0; j < src_out.size(); ++j) {
+          if (j < entry.act_out.size() && entry.act_out[j]) {
+            const ValueId nt = b_.new_value(inactive_copy(m_.type(src_out[j])));
+            set_t(src_out[j], nt);
+            outs.push_back(nt);
           }
         }
-        if (any_active) fail("build_tangent_ir: unsupported active CallUdf");
-        clone_op_primal(op, in_p, src_out);
+        b_.emit(OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::Forward),
+                call_ins, outs, entry.tan_fn, op.law, op.flags);
         return;
       }
 
@@ -1475,10 +1561,307 @@ class TangentCloner {
     }
   }
 
+  // Helper to emit a bound CallKernel with explicit opcode/variant/idata.
+  ValueId emit_kernel1(uint16_t opcode, uint8_t variant,
+                       const std::vector<ValueId>& ins, Type out_t,
+                       std::vector<int32_t> idata = {}) {
+    out_t = inactive_copy(out_t);
+    std::vector<int64_t> in_lens;
+    in_lens.reserve(ins.size());
+    for (ValueId v : ins) {
+      const Type& vt = m_.type(v);
+      if (vt.is_dyn())
+        fail("build_tangent_ir: dynamic CallKernel tangent not supported");
+      in_lens.push_back(vt.size());
+    }
+    KernelSite s;
+    if (!bind_kernel_site(opcode, variant, in_lens, out_t.size(),
+                          std::move(idata), nullptr, &s))
+      fail("build_tangent_ir: failed to bind helper kernel opcode " +
+           std::to_string(opcode));
+    s.adjoint_mask =
+        ins.size() < 8 ? static_cast<uint8_t>((1u << ins.size()) - 1) : 0xFFu;
+    const uint32_t sid = b_.add_site(std::move(s));
+    return b_.call_kernel(sid, ins, {out_t})[0];
+  }
+
+  // Constant n x n lower-triangular mask: 1 strictly below, diag_val on diag.
+  ValueId tril_mask(int64_t n, double diag_val) {
+    std::vector<double> w(static_cast<size_t>(n * n), 0.0);
+    for (int64_t j = 0; j < n; ++j)
+      for (int64_t i = j; i < n; ++i)
+        w[static_cast<size_t>(j * n + i)] = (i == j) ? diag_val : 1.0;
+    return b_.reshape(b_.constant_vec(w), Type::mat(n, n));
+  }
+
+  void emit_kernel_tangent(const KernelSite& site,
+                           const std::vector<ValueId>& src_in,
+                           const std::vector<ValueId>& src_out,
+                           const std::vector<ValueId>& in_p,
+                           const std::vector<ValueId>& out_p) {
+    if (src_out.size() != 1)
+      fail("build_tangent_ir: unsupported multi-output active CallKernel " +
+           std::to_string(site.opcode));
+    for (ValueId v : src_in)
+      if (m_.type(v).is_dyn())
+        fail("build_tangent_ir: unsupported dynamic active CallKernel " +
+             std::to_string(site.opcode));
+    const Type out_t = inactive_copy(m_.type(src_out[0]));
+    const ValueId yp = out_p[0];
+    const auto tan_of = [&](size_t i) { return lookup_t(src_in[i]); };
+    const auto mat_t = [&](int64_t r, int64_t c) { return Type::mat(r, c); };
+
+    switch (site.opcode) {
+      case OP_GEMM: {
+        if (src_in.size() != 2 || site.idata.size() < 3) break;
+        const std::vector<int32_t> id = {site.idata[0], site.idata[1],
+                                         site.idata[2]};
+        const ValueId da = tan_of(0), db = tan_of(1);
+        ValueId res;
+        if (da.valid())
+          res = emit_kernel1(OP_GEMM, 0, {da, in_p[1]}, out_t, id);
+        if (db.valid())
+          res = add_opt(res, emit_kernel1(OP_GEMM, site.variant, {in_p[0], db},
+                                          out_t, id));
+        set_t(src_out[0], res);
+        return;
+      }
+      case OP_MATVEC: {
+        if (src_in.size() != 2 || site.idata.size() < 2) break;
+        const std::vector<int32_t> id = {site.idata[0], site.idata[1]};
+        const ValueId da = tan_of(0), dx = tan_of(1);
+        ValueId res;
+        if (da.valid())
+          res = emit_kernel1(OP_MATVEC, 0, {da, in_p[1]}, out_t, id);
+        if (dx.valid())
+          res = add_opt(res,
+                        emit_kernel1(OP_MATVEC, 0, {in_p[0], dx}, out_t, id));
+        set_t(src_out[0], res);
+        return;
+      }
+      case OP_DOT: {
+        if (site.variant == 1 && src_in.size() == 1) {
+          const ValueId da = tan_of(0);
+          const ValueId d = emit_kernel1(OP_DOT, 0, {in_p[0], da}, out_t);
+          set_t(src_out[0], b_.binary(BinaryOp::Mul, b_.constant(2.0), d));
+          return;
+        }
+        if (src_in.size() == 2) {
+          const ValueId da = tan_of(0), db = tan_of(1);
+          ValueId res;
+          if (da.valid()) res = emit_kernel1(OP_DOT, 0, {da, in_p[1]}, out_t);
+          if (db.valid())
+            res = add_opt(res, emit_kernel1(OP_DOT, 0, {in_p[0], db}, out_t));
+          set_t(src_out[0], res);
+          return;
+        }
+        break;
+      }
+      case OP_SOFTMAX: {
+        if (src_in.size() != 1 || !site.idata.empty()) break;
+        const ValueId dx = tan_of(0);
+        const ValueId dp = emit_kernel1(OP_DOT, 0, {yp, dx}, Type::scalar());
+        const ValueId shift =
+            b_.binary(BinaryOp::Sub, dx, broadcast_to_result(dp, out_t, yp));
+        set_t(src_out[0], b_.binary(BinaryOp::Mul, yp, shift));
+        return;
+      }
+      case OP_LOG_SUM_EXP: {
+        if (src_in.size() != 1 || !site.idata.empty()) break;
+        const ValueId dx = tan_of(0);
+        const Type xt = inactive_copy(m_.type(src_in[0]));
+        const ValueId p = emit_kernel1(OP_SOFTMAX, 0, {in_p[0]}, xt);
+        set_t(src_out[0], emit_kernel1(OP_DOT, 0, {p, dx}, out_t));
+        return;
+      }
+      case OP_QUAD_FORM:
+      case OP_QUAD_FORM_SYM: {
+        if (src_in.size() != 2 || site.idata.size() < 2) break;
+        const int32_t n = site.idata[0], k = site.idata[1];
+        const ValueId a = in_p[0], bb = in_p[1];
+        const ValueId da = tan_of(0), db = tan_of(1);
+        const bool vec_b = (site.variant & 1u) != 0 ||
+                           (m_.type(src_out[0]).rank == 0 && k == 1);
+        if (vec_b) {
+          const std::vector<int32_t> mv = {n, n};
+          ValueId res;
+          if (db.valid()) {
+            const ValueId ab =
+                emit_kernel1(OP_MATVEC, 0, {a, bb}, Type::vec(n), mv);
+            res = emit_kernel1(OP_DOT, 0, {db, ab}, out_t);
+            const ValueId adb =
+                emit_kernel1(OP_MATVEC, 0, {a, db}, Type::vec(n), mv);
+            res = add_opt(res, emit_kernel1(OP_DOT, 0, {bb, adb}, out_t));
+          }
+          if (da.valid()) {
+            const ValueId dab =
+                emit_kernel1(OP_MATVEC, 0, {da, bb}, Type::vec(n), mv);
+            res = add_opt(res, emit_kernel1(OP_DOT, 0, {bb, dab}, out_t));
+          }
+          set_t(src_out[0], res);
+          return;
+        }
+        const std::vector<int32_t> tr_id = {n, k};
+        const std::vector<int32_t> gemm_nk = {n, n, k};
+        const std::vector<int32_t> gemm_kk = {k, n, k};
+        const ValueId bt =
+            emit_kernel1(OP_TRANSPOSE, 0, {bb}, mat_t(k, n), tr_id);
+        ValueId res;
+        if (db.valid()) {
+          const ValueId dbt =
+              emit_kernel1(OP_TRANSPOSE, 0, {db}, mat_t(k, n), tr_id);
+          const ValueId ab =
+              emit_kernel1(OP_GEMM, 0, {a, bb}, mat_t(n, k), gemm_nk);
+          res = emit_kernel1(OP_GEMM, 0, {dbt, ab}, out_t, gemm_kk);
+          const ValueId adb =
+              emit_kernel1(OP_GEMM, 0, {a, db}, mat_t(n, k), gemm_nk);
+          res =
+              add_opt(res, emit_kernel1(OP_GEMM, 0, {bt, adb}, out_t, gemm_kk));
+        }
+        if (da.valid()) {
+          const ValueId dab =
+              emit_kernel1(OP_GEMM, 0, {da, bb}, mat_t(n, k), gemm_nk);
+          res =
+              add_opt(res, emit_kernel1(OP_GEMM, 0, {bt, dab}, out_t, gemm_kk));
+        }
+        set_t(src_out[0], res);
+        return;
+      }
+      case OP_CHOLESKY: {
+        if (src_in.size() != 1 || site.idata.size() < 1) break;
+        const int32_t n = site.idata[0];
+        if (n <= 0) {
+          set_t(src_out[0], zero_of(out_t, yp));
+          return;
+        }
+        const ValueId da = tan_of(0);
+        const Type mt = mat_t(n, n);
+        const std::vector<int32_t> id2 = {n, n};
+        const std::vector<int32_t> id3 = {n, n, n};
+        const ValueId x =
+            emit_kernel1(OP_MDIVIDE_LEFT_TRI_LOW, 0, {yp, da}, mt, id2);
+        const ValueId xt = emit_kernel1(OP_TRANSPOSE, 0, {x}, mt, id2);
+        const ValueId yt =
+            emit_kernel1(OP_MDIVIDE_LEFT_TRI_LOW, 0, {yp, xt}, mt, id2);
+        const ValueId y = emit_kernel1(OP_TRANSPOSE, 0, {yt}, mt, id2);
+        const ValueId m = b_.binary(BinaryOp::Mul, y, tril_mask(n, 0.5));
+        const ValueId dl =
+            emit_kernel1(OP_GEMM, kGemmLeftLowerTri, {yp, m}, out_t, id3);
+        set_t(src_out[0], dl);
+        return;
+      }
+      case OP_MDIVIDE_LEFT:
+      case OP_MDIVIDE_LEFT_SPD:
+      case OP_MDIVIDE_LEFT_TRI_LOW: {
+        if (src_in.size() != 2 || site.idata.size() < 2) break;
+        const int32_t n = site.idata[0], k = site.idata[1];
+        const ValueId a = in_p[0];
+        const ValueId da = tan_of(0), db = tan_of(1);
+        const bool vec_b = m_.type(src_in[1]).rank == 1;
+        ValueId rhs = db;
+        if (da.valid()) {
+          const ValueId eff_da =
+              site.opcode == OP_MDIVIDE_LEFT_TRI_LOW
+                  ? b_.binary(BinaryOp::Mul, da, tril_mask(n, 1.0))
+                  : da;
+          const ValueId dax =
+              vec_b ? emit_kernel1(OP_MATVEC, 0, {eff_da, yp}, out_t, {n, n})
+                    : emit_kernel1(OP_GEMM, 0, {eff_da, yp}, out_t, {n, n, k});
+          rhs = sub_opt(rhs, dax);
+        }
+        if (!rhs.valid()) return;
+        set_t(src_out[0],
+              emit_kernel1(site.opcode, 0, {a, rhs}, out_t, {n, k}));
+        return;
+      }
+      default:
+        break;
+    }
+    fail("build_tangent_ir: unsupported active CallKernel opcode " +
+         std::to_string(site.opcode));
+  }
+
+  // Fixed-point active-output computation and memoized cloning for CallUdf.
+  UdfTanEntry get_or_build_udf_tangent(
+      uint32_t callee_id, const std::vector<uint32_t>& active_params) {
+    UdfTanKey key{callee_id, active_params};
+    auto it = udf_memo_->find(key);
+    if (it != udf_memo_->end()) return it->second;
+
+    // Determine which F64 outputs of callee_id can be active. For straight-line
+    // pure callees compute exact dataflow; if the callee contains control flow,
+    // loops, nested CallUdfs, or dynamic writes, conservatively mark all F64
+    // outputs active (sound zero-tangent fallback in run_udf).
+    std::vector<uint8_t> act_out(m_.functions[callee_id].results.size(), 0);
+    {
+      bool has_cf = false;
+      std::function<void(const Region&)> scan_cf = [&](const Region& reg) {
+        for (OpId oi : reg.ops) {
+          const Op op = m_.op(oi);
+          if (op.kind == OpKind::For || op.kind == OpKind::While ||
+              op.kind == OpKind::If || op.kind == OpKind::CallUdf ||
+              op.kind == OpKind::DynStore || op.kind == OpKind::DynScatterAdd ||
+              op.kind == OpKind::DynScatterAssign) {
+            has_cf = true;
+            return;
+          }
+          for (int k = 0; k < op.n_regions; ++k) scan_cf(m_.region(op, k));
+        }
+      };
+      const Function& fn = m_.functions[callee_id];
+      scan_cf(m_.region(fn.body));
+      if (has_cf) {
+        for (size_t j = 0; j < fn.results.size(); ++j)
+          if (is_f64_type(m_.type(fn.results[j]))) act_out[j] = 1;
+      } else {
+        std::unordered_map<uint32_t, bool> act;
+        for (uint32_t pi : active_params)
+          if (pi < fn.params.size()) act[fn.params[pi].v] = true;
+        for (OpId oi : m_.region(fn.body).ops) {
+          const Op op = m_.op(oi);
+          if (op.kind == OpKind::Cmp || op.kind == OpKind::Cast ||
+              op.kind == OpKind::CheckIndex || op.kind == OpKind::DynDim)
+            continue;
+          bool any_in = false;
+          for (int k = 0; k < op.n_in; ++k)
+            if (act[m_.in(op, k).v]) any_in = true;
+          if (any_in) {
+            for (int k = 0; k < op.n_out; ++k) {
+              const ValueId so = m_.out(op, k);
+              if (is_f64_type(m_.type(so))) act[so.v] = true;
+            }
+          }
+        }
+        for (size_t j = 0; j < fn.results.size(); ++j)
+          if (is_f64_type(m_.type(fn.results[j])) && act[fn.results[j].v])
+            act_out[j] = 1;
+      }
+    }
+
+    // Pre-allocate tan_fn and record in memo BEFORE recursing (recursion-safe).
+    const Function callee_copy = m_.functions[callee_id];
+    Builder tb(m_);
+    const uint32_t tan_fn = tb.begin_function(callee_copy.role);
+    m_.functions[tan_fn].callable_udf = true;
+    UdfTanEntry entry{tan_fn, act_out};
+    (*udf_memo_)[key] = entry;
+
+    TangentOptions copt;
+    copt.role = callee_copy.role;
+    copt.active_params = active_params;
+    copt.tangent_params_active = opts_.tangent_params_active;
+    TangentCloner sub(m_, callee_copy, copt, udf_memo_);
+    sub.run_udf(tan_fn, act_out);
+    return entry;
+  }
+
   Module& m_;
   const Function& src_;
   const TangentOptions& opts_;
   Builder b_;
+  std::shared_ptr<UdfTanMemo> udf_memo_;
+  std::vector<uint32_t> tan_param_indices_;
+  std::vector<ValueId> tan_param_values_;
   std::unordered_map<uint32_t, ValueId> pmap_;
   std::unordered_map<uint32_t, ValueId> tmap_;
 };

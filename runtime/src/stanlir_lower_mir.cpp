@@ -12287,12 +12287,37 @@ std::shared_ptr<StanLirProgram> finish_program(
   p->plain_fn = fn;
   p->multi_sweep = multi_sweep;
   if (gradient) {
+    // Only reverse-AD callable_udf functions reachable from `fn`
+    // (build_tangent_ir may leave superseded primal callees in m->functions).
+    std::vector<uint8_t> reachable(m->functions.size(), 0);
+    std::vector<uint32_t> work{fn};
+    reachable[fn] = 1;
+    while (!work.empty()) {
+      const uint32_t cur = work.back();
+      work.pop_back();
+      std::vector<RegionId> stack{m->functions[cur].body};
+      while (!stack.empty()) {
+        const RegionId r = stack.back();
+        stack.pop_back();
+        for (OpId oi : m->region(r).ops) {
+          const Op op = m->op(oi);
+          if (op.kind == OpKind::CallUdf &&
+              (op.sub == static_cast<uint16_t>(CallUdfMode::Forward) ||
+               op.sub == static_cast<uint16_t>(CallUdfMode::Backward)) &&
+              op.aux < m->functions.size() && !reachable[op.aux]) {
+            reachable[op.aux] = 1;
+            work.push_back(op.aux);
+          }
+          for (int k = 0; k < op.n_regions; ++k)
+            stack.push_back(op.region_id(k));
+        }
+      }
+    }
     std::vector<uint32_t> rec_fns;
     for (uint32_t fi = 0; fi < static_cast<uint32_t>(m->functions.size());
          ++fi) {
       const Function& f = m->functions[fi];
-      if (fi != fn && f.callable_udf && f.role == FunctionRole::LogProb &&
-          f.udf_bwd_fn == kNone)
+      if (fi != fn && reachable[fi] && f.callable_udf && f.udf_bwd_fn == kNone)
         rec_fns.push_back(fi);
     }
     if (!rec_fns.empty()) {
