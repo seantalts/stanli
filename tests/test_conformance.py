@@ -565,8 +565,9 @@ class ConstructCatalogTests(unittest.TestCase):
         catalog = load_construct_catalog(DEFAULT_CONSTRUCTS, REPO)
         grad_case = next(case for case in catalog.cases
                          if case.id == "stanc3.dynamic-container-sizes")
-        self.assertEqual(grad_case.divergent_lanes[1],
-                         ("gradient[0]", "gradient[1]"))
+        self.assertEqual(
+            grad_case.divergent_lanes[1],
+            ("gradient[0]", "gradient[1]", "outputs[0]", "outputs[1]"))
 
         # 1. Output names mismatch (no numeric comparison) MUST stay MISMATCH.
         bad_names = OutcomeComparison(

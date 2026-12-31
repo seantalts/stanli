@@ -336,8 +336,8 @@ point_profile = "zeros-and-asymmetric"
 # that differs at points 1 and 2, and the reference is up to 47.2 ULP away.
 # At point 2, gradient[1] is -7.08e-16; the reference returns exactly 0 and
 # stanli is 1.4e-17 from it.
-divergent_points = { "1" = "Bound transform gradient: stanli within 0.6 ULP of the 80-digit value, the reference 19.6 ULP (gradient[0]) and 47.2 ULP (gradient[1]) away.", "2" = "Bound transform gradient: gradient[1] is -7.08e-16; the reference gives exactly 0 and stanli is 1.4e-17 away. gradient[0]: stanli 0.5 ULP, the reference 6.5 ULP." }
-divergent_lanes = { "1" = ["gradient[0]", "gradient[1]"], "2" = ["gradient[0]", "gradient[1]"] }
+divergent_points = { "1" = "Bound transform value and gradient: stanli within 0.6 ULP of the 80-digit value, the reference 19.6 ULP (gradient[0]/outputs[0]) and 47.2 ULP (gradient[1]/outputs[1]) away.", "2" = "Bound transform value and gradient: gradient[1] is -7.08e-16; the reference gives exactly 0 and stanli is 1.4e-17 away (outputs[1] likewise reflects the smaller logistic tail). gradient[0]: stanli 0.5 ULP, the reference 6.5 ULP." }
+divergent_lanes = { "1" = ["gradient[0]", "gradient[1]", "outputs[0]", "outputs[1]"], "2" = ["gradient[0]", "gradient[1]", "outputs[1]"] }
 
 [[case]]
 id = "stanc3.lupdf-inlining"

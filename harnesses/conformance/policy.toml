@@ -1,5 +1,5 @@
 schema_version = 1
-policy_version = "2026-12-31.1"
+policy_version = "2026-12-31.2"
 
 # Two correct adaptive integrators at rtol 1e-6 each carry their own
 # O(rtol) discretization error, so their answers may legitimately differ
@@ -281,3 +281,27 @@ names = [
 ]
 max_ulp = 10
 abs_tol = 1e-14
+
+# Complex pow reverse-mode polar/log-exp decomposition shifts near-zero
+# gradient lanes up to 16 ULP (<= 8.88e-16 absolute, <= 7.47e-16 relative)
+# across nine complex array/matrix/row_vector overloads relative to Stan
+# Math's tape. Keep max_ulp = 20 and abs_tol = 1e-14 narrowly scoped to
+# complex pow overloads.
+[[numeric_gate]]
+id = "complex-pow-vjp-order"
+reason = "Complex pow polar/log-exp pullback shifts near-zero gradient lanes up to 16 ULP (<= 8.88e-16 abs, <= 7.47e-16 rel) relative to Stan Math's tape."
+name = "pow"
+contains_complex = true
+max_ulp = 20
+abs_tol = 1e-14
+
+# Analytical complex Schur Bartels-Stewart Lyapunov reverse-mode pullback
+# matches CmdStan across all four matrix/complex_matrix overloads to
+# <= 7.64e-14 absolute / <= 5.57e-14 relative; differing Schur/triangular
+# solve order shifts individual gradient lanes beyond 10 ULP.
+[[numeric_gate]]
+id = "solve-lyapunov-vjp-order"
+reason = "Analytical complex Schur Bartels-Stewart Lyapunov pullback matches CmdStan to <= 7.64e-14 abs / <= 5.57e-14 rel across all four matrix/complex_matrix overloads."
+name = "solve_lyapunov"
+abs_tol = 1e-13
+rel_tol = 1e-12
