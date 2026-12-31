@@ -193,6 +193,7 @@ void StageMap::op(OpId oi, uint16_t depth) {
     case OpKind::DynScatterAssign:
     case OpKind::DynMaterialize:
     case OpKind::DynNarrowToStatic:
+    case OpKind::CallUdf:
     case OpKind::ScatterAdd:
     case OpKind::Broadcast:
     case OpKind::Reshape:

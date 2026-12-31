@@ -2003,6 +2003,7 @@ void ReverseAd::plan_unit_seeds() {
     changed = false;
     for (size_t p = info_.ops.size(); p-- > 0;) {
       const Op op = m_.op(info_.ops[p]);
+      if (op.kind == OpKind::CallUdf) continue;
       for (int j = 0; j < op.n_out; ++j) {
         const ValueId y = m_.out(op, j);
         if (unit[y.v] || !active(m_, y) || !scalar(y) || result[y.v] ||
@@ -2064,7 +2065,7 @@ void ReverseAd::plan_values() {
   for (OpId oi : info_.ops) {
     const Op op = m_.op(oi);
     if (op.n_out != 1 || op.n_regions != 0 || op.kind == OpKind::CallKernel ||
-        is_dyn_op(op.kind))
+        op.kind == OpKind::CallUdf || is_dyn_op(op.kind))
       continue;
     const ValueId v = m_.out(op);
     const Type& t = m_.type(v);
@@ -2089,7 +2090,8 @@ bool ReverseAd::value_rule(OpId oi, int k) const {
   // A yielded value takes the adjoint of the region argument or result that
   // it becomes (gen_region's transfers).
   if (op.kind == OpKind::Yield) return true;
-  if (is_control(op.kind) || is_dyn_op(op.kind)) return false;
+  if (is_control(op.kind) || is_dyn_op(op.kind) || op.kind == OpKind::CallUdf)
+    return false;
   if (!pb_[oi.v]) return true;
   // gen_custom_vjp contributes each pullback result as a value.
   if (op.kind == OpKind::CustomVjp) return true;
@@ -2275,6 +2277,8 @@ bool ReverseAd::pullback(const Op& op) const {
     case OpKind::DynMaterialize:
     case OpKind::DynNarrowToStatic:
       return out_act && act_in(0);
+    case OpKind::CallUdf:
+      return op.sub == static_cast<uint16_t>(CallUdfMode::Forward);
     case OpKind::CallKernel:
     case OpKind::CustomVjp: {
       const bool is_k = op.kind == OpKind::CallKernel;
@@ -3862,7 +3866,7 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
   auto P = [&](ValueId v) { return pv(map, v); };
   if (op.kind == OpKind::For && fused_for_[oi.v]) return;
   if (is_control(op.kind) || op.kind == OpKind::CallKernel ||
-      op.kind == OpKind::CustomVjp) {
+      op.kind == OpKind::CustomVjp || op.kind == OpKind::CallUdf) {
     flush_all_recips();
     if (op.kind == OpKind::For) {
       if (const ReduceLoop* rl = reduce_of(oi)) return gen_reduce_for(*rl, map);
@@ -3871,6 +3875,22 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
     if (op.kind == OpKind::While) return gen_while(oi, map);
     if (op.kind == OpKind::If) return gen_if(oi, map);
     if (op.kind == OpKind::CallKernel) return gen_kernel(op, map);
+    if (op.kind == OpKind::CallUdf) {
+      std::vector<ValueId> ins;
+      ins.reserve(static_cast<size_t>(op.n_out) + static_cast<size_t>(op.n_in));
+      for (int k = 0; k < op.n_out; ++k) {
+        const ValueId y = m_.out(op, k);
+        if (act(y)) {
+          flush_recip_cell(y);
+          settle(y);
+        }
+        ins.push_back(y);
+      }
+      for (int k = 0; k < op.n_in; ++k) ins.push_back(in(k));
+      b_.emit(OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::Backward),
+              ins, {}, op.aux, op.law, kEffect | kMayThrow);
+      return;
+    }
     return gen_custom_vjp(op, map);
   }
   if (op.kind == OpKind::TargetAdd) return accum(AdjMode::Lp, {in(0)});

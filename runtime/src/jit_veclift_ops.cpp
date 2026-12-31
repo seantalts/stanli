@@ -516,6 +516,7 @@ bool Emitter::lower(OpId oi, const Op& op, int depth) {
     case OpKind::DynScatterAssign:
     case OpKind::DynMaterialize:
     case OpKind::DynNarrowToStatic:
+    case OpKind::CallUdf:
       return emit_dyn_helper(oi);
     case OpKind::Insert:
       return lower_insert(op);

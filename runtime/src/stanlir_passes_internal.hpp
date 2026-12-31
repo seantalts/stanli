@@ -599,6 +599,10 @@ void derivative_edges(const Module& m, const FnInfo& info, F&& edge_any) {
       case OpKind::DynLoad:
         if (op.n_in >= 1 && op.n_out >= 1) edge(m.in(op, 0), m.out(op, 0));
         break;
+      case OpKind::CallUdf:
+        for (int i = 0; i < op.n_in; ++i)
+          for (int o = 0; o < op.n_out; ++o) edge(m.in(op, i), m.out(op, o));
+        break;
       case OpKind::DynStore:
         if (op.n_in >= 3 && op.n_out >= 1) {
           edge(m.in(op, 0), m.out(op, 0));

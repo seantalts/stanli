@@ -171,7 +171,8 @@ struct OpTraits {
   X(DynScatterAdd,     48, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow | kTraitPassesPointers,                 3,  3, 1,  1, 0) \
   X(DynScatterAssign,  49, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow | kTraitPassesPointers,                 3,  3, 1,  1, 0) \
   X(DynMaterialize,    50, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow | kTraitPassesPointers,                 1,  1, 1,  1, 0) \
-  X(DynNarrowToStatic, 51, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow | kTraitPassesPointers,                 1,  1, 1,  1, 0)
+  X(DynNarrowToStatic, 51, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow | kTraitPassesPointers,                 1,  1, 1,  1, 0) \
+  X(CallUdf,           52, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow | kTraitPassesPointers,                 0, -1, 0, -1, 0)
 
 // X(name, id, reads, has_pullback, overwrites, block_flags)
 #define STANLI_IR_UNARY_OPS(X)                                                                           \
@@ -760,6 +761,11 @@ static_assert(stanli::kCtxUnitSeed == 1u << 0,
               "kCtxUnitSeed must match kernel_types.hpp");
 static_assert(stanli::kCtxAdjOverwrite == 1u << 1,
               "kCtxAdjOverwrite must match kernel_types.hpp");
+
+// CallUdf sub/law encoding.
+enum class CallUdfMode : uint16_t { Forward = 0, Backward = 1 };
+inline constexpr uint8_t kCallUdfLp = 1u << 0;
+inline constexpr uint8_t kCallUdfCompensated = 1u << 1;
 
 }  // namespace ir
 }  // namespace stanli
