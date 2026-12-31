@@ -1991,26 +1991,13 @@ TangentResult build_tangent_ir(Module& m, uint32_t src_fn,
     return r;
   }
   const Function src_copy = m.functions[src_fn];
-  const size_t n_fns = m.functions.size();
-  const size_t n_regs = m.regions.size();
-  const size_t n_ops = m.ops.size();
-  const size_t n_types = m.types.size();
-  const size_t n_in = m.in_ids.size();
-  const size_t n_out = m.out_ids.size();
-  const size_t n_reg_ids = m.reg_ids.size();
-  const size_t n_consts = m.consts.size();
+  Builder rb(m);
+  const Builder::Mark saved = rb.mark();
   try {
     TangentCloner cloner(m, src_copy, opts);
     return cloner.run();
   } catch (const TangentAbort& a) {
-    m.functions.resize(n_fns);
-    m.regions.resize(n_regs);
-    m.ops.resize(n_ops);
-    m.types.resize(n_types);
-    m.in_ids.resize(n_in);
-    m.out_ids.resize(n_out);
-    m.reg_ids.resize(n_reg_ids);
-    m.consts.resize(n_consts);
+    rb.rollback(saved);
     TangentResult r;
     r.why = a.why;
     return r;

@@ -1044,14 +1044,10 @@ class Desugarer {
           promote_to_real(desugar_real_expr(e.args[0], out), out), out);
       Expr th = bind_temp(
           promote_to_real(desugar_real_expr(e.args[1], out), out), out);
-      Stmt chk;
-      chk.kind = Stmt::If;
-      chk.cond = mk_bin("Less__", r, mk_real(0.0), kInt);
-      Stmt rej;
-      rej.kind = Stmt::Reject;
-      rej.fn_args = {mk_str("polar: magnitude must be non-negative")};
-      chk.body = {std::move(rej)};
-      out.push_back(std::move(chk));
+      out.push_back(mk_if(
+          mk_bin("Less__", r, mk_real(0.0), kInt),
+          {mk_internal_stmt("FnReject", {mk_str("polar: magnitude must be "
+                                                "non-negative")})}));
       return {mk_bin("Times__", r, mk_unary("cos", th, kReal), kReal),
               mk_bin("Times__", std::move(r),
                      mk_unary("sin", std::move(th), kReal), kReal)};
@@ -1349,7 +1345,7 @@ class Desugarer {
         std::string id = fresh("sc");
         out.push_back(mk_decl_u(id, kInt, e.data_only, mk_int(is_and ? 0 : 1)));
         rb.push_back(mk_assign(
-            id, {}, mk_bin("NEq__", std::move(rhs), mk_int(0), kInt)));
+            id, {}, mk_bin("NEquals__", std::move(rhs), mk_int(0), kInt)));
         out.push_back(mk_if(
             is_and ? std::move(lhs) : mk_unary("PNot__", std::move(lhs), kInt),
             std::move(rb)));

@@ -1088,6 +1088,78 @@ int main() {
     }
     expect("check_complex_symmetric accepts |6e-9+6e-9i| <= 1e-8", !ok_threw);
   }
+  // Regression: solve_sylvester spectral_tol has no unit floor (tiny A, C).
+  {
+    const Kernel* kern = find_kernel(OP_SOLVE_SYLVESTER);
+    expect("solve_sylvester kernel found", kern != nullptr);
+    if (kern != nullptr) {
+      double a_re = 1e-16, a_im = 0.0, b_re = 0.0, b_im = 0.0;
+      double c_re = 2e-16, c_im = 0.0;
+      double out[2] = {0.0, 0.0}, scratch[16] = {};
+      int32_t idata[6] = {1, 1, 1, 1, 1, 1};
+      EvalState es;
+      es.values_only = true;
+      KernelCtx ctx;
+      ctx.n_in = 6;
+      ctx.in[0] = {&a_re, 1};
+      ctx.in[1] = {&a_im, 1};
+      ctx.in[2] = {&b_re, 1};
+      ctx.in[3] = {&b_im, 1};
+      ctx.in[4] = {&c_re, 1};
+      ctx.in[5] = {&c_im, 1};
+      ctx.out = {out, 2};
+      ctx.scratch = scratch;
+      ctx.idata = idata;
+      ctx.n_idata = 6;
+      ctx.eval_state = &es;
+      kern->forward(ctx);
+      expect("solve_sylvester tiny scale X == 2",
+             std::isfinite(out[0]) && std::fabs(out[0] - 2.0) < 1e-12 &&
+                 std::fabs(out[1]) < 1e-12);
+    }
+  }
+  // Regression: complex_svd_bwd on I_2 with zero G_U, G_V avoids 0/0 NaN.
+  {
+    const Kernel* kern = find_kernel(OP_COMPLEX_SVD);
+    expect("complex_svd kernel found", kern != nullptr);
+    if (kern != nullptr) {
+      double a_re[4] = {1.0, 0.0, 0.0, 1.0};
+      double a_im[4] = {0.0, 0.0, 0.0, 0.0};
+      double out[18] = {};
+      double scratch[18] = {};
+      int32_t idata[2] = {2, 2};
+      EvalState es;
+      es.values_only = false;
+      KernelCtx ctx;
+      ctx.n_in = 2;
+      ctx.in[0] = {a_re, 4};
+      ctx.in[1] = {a_im, 4};
+      ctx.out = {out, 18};
+      ctx.scratch = scratch;
+      ctx.variant = kSvdModeFull;
+      ctx.idata = idata;
+      ctx.n_idata = 2;
+      ctx.eval_state = &es;
+      kern->forward(ctx);
+
+      double g_out[18] = {};
+      g_out[8] = 1.0;
+      g_out[9] = 2.0;
+      double a_re_adj[4] = {};
+      double a_im_adj[4] = {};
+      ctx.out_adj_vec = {g_out, 18};
+      ctx.in_adj[0] = {a_re_adj, 4};
+      ctx.in_adj[1] = {a_im_adj, 4};
+      kern->backward(ctx);
+      expect("complex_svd_bwd I_2 G_U=G_V=0 finite diag(1,2)",
+             std::isfinite(a_re_adj[0]) && std::isfinite(a_re_adj[3]) &&
+                 std::fabs((a_re_adj[0] + a_re_adj[3]) - 3.0) < 1e-12 &&
+                 std::fabs(a_re_adj[1]) < 1e-12 &&
+                 std::fabs(a_re_adj[2]) < 1e-12 &&
+                 std::fabs(a_im_adj[0]) < 1e-12 &&
+                 std::fabs(a_im_adj[3]) < 1e-12);
+    }
+  }
 
   if (g_failures > 0) {
     std::printf("%d failures\n", g_failures);

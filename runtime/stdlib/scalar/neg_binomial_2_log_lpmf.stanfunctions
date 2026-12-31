@@ -47,14 +47,19 @@ real neg_binomial_2_log_lpmf(int y, real eta, real phi) {
   // Single exp() for both the normal path (exp(neg_abs_d)) and the d < -37
   // underflow tail (exp(eta), where log1p(exp(d)) < 1e-16). In the d < -37
   // tail, subtracting e_d = exp(eta) / phi preserves the exact d/dphi term
-  // (y/phi) * exp(d) without introducing a branch.
+  // (y/phi) * exp(d) without introducing a branch. For y == 1 in that tail,
+  // lgamma(1 + phi) - lgamma(phi) cancels -y * log(phi) identically, avoiding
+  // +1/phi - 1/phi cancellation in d/dphi for tiny phi.
   real e_val = exp(d < -37.0 ? eta : neg_abs_d);
   real e_d = d < -37.0 ? e_val / phi : zero;
+  real cancel_y1 = (d < -37.0 && y == one) ? one : zero;
   real l1pe = log1p(d < -37.0 ? zero : e_val);
-  real log_mu_term = (d < 0.0 ? d : 0.0) - l1pe - e_d;
+  real log_mu_term =
+      (d < 0.0 ? (cancel_y1 != zero ? eta : d) : 0.0) - l1pe - e_d;
   real log_phi_term = (d < 0.0 ? 0.0 : neg_d) - l1pe;
   real phi_term = d < -37.0 ? -e_val : phi * log_phi_term;
   real y_term = y * log_mu_term;
-  return ((y == zero ? zero : phi_c) + (y == 0.0 ? 0.0 : y_term) + phi_term) -
+  return ((y == zero || cancel_y1 != zero ? zero : phi_c) +
+          (y == 0.0 ? 0.0 : y_term) + phi_term) -
          (y == zero ? zero : y_c);
 }

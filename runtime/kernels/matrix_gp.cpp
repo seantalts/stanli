@@ -150,14 +150,19 @@ struct GpHyperState {
     const double d = (family == kGpExpQuad) ? 0.0 : std::sqrt(d2);
     switch (family) {
       case kGpExpQuad: {
-        const double t = d2 * q;
+        const double t = std::isfinite(q)
+                             ? (d2 * q)
+                             : (d2 == 0.0 ? 0.0
+                                          : (-0.5 * (std::sqrt(d2) / rho) *
+                                             (std::sqrt(d2) / rho)));
         const double e = std::exp(t);
         s_term_out = e * k_adj;
         if (!need_d2_adj && !rho_active) return 0.0;
         const double e_adj = 0.0 + sigma_sq * k_adj;
         const double t_adj = 0.0 + e_adj * e;
-        if (rho_active && !per_dimension) q_adj += t_adj * d2;
-        return need_d2_adj ? (0.0 + t_adj * q) : 0.0;
+        if (rho_active && !per_dimension && std::isfinite(q))
+          q_adj += t_adj * d2;
+        return (need_d2_adj && std::isfinite(q)) ? (0.0 + t_adj * q) : 0.0;
       }
       case kGpExponential: {
         const double t = per_dimension ? -d : (q * d);
@@ -232,6 +237,7 @@ struct GpHyperState {
       double l_adj = 0.0;
       switch (family) {
         case kGpExpQuad: {
+          if (!std::isfinite(q)) break;
           const double l2 = rho * rho;
           const double l2_adj = 0.0 - q_adj * (-0.5) / (l2 * l2);
           l_adj = 0.0 + l2_adj * 2.0 * rho;
@@ -341,6 +347,17 @@ inline void eval_iso_gp_cov(GpCov family, int64_t n, double sigma_sq,
   switch (family) {
     case kGpExpQuad: {
       const double s = -0.5 / (rho * rho);
+      if (!std::isfinite(s)) {
+        for (size_t p = 0; p < pairs; ++p) {
+          if (d2[p] == 0.0) {
+            arg[p] = 0.0;
+          } else {
+            const double z = std::sqrt(d2[p]) / rho;
+            arg[p] = -0.5 * z * z;
+          }
+        }
+        break;
+      }
 #ifdef STANLI_AVX2_DISPATCH_ACTIVE
       if (pairs >= 8 && avx2::available())
         avx2::gp_iso_eval_arg(0, pairs, s, d2, arg);
@@ -498,7 +515,14 @@ MatD gp_cov_eval_double(GpCov family, bool per_dimension, double sigma,
         const double d2 = gp_sq_dist(x_raw + i * D, x_raw + j * D, D);
         double v = sigma_sq;
         if (family == kGpExpQuad) {
-          v = sigma_sq * std::exp(d2 * neg_half_inv_l_sq);
+          if (std::isfinite(neg_half_inv_l_sq)) {
+            v = sigma_sq * std::exp(d2 * neg_half_inv_l_sq);
+          } else if (d2 == 0.0) {
+            v = sigma_sq;
+          } else {
+            const double z = std::sqrt(d2) / l;
+            v = sigma_sq * std::exp(-0.5 * z * z);
+          }
         } else if (family == kGpExponential) {
           v = sigma_sq * std::exp(neg_inv_l * std::sqrt(d2));
         } else if (family == kGpMatern32) {
@@ -677,7 +701,14 @@ void gp_cov_replay_bwd(KernelCtx& ctx) {
         adjsigma += sigma_sq * (0.0 + adj[j * N + j]);
       ctx.in_adj[1].data[0] += adjsigma * 2.0 / sigma;
     }
-    if (rho_active) ctx.in_adj[2].data[0] += adjl / (rho * rho * rho);
+    if (rho_active) {
+      const double rho3 = rho * rho * rho;
+      if (std::isnormal(rho3)) {
+        ctx.in_adj[2].data[0] += adjl / rho3;
+      } else if (adjl != 0.0) {
+        ctx.in_adj[2].data[0] += ((adjl / rho) / rho) / rho;
+      }
+    }
     return;
   }
 

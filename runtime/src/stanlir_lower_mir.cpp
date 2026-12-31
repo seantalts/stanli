@@ -11220,9 +11220,7 @@ Val Lowerer::call(const Expr& e) {
     refuse_cat("internal function ", e.name);
   }
   if (e.fn_suffix == mir::FnSuffix::Rng) return rng(e);
-  if (skip_bounded_expr_ == &e) {
-    skip_bounded_expr_ = nullptr;
-  } else {
+  if (skip_bounded_expr_ != &e) {
     if (optional<Val> dr = try_dyn_reduction(e)) return *dr;
     if (optional<Val> dl = try_dyn_linalg(e)) return *dl;
     if (optional<Val> de = try_dyn_elementwise(e)) return *de;

@@ -6595,6 +6595,144 @@ void test_m3_shipped_pipeline_parity() {
   }
 }
 
+#ifdef STANLI_EMBED_STANC
+void test_audit_regressions_source() {
+  // P1.1: void _lp UDF argument gradient propagates to parameters.
+  {
+    const std::string code = R"(
+      functions {
+        void add_quad_lp(real x) {
+          target += -0.5 * x * x;
+        }
+      }
+      parameters { real x; }
+      model { add_quad_lp(x); }
+    )";
+    for (int native = 0; native <= 1; ++native) {
+      const SourceRun r =
+          run_source("p1_1_void_lp_udf", code, "{}", {2.0}, native != 0);
+      close("p1_1 lp", r.lp, -2.0, 1e-10);
+      if (r.grad.size() == 1) close("p1_1 grad", r.grad[0], -2.0, 1e-10);
+    }
+  }
+  // P1.2: dynamic gp_exp_quad_cov with subnormal rho and coincident points.
+  {
+    const std::string code = R"(
+      data { int N; array[N] real x; }
+      parameters { real alpha; real rho; }
+      model {
+        matrix[N, N] K = gp_exp_quad_cov(x, alpha, rho);
+        target += sum(K);
+      }
+    )";
+    const std::string data = R"({"N":2,"x":[0.0,0.0]})";
+    for (int native = 0; native <= 1; ++native) {
+      const SourceRun r = run_source("p1_2_gp_subnormal_rho", code, data,
+                                     {2.0, 1e-160}, native != 0);
+      if (!std::isfinite(r.lp) || std::fabs(r.lp - 16.0) > 1e-10) {
+        ++failures;
+        std::printf("FAIL p1_2 lp native=%d got=%g err=%s\n", native, r.lp,
+                    r.error.c_str());
+      }
+      if (r.grad.size() != 2 || !std::isfinite(r.grad[0]) ||
+          !std::isfinite(r.grad[1])) {
+        ++failures;
+        std::printf("FAIL p1_2 grad non-finite native=%d\n", native);
+      }
+    }
+  }
+  // P1.3: dynamic log_softmax shifts before subtracting log_sum_exp.
+  {
+    const std::string code = R"(
+      data { int N; vector[N] v; }
+      parameters { real x; }
+      model {
+        vector[N] y = log_softmax(v + x);
+        target += y[1] + y[2];
+      }
+    )";
+    const std::string data = R"({"N":2,"v":[1e16,1e16]})";
+    for (int native = 0; native <= 1; ++native) {
+      const SourceRun r =
+          run_source("p1_3_dyn_log_softmax", code, data, {0.0}, native != 0);
+      close("p1_3 lp", r.lp, -2.0 * std::log(2.0), 1e-12);
+    }
+  }
+  // B4: diag_matrix of a dynamic/bounded vector expression.
+  {
+    const std::string code = R"(
+      functions {
+        vector scale_v(vector v, real s) { return s * v; }
+      }
+      data { int N; vector[N] v; }
+      parameters { real s; }
+      model {
+        matrix[N, N] D = diag_matrix(scale_v(v, s));
+        target += trace(D);
+      }
+    )";
+    const std::string data = R"({"N":3,"v":[1.0,2.0,3.0]})";
+    for (int native = 0; native <= 1; ++native) {
+      const SourceRun r =
+          run_source("b4_diag_matrix_expr", code, data, {2.0}, native != 0);
+      close("b4 lp", r.lp, 12.0, 1e-10);
+      if (r.grad.size() == 1) close("b4 grad", r.grad[0], 6.0, 1e-10);
+    }
+  }
+  // B6: dynamic dirichlet validates alpha before theta and handles tiny alpha.
+  {
+    const std::string code = R"(
+      data { int N; vector[N] th; }
+      parameters { vector[N] a; }
+      model {
+        target += dirichlet_lpdf(th | a);
+      }
+    )";
+    const std::string bad_data = R"({"N":2,"th":[0.5,0.9]})";
+    const SourceRun bad =
+        run_source("b6_dirichlet_order", code, bad_data, {-1.0, 1.0}, false);
+    if (bad.error.find("alpha") == std::string::npos &&
+        bad.error.find("prior sample sizes") == std::string::npos) {
+      ++failures;
+      std::printf("FAIL b6 alpha-before-theta err=%s\n", bad.error.c_str());
+    }
+    const std::string ok_data = R"({"N":2,"th":[0.3,0.7]})";
+    const double a = 1e-10;
+    const double expected = std::lgamma(2.0 * a) - 2.0 * std::lgamma(a) +
+                            (a - 1.0) * (std::log(0.3) + std::log(0.7));
+    for (int native = 0; native <= 1; ++native) {
+      const SourceRun ok = run_source("b6_dirichlet_tiny_alpha", code, ok_data,
+                                      {a, a}, native != 0);
+      close("b6 tiny alpha lp", ok.lp, expected, 1e-9);
+    }
+  }
+  // P1.12: NB2 d < -37 tail preserves exact d/dphi without branching.
+  {
+    const std::string code = R"(
+      parameters { real eta; real phi; }
+      model {
+        target += neg_binomial_2_log_lpmf(1 | eta, phi);
+      }
+    )";
+    const double phi = 1e-20;
+    const double eta = std::log(phi) - 40.0;
+    const double expected_dphi = 424.8354255291556;
+    for (int native = 0; native <= 1; ++native) {
+      const SourceRun r =
+          run_source("p1_12_nb2_tail", code, "{}", {eta, phi}, native != 0);
+      if (!std::isfinite(r.lp) || r.grad.size() != 2 ||
+          !std::isfinite(r.grad[1])) {
+        ++failures;
+        std::printf("FAIL p1_12 non-finite native=%d err=%s\n", native,
+                    r.error.c_str());
+      } else {
+        close("p1_12 d/dphi", r.grad[1], expected_dphi, 1e-3);
+      }
+    }
+  }
+}
+#endif
+
 void test_laplace_ll_contracts() {
   // ll_fun(theta, k) = theta[k] (exercises runtime-int ToI32 cast & !is_int
   // activity mask inside ll_eta).
@@ -6700,6 +6838,7 @@ int main() {
       {"dyn_solver_callbacks_source", test_dyn_solver_callbacks_source},
       {"recursive_solver_hof_source", test_recursive_solver_hof_source},
       {"parity_builtins_source", test_parity_builtins_source},
+      {"audit_regressions_source", test_audit_regressions_source},
 #endif
       {"log_sum_exp_nan", test_log_sum_exp_nan},
       {"slice_assign_in_place", test_slice_assign_in_place},

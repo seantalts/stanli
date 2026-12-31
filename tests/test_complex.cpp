@@ -2449,6 +2449,38 @@ void test_p1b_complex_linalg_dispatch() {
         )",
                        "{}", {0.0}, "singular");
   }
+  // Regression: polar(r < 0, theta) throws domain_error, and short-circuit
+  // &&/|| normalize truthy non-1 RHS values when desugaring emits statements.
+  {
+    expect_eval_throws("cx_polar_negative_r",
+                       R"(
+          parameters { real r; }
+          model {
+            complex z = polar(r, 0.5);
+            target += get_real(z);
+          }
+        )",
+                       "{}", {-1.0}, "non-negative");
+    const std::string sc_code = R"(
+      parameters { real a; }
+      model { target += -0.5 * a * a; }
+      generated quantities {
+        complex z = to_complex(2.0, 0.0);
+        int a_and = 1 && (get_real(z) > 0 ? 5 : 0);
+        int a_or = 0 || (get_real(z) > 0 ? 7 : 0);
+      }
+    )";
+    CompiledModel cm =
+        compile_stan_model("cx_short_circuit_norm", sc_code, "{}");
+    EvalResult res = eval_both_engines("cx_short_circuit_norm", cm, {0.5});
+    auto get_wa = [&](const std::string& name) -> double {
+      for (size_t i = 0; i < res.wa_names.size(); ++i)
+        if (res.wa_names[i] == name) return res.write_array[i];
+      return -999.0;
+    };
+    expect_true("cx_short_circuit_norm and==1", get_wa("a_and") == 1.0);
+    expect_true("cx_short_circuit_norm or==1", get_wa("a_or") == 1.0);
+  }
 }
 
 }  // namespace

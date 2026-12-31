@@ -2695,6 +2695,61 @@ void test_p2b_tangent_ir() {
     const TangentResult r = build_tangent_ir(m, fn, to);
     expect_true("inactive CallUdf with target += refused in tangent IR", !r.ok);
   }
+  // B2: negated FMA (-(a * b) - c) tangent matches exact derivative, and
+  // TangentAbort rolls back partially emitted module state.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::Callback);
+    const ValueId a = b.param(Type::scalar(), true, true);
+    const ValueId bb = b.param(Type::scalar(), true, true);
+    const ValueId c = b.param(Type::scalar(), true, true);
+    const ValueId y =
+        b.emit1(OpKind::Ternary, static_cast<uint16_t>(TernaryOp::Fma),
+                {a, bb, c}, Type::scalar(), kFmaNegProduct | kFmaNegAddend);
+    b.set_results({y});
+    TangentOptions to;
+    to.active_params = {0, 1, 2};
+    const TangentResult r = build_tangent_ir(m, fn, to);
+    expect_true("negated Fma JVP ok: " + r.why, r.ok);
+    if (r.ok) {
+      auto p = make_program(std::make_shared<Module>(m), r.fn_idx, true, false);
+      p->kind = ProgramKind::Callback;
+      p->ins = {LiveIn{"a", 1, true, true},    LiveIn{"b", 1, true, true},
+                LiveIn{"c", 1, true, true},    LiveIn{"da", 1, false, false},
+                LiveIn{"db", 1, false, false}, LiveIn{"dc", 1, false, false}};
+      p->outs = {LiveOut{"dy", 1}};
+      StanLirRunner runner(p, false);
+      const double ins[6] = {2.0, 3.0, 5.0, 7.0, 11.0, 13.0};
+      double dy = 0.0;
+      runner.callback_forward(ins, &dy);
+      // d(-(a*b) - c) = -(b*da + a*db) - dc = -(21 + 22) - 13 = -56.
+      expect_true("negated Fma JVP exact == -56 got=" + std::to_string(dy),
+                  std::fabs(dy - (-56.0)) < 1e-12);
+    }
+  }
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t helper_fn = b.begin_function(FunctionRole::Callback);
+    m.functions[helper_fn].callable_udf = true;
+    const ValueId hp = b.param(Type::scalar(), true, true);
+    b.set_results({b.binary(BinaryOp::Mul, hp, hp)});
+    const uint32_t fn = b.begin_function(FunctionRole::Callback);
+    const ValueId x = b.param(Type::scalar(), true, true);
+    const ValueId pre = b.binary(BinaryOp::Add, x, b.constant(1.0));
+    const ValueId y =
+        b.emit1(OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::Forward),
+                {pre}, Type::scalar(), helper_fn);
+    b.set_results({y});
+    const size_t n_fns = m.functions.size();
+    const size_t n_ops = m.num_ops();
+    TangentOptions to;
+    to.active_params = {0};
+    const TangentResult r = build_tangent_ir(m, fn, to);
+    expect_true("TangentAbort rollback leaves module clean",
+                !r.ok && m.functions.size() == n_fns && m.num_ops() == n_ops);
+  }
 }
 
 }  // namespace
