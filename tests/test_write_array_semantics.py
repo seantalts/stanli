@@ -52,9 +52,9 @@ model {
 }
 """, {}, {"error": "unit_vector_constrain: norm is 0, but must be positive "
                    "finite"}),
-    # Not CmdStan's behavior: stanli cannot compile laplace_latent_rng, and
-    # refuses the model rather than naming the function argument as unknown.
-    ("unsupported_higher_order_call", """
+    # Verify higher-order laplace_latent_rng compiles and evaluates in
+    # write_array rather than failing with an unknown function argument.
+    ("laplace_latent_rng_higher_order_call", """
 functions {
   real ll(vector theta, real eta) {
     return normal_lpdf(theta | 0, eta);
@@ -72,7 +72,7 @@ model {
 generated quantities {
   vector[2] theta = laplace_latent_rng(ll, (eta,), 1, K, (2,));
 }
-""", {}, {"error": "laplace_latent_rng"}),
+""", {}, {"names": ["eta", "theta.1", "theta.2"]}),
     # Scalar cells of a matrix and of a 2-D array, read and updated in a
     # loop. s = 2 * sum_i i * i (i + 1) / 2 = 6734 for N = 12. The second
     # case reads one column past the end and must report Stan's message.
