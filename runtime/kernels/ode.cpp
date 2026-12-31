@@ -1188,7 +1188,7 @@ bool try_run_arkode_erk_fast(const OdeSpec& spec, const DirectSolveSetup& setup,
       // Match SUNDIALS arkEvolve: skip stopping tests during initial setup so
       // short valid integrations (e.g., t_final - t0 <= troundoff) still step.
       if (!init_setup) {
-        if (dense_output && interp_ready && tn - t_final >= -troundoff) {
+        if (dense_output && interp_ready && (tn - t_final) * h >= 0.0) {
           const double tau = (t_final - tn) / hold;
           if (!have_fa) {
             hermite_eval(-1.0 / 3.0, 3, y_old, yn, f_old, f0, hold, ycur);
@@ -1341,7 +1341,7 @@ bool try_run_arkode_erk_fast(const OdeSpec& spec, const DirectSolveSetup& setup,
           stan::math::arkode_check(ARK_ERR_FAILURE, "ERKStepEvolve");
         }
         etamax_cur = 1.0;
-        double eta_retry = eta;
+        double eta_retry = std::min(eta, etamax_cur);
         if (nef >= kSmallNef && eta_retry > kEtaMxf) eta_retry = kEtaMxf;
         h = h_step * eta_retry;
       }

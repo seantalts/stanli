@@ -591,6 +591,22 @@ void check_direct_rk_fast_edges() {
                 !ref_fail.domain_err.empty());
     expect_true("rk45 max_steps=1 fast throws domain_error",
                 !fast_fail.domain_err.empty() && fast_fail.other_err.empty());
+
+    // Exact reached/passed dense-output test: nextafter(0.1, 1.0) is strictly
+    // past h=0.1, so both SUNDIALS and fast path must take a 2nd step and hit
+    // max_steps=1 rather than extrapolating prematurely.
+    const double t_past = std::nextafter(0.1, 1.0);
+    const OdeRun ref_past =
+        run_ref(OdeSpec::RK45, 1.0, 1.0, 0.0, {t_past}, 1e-6, 1e-6, 1);
+    const OdeRun fast_past = run_kernel(OdeSpec::RK45, 1.0, 1.0, 0.0, {t_past},
+                                        1e-6, 1e-6, 1, state.get());
+    expect_true("rk45 nextafter(0.1) ref hits max_steps",
+                ref_past.domain_err.find("max_num_steps") != std::string::npos);
+    expect_true(
+        "rk45 nextafter(0.1) fast hits max_steps: " + fast_past.domain_err +
+            fast_past.other_err,
+        fast_past.domain_err.find("max_num_steps") != std::string::npos &&
+            fast_past.other_err.empty());
   }
 
   // 2. Short valid CKRK integration (t_final - t0 <= troundoff) must still
@@ -623,23 +639,67 @@ void check_direct_rk_fast_edges() {
       const char* when;
       double y0, rate, rtol, atol;
       std::vector<double> ts;
+      uint8_t variant;
+      bool check_obs0;
     };
     const AccCase cases[] = {
-        {"before_obs", 1.0, 0.0, 1e-30, 1e-30, {0.5}},
-        {"after_obs", 0.0, 1.0, 1e-16, 1e-30, {0.01, 0.5}},
+        {"before_obs", 1.0, 0.0, 1e-30, 1e-30, {0.5}, 0x3, false},
+        {"after_obs", 0.0, 1.0, 1e-16, 1e-17, {0.01, 0.5}, 0x2, true},
     };
     for (const AccCase& c : cases) {
-      const OdeRun ref =
-          run_ref(solver, c.y0, c.rate, 0.0, c.ts, c.rtol, c.atol, 1000);
+      // For parameter-only ref (variant=0x2), keep y0 as double so initial
+      // sensitivity norm is 0 and output 0 completes before ARK_TOO_MUCH_ACC.
+      std::string ref_derr, ref_oerr;
+      try {
+        stan::math::nested_rev_autodiff nested;
+        stan::math::var vth(c.rate);
+        auto rhs = [](const auto& t, const auto& y, auto* /*msgs*/,
+                      const auto& th) {
+          using T = stan::return_type_t<decltype(t), decltype(y), decltype(th)>;
+          Eigen::Matrix<T, Eigen::Dynamic, 1> dy(y.size());
+          for (Eigen::Index i = 0; i < y.size(); ++i) dy[i] = th + 0.0 * t;
+          return dy;
+        };
+        const char* fn =
+            solver == OdeSpec::CKRK ? "ode_ckrk_tol" : "ode_rk45_tol";
+        if (c.variant == 0x2) {
+          Eigen::Matrix<double, Eigen::Dynamic, 1> dy0(1);
+          dy0(0) = c.y0;
+          if (solver == OdeSpec::CKRK)
+            (void)stan::math::ode_ckrk_tol_impl(fn, rhs, dy0, 0.0, c.ts, c.rtol,
+                                                c.atol, 1000, nullptr, vth);
+          else
+            (void)stan::math::ode_rk45_tol_impl(fn, rhs, dy0, 0.0, c.ts, c.rtol,
+                                                c.atol, 1000, nullptr, vth);
+        } else {
+          stan::math::var vy0(c.y0);
+          Eigen::Matrix<stan::math::var, Eigen::Dynamic, 1> vy(1);
+          vy(0) = vy0;
+          if (solver == OdeSpec::CKRK)
+            (void)stan::math::ode_ckrk_tol_impl(fn, rhs, vy, 0.0, c.ts, c.rtol,
+                                                c.atol, 1000, nullptr, vth);
+          else
+            (void)stan::math::ode_rk45_tol_impl(fn, rhs, vy, 0.0, c.ts, c.rtol,
+                                                c.atol, 1000, nullptr, vth);
+        }
+      } catch (const std::domain_error& e) {
+        ref_derr = e.what();
+      } catch (const std::exception& e) {
+        ref_oerr = e.what();
+      }
       const OdeRun fast = run_kernel(solver, c.y0, c.rate, 0.0, c.ts, c.rtol,
-                                     c.atol, 1000, state.get());
+                                     c.atol, 1000, state.get(), c.variant);
       expect_true(std::string(tag) + " too_much_acc ref " + c.when + ": " +
-                      ref.domain_err + ref.other_err,
-                  ref.domain_err.find("error flag -2") != std::string::npos);
+                      ref_derr + ref_oerr,
+                  ref_derr.find("error flag -2") != std::string::npos);
       expect_true(std::string(tag) + " too_much_acc fast " + c.when + ": " +
                       fast.domain_err + fast.other_err,
                   fast.domain_err.find("error flag -2") != std::string::npos &&
                       fast.other_err.empty());
+      if (c.check_obs0) {
+        expect_true(std::string(tag) + " too_much_acc emitted obs0",
+                    std::abs(fast.values[0] - 0.01) <= 1e-6);
+      }
     }
   }
 
@@ -820,28 +880,28 @@ void check_direct_rk_fast_edges() {
                   !ref_derr.empty() && ref_oerr.empty());
       const bool same_kind =
           (ref_err_fail && fast_err_fail) || (ref_max_steps && fast_max_steps);
-      const bool ok_after_wall = c.t_nan > 0.0 &&
-                                 (fast_err_fail || fast_max_steps) &&
-                                 (ref_err_fail || ref_max_steps);
-      expect_true(
-          std::string(tag) + " nan_rhs fast matches ref " + c.when + " ref=[" +
-              ref_derr + "] fast=[" + derr + oerr + "]",
-          !derr.empty() && oerr.empty() && (same_kind || ok_after_wall));
+      expect_true(std::string(tag) + " nan_rhs fast matches ref " + c.when +
+                      " ref=[" + ref_derr + "] fast=[" + derr + oerr + "]",
+                  !derr.empty() && oerr.empty() && same_kind);
+      if (c.t_nan > 0.0) {
+        expect_true(std::string(tag) + " nan_rhs emitted obs0",
+                    std::abs(vals[0] - 1.05) <= 1e-6);
+      }
     }
   }
 
-  // 5. Fallback restores observer state (never invokes skip-first twice).
+  // 5. Fallback before obs 0 restores observer state (no double-observe) and
+  // leaves the cached KernelState usable on the next valid solve.
   {
-    const std::vector<double> bad_ts{0.2, 0.1};
-    const OdeRun fast = run_kernel(OdeSpec::RK45, 1.0, 0.5, 0.0, bad_ts, 1e-6,
-                                   1e-6, 1000, state.get());
-    expect_true("rk45 non-mono fallback throws domain_error: " +
-                    fast.domain_err + fast.other_err,
-                !fast.domain_err.empty() && fast.other_err.empty());
-    expect_true(
-        "rk45 non-mono fallback no double-observe",
-        fast.other_err.find("too many states") == std::string::npos &&
-            fast.domain_err.find("too many states") == std::string::npos);
+    const OdeRun fb = run_kernel(OdeSpec::RK45, 1.0, 0.0, 0.0, {0.5}, 1e-30,
+                                 1e-30, 1000, state.get());
+    expect_true("rk45 fallback before obs throws ARK_TOO_MUCH_ACC: " +
+                    fb.domain_err + fb.other_err,
+                fb.domain_err.find("error flag -2") != std::string::npos &&
+                    fb.other_err.empty());
+    expect_true("rk45 fallback no double-observe",
+                fb.other_err.find("too many states") == std::string::npos &&
+                    fb.domain_err.find("too many states") == std::string::npos);
   }
 
   // 7. Augmented sensitivities, repeated cache reuse, and recovery after fail.
