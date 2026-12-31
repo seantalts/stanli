@@ -1088,7 +1088,7 @@ bool try_run_arkode_erk_fast(const OdeSpec& spec, const DirectSolveSetup& setup,
       const double a2 = h_int * (tau2 + tau3);
       const double a3 = h_int * (tau + 2.0 * tau2 + tau3);
       for (size_t i = 0; i < n; ++i)
-        out[i] = a0 * y0p[i] + a1 * y1p[i] + a2 * f0p[i] + a3 * f1p[i];
+        out[i] = ((a0 * y0p[i] + a1 * y1p[i]) + a2 * f0p[i]) + a3 * f1p[i];
       return;
     }
     const double tau4 = tau * tau3;
@@ -1098,8 +1098,8 @@ bool try_run_arkode_erk_fast(const OdeSpec& spec, const DirectSolveSetup& setup,
     const double a3 = h_int * (tau + 2.0 * tau2 + tau3);
     const double a4 = h_int * (27.0 * 0.25) * (-tau4 - 2.0 * tau3 - tau2);
     for (size_t i = 0; i < n; ++i)
-      out[i] =
-          a0 * y0p[i] + a1 * y1p[i] + a2 * f0p[i] + a3 * f1p[i] + a4 * fa[i];
+      out[i] = (((a0 * y0p[i] + a1 * y1p[i]) + a2 * f0p[i]) + a3 * f1p[i]) +
+               a4 * fa[i];
   };
 
   // Dormand-Prince 7(4)5 exact coefficients.
@@ -1149,6 +1149,8 @@ bool try_run_arkode_erk_fast(const OdeSpec& spec, const DirectSolveSetup& setup,
   adapter.eval_raw(yn, f0, tn);
 
   double h = 0.1;
+  double h_prev = 0.1;
+  double eta_cur = 1.0;
   double hold = 0.0;
   bool init_setup = true;
   bool interp_ready = false;
@@ -1234,104 +1236,161 @@ bool try_run_arkode_erk_fast(const OdeSpec& spec, const DirectSolveSetup& setup,
         h_step = h;
         hit_tstop = false;
         if (!dense_output && tn + h_step > t_final) {
-          h_step = (t_final - tn) * (1.0 - 4.0 * kUround);
-          if (h_step <= 0.0) {
+          // Match SUNDIALS arkStopTests (arkode.c:2113) + arkEvolve
+          // (arkode.c:808): ark_mem->h is still h_prev (pre-eta), so eta =
+          // hprime / h_prev and h = h_prev * eta.
+          const double hprime = (t_final - tn) * (1.0 - 4.0 * kUround);
+          if (hprime <= 0.0) {
             std::copy_n(yn, n, workspace.state.data());
             hit_tstop = true;
             break;
           }
+          eta_cur = hprime / h_prev;
+          h_step = h_prev * eta_cur;
           hit_tstop = true;
         }
         if (!is_ckrk) {
-          // Dormand-Prince 7(4)5 fused stages (FSAL).
-          for (size_t i = 0; i < n; ++i)
-            ycur[i] = yn[i] + h_step * (dp_a10 * f0[i]);
-          adapter.eval_raw(ycur, f1, tn + dp_c2 * h_step);
-
-          for (size_t i = 0; i < n; ++i)
-            ycur[i] = yn[i] + h_step * (dp_a20 * f0[i] + dp_a21 * f1[i]);
-          adapter.eval_raw(ycur, f2, tn + dp_c3 * h_step);
-
-          for (size_t i = 0; i < n; ++i)
-            ycur[i] = yn[i] + h_step * (dp_a30 * f0[i] + dp_a31 * f1[i] +
-                                        dp_a32 * f2[i]);
-          adapter.eval_raw(ycur, f3, tn + dp_c4 * h_step);
-
-          for (size_t i = 0; i < n; ++i)
-            ycur[i] = yn[i] + h_step * (dp_a40 * f0[i] + dp_a41 * f1[i] +
-                                        dp_a42 * f2[i] + dp_a43 * f3[i]);
-          adapter.eval_raw(ycur, f4, tn + dp_c5 * h_step);
-
-          for (size_t i = 0; i < n; ++i)
-            ycur[i] = yn[i] + h_step * (dp_a50 * f0[i] + dp_a51 * f1[i] +
-                                        dp_a52 * f2[i] + dp_a53 * f3[i] +
-                                        dp_a54 * f4[i]);
-          adapter.eval_raw(ycur, f5, tn + h_step);
-
-          for (size_t i = 0; i < n; ++i)
-            ycur[i] = yn[i] +
-                      h_step * (dp_b0 * f0[i] + dp_b2 * f2[i] + dp_b3 * f3[i] +
-                                dp_b4 * f4[i] + dp_b5 * f5[i]);
-          adapter.eval_raw(ycur, f6, tn + h_step);
-
-          dsm = 0.0;
-          for (size_t i = 0; i < n; ++i) {
-            const double err =
-                h_step * (dp_e0 * f0[i] + dp_e2 * f2[i] + dp_e3 * f3[i] +
-                          dp_e4 * f4[i] + dp_e5 * f5[i] + dp_e6 * f6[i]);
-            const double v = std::abs(err * ewt[i]);
-            if (std::isnan(v)) {
-              dsm = v;
-              break;
+          // Dormand-Prince 7(4)5 stages matching SUNDIALS N_VLinearCombination
+          // evaluation order: (h * A[is][0])*f0 + ... + yn.
+          {
+            const double c0 = h_step * dp_a10;
+            for (size_t i = 0; i < n; ++i) ycur[i] = c0 * f0[i] + yn[i];
+            adapter.eval_raw(ycur, f1, tn + dp_c2 * h_step);
+          }
+          {
+            const double c0 = h_step * dp_a20, c1 = h_step * dp_a21;
+            for (size_t i = 0; i < n; ++i)
+              ycur[i] = (c0 * f0[i] + c1 * f1[i]) + yn[i];
+            adapter.eval_raw(ycur, f2, tn + dp_c3 * h_step);
+          }
+          {
+            const double c0 = h_step * dp_a30, c1 = h_step * dp_a31,
+                         c2 = h_step * dp_a32;
+            for (size_t i = 0; i < n; ++i)
+              ycur[i] = ((c0 * f0[i] + c1 * f1[i]) + c2 * f2[i]) + yn[i];
+            adapter.eval_raw(ycur, f3, tn + dp_c4 * h_step);
+          }
+          {
+            const double c0 = h_step * dp_a40, c1 = h_step * dp_a41,
+                         c2 = h_step * dp_a42, c3 = h_step * dp_a43;
+            for (size_t i = 0; i < n; ++i)
+              ycur[i] =
+                  (((c0 * f0[i] + c1 * f1[i]) + c2 * f2[i]) + c3 * f3[i]) +
+                  yn[i];
+            adapter.eval_raw(ycur, f4, tn + dp_c5 * h_step);
+          }
+          {
+            const double c0 = h_step * dp_a50, c1 = h_step * dp_a51,
+                         c2 = h_step * dp_a52, c3 = h_step * dp_a53,
+                         c4 = h_step * dp_a54;
+            for (size_t i = 0; i < n; ++i)
+              ycur[i] =
+                  ((((c0 * f0[i] + c1 * f1[i]) + c2 * f2[i]) + c3 * f3[i]) +
+                   c4 * f4[i]) +
+                  yn[i];
+            adapter.eval_raw(ycur, f5, tn + h_step);
+          }
+          {
+            const double c0 = h_step * dp_b0, c2 = h_step * dp_b2,
+                         c3 = h_step * dp_b3, c4 = h_step * dp_b4,
+                         c5 = h_step * dp_b5;
+            for (size_t i = 0; i < n; ++i)
+              ycur[i] =
+                  ((((c0 * f0[i] + c2 * f2[i]) + c3 * f3[i]) + c4 * f4[i]) +
+                   c5 * f5[i]) +
+                  yn[i];
+            adapter.eval_raw(ycur, f6, tn + h_step);
+          }
+          {
+            const double ce0 = h_step * dp_e0, ce2 = h_step * dp_e2,
+                         ce3 = h_step * dp_e3, ce4 = h_step * dp_e4,
+                         ce5 = h_step * dp_e5, ce6 = h_step * dp_e6;
+            dsm = 0.0;
+            for (size_t i = 0; i < n; ++i) {
+              const double err =
+                  ((((ce0 * f0[i] + ce2 * f2[i]) + ce3 * f3[i]) + ce4 * f4[i]) +
+                   ce5 * f5[i]) +
+                  ce6 * f6[i];
+              const double v = std::abs(err * ewt[i]);
+              if (std::isnan(v)) {
+                dsm = v;
+                break;
+              }
+              if (v > dsm) dsm = v;
             }
-            if (v > dsm) dsm = v;
           }
         } else {
-          // Cash-Karp 6(4)5 fused stages.
-          for (size_t i = 0; i < n; ++i)
-            ycur[i] = yn[i] + h_step * (ck_a10 * f0[i]);
-          adapter.eval_raw(ycur, f1, tn + ck_c2 * h_step);
-
-          for (size_t i = 0; i < n; ++i)
-            ycur[i] = yn[i] + h_step * (ck_a20 * f0[i] + ck_a21 * f1[i]);
-          adapter.eval_raw(ycur, f2, tn + ck_c3 * h_step);
-
-          for (size_t i = 0; i < n; ++i)
-            ycur[i] = yn[i] + h_step * (ck_a30 * f0[i] + ck_a31 * f1[i] +
-                                        ck_a32 * f2[i]);
-          adapter.eval_raw(ycur, f3, tn + ck_c4 * h_step);
-
-          for (size_t i = 0; i < n; ++i)
-            ycur[i] = yn[i] + h_step * (ck_a40 * f0[i] + ck_a41 * f1[i] +
-                                        ck_a42 * f2[i] + ck_a43 * f3[i]);
-          adapter.eval_raw(ycur, f4, tn + h_step);
-
-          for (size_t i = 0; i < n; ++i)
-            ycur[i] = yn[i] + h_step * (ck_a50 * f0[i] + ck_a51 * f1[i] +
-                                        ck_a52 * f2[i] + ck_a53 * f3[i] +
-                                        ck_a54 * f4[i]);
-          adapter.eval_raw(ycur, f5, tn + ck_c5 * h_step);
-
-          for (size_t i = 0; i < n; ++i)
-            ycur[i] = yn[i] + h_step * (ck_b0 * f0[i] + ck_b2 * f2[i] +
-                                        ck_b3 * f3[i] + ck_b5 * f5[i]);
-
-          dsm = 0.0;
-          for (size_t i = 0; i < n; ++i) {
-            const double err =
-                h_step * (ck_e0 * f0[i] + ck_e2 * f2[i] + ck_e3 * f3[i] +
-                          ck_e4 * f4[i] + ck_e5 * f5[i]);
-            const double v = std::abs(err * ewt[i]);
-            if (std::isnan(v)) {
-              dsm = v;
-              break;
+          // Cash-Karp 6(4)5 stages matching SUNDIALS N_VLinearCombination
+          // evaluation order: (h * A[is][0])*f0 + ... + yn.
+          {
+            const double c0 = h_step * ck_a10;
+            for (size_t i = 0; i < n; ++i) ycur[i] = c0 * f0[i] + yn[i];
+            adapter.eval_raw(ycur, f1, tn + ck_c2 * h_step);
+          }
+          {
+            const double c0 = h_step * ck_a20, c1 = h_step * ck_a21;
+            for (size_t i = 0; i < n; ++i)
+              ycur[i] = (c0 * f0[i] + c1 * f1[i]) + yn[i];
+            adapter.eval_raw(ycur, f2, tn + ck_c3 * h_step);
+          }
+          {
+            const double c0 = h_step * ck_a30, c1 = h_step * ck_a31,
+                         c2 = h_step * ck_a32;
+            for (size_t i = 0; i < n; ++i)
+              ycur[i] = ((c0 * f0[i] + c1 * f1[i]) + c2 * f2[i]) + yn[i];
+            adapter.eval_raw(ycur, f3, tn + ck_c4 * h_step);
+          }
+          {
+            const double c0 = h_step * ck_a40, c1 = h_step * ck_a41,
+                         c2 = h_step * ck_a42, c3 = h_step * ck_a43;
+            for (size_t i = 0; i < n; ++i)
+              ycur[i] =
+                  (((c0 * f0[i] + c1 * f1[i]) + c2 * f2[i]) + c3 * f3[i]) +
+                  yn[i];
+            adapter.eval_raw(ycur, f4, tn + h_step);
+          }
+          {
+            const double c0 = h_step * ck_a50, c1 = h_step * ck_a51,
+                         c2 = h_step * ck_a52, c3 = h_step * ck_a53,
+                         c4 = h_step * ck_a54;
+            for (size_t i = 0; i < n; ++i)
+              ycur[i] =
+                  ((((c0 * f0[i] + c1 * f1[i]) + c2 * f2[i]) + c3 * f3[i]) +
+                   c4 * f4[i]) +
+                  yn[i];
+            adapter.eval_raw(ycur, f5, tn + ck_c5 * h_step);
+          }
+          {
+            const double c0 = h_step * ck_b0, c2 = h_step * ck_b2,
+                         c3 = h_step * ck_b3, c5 = h_step * ck_b5;
+            for (size_t i = 0; i < n; ++i)
+              ycur[i] =
+                  (((c0 * f0[i] + c2 * f2[i]) + c3 * f3[i]) + c5 * f5[i]) +
+                  yn[i];
+          }
+          {
+            const double ce0 = h_step * ck_e0, ce2 = h_step * ck_e2,
+                         ce3 = h_step * ck_e3, ce4 = h_step * ck_e4,
+                         ce5 = h_step * ck_e5;
+            dsm = 0.0;
+            for (size_t i = 0; i < n; ++i) {
+              const double err =
+                  (((ce0 * f0[i] + ce2 * f2[i]) + ce3 * f3[i]) + ce4 * f4[i]) +
+                  ce5 * f5[i];
+              const double v = std::abs(err * ewt[i]);
+              if (std::isnan(v)) {
+                dsm = v;
+                break;
+              }
+              if (v > dsm) dsm = v;
             }
-            if (v > dsm) dsm = v;
           }
         }
         if (!std::isfinite(dsm) && !emitted_any) return fallback_reset();
         const double eta = adapt_eta(h_step, dsm, etamax_cur);
         if (dsm <= 1.0) {
+          h_prev = h_step;
+          eta_cur = eta;
           h = h_step * eta;
           break;
         }
