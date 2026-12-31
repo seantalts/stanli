@@ -10910,21 +10910,61 @@ optional<Val> Lowerer::matrix_function(const Expr& e) {
       const Val ud = to_dyn(u, 1, Elem::I32);
       const Val bd = matvec ? to_dyn(b, 1, Elem::F64) : Val{};
       const ValueId nnz = b_.dyn_dim(wd.v, 0);
+      const ValueId v_len = b_.dyn_dim(vd.v, 0);
+      const ValueId u_len = b_.dyn_dim(ud.v, 0);
       const ValueId r_hi = b_.binary(BinaryOp::ISub, rows_id, c1);
-      b_.if_else(
-          b_.cmp(CmpOp::Le, rows_id, c0),
-          [&] {
-            b_.reject(e.name + ": m must be positive!");
-            return vector<ValueId>{};
-          },
-          [&] { return vector<ValueId>{}; });
-      b_.if_else(
-          b_.cmp(CmpOp::Le, cols_id, c0),
-          [&] {
-            b_.reject(e.name + ": n must be positive!");
-            return vector<ValueId>{};
-          },
-          [&] { return vector<ValueId>{}; });
+      auto reject_if = [&](ValueId cond, const string& msg) {
+        b_.if_else(
+            cond,
+            [&] {
+              b_.reject(msg);
+              return vector<ValueId>{};
+            },
+            [&] { return vector<ValueId>{}; });
+      };
+      reject_if(b_.cmp(CmpOp::Le, rows_id, c0),
+                e.name + ": m must be positive!");
+      reject_if(b_.cmp(CmpOp::Le, cols_id, c0),
+                e.name + ": n must be positive!");
+      if (matvec)
+        reject_if(b_.cmp(CmpOp::Ne, b_.dyn_dim(bd.v, 0), cols_id),
+                  e.name + ": n and b must match in size");
+      reject_if(b_.cmp(CmpOp::Ne, v_len, nnz),
+                e.name + ": w and v must match in size");
+      reject_if(
+          b_.cmp(CmpOp::Ne, u_len, b_.binary(BinaryOp::IAdd, rows_id, c1)),
+          e.name + ": m and u must match in size");
+      reject_if(b_.cmp(CmpOp::Ne, b_.dyn_load(ud.v, {c0}), c1),
+                e.name + ": u does not describe the requested rows");
+      reject_if(
+          b_.cmp(CmpOp::Ne,
+                 b_.binary(BinaryOp::ISub, b_.dyn_load(ud.v, {rows_id}), c1),
+                 nnz),
+          e.name + ": u/z and v must match in size");
+      // Validate all column indices v[k] in 1..n and row pointer monotonicity.
+      b_.for_loop(c0, b_.binary(BinaryOp::ISub, nnz, c1), {},
+                  [&](ValueId k, const vector<ValueId>&) {
+                    const ValueId col1 = b_.dyn_load(vd.v, {k});
+                    const ValueId bad =
+                        b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Lt, col1, c1),
+                                  b_.cmp(CmpOp::Gt, col1, cols_id));
+                    reject_if(bad, e.name + ": v[] index out of range");
+                    return vector<ValueId>{};
+                  });
+      b_.for_loop(c0, r_hi, {}, [&](ValueId r, const vector<ValueId>&) {
+        const ValueId lo =
+            b_.binary(BinaryOp::ISub, b_.dyn_load(ud.v, {r}), c1);
+        const ValueId hi = b_.binary(
+            BinaryOp::ISub,
+            b_.dyn_load(ud.v, {b_.binary(BinaryOp::IAdd, r, c1)}), c1);
+        const ValueId bad =
+            b_.binary(BinaryOp::Or,
+                      b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Lt, lo, c0),
+                                b_.cmp(CmpOp::Lt, hi, lo)),
+                      b_.cmp(CmpOp::Gt, hi, nnz));
+        reject_if(bad, e.name + ": u is not monotone or is out of range");
+        return vector<ValueId>{};
+      });
       if (matvec) {
         Val out = dyn_alloc_val(ViewKind::Vector, ViewKind::Flat, {rows_id},
                                 false, DynInitKind::Zero);
@@ -10947,7 +10987,6 @@ optional<Val> Lowerer::matrix_function(const Expr& e) {
                     return vector<ValueId>{
                         b_.binary(BinaryOp::Add, s[0], prod)};
                   })[0];
-              (void)nnz;
               return vector<ValueId>{b_.dyn_store(acc[0], {r}, sum)};
             })[0];
         if (rows_v.known && (int64_t)rows_v.kv[0] >= 0)

@@ -203,7 +203,8 @@ class TangentCloner {
       dims.reserve(t.rank);
       for (uint32_t ax = 0; ax < t.rank; ++ax)
         dims.push_back(b_.dyn_dim(primal, ax));
-      return b_.dyn_alloc(dims, Elem::F64, DynInitKind::Zero);
+      return b_.dyn_alloc(dims, Elem::F64, DynInitKind::Zero, ValueId{},
+                          t.has(kMatrixLeaf));
     }
     const ValueId z = b_.constant(0.0);
     if (t.rank == 0) return z;
@@ -224,7 +225,8 @@ class TangentCloner {
         dims.reserve(out_t.rank);
         for (uint32_t ax = 0; ax < out_t.rank; ++ax)
           dims.push_back(b_.dyn_dim(y_primal, ax));
-        return b_.dyn_alloc(dims, Elem::F64, DynInitKind::ScalarFill, v);
+        return b_.dyn_alloc(dims, Elem::F64, DynInitKind::ScalarFill, v,
+                            out_t.has(kMatrixLeaf));
       }
       fail("build_tangent_ir: unsupported dynamic broadcast shape mismatch");
     }
@@ -566,18 +568,50 @@ class TangentCloner {
           return;
         }
         if (top == TernaryOp::LogMix) {
-          const ValueId p = in_p[0], a = in_p[1], bb = in_p[2], y = outs[0];
+          // Shift by m = fmax(a, b) so large equal inputs (e.g. 1e16) do not
+          // double weights when y rounds back to m; guard p == 0 / p == 1 so
+          // huge inactive branches do not underflow s to 0.
+          const ValueId p = in_p[0], a = in_p[1], bb = in_p[2];
+          const ValueId c0 = b_.constant(0.0), c1 = b_.constant(1.0);
+          const ValueId m = b_.binary(BinaryOp::Fmax, a, bb);
           const ValueId ea =
-              b_.unary(UnaryOp::Exp, b_.binary(BinaryOp::Sub, a, y));
+              b_.unary(UnaryOp::Exp, b_.binary(BinaryOp::Sub, a, m));
           const ValueId eb =
-              b_.unary(UnaryOp::Exp, b_.binary(BinaryOp::Sub, bb, y));
-          ValueId t = mul_t(b_.binary(BinaryOp::Sub, ea, eb), da);
-          t = add_opt(t, mul_t(b_.binary(BinaryOp::Mul, p, ea), db));
-          t = add_opt(
-              t, mul_t(b_.binary(BinaryOp::Mul,
-                                 b_.binary(BinaryOp::Sub, b_.constant(1.0), p),
-                                 eb),
-                       dc));
+              b_.unary(UnaryOp::Exp, b_.binary(BinaryOp::Sub, bb, m));
+          const ValueId q = b_.binary(BinaryOp::Sub, c1, p);
+          const ValueId pea = b_.binary(BinaryOp::Mul, p, ea);
+          const ValueId qeb = b_.binary(BinaryOp::Mul, q, eb);
+          const ValueId s = b_.binary(BinaryOp::Add, pea, qeb);
+          const ValueId s_zero = b_.cmp(CmpOp::Eq, s, c0);
+          const ValueId safe_s = b_.select(s_zero, c1, s);
+          const ValueId p_zero = b_.cmp(CmpOp::Eq, p, c0);
+          const ValueId p_one = b_.cmp(CmpOp::Eq, p, c1);
+          ValueId t;
+          if (da.valid()) {
+            const ValueId dp_mid = b_.binary(
+                BinaryOp::Div, b_.binary(BinaryOp::Sub, ea, eb), safe_s);
+            const ValueId dp_z = b_.binary(
+                BinaryOp::Sub,
+                b_.unary(UnaryOp::Exp, b_.binary(BinaryOp::Sub, a, bb)), c1);
+            const ValueId dp_o = b_.binary(
+                BinaryOp::Sub, c1,
+                b_.unary(UnaryOp::Exp, b_.binary(BinaryOp::Sub, bb, a)));
+            const ValueId dp_c =
+                b_.select(p_zero, dp_z, b_.select(p_one, dp_o, dp_mid));
+            t = add_opt(t, mul_t(dp_c, da));
+          }
+          if (db.valid()) {
+            const ValueId da_c = b_.select(
+                p_zero, c0,
+                b_.select(p_one, c1, b_.binary(BinaryOp::Div, pea, safe_s)));
+            t = add_opt(t, mul_t(da_c, db));
+          }
+          if (dc.valid()) {
+            const ValueId db_c = b_.select(
+                p_zero, c1,
+                b_.select(p_one, c0, b_.binary(BinaryOp::Div, qeb, safe_s)));
+            t = add_opt(t, mul_t(db_c, dc));
+          }
           set_t(src_out[0], broadcast_to_result(t, out_t, outs[0]));
           return;
         }
@@ -696,13 +730,17 @@ class TangentCloner {
           return;
         }
         if (rop == ReduceOp::LogSumExp) {
-          const ValueId yb =
-              b_.broadcast(outs[0], inactive_copy(m_.type(src_in[0])));
-          const ValueId w =
-              b_.unary(UnaryOp::Exp, b_.binary(BinaryOp::Sub, in_p[0], yb));
-          const ValueId nt =
-              b_.reduce(ReduceOp::Sum, b_.binary(BinaryOp::Mul, w, dx));
-          set_t(src_out[0], nt);
+          // Shift by max(x) and normalize explicitly so large equal inputs
+          // (where lse(x) rounds back to max(x)) preserve unit weight sum.
+          const ValueId mx = b_.reduce(ReduceOp::Max, in_p[0]);
+          const ValueId mxb =
+              b_.broadcast(mx, inactive_copy(m_.type(src_in[0])));
+          const ValueId e =
+              b_.unary(UnaryOp::Exp, b_.binary(BinaryOp::Sub, in_p[0], mxb));
+          const ValueId s = b_.reduce(ReduceOp::Sum, e);
+          const ValueId num =
+              b_.reduce(ReduceOp::Sum, b_.binary(BinaryOp::Mul, e, dx));
+          set_t(src_out[0], b_.binary(BinaryOp::Div, num, s));
           return;
         }
         fail(std::string("build_tangent_ir: unsupported ReduceOp ") +
@@ -776,11 +814,13 @@ class TangentCloner {
           const ValueId df = lookup_t(src_in.back());
           if (df.valid()) {
             set_t(src_out[0],
-                  b_.dyn_alloc(dims, Elem::F64, DynInitKind::ScalarFill, df));
+                  b_.dyn_alloc(dims, Elem::F64, DynInitKind::ScalarFill, df,
+                               ot.has(kMatrixLeaf)));
             return;
           }
         }
-        set_t(src_out[0], b_.dyn_alloc(dims, Elem::F64, DynInitKind::Zero));
+        set_t(src_out[0], b_.dyn_alloc(dims, Elem::F64, DynInitKind::Zero,
+                                       ValueId{}, ot.has(kMatrixLeaf)));
         return;
       }
 
@@ -1490,21 +1530,59 @@ class TangentCloner {
         return b_.select(both_nan, nan_v, chosen);
       }
       case BinaryOp::Atan2: {
-        const ValueId denom =
-            b_.binary(BinaryOp::Add, b_.unary(UnaryOp::Square, a),
-                      b_.unary(UnaryOp::Square, bb));
-        ValueId num = sub_opt(mul_t(bb, da), mul_t(a, db));
-        return num.valid() ? b_.binary(BinaryOp::Div, num, denom) : ValueId{};
+        // Scale by s = max(|a|, |b|) so a^2 + b^2 never overflows or
+        // underflows for extreme finite magnitudes (1e±200).
+        const ValueId s = b_.binary(BinaryOp::Fmax, b_.unary(UnaryOp::Abs, a),
+                                    b_.unary(UnaryOp::Abs, bb));
+        const ValueId safe_s = b_.select(b_.cmp(CmpOp::Eq, s, b_.constant(0.0)),
+                                         b_.constant(1.0), s);
+        const ValueId as = b_.binary(BinaryOp::Div, a, safe_s);
+        const ValueId bs = b_.binary(BinaryOp::Div, bb, safe_s);
+        const ValueId d =
+            b_.binary(BinaryOp::Add, b_.unary(UnaryOp::Square, as),
+                      b_.unary(UnaryOp::Square, bs));
+        ValueId t;
+        if (da.valid())
+          t = b_.binary(BinaryOp::Mul, b_.binary(BinaryOp::Div, bs, d),
+                        b_.binary(BinaryOp::Div, da, safe_s));
+        if (db.valid())
+          t = sub_opt(t,
+                      b_.binary(BinaryOp::Mul, b_.binary(BinaryOp::Div, as, d),
+                                b_.binary(BinaryOp::Div, db, safe_s)));
+        return t;
       }
       case BinaryOp::Hypot: {
-        ValueId num = add_opt(mul_t(a, da), mul_t(bb, db));
-        return num.valid() ? b_.binary(BinaryOp::Div, num, y) : ValueId{};
+        // Scale by s = max(|a|, |b|) so extreme magnitudes (e.g. 1e308) do not
+        // overflow intermediate products or y = hypot(a, b).
+        const ValueId s = b_.binary(BinaryOp::Fmax, b_.unary(UnaryOp::Abs, a),
+                                    b_.unary(UnaryOp::Abs, bb));
+        const ValueId safe_s = b_.select(b_.cmp(CmpOp::Eq, s, b_.constant(0.0)),
+                                         b_.constant(1.0), s);
+        const ValueId as = b_.binary(BinaryOp::Div, a, safe_s);
+        const ValueId bs = b_.binary(BinaryOp::Div, bb, safe_s);
+        const ValueId ys =
+            b_.unary(UnaryOp::Sqrt,
+                     b_.binary(BinaryOp::Add, b_.unary(UnaryOp::Square, as),
+                               b_.unary(UnaryOp::Square, bs)));
+        ValueId t;
+        if (da.valid())
+          t = b_.binary(BinaryOp::Mul, b_.binary(BinaryOp::Div, as, ys), da);
+        if (db.valid())
+          t = add_opt(t, b_.binary(BinaryOp::Mul,
+                                   b_.binary(BinaryOp::Div, bs, ys), db));
+        return t;
       }
       case BinaryOp::LogSumExp: {
-        const ValueId wa =
-            b_.unary(UnaryOp::Exp, b_.binary(BinaryOp::Sub, a, y));
-        const ValueId wb =
-            b_.unary(UnaryOp::Exp, b_.binary(BinaryOp::Sub, bb, y));
+        // Shift by m = fmax(a, b) and normalize explicitly so large equal
+        // inputs (e.g. 1e16) do not double weights when y rounds back to m.
+        const ValueId m = b_.binary(BinaryOp::Fmax, a, bb);
+        const ValueId ea =
+            b_.unary(UnaryOp::Exp, b_.binary(BinaryOp::Sub, a, m));
+        const ValueId eb =
+            b_.unary(UnaryOp::Exp, b_.binary(BinaryOp::Sub, bb, m));
+        const ValueId s = b_.binary(BinaryOp::Add, ea, eb);
+        const ValueId wa = b_.binary(BinaryOp::Div, ea, s);
+        const ValueId wb = b_.binary(BinaryOp::Div, eb, s);
         return add_opt(mul_t(wa, da), mul_t(wb, db));
       }
       case BinaryOp::LogDiffExp: {
@@ -1626,16 +1704,25 @@ class TangentCloner {
         set_t(src_out[0], res);
         return;
       }
+      case OP_TRANSPOSE: {
+        if (src_in.size() != 1 || site.idata.size() < 2) break;
+        const ValueId da = tan_of(0);
+        set_t(src_out[0], emit_kernel1(OP_TRANSPOSE, 0, {da}, out_t,
+                                       {site.idata[0], site.idata[1]}));
+        return;
+      }
       case OP_MATVEC: {
         if (src_in.size() != 2 || site.idata.size() < 2) break;
-        const std::vector<int32_t> id = {site.idata[0], site.idata[1]};
+        // Use OP_GEMM (cb=1) rather than OP_MATVEC so reverse-over-forward
+        // accumulates adjoints into both matrix and vector operands.
+        const std::vector<int32_t> id = {site.idata[0], site.idata[1], 1};
         const ValueId da = tan_of(0), dx = tan_of(1);
         ValueId res;
         if (da.valid())
-          res = emit_kernel1(OP_MATVEC, 0, {da, in_p[1]}, out_t, id);
+          res = emit_kernel1(OP_GEMM, 0, {da, in_p[1]}, out_t, id);
         if (dx.valid())
-          res = add_opt(res,
-                        emit_kernel1(OP_MATVEC, 0, {in_p[0], dx}, out_t, id));
+          res =
+              add_opt(res, emit_kernel1(OP_GEMM, 0, {in_p[0], dx}, out_t, id));
         set_t(src_out[0], res);
         return;
       }
@@ -1683,19 +1770,21 @@ class TangentCloner {
         const bool vec_b = (site.variant & 1u) != 0 ||
                            (m_.type(src_out[0]).rank == 0 && k == 1);
         if (vec_b) {
-          const std::vector<int32_t> mv = {n, n};
+          // Use OP_GEMM (cb=1) so reverse-over-forward propagates matrix
+          // adjoints through A * b and A * db.
+          const std::vector<int32_t> gm = {n, n, 1};
           ValueId res;
           if (db.valid()) {
             const ValueId ab =
-                emit_kernel1(OP_MATVEC, 0, {a, bb}, Type::vec(n), mv);
+                emit_kernel1(OP_GEMM, 0, {a, bb}, Type::vec(n), gm);
             res = emit_kernel1(OP_DOT, 0, {db, ab}, out_t);
             const ValueId adb =
-                emit_kernel1(OP_MATVEC, 0, {a, db}, Type::vec(n), mv);
+                emit_kernel1(OP_GEMM, 0, {a, db}, Type::vec(n), gm);
             res = add_opt(res, emit_kernel1(OP_DOT, 0, {bb, adb}, out_t));
           }
           if (da.valid()) {
             const ValueId dab =
-                emit_kernel1(OP_MATVEC, 0, {da, bb}, Type::vec(n), mv);
+                emit_kernel1(OP_GEMM, 0, {da, bb}, Type::vec(n), gm);
             res = add_opt(res, emit_kernel1(OP_DOT, 0, {bb, dab}, out_t));
           }
           set_t(src_out[0], res);
@@ -1723,6 +1812,12 @@ class TangentCloner {
               emit_kernel1(OP_GEMM, 0, {da, bb}, mat_t(n, k), gemm_nk);
           res =
               add_opt(res, emit_kernel1(OP_GEMM, 0, {bt, dab}, out_t, gemm_kk));
+        }
+        if (site.opcode == OP_QUAD_FORM_SYM && res.valid()) {
+          const ValueId res_t =
+              emit_kernel1(OP_TRANSPOSE, 0, {res}, out_t, {k, k});
+          res = b_.binary(BinaryOp::Mul, b_.constant(0.5),
+                          b_.binary(BinaryOp::Add, res, res_t));
         }
         set_t(src_out[0], res);
         return;
@@ -1764,9 +1859,8 @@ class TangentCloner {
               site.opcode == OP_MDIVIDE_LEFT_TRI_LOW
                   ? b_.binary(BinaryOp::Mul, da, tril_mask(n, 1.0))
                   : da;
-          const ValueId dax =
-              vec_b ? emit_kernel1(OP_MATVEC, 0, {eff_da, yp}, out_t, {n, n})
-                    : emit_kernel1(OP_GEMM, 0, {eff_da, yp}, out_t, {n, n, k});
+          const ValueId dax = emit_kernel1(OP_GEMM, 0, {eff_da, yp}, out_t,
+                                           {n, n, vec_b ? 1 : k});
           rhs = sub_opt(rhs, dax);
         }
         if (!rhs.valid()) return;
