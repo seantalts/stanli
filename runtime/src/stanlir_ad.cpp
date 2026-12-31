@@ -326,6 +326,14 @@ void compute_activity(Module& m, uint32_t fn_idx) {
     return seen;
   };
   std::vector<uint32_t> roots, f64_sinks;
+  for (OpId oi : info.ops) {
+    if (info.in_pullback[info.op_region[oi.v].v]) continue;
+    const Op op = m.op(oi);
+    if (op.kind == OpKind::CallUdf &&
+        op.sub == static_cast<uint16_t>(CallUdfMode::ReadTarget) &&
+        op.n_out == 1)
+      roots.push_back(m.out(op, 0).v);
+  }
   for (size_t k = 0; k < fn.params.size(); ++k) {
     const ValueId p = fn.params[k];
     if ((fn.param_active.empty() || fn.param_active.at(k) != 0) && f64(m, p))
@@ -2278,7 +2286,8 @@ bool ReverseAd::pullback(const Op& op) const {
     case OpKind::DynNarrowToStatic:
       return out_act && act_in(0);
     case OpKind::CallUdf:
-      return op.sub == static_cast<uint16_t>(CallUdfMode::Forward);
+      return op.sub == static_cast<uint16_t>(CallUdfMode::Forward) ||
+             op.sub == static_cast<uint16_t>(CallUdfMode::ReadTarget);
     case OpKind::CallKernel:
     case OpKind::CustomVjp: {
       const bool is_k = op.kind == OpKind::CallKernel;
@@ -3876,6 +3885,17 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
     if (op.kind == OpKind::If) return gen_if(oi, map);
     if (op.kind == OpKind::CallKernel) return gen_kernel(op, map);
     if (op.kind == OpKind::CallUdf) {
+      if (op.sub == static_cast<uint16_t>(CallUdfMode::ReadTarget)) {
+        const ValueId y = m_.out(op, 0);
+        if (act(y)) {
+          flush_recip_cell(y);
+          settle(y);
+          b_.emit(OpKind::CallUdf,
+                  static_cast<uint16_t>(CallUdfMode::AccumLpAdj), {y}, {}, 0, 0,
+                  kEffect);
+        }
+        return;
+      }
       std::vector<ValueId> ins;
       ins.reserve(static_cast<size_t>(op.n_out) + static_cast<size_t>(op.n_in));
       for (int k = 0; k < op.n_out; ++k) {

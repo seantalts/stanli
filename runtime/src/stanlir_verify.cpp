@@ -1936,6 +1936,21 @@ struct Verifier {
                           r, oi);
             break;
           }
+          if (op.sub == static_cast<uint16_t>(CallUdfMode::AccumLpAdj)) {
+            if (op.n_in != 1 || op.n_out != 0 || op.aux != 0 || op.law != 0)
+              return fail(
+                  "CallUdf AccumLpAdj requires 1 in, 0 out, aux=0, law=0",
+                  fn_id, r, oi);
+            if (f.role != FunctionRole::Bwd && f.role != FunctionRole::FwdBwd)
+              return fail(
+                  "CallUdf AccumLpAdj only valid in Bwd/FwdBwd function", fn_id,
+                  r, oi);
+            const Type& it = m.type(m.in(op, 0));
+            if (it.is_dyn() || it.rank != 0 || it.elem != Elem::F64)
+              return fail("CallUdf AccumLpAdj input must be scalar F64", fn_id,
+                          r, oi);
+            break;
+          }
           constexpr uint8_t kValidLaw = kCallUdfLp | kCallUdfCompensated;
           if ((op.law & static_cast<uint8_t>(~kValidLaw)) != 0)
             return fail("CallUdf invalid law bits", fn_id, r, oi);

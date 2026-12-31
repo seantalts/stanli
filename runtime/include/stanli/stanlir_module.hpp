@@ -56,7 +56,8 @@ AdjOpEffects decode_adj_op_effects(const Module& m, const Function& f,
 inline bool is_cell_operand(const Op& op, int k) {
   if (op.kind == OpKind::AdjZero || op.kind == OpKind::AdjRead) return k == 0;
   if (op.kind == OpKind::CallUdf &&
-      op.sub == static_cast<uint16_t>(CallUdfMode::Backward))
+      (op.sub == static_cast<uint16_t>(CallUdfMode::Backward) ||
+       op.sub == static_cast<uint16_t>(CallUdfMode::AccumLpAdj)))
     return k >= 0 && k < op.n_in;
   if (op.kind == OpKind::AdjAccum) {
     switch (static_cast<AdjMode>(op.sub)) {

@@ -520,6 +520,16 @@ AdjOpEffects decode_adj_op_effects(const Module& m, const Function& f,
   }
 
   if (op.kind == OpKind::CallUdf &&
+      op.sub == static_cast<uint16_t>(CallUdfMode::AccumLpAdj)) {
+    if (op.n_in >= 1) {
+      const uint32_t c = cell_of(m.in(op, 0));
+      if (c != kNone) eff.reads.push_back(c);
+    }
+    eff.can_overwrite = false;
+    return eff;
+  }
+
+  if (op.kind == OpKind::CallUdf &&
       op.sub == static_cast<uint16_t>(CallUdfMode::Backward)) {
     if (op.aux < m.functions.size()) {
       const Function& callee = m.functions[op.aux];

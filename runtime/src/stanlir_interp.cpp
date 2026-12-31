@@ -5469,6 +5469,13 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
     caller_frame.vals[m.val_offset[out_v.v]] = caller_frame.effective_lp();
     return 0;
   }
+  if (root_op.sub == static_cast<uint16_t>(CallUdfMode::AccumLpAdj)) {
+    const Function& cfn = m.functions[caller_fn];
+    const uint32_t c = udf_adj_cell_of(cfn, m.in(root_op, 0));
+    if (c != kNone && caller_frame.adj)
+      caller_frame.lp_adj += caller_frame.adj[cfn.adj_cell_offset[c]];
+    return 0;
+  }
   const bool is_bwd =
       root_op.sub == static_cast<uint16_t>(CallUdfMode::Backward);
 
@@ -5497,6 +5504,7 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
     UdfActivation* act = nullptr;
     uint32_t exec_fn = kNone;
     OpId call_oi{};
+    double entry_lp_adj = 0.0;
     std::vector<RegFrame> regs;
   };
 
@@ -5557,8 +5565,8 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
     RegFrame rf;
     rf.region_id = callee.body.v;
     rf.kind = RegFrame::Body;
-    e.regs.push_back(rf);
     try {
+      e.regs.push_back(rf);
       act_stack.push_back(std::move(e));
     } catch (...) {
       udf_drop(pool, std::move(e.owned));
@@ -5620,11 +5628,12 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
     e.act = act;
     e.exec_fn = bwd_fn;
     e.call_oi = oi;
+    e.entry_lp_adj = (op.law & kCallUdfLp) ? parent_f.lp_adj : 0.0;
     RegFrame rf;
     rf.region_id = bfn.body.v;
     rf.kind = RegFrame::Body;
-    e.regs.push_back(rf);
     try {
+      e.regs.push_back(rf);
       act_stack.push_back(std::move(e));
     } catch (...) {
       udf_drop(pool, std::move(e.owned));
@@ -5693,6 +5702,7 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
             udf_charge(pool, *done.act);
             pool.retained.push_back(std::move(done.owned));
             pool.act_cursor = pool.retained.size();
+            check_overhead_budget();
           } catch (...) {
             udf_drop(pool, std::move(done.owned));
             throw;
@@ -5704,6 +5714,8 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
             udf_accum_adj(m, done.exec_fn, done.act->frame, callee.params[k],
                           parent_fn, parent_f,
                           m.in(done_op, static_cast<int>(n_res + k)));
+          if (done_op.law & kCallUdfLp)
+            parent_f.lp_adj += (done.act->frame.lp_adj - done.entry_lp_adj);
           try {
             udf_charge(pool, *done.act);
           } catch (...) {
@@ -5897,6 +5909,13 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
               cur_act->frame.effective_lp();
           continue;
         }
+        if (op.sub == static_cast<uint16_t>(CallUdfMode::AccumLpAdj)) {
+          const Function& cfn = m.functions[cur_fn];
+          const uint32_t c = udf_adj_cell_of(cfn, m.in(op, 0));
+          if (c != kNone && cur_act->frame.adj)
+            cur_act->frame.lp_adj += cur_act->frame.adj[cfn.adj_cell_offset[c]];
+          continue;
+        }
         const bool sub_bwd =
             op.sub == static_cast<uint16_t>(CallUdfMode::Backward);
         if (sub_bwd != is_bwd)
@@ -5923,6 +5942,7 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
       }
     }
 
+    check_overhead_budget();
     guard.committed = true;
     return 0;
   } catch (...) {
