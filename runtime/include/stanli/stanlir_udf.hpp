@@ -23,7 +23,6 @@ inline constexpr size_t kMaxActivationBytes = 256ull * 1024ull * 1024ull;
 struct UdfActivation {
   std::vector<double> vals;
   std::vector<double> adj;
-  TapeArena tape;
   DynStoragePool dyn_pool;
   std::vector<KernelCtx> ctxs;
   std::vector<std::unique_ptr<KernelState>> states;
@@ -37,6 +36,8 @@ struct UdfActivation {
   bool is_lp = false;
   bool compensated = false;
 
+  UdfActivation() noexcept;
+  ~UdfActivation();
   void bind_frame(const Module& m, const IrFrame& parent) {
     frame.vals = vals.empty() ? nullptr : vals.data();
     frame.n_vals = static_cast<int64_t>(vals.size());
@@ -61,17 +62,7 @@ struct UdfActivation {
     frame.skip_adj_zero_prefix = 0;
   }
 
-  size_t approx_bytes() const noexcept {
-    return sizeof(UdfActivation) + vals.capacity() * sizeof(double) +
-           adj.capacity() * sizeof(double) +
-           static_cast<size_t>(tape.f64_cap) * sizeof(double) +
-           static_cast<size_t>(tape.bit_cap) +
-           static_cast<size_t>(tape.trip_cap) * sizeof(int64_t) +
-           dyn_pool.bytes_allocated();
-  }
-
-  UdfActivation() noexcept;
-  ~UdfActivation();
+  size_t approx_bytes() const noexcept;
   void reset_for_reuse() noexcept;
   void rewind_for_sweep() noexcept;
 };
@@ -80,12 +71,15 @@ struct UdfActivationPool {
   std::vector<std::unique_ptr<UdfActivation>> free_list;
   std::vector<std::unique_ptr<UdfActivation>> retained;
   size_t act_cursor = 0;
+  // Total bytes across active, retained, AND free_list activations.
   size_t live_bytes = 0;
   size_t depth_limit = kMaxUdfDepth;
   size_t byte_limit = kMaxActivationBytes;
   std::function<bool()> interrupt_check;
 
   void reset_all() noexcept;
+  void release_free_list() noexcept;
+  size_t free_list_bytes() const noexcept;
 
   void rewind_cursor() noexcept { act_cursor = retained.size(); }
 
