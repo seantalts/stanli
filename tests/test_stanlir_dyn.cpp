@@ -862,6 +862,32 @@ void suite_verify(EvidenceReporter& rep) {
       expect_rejected(m, IrStage::High, "OP_ORDERING I32 out with adj_mask!=0");
     }
   }
+  // P3-A R2: DynStore and DynScatter reject kMatrixLeaf mismatch
+  {
+    Module m;
+    Builder b(m);
+    (void)b.begin_function(FunctionRole::LogProb);
+    const ValueId mat = b.dyn_alloc({b.constant_i32(2), b.constant_i32(2)},
+                                    Elem::F64, DynInitKind::Zero, ValueId{},
+                                    true);
+    (void)b.emit1(OpKind::DynStore, 0,
+                  {mat, b.constant_i32(0), b.constant_i32(0), b.constant(1.0)},
+                  Type::dyn(2, Elem::F64));
+    expect_rejected(m, IrStage::High, "DynStore kMatrixLeaf mismatch");
+  }
+  {
+    Module m;
+    Builder b(m);
+    (void)b.begin_function(FunctionRole::LogProb);
+    const ValueId mat = b.dyn_alloc({b.constant_i32(2), b.constant_i32(2)},
+                                    Elem::F64, DynInitKind::Zero, ValueId{},
+                                    true);
+    const ValueId idx = b.constant_ivec({0});
+    const ValueId vals = b.constant_vec({1.0});
+    (void)b.emit1(OpKind::DynScatterAssign, 0, {mat, idx, vals},
+                  Type::dyn(2, Elem::F64));
+    expect_rejected(m, IrStage::High, "DynScatter kMatrixLeaf mismatch");
+  }
   // P3-A: DynBuf frozen ABI offsets & checked_dyn_bytes
   rep.record_check(DynBuf::check_frozen_layout() && sizeof(DynBuf) == 64,
                    "DynBuf frozen layout");

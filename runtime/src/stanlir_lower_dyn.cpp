@@ -2292,6 +2292,9 @@ optional<Val> Lowerer::try_dyn_density(const Expr& e, const DensitySpec* spec,
                      {dnm + ": Number of trials variable is ",
                       ", but must be nonnegative!"},
                      {yk}, true);
+      return acc;
+    });
+    (void)dyn_1d_loop(b_, c0(), K, [&](ValueId k, ValueId acc) {
       const ValueId bk = b_.dyn_load(beta.v, {k});
       const ValueId bad_b =
           b_.unary(UnaryOp::Not, b_.cmp(CmpOp::Lt, b_.unary(UnaryOp::Fabs, bk),
