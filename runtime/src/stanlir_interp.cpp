@@ -5318,7 +5318,10 @@ inline void udf_copy_val(const Module& m, const IrFrame& src_f, ValueId src_v,
     const DynBuf sb = load_dyn_buf(src_f.vals + m.val_offset[src_v.v]);
     double* dst_slot = dst_f.vals + m.val_offset[dst_v.v];
     if (sb.is_empty() && !sb.home().valid()) {
-      store_dyn_buf(dst_slot, DynBuf::empty(dt.rank));
+      if (sb.rank() >= 1 && sb.rank() <= 4)
+        store_dyn_buf(dst_slot, DynBuf::empty(sb.rank(), sb.dims_ptr()));
+      else
+        store_dyn_buf(dst_slot, DynBuf::empty(dt.rank));
       return;
     }
     if (!dst_f.dyn_pool) throw std::logic_error("StanLIR: missing dyn_pool");
@@ -5391,16 +5394,39 @@ inline void udf_charge(UdfActivationPool& pool, UdfActivation& act) {
         "StanLIR: recursive UDF activation memory budget exceeded");
 }
 
-inline void udf_recycle(UdfActivationPool& pool,
-                        std::unique_ptr<UdfActivation> act) noexcept {
+inline void udf_drop(UdfActivationPool& pool,
+                     std::unique_ptr<UdfActivation> act) noexcept {
   if (!act) return;
   if (pool.live_bytes >= act->charged_bytes)
     pool.live_bytes -= act->charged_bytes;
   else
     pool.live_bytes = 0;
   act->charged_bytes = 0;
+  act.reset();
+}
+
+inline void udf_recycle(UdfActivationPool& pool,
+                        std::unique_ptr<UdfActivation> act) noexcept {
+  if (!act) return;
+  // Refresh charge without throwing so live_bytes reflects retained cache.
+  const size_t now = act->approx_bytes();
+  if (now >= act->charged_bytes) {
+    pool.live_bytes += (now - act->charged_bytes);
+  } else {
+    const size_t dec = act->charged_bytes - now;
+    pool.live_bytes = pool.live_bytes > dec ? (pool.live_bytes - dec) : 0;
+  }
+  act->charged_bytes = now;
   act->reset_for_reuse();
-  pool.free_list.push_back(std::move(act));
+  if (pool.live_bytes > pool.byte_limit) {
+    udf_drop(pool, std::move(act));
+    return;
+  }
+  try {
+    pool.free_list.push_back(std::move(act));
+  } catch (...) {
+    udf_drop(pool, std::move(act));
+  }
 }
 
 inline std::unique_ptr<UdfActivation> udf_acquire(const Module& m,
@@ -5419,7 +5445,12 @@ inline std::unique_ptr<UdfActivation> udf_acquire(const Module& m,
   }
   if (act->vals.size() < static_cast<size_t>(m.n_vals))
     act->vals.resize(static_cast<size_t>(m.n_vals), 0.0);
-  udf_charge(pool, *act);
+  try {
+    udf_charge(pool, *act);
+  } catch (...) {
+    udf_drop(pool, std::move(act));
+    throw;
+  }
   return act;
 }
 
@@ -5501,19 +5532,6 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
     check_budget(act_stack.size() + 1);
     std::unique_ptr<UdfActivation> owned = udf_acquire(m, pool);
     UdfActivation* act = owned.get();
-    act->fn_idx = op.aux;
-    act->bwd_fn = callee.udf_bwd_fn;
-    act->is_lp = (op.law & kCallUdfLp) != 0;
-    act->compensated = (op.law & kCallUdfCompensated) != 0;
-    act->bind_frame(m, parent_f);
-    act->frame.lp_prefix = parent_f.lp_prefix + parent_f.lp + parent_f.lp_comp;
-    act->frame.lp = 0.0;
-    act->frame.lp_comp = 0.0;
-    act->frame.skip_adj_zero_prefix = 0;
-    for (int k = 0; k < op.n_in; ++k)
-      udf_copy_val(m, parent_f, m.in(op, k), act->frame,
-                   callee.params[static_cast<size_t>(k)]);
-    udf_charge(pool, *act);
     StackEntry e;
     e.owned = std::move(owned);
     e.act = act;
@@ -5524,6 +5542,19 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
     rf.kind = RegFrame::Body;
     e.regs.push_back(rf);
     act_stack.push_back(std::move(e));
+    act->fn_idx = op.aux;
+    act->bwd_fn = callee.udf_bwd_fn;
+    act->is_lp = (op.law & kCallUdfLp) != 0;
+    act->compensated = (op.law & kCallUdfCompensated) != 0;
+    act->bind_frame(m, parent_f);
+    act->frame.lp_prefix = parent_f.effective_lp();
+    act->frame.lp = 0.0;
+    act->frame.lp_comp = 0.0;
+    act->frame.skip_adj_zero_prefix = 0;
+    for (int k = 0; k < op.n_in; ++k)
+      udf_copy_val(m, parent_f, m.in(op, k), act->frame,
+                   callee.params[static_cast<size_t>(k)]);
+    udf_charge(pool, *act);
   };
 
   auto push_backward = [&](uint32_t parent_fn, IrFrame& parent_f, OpId oi) {
@@ -5557,11 +5588,21 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
         udf_recycle(pool, std::move(owned));
         throw std::logic_error("StanLIR: CallUdf activation callee mismatch");
       }
-      act->tape.rewind_cursors();
+      act->frame.tape.rewind_cursors();
       for (KernelStateStack& s : act->state_stacks) s.rewind_cursor();
     }
     const uint32_t bwd_fn = callee.udf_bwd_fn;
     const Function& bfn = m.functions[bwd_fn];
+    StackEntry e;
+    e.owned = std::move(owned);
+    e.act = act;
+    e.exec_fn = bwd_fn;
+    e.call_oi = oi;
+    RegFrame rf;
+    rf.region_id = bfn.body.v;
+    rf.kind = RegFrame::Body;
+    e.regs.push_back(rf);
+    act_stack.push_back(std::move(e));
     if (act->adj.size() < static_cast<size_t>(bfn.n_adj))
       act->adj.resize(static_cast<size_t>(bfn.n_adj), 0.0);
     if (!act->adj.empty())
@@ -5574,16 +5615,7 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
     for (size_t k = 0; k < n_res; ++k)
       udf_accum_adj(m, parent_fn, parent_f, m.in(op, static_cast<int>(k)),
                     bwd_fn, act->frame, callee.results[k]);
-    StackEntry e;
-    e.owned = std::move(owned);
-    e.act = act;
-    e.exec_fn = bwd_fn;
-    e.call_oi = oi;
-    RegFrame rf;
-    rf.region_id = bfn.body.v;
-    rf.kind = RegFrame::Body;
-    e.regs.push_back(rf);
-    act_stack.push_back(std::move(e));
+    udf_charge(pool, *act);
   };
 
   try {
@@ -5594,6 +5626,9 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
       push_forward(caller_fn, caller_frame, call_op);
 
     while (!act_stack.empty()) {
+      if (pool.interrupt_check && pool.interrupt_check())
+        throw std::runtime_error(
+            "StanLIR: recursive UDF execution interrupted");
       const size_t top_idx = act_stack.size() - 1;
       UdfActivation* cur_act = act_stack[top_idx].act;
       const uint32_t cur_fn = act_stack[top_idx].exec_fn;
@@ -5619,9 +5654,14 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
             udf_copy_val(m, done.act->frame,
                          callee.results[static_cast<size_t>(k)], parent_f,
                          m.out(done_op, k));
-          udf_charge(pool, *done.act);
-          pool.retained.push_back(std::move(done.owned));
-          pool.act_cursor = pool.retained.size();
+          try {
+            udf_charge(pool, *done.act);
+            pool.retained.push_back(std::move(done.owned));
+            pool.act_cursor = pool.retained.size();
+          } catch (...) {
+            udf_drop(pool, std::move(done.owned));
+            throw;
+          }
         } else {
           const Function& callee = m.functions[done_op.aux];
           const size_t n_res = callee.results.size();
@@ -6109,8 +6149,25 @@ void SiteStorage::rewind_state_stacks() noexcept {
 UdfActivation::UdfActivation() noexcept = default;
 UdfActivation::~UdfActivation() = default;
 
+size_t UdfActivation::approx_bytes() const noexcept {
+  size_t total = sizeof(UdfActivation);
+  total += vals.capacity() * sizeof(double);
+  total += adj.capacity() * sizeof(double);
+  total += static_cast<size_t>(frame.tape.f64_cap) * sizeof(double);
+  total += static_cast<size_t>(frame.tape.bit_cap);
+  total += static_cast<size_t>(frame.tape.trip_cap) * sizeof(int64_t);
+  total += dyn_pool.bytes_allocated();
+  total += ctxs.capacity() * sizeof(KernelCtx);
+  total += states.capacity() * sizeof(std::unique_ptr<KernelState>);
+  total += state_ptrs.capacity() * sizeof(KernelState*);
+  total += state_stacks.capacity() * sizeof(KernelStateStack);
+  for (const KernelStateStack& s : state_stacks)
+    total += s.pool.capacity() * sizeof(std::unique_ptr<KernelState>);
+  return total;
+}
+
 void UdfActivation::reset_for_reuse() noexcept {
-  tape.reset();
+  frame.tape.reset();
   for (KernelStateStack& s : state_stacks) s.reset();
   frame.lp = 0.0;
   frame.lp_comp = 0.0;
@@ -6125,26 +6182,61 @@ void UdfActivation::reset_for_reuse() noexcept {
 }
 
 void UdfActivation::rewind_for_sweep() noexcept {
-  tape.rewind_cursors();
+  frame.tape.rewind_cursors();
   for (KernelStateStack& s : state_stacks) s.rewind_cursor();
   frame.exception = nullptr;
 }
 
 void UdfActivationPool::reset_all() noexcept {
   for (auto& a : retained) {
-    if (a) {
+    if (!a) continue;
+    const size_t now = a->approx_bytes();
+    if (now >= a->charged_bytes) {
+      live_bytes += (now - a->charged_bytes);
+    } else {
+      const size_t dec = a->charged_bytes - now;
+      live_bytes = live_bytes > dec ? (live_bytes - dec) : 0;
+    }
+    a->charged_bytes = now;
+    a->reset_for_reuse();
+    if (live_bytes > byte_limit) {
+      live_bytes -= a->charged_bytes;
+      a->charged_bytes = 0;
+      a.reset();
+      continue;
+    }
+    try {
+      free_list.push_back(std::move(a));
+    } catch (...) {
       if (live_bytes >= a->charged_bytes)
         live_bytes -= a->charged_bytes;
       else
         live_bytes = 0;
       a->charged_bytes = 0;
-      a->reset_for_reuse();
-      free_list.push_back(std::move(a));
+      a.reset();
     }
   }
   retained.clear();
   act_cursor = 0;
-  live_bytes = 0;
+}
+
+void UdfActivationPool::release_free_list() noexcept {
+  for (auto& a : free_list) {
+    if (!a) continue;
+    if (live_bytes >= a->charged_bytes)
+      live_bytes -= a->charged_bytes;
+    else
+      live_bytes = 0;
+    a->charged_bytes = 0;
+  }
+  free_list.clear();
+}
+
+size_t UdfActivationPool::free_list_bytes() const noexcept {
+  size_t total = 0;
+  for (const auto& a : free_list)
+    if (a) total += a->charged_bytes;
+  return total;
 }
 
 namespace {

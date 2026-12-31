@@ -1853,9 +1853,12 @@ struct Verifier {
             return fail("DynStore value must be scalar matching base elem",
                         fn_id, r, oi);
           const Type& ot = m.type(m.out(op, 0));
-          if (!ot.is_dyn() || ot.rank != bt.rank || ot.elem != bt.elem)
-            return fail("DynStore output must match base dynamic rank and elem",
-                        fn_id, r, oi);
+          if (!ot.is_dyn() || ot.rank != bt.rank || ot.elem != bt.elem ||
+              ot.has(kMatrixLeaf) != bt.has(kMatrixLeaf))
+            return fail(
+                "DynStore output must match base dynamic rank, elem, and "
+                "kMatrixLeaf",
+                fn_id, r, oi);
           break;
         }
         case OpKind::DynGather: {
@@ -1883,7 +1886,7 @@ struct Verifier {
           const Type& it = m.type(m.in(op, 1));
           const Type& vt = m.type(m.in(op, 2));
           if (!bt.is_dyn() || !ot.is_dyn() || bt.rank != ot.rank ||
-              bt.elem != ot.elem)
+              bt.elem != ot.elem || bt.has(kMatrixLeaf) != ot.has(kMatrixLeaf))
             return fail("DynScatter base/out must be matching dynamic types",
                         fn_id, r, oi);
           if (it.rank < 1 || it.elem != Elem::I32)
@@ -1922,6 +1925,12 @@ struct Verifier {
           break;
         }
         case OpKind::CallUdf: {
+          constexpr uint8_t kValidLaw = kCallUdfLp | kCallUdfCompensated;
+          if ((op.law & static_cast<uint8_t>(~kValidLaw)) != 0)
+            return fail("CallUdf invalid law bits", fn_id, r, oi);
+          if ((op.law & kCallUdfCompensated) != 0 && (op.law & kCallUdfLp) == 0)
+            return fail("CallUdf kCallUdfCompensated requires kCallUdfLp",
+                        fn_id, r, oi);
           if (op.aux >= m.functions.size())
             return fail("CallUdf callee FuncId out of range", fn_id, r, oi);
           const Function& callee = m.functions[op.aux];
@@ -1944,6 +1953,39 @@ struct Verifier {
                 return fail("CallUdf forward output type mismatch", fn_id, r,
                             oi);
           } else if (op.sub == static_cast<uint16_t>(CallUdfMode::Backward)) {
+            if (f.role != FunctionRole::Bwd && f.role != FunctionRole::FwdBwd)
+              return fail("CallUdf backward only valid in Bwd/FwdBwd function",
+                          fn_id, r, oi);
+            if (callee.udf_bwd_fn == kNone) {
+              if (stage == IrStage::Core)
+                return fail("CallUdf backward callee missing valid udf_bwd_fn",
+                            fn_id, r, oi);
+            } else {
+              if (callee.udf_bwd_fn >= m.functions.size())
+                return fail("CallUdf backward callee udf_bwd_fn out of range",
+                            fn_id, r, oi);
+              const Function& bfn = m.functions[callee.udf_bwd_fn];
+              if (bfn.role != FunctionRole::Bwd)
+                return fail("CallUdf callee udf_bwd_fn must have role Bwd",
+                            fn_id, r, oi);
+              if (bfn.n_adj < 0)
+                return fail("CallUdf callee udf_bwd_fn has negative n_adj",
+                            fn_id, r, oi);
+              if (bfn.n_adj > 0) {
+                for (ValueId rv : callee.results)
+                  if (rv.v >= bfn.val_to_adj_cell.size())
+                    return fail(
+                        "CallUdf callee udf_bwd_fn missing result "
+                        "val_to_adj_cell metadata",
+                        fn_id, r, oi);
+                for (ValueId pv : callee.params)
+                  if (pv.v >= bfn.val_to_adj_cell.size())
+                    return fail(
+                        "CallUdf callee udf_bwd_fn missing param "
+                        "val_to_adj_cell metadata",
+                        fn_id, r, oi);
+              }
+            }
             if (op.n_out != 0 ||
                 static_cast<size_t>(op.n_in) !=
                     callee.results.size() + callee.params.size())

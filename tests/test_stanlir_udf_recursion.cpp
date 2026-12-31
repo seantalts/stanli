@@ -179,7 +179,9 @@ void test_direct_depths_and_jit() {
     check(gi[1] == gj[1], "direct rec interp == JIT grad bit-exact");
     const auto* pool =
         static_cast<const UdfActivationPool*>(interp.frame().udf_ctx);
-    check(pool && pool->retained_count() == 0 && pool->live_bytes == 0,
+    check(pool && pool->retained_count() == 0 &&
+              pool->live_bytes == pool->free_list_bytes() &&
+              pool->live_bytes <= pool->byte_limit,
           "direct rec single-sweep recycles all activations");
   }
   std::printf("PASS test_direct_depths_and_jit (depths 1,100,1000,10000)\n");
@@ -365,8 +367,11 @@ void test_reject_unwind_and_budgets() {
         std::string(e.what()).find("negative x at base") != std::string::npos;
   }
   check(threw_reject, "reject() at depth 500 threw expected message");
-  check(pool->retained_count() == 0 && pool->live_bytes == 0,
-        "reject() left zero retained activations and zero live bytes");
+  check(pool->retained_count() == 0 &&
+            pool->live_bytes == pool->free_list_bytes(),
+        "reject() left zero retained activations and accurate cache bytes");
+  pool->release_free_list();
+  check(pool->live_bytes == 0, "release_free_list clears live_bytes");
 
   // Subsequent eval on same runner succeeds cleanly!
   {
@@ -390,7 +395,8 @@ void test_reject_unwind_and_budgets() {
   }
   pool->depth_limit = kMaxUdfDepth;
   check(threw_depth, "depth_limit refused cleanly");
-  check(pool->retained_count() == 0 && pool->live_bytes == 0,
+  check(pool->retained_count() == 0 &&
+            pool->live_bytes == pool->free_list_bytes(),
         "depth_limit left zero retained activations");
 
   // 3. Memory budget refusal.
@@ -406,8 +412,10 @@ void test_reject_unwind_and_budgets() {
   }
   pool->byte_limit = kMaxActivationBytes;
   check(threw_mem, "byte_limit refused cleanly");
-  check(pool->retained_count() == 0 && pool->live_bytes == 0,
-        "byte_limit left zero retained activations");
+  check(pool->retained_count() == 0 &&
+            pool->live_bytes == pool->free_list_bytes() &&
+            pool->live_bytes <= pool->byte_limit,
+        "byte_limit left zero retained activations and stayed within budget");
 
   // 4. Cooperative interruption refusal.
   int ticks = 0;
@@ -422,7 +430,8 @@ void test_reject_unwind_and_budgets() {
   }
   pool->interrupt_check = nullptr;
   check(threw_int, "interrupt_check refused cleanly");
-  check(pool->retained_count() == 0 && pool->live_bytes == 0,
+  check(pool->retained_count() == 0 &&
+            pool->live_bytes == pool->free_list_bytes(),
         "interrupt_check left zero retained activations");
 
   std::printf("PASS test_reject_unwind_and_budgets\n");
@@ -550,12 +559,204 @@ void test_verifier_negative() {
 
 }  // namespace
 
+void test_r1_regressions() {
+  // 1. P1 #2: decode_adj_op_effects for backward CallUdf.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t ufn = b.begin_function(FunctionRole::LogProb);
+    m.functions[ufn].callable_udf = true;
+    const ValueId up = b.param(Type::scalar());
+    const ValueId ur = b.binary(BinaryOp::Mul, up, up);
+    b.set_results({ur});
+    const AdResult uad = build_reverse_ad(m, ufn, AdOptions{false, false});
+    m.functions[uad.fwd_fn].callable_udf = true;
+    m.functions[uad.fwd_fn].udf_bwd_fn = uad.bwd_fn;
+
+    const uint32_t mfn = b.begin_function(FunctionRole::LogProb);
+    const ValueId mp = b.param(Type::scalar());
+    const ValueId my = emit_call_udf(b, uad.fwd_fn, {mp}, {Type::scalar()});
+    b.target_add(my);
+    b.set_results({my});
+    const AdResult mad = build_reverse_ad(m, mfn, AdOptions{false, false});
+    const Function& bfn = m.functions[mad.bwd_fn];
+    bool saw_bwd_call = false;
+    std::vector<int64_t> cell_len(bfn.n_adj_cells, 1);
+    for (OpId oi : m.region(bfn.body).ops) {
+      const Op& op = m.op(oi);
+      if (op.kind == OpKind::CallUdf &&
+          op.sub == static_cast<uint16_t>(CallUdfMode::Backward)) {
+        saw_bwd_call = true;
+        const AdjOpEffects eff = decode_adj_op_effects(m, bfn, cell_len, op);
+        check(!eff.can_overwrite, "CallUdf(Backward) cannot overwrite");
+        check(!eff.reads.empty(), "CallUdf(Backward) reports result read");
+        check(!eff.writes.empty() && eff.writes[0].written_len == 0,
+              "CallUdf(Backward) reports additive param write");
+      }
+    }
+    check(saw_bwd_call, "found CallUdf(Backward) in main bwd_fn");
+  }
+
+  // 2. P1 #4 + kCallUdfCompensated: IrFrame::effective_lp() and delta-only
+  // fold.
+  {
+    IrFrame fr{};
+    fr.lp_prefix = 10.0;
+    fr.lp = 2.0;
+    fr.lp_comp = 0.5;
+    check_near(fr.effective_lp(), 12.5, 1e-15, "IrFrame::effective_lp exact");
+  }
+
+  // 3. P2 #5: empty [0, 3] DynBuf dims preserved across CallUdf!
+  {
+    Module m;
+    Builder b(m);
+    const Type dt = Type::dyn(2, Elem::F64);
+    const uint32_t ufn = b.begin_function(FunctionRole::LogProb);
+    m.functions[ufn].callable_udf = true;
+    const ValueId up = b.param(dt, false, false);
+    const ValueId d0 = b.dyn_dim(up, 0);
+    const ValueId d1 = b.dyn_dim(up, 1);
+    const ValueId enc = b.binary(
+        BinaryOp::IAdd, b.binary(BinaryOp::IMul, d0, b.constant_i32(100)), d1);
+    b.set_results({b.cast(CastOp::ToF64, enc)});
+
+    const uint32_t mfn = b.begin_function(FunctionRole::LogProb);
+    const ValueId mp = b.param(Type::scalar(), false, false);
+    const ValueId empty_mat = b.dyn_alloc(
+        {b.constant_i32(0), b.constant_i32(3)}, Elem::F64, DynInitKind::Zero);
+    const ValueId out = emit_call_udf(b, ufn, {empty_mat}, {Type::scalar()});
+    b.target_add(b.binary(BinaryOp::Add, out,
+                          b.binary(BinaryOp::Mul, mp, b.constant(0.0))));
+    b.set_results({out});
+    layout_values(m);
+
+    AdResult ad;
+    ad.fwd_fn = mfn;
+    InterpRunner runner(m, ad, mfn);
+    const double p[1] = {0.0};
+    const double lp = runner.forward_double(p);
+    check_near(lp, 3.0, 1e-12,
+               "empty [0, 3] DynBuf dims preserved across CallUdf");
+  }
+
+  // 4. P2 #6 + P2 #7: verifier rejects kMatrixLeaf mismatch, bad law bits,
+  // missing udf_bwd_fn, bad role.
+  {
+    auto expect_bad = [](Module& m, const char* label) {
+      VerifyError err;
+      check(!verify_module(m, IrStage::High, &err), label);
+    };
+    // 4a. DynStore kMatrixLeaf mismatch
+    {
+      Module m;
+      Builder b(m);
+      b.begin_function(FunctionRole::LogProb);
+      Type tm = Type::dyn_mat(Elem::F64);
+      Type ta = Type::dyn(2, Elem::F64);
+      const ValueId base = b.param(tm, false, false);
+      const ValueId y = b.new_value(ta);
+      b.emit(OpKind::DynStore, 0,
+             {base, b.constant_i32(0), b.constant_i32(0), b.constant(1.0)},
+             {y});
+      b.set_results({y});
+      expect_bad(m, "verifier rejects DynStore kMatrixLeaf mismatch");
+    }
+    // 4b. CallUdf invalid law bits
+    {
+      Module m;
+      Builder b(m);
+      const uint32_t target = b.begin_function(FunctionRole::LogProb);
+      m.functions[target].callable_udf = true;
+      const ValueId tx = b.param(Type::scalar());
+      b.set_results({tx});
+      b.begin_function(FunctionRole::LogProb);
+      const ValueId x = b.param(Type::scalar());
+      const ValueId y = emit_call_udf(b, target, {x}, {Type::scalar()}, 0x80u);
+      b.set_results({y});
+      expect_bad(m, "verifier rejects CallUdf invalid law bits");
+    }
+    // 4c. CallUdf kCallUdfCompensated without kCallUdfLp
+    {
+      Module m;
+      Builder b(m);
+      const uint32_t target = b.begin_function(FunctionRole::LogProb);
+      m.functions[target].callable_udf = true;
+      const ValueId tx = b.param(Type::scalar());
+      b.set_results({tx});
+      b.begin_function(FunctionRole::LogProb);
+      const ValueId x = b.param(Type::scalar());
+      const ValueId y =
+          emit_call_udf(b, target, {x}, {Type::scalar()}, kCallUdfCompensated);
+      b.set_results({y});
+      expect_bad(m, "verifier rejects CallUdf Compensated without Lp");
+    }
+    // 4d. CallUdf(Backward) in LogProb role / missing udf_bwd_fn
+    {
+      Module m;
+      Builder b(m);
+      const uint32_t target = b.begin_function(FunctionRole::LogProb);
+      m.functions[target].callable_udf = true;
+      const ValueId tx = b.param(Type::scalar());
+      b.set_results({tx});
+      b.begin_function(FunctionRole::LogProb);
+      const ValueId x = b.param(Type::scalar());
+      b.emit(OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::Backward),
+             {x, x}, {}, target);
+      b.set_results({x});
+      expect_bad(
+          m,
+          "verifier rejects CallUdf(Backward) in LogProb / missing udf_bwd_fn");
+    }
+  }
+
+  // 5. P2 #8: interrupt polled inside a single activation's loop body!
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t ufn = b.begin_function(FunctionRole::LogProb);
+    m.functions[ufn].callable_udf = true;
+    const ValueId pn = b.param(Type::scalar(Elem::I32), false, false);
+    const ValueId px = b.param(Type::scalar(Elem::F64), false, false);
+    auto acc = b.for_loop(b.constant_i32(1), pn, {px},
+                          [&](ValueId, const std::vector<ValueId>& c) {
+                            return std::vector<ValueId>{
+                                b.binary(BinaryOp::Add, c[0], b.constant(1.0))};
+                          });
+    b.set_results({acc[0]});
+    const uint32_t mfn = b.begin_function(FunctionRole::LogProb);
+    const ValueId mn = b.param(Type::scalar(Elem::I32), false, false);
+    const ValueId mx = b.param(Type::scalar(Elem::F64), false, false);
+    const ValueId out = emit_call_udf(b, ufn, {mn, mx}, {Type::scalar()});
+    b.target_add(out);
+    b.set_results({out});
+    layout_values(m);
+    AdResult ad;
+    ad.fwd_fn = mfn;
+    InterpRunner runner(m, ad, mfn);
+    auto* pool = static_cast<UdfActivationPool*>(runner.frame().udf_ctx);
+    int ticks = 0;
+    pool->interrupt_check = [&]() { return ++ticks >= 20; };
+    bool threw = false;
+    try {
+      const double p[2] = {500.0, 0.0};
+      (void)runner.forward_double(p);
+    } catch (const std::runtime_error& e) {
+      threw = std::string(e.what()).find("interrupted") != std::string::npos;
+    }
+    pool->interrupt_check = nullptr;
+    check(threw, "interrupt_check fired inside single activation's loop");
+  }
+  std::printf("PASS test_r1_regressions\n");
+}
+
 int main() {
   test_verifier_negative();
   test_direct_depths_and_jit();
   test_mutual_recursion_lp_and_dyn();
   test_reject_unwind_and_budgets();
   test_multi_sweep_dynamic_lp_adj();
+  test_r1_regressions();
   if (g_fail != 0) {
     std::fprintf(stderr, "FAILED: %d checks\n", g_fail);
     return 1;
