@@ -306,7 +306,13 @@ void solve_sylvester_fwd(KernelCtx& ctx) {
   check_finite_mat("solve_sylvester", "C", C);
 
   Eigen::ComplexSchur<MatXcd> schur_A(A, true);
+  if (schur_A.info() != Eigen::Success)
+    throw std::runtime_error(
+        "solve_sylvester: Schur decomposition of A failed");
   Eigen::ComplexSchur<MatXcd> schur_B(B, true);
+  if (schur_B.info() != Eigen::Success)
+    throw std::runtime_error(
+        "solve_sylvester: Schur decomposition of B failed");
   const MatXcd& U = schur_A.matrixU();
   const MatXcd& TA = schur_A.matrixT();
   const MatXcd& V = schur_B.matrixU();

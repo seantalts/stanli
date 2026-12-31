@@ -50,11 +50,15 @@ void complex_schur_fwd(KernelCtx& ctx) {
   if ((ctx.variant & kDecompInputReal) != 0) {
     MatXd A = unpack_real_mat(ctx.in[0].data, n, n);
     Eigen::ComplexSchur<MatXd> schur(A, need_u);
+    if (schur.info() != Eigen::Success)
+      throw std::runtime_error("complex_schur: decomposition failed");
     T = schur.matrixT();
     if (need_u) U = schur.matrixU();
   } else {
     MatXcd A = unpack_mat(ctx.in[0].data, ctx.in[1].data, n, n);
     Eigen::ComplexSchur<MatXcd> schur(A, need_u);
+    if (schur.info() != Eigen::Success)
+      throw std::runtime_error("complex_schur: decomposition failed");
     T = schur.matrixT();
     if (need_u) U = schur.matrixU();
   }
@@ -149,11 +153,15 @@ void complex_eigen_fwd(KernelCtx& ctx) {
   if ((ctx.variant & kDecompInputReal) != 0) {
     MatXd A = unpack_real_mat(ctx.in[0].data, n, n);
     Eigen::EigenSolver<MatXd> solver(A, need_v);
+    if (solver.info() != Eigen::Success)
+      throw std::runtime_error("complex_eigen: decomposition failed");
     D = solver.eigenvalues();
     if (need_v) V = solver.eigenvectors();
   } else {
     MatXcd A = unpack_mat(ctx.in[0].data, ctx.in[1].data, n, n);
     Eigen::ComplexEigenSolver<MatXcd> solver(A, need_v);
+    if (solver.info() != Eigen::Success)
+      throw std::runtime_error("complex_eigen: decomposition failed");
     D = solver.eigenvalues();
     if (need_v) V = solver.eigenvectors();
   }
@@ -249,6 +257,9 @@ void complex_eigen_sym_fwd(KernelCtx& ctx) {
   const int opts =
       need_vecs ? Eigen::ComputeEigenvectors : Eigen::EigenvaluesOnly;
   Eigen::SelfAdjointEigenSolver<MatXcd> solver(A, opts);
+  if (solver.info() != Eigen::Success)
+    throw std::runtime_error(
+        "complex_eigendecompose_sym: decomposition failed");
   VecXcd D = solver.eigenvalues().cast<Cplx>();
 
   if (mode == kDecompFirstOnly) {
@@ -350,6 +361,8 @@ void complex_svd_fwd(KernelCtx& ctx) {
                                 ? (Eigen::ComputeThinU | Eigen::ComputeThinV)
                                 : 0u;
   Eigen::JacobiSVD<MatXcd> svd(A, opts);
+  if (svd.info() != Eigen::Success)
+    throw std::runtime_error("complex_svd: decomposition failed");
   const VecXd d = svd.singularValues();
   const bool have_uv = (opts != 0u);
 
@@ -409,6 +422,11 @@ void complex_svd_bwd(KernelCtx& ctx) {
     G_U = unpack_mat(gp, gp + mk, m, k);
   } else {
     G_V = unpack_mat(gp, gp + nk, n, k);
+  }
+  if (G_U.isZero(0.0) && G_V.isZero(0.0)) {
+    MatXcd A_bar = U * g_d.cast<Cplx>().asDiagonal() * V.adjoint();
+    accum_mat(A_bar, ctx.in_adj[0].data, ctx.in_adj[1].data);
+    return;
   }
 
   MatXd F = MatXd::Zero(k, k);

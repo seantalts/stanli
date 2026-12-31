@@ -320,6 +320,7 @@ ModeEstimate find_mode(const Eigen::MatrixXd& K, LikelihoodPrimal& lik,
   Eigen::VectorXd prev_a = a;
   Eigen::VectorXd prev_grad_a = K * (g_theta - a);
   bool have_prev_step = false;
+  bool converged = false;
   double obj_prev = -std::numeric_limits<double>::infinity();
 
   for (int step = 0; step < opts.max_num_steps; ++step) {
@@ -483,6 +484,7 @@ ModeEstimate find_mode(const Eigen::MatrixXd& K, LikelihoodPrimal& lik,
           obj_curr = obj_pol;
         }
       }
+      converged = true;
       break;
     }
   }
@@ -502,6 +504,10 @@ ModeEstimate find_mode(const Eigen::MatrixXd& K, LikelihoodPrimal& lik,
   est.K_root = std::move(fac_final.K_root);
   est.LU = std::move(fac_final.LU);
   est.solver_used = fac_final.solver_used;
+  est.converged = converged;
+  if (!std::isfinite(est.lmd))
+    throw std::runtime_error(
+        "laplace_marginal: mode finding failed to produce a finite objective");
   return est;
 }
 
@@ -705,9 +711,15 @@ class BuiltinLikelihood final : public LikelihoodPrimal,
       const double d = u - log_phi_;
       const double r = inv_logit_safe(d);
       const double neg_l1pe_d = -log1p_exp_safe(d);
-      const double M = ci + ni * phi_;
-      ll += ci * (u + neg_l1pe_d) + ni * phi_ * neg_l1pe_d;
-      g_theta[(Eigen::Index)i] = ci - M * r;
+      const double ni_phi = ni * phi_;
+      const bool phi_huge = !std::isfinite(ni_phi);
+      const double mu = phi_huge ? std::exp(u) : 0.0;
+      const double ni_phi_r =
+          phi_huge ? (ni * mu / (1.0 + mu / phi_)) : (ni_phi * r);
+      const double ni_phi_neg_l1pe =
+          (phi_huge && d < -37.0) ? (-ni * mu) : (ni_phi * neg_l1pe_d);
+      ll += ci * (u + neg_l1pe_d) + ni_phi_neg_l1pe;
+      g_theta[(Eigen::Index)i] = ci - (ci * r + ni_phi_r);
     }
     return ll;
   }
@@ -743,7 +755,12 @@ class BuiltinLikelihood final : public LikelihoodPrimal,
       const double d = u - log_phi_;
       const double r = inv_logit_safe(d);
       const double q = inv_logit_safe(-d);
-      W_diag[(Eigen::Index)i] = (ci + ni * phi_) * r * q;
+      const double ni_phi = ni * phi_;
+      const bool phi_huge = !std::isfinite(ni_phi);
+      const double mu = phi_huge ? std::exp(u) : 0.0;
+      const double ni_phi_r =
+          phi_huge ? (ni * mu / (1.0 + mu / phi_)) : (ni_phi * r);
+      W_diag[(Eigen::Index)i] = (ci * r + ni_phi_r) * q;
     }
   }
 
@@ -784,8 +801,12 @@ class BuiltinLikelihood final : public LikelihoodPrimal,
         const double d = u - log_phi_;
         const double r = inv_logit_safe(d);
         const double q = inv_logit_safe(-d);
-        const double M = ci + ni * phi_;
-        l3 = -M * r * q * (1.0 - 2.0 * r);
+        const double ni_phi = ni * phi_;
+        const bool phi_huge = !std::isfinite(ni_phi);
+        const double mu = phi_huge ? std::exp(u) : 0.0;
+        const double ni_phi_r =
+            phi_huge ? (ni * mu / (1.0 + mu / phi_)) : (ni_phi * r);
+        l3 = -(ci * r + ni_phi_r) * q * (1.0 - 2.0 * r);
         const double W_phi =
             2.0 * ni * r * r * q - ci * r * q * (1.0 - 2.0 * r) / phi_;
         phi_w_term += -0.5 * aii * W_phi;
@@ -832,9 +853,13 @@ class BuiltinLikelihood final : public LikelihoodPrimal,
         const double d = u - log_phi_;
         const double r = inv_logit_safe(d);
         const double q = inv_logit_safe(-d);
-        const double M = ci + ni * phi_;
-        g = ci - M * r;
-        w = M * r * q;
+        const double ni_phi = ni * phi_;
+        const bool phi_huge = !std::isfinite(ni_phi);
+        const double mu = phi_huge ? std::exp(u) : 0.0;
+        const double ni_phi_r =
+            phi_huge ? (ni * mu / (1.0 + mu / phi_)) : (ni_phi * r);
+        g = ci - (ci * r + ni_phi_r);
+        w = (ci * r + ni_phi_r) * q;
         double r_minus_l1pe = 0.0;
         if (d < -4.0) {
           const double x = std::exp(d);
