@@ -7829,17 +7829,17 @@ Val Lowerer::map_rect(const Expr& e) {
       if (!j_arg || !r_arg || !i_arg)
         refuse("map_rect: failed to slice dynamic shard");
       check_inline_depth();
-      const optional<Val> out = callee_body(
-          f, {shared, *j_arg, *r_arg, *i_arg},
-          {shared_var, jobs_var, false, false}, frame().propto);
+      const optional<Val> out =
+          callee_body(f, {shared, *j_arg, *r_arg, *i_arg},
+                      {shared_var, jobs_var, false, false}, frame().propto);
       if (!out || out->kind != ViewKind::Vector)
         refuse("map_rect: callback result is not a vector");
       const Val sv = to_dyn(to_real(*out), 1, Elem::F64);
       const ValueId cur_n = b_.dyn_dim(acc, 0);
       const ValueId add_n = b_.dyn_dim(sv.v, 0);
       const ValueId new_n = i32_add(b_, cur_n, add_n);
-      ValueId next = b_.dyn_alloc({new_n}, Elem::F64, DynInitKind::Zero,
-                                  ValueId{}, false);
+      ValueId next =
+          b_.dyn_alloc({new_n}, Elem::F64, DynInitKind::Zero, ValueId{}, false);
       next = dyn_1d_loop(b_, next, cur_n, [&](ValueId k, ValueId a) {
         return b_.dyn_store(a, {k}, b_.dyn_load(acc, {k}));
       });
@@ -12823,8 +12823,9 @@ Val make_known_callback_int(const CallbackArg& a, const mir::UnsizedView& view,
 void append_live_out(Lowerer& L, const Val& v, const string& name,
                      vector<ValueId>* results, vector<LiveOut>* outs) {
   if (v.is_dyn())
-    refuse("standalone function cannot return a dynamic container without "
-           "concrete specialization");
+    refuse(
+        "standalone function cannot return a dynamic container without "
+        "concrete specialization");
   if (!v.scalar() && v.static_len() == 0) return;
   results->push_back(L.as_real(v));
   outs->push_back(LiveOut{name, v.scalar() ? 1 : v.static_len(), v.is_int});
@@ -12939,14 +12940,16 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
             ViewKind ekind = ViewKind::Array;
             ViewKind eleaf = ViewKind::Flat;
             if (view.depth == 0) {
-              ekind = view.leaf == UnsizedLeaf::Matrix      ? ViewKind::Matrix
-                      : view.leaf == UnsizedLeaf::RowVector ? ViewKind::RowVector
-                                                            : ViewKind::Vector;
+              ekind = view.leaf == UnsizedLeaf::Matrix ? ViewKind::Matrix
+                      : view.leaf == UnsizedLeaf::RowVector
+                          ? ViewKind::RowVector
+                          : ViewKind::Vector;
             } else {
-              eleaf = view.leaf == UnsizedLeaf::Matrix      ? ViewKind::Matrix
-                      : view.leaf == UnsizedLeaf::RowVector ? ViewKind::RowVector
-                      : view.leaf == UnsizedLeaf::Vector    ? ViewKind::Vector
-                                                            : ViewKind::Flat;
+              eleaf = view.leaf == UnsizedLeaf::Matrix ? ViewKind::Matrix
+                      : view.leaf == UnsizedLeaf::RowVector
+                          ? ViewKind::RowVector
+                      : view.leaf == UnsizedLeaf::Vector ? ViewKind::Vector
+                                                         : ViewKind::Flat;
             }
             Val v = L.make_dyn_val(dv, ekind, eleaf, a.rank, a.is_int,
                                    ekind == ViewKind::Array ? a.rank : 0);

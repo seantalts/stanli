@@ -163,7 +163,8 @@ struct ReductionState : KernelState {
       if (static_cast<size_t>(dw.dyn_slot) > child.gradient.size() ||
           static_cast<size_t>(dw.len) >
               child.gradient.size() - static_cast<size_t>(dw.dyn_slot))
-        throw std::out_of_range("dynamic reduction gradient slot out of bounds");
+        throw std::out_of_range(
+            "dynamic reduction gradient slot out of bounds");
       std::copy_n(child.gradient.data() + dw.dyn_slot, dw.len,
                   child.dyn_grads[d].data());
     }
