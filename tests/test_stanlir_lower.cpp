@@ -4858,6 +4858,92 @@ model {
     close("cyc_ode_deferred: lp", rc.lp, -0.125, 1e-12);
     close("cyc_ode_deferred: grad[0]", rc.grad[0], -0.5, 1e-12);
   }
+
+  // 3. Recursive UDF calling ode_rk45 with a dynamic array[] real sliced inside
+  //    the ODE RHS, plus CheckIndex + FMA-contractible arithmetic + stdlib
+  //    density (lognormal_lcdf) in both model and generated quantities
+  //    (write_array). Guards dynamic callback raw_dims, per-function
+  //    contract_fma after recursive UDF AD, and write_array density inlining.
+  const std::string rec_dyn_arr_ode = R"(
+functions {
+  vector arr_slice_rhs(real t, vector y, array[] real theta,
+                       int n1, int n2) {
+    array[n1] real p1 = theta[1:n1];
+    array[n2] real p2 = theta[n1 + 1:n1 + n2];
+    real rate = p1[1] * p1[2] + p2[1];
+    return -rate * y;
+  }
+  real rec_arr_ode(int depth, array[] real params, array[] real pparams) {
+    int n1 = num_elements(params);
+    int n2 = num_elements(pparams);
+    real base = lognormal_lcdf(1.5 | params[1], exp(params[2])) +
+                params[1] * pparams[1];
+    if (depth <= 0) return base;
+    array[n1 + n2] real theta = append_array(params, pparams);
+    array[1] vector[1] sol =
+        ode_rk45(arr_slice_rhs, [1.0]', 0.0, {0.25}, theta, n1, n2);
+    return base + sol[1, 1] + 0.5 * rec_arr_ode(depth - 1, params, pparams);
+  }
+}
+parameters {
+  array[2] real params;
+  array[1] real pparams;
+}
+model {
+  target += rec_arr_ode(2, params, pparams);
+}
+generated quantities {
+  real gq_val = rec_arr_ode(2, params, pparams);
+}
+)";
+  const std::vector<double> q3 = {0.2, -0.3, 0.4};
+  double ref_lp = 0.0;
+  for (int native = 0; native < 2; ++native) {
+    if (native && !jit_available()) break;
+    const std::string tag =
+        std::string("rec_dyn_arr_ode") + (native ? " (native)" : " (interp)");
+    const SourceRun r =
+        run_source("rec_dyn_arr_ode", rec_dyn_arr_ode, "{}", q3, native != 0);
+    expect_true(tag + ": ok: " + r.error, r.error.empty());
+    if (!r.error.empty()) continue;
+    if (native == 0)
+      ref_lp = r.lp;
+    else
+      close(tag + ": interp/native lp parity", r.lp, ref_lp, 1e-12);
+    for (size_t j = 0; j < q3.size(); ++j) {
+      std::vector<double> qp = q3, qm = q3;
+      qp[j] += eps;
+      qm[j] -= eps;
+      const SourceRun rp =
+          run_source("rec_dyn_arr_ode", rec_dyn_arr_ode, "{}", qp, false);
+      const SourceRun rm =
+          run_source("rec_dyn_arr_ode", rec_dyn_arr_ode, "{}", qm, false);
+      const double fd = (rp.lp - rm.lp) / (2.0 * eps);
+      close(tag + ": grad[" + std::to_string(j) + "]", r.grad[j], fd, 1e-4);
+    }
+  }
+  {
+    const StancResult sr = embedded_stanc_compile(
+        rec_dyn_arr_ode.c_str(), "rec_dyn_arr_ode.stan", nullptr, 0, 0);
+    expect_true("rec_dyn_arr_ode wa: stanc3 ok: " + sr.error,
+                sr.mir.has_value());
+    if (sr.mir) {
+      CompiledModel cm = compile_model(*sr.mir, DataMap::from_json("{}"), 1);
+      expect_true("rec_dyn_arr_ode wa: present", cm.write_array.has_value());
+      if (cm.write_array) {
+        expect_true("rec_dyn_arr_ode wa: not truncated",
+                    !cm.write_array->truncated.has_value());
+        Executor wex(std::move(cm.write_array->program));
+        for (size_t j = 0; j < q3.size(); ++j) wex.params_data()[j] = q3[j];
+        wex.run_forward_only();
+        const double gq_val =
+            wex.value_ptr(cm.write_array->columns.back().slot)[0];
+        // Primal-only RK45 in write_array uses different step sizes than
+        // coupled sensitivity RK45 in model; both respect default 1e-6 tol.
+        close("rec_dyn_arr_ode wa: gq_val == lp", gq_val, ref_lp, 1e-5);
+      }
+    }
+  }
 }
 
 void test_dyn_solver_callbacks_source() {

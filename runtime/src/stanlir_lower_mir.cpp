@@ -641,6 +641,8 @@ Val val_of(const OuterValue& ov) {
   v.set_raw_dims(ov.dims);
   if (ov.is_dyn) {
     v.set_dyn_rank(ov.dyn_rank);
+    if (v.kind == ViewKind::Array && v.raw_dims().empty())
+      v.set_raw_dims(vector<int64_t>(ov.dyn_rank, 0));
   } else if (v.kind == ViewKind::Array && v.raw_dims().empty()) {
     v.set_raw_dims({v.raw_len()});
   }
@@ -12343,47 +12345,50 @@ std::shared_ptr<StanLirProgram> finish_program(
   // including the programs (solver callbacks, islands) that run no model
   // pipeline. For a model's programs the pipeline has inlined them already.
   pass_inline_stdlib_densities(*m, fn, PassOptions{});
+  // Only inline/reverse-AD callable_udf functions reachable from `fn`
+  // (build_tangent_ir may leave superseded primal callees in m->functions).
+  std::vector<uint8_t> reachable(m->functions.size(), 0);
+  std::vector<uint32_t> work{fn};
+  reachable[fn] = 1;
+  while (!work.empty()) {
+    const uint32_t cur = work.back();
+    work.pop_back();
+    std::vector<RegionId> stack{m->functions[cur].body};
+    while (!stack.empty()) {
+      const RegionId r = stack.back();
+      stack.pop_back();
+      for (OpId oi : m->region(r).ops) {
+        const Op op = m->op(oi);
+        if (op.kind == OpKind::CallUdf &&
+            (op.sub == static_cast<uint16_t>(CallUdfMode::Forward) ||
+             op.sub == static_cast<uint16_t>(CallUdfMode::Backward)) &&
+            op.aux < m->functions.size() && !reachable[op.aux]) {
+          reachable[op.aux] = 1;
+          work.push_back(op.aux);
+        }
+        for (int k = 0; k < op.n_regions; ++k) stack.push_back(op.region_id(k));
+      }
+    }
+  }
+  std::vector<uint32_t> rec_fns;
+  for (uint32_t fi = 0; fi < static_cast<uint32_t>(m->functions.size()); ++fi) {
+    const Function& f = m->functions[fi];
+    if (fi != fn && reachable[fi] && f.callable_udf && f.udf_bwd_fn == kNone)
+      rec_fns.push_back(fi);
+  }
+  for (uint32_t fi : rec_fns)
+    pass_inline_stdlib_densities(*m, fi, PassOptions{});
   auto p = std::make_shared<StanLirProgram>();
   p->plain_fn = fn;
   p->multi_sweep = multi_sweep;
   if (gradient) {
-    // Only reverse-AD callable_udf functions reachable from `fn`
-    // (build_tangent_ir may leave superseded primal callees in m->functions).
-    std::vector<uint8_t> reachable(m->functions.size(), 0);
-    std::vector<uint32_t> work{fn};
-    reachable[fn] = 1;
-    while (!work.empty()) {
-      const uint32_t cur = work.back();
-      work.pop_back();
-      std::vector<RegionId> stack{m->functions[cur].body};
-      while (!stack.empty()) {
-        const RegionId r = stack.back();
-        stack.pop_back();
-        for (OpId oi : m->region(r).ops) {
-          const Op op = m->op(oi);
-          if (op.kind == OpKind::CallUdf &&
-              (op.sub == static_cast<uint16_t>(CallUdfMode::Forward) ||
-               op.sub == static_cast<uint16_t>(CallUdfMode::Backward)) &&
-              op.aux < m->functions.size() && !reachable[op.aux]) {
-            reachable[op.aux] = 1;
-            work.push_back(op.aux);
-          }
-          for (int k = 0; k < op.n_regions; ++k)
-            stack.push_back(op.region_id(k));
-        }
-      }
-    }
-    std::vector<uint32_t> rec_fns;
-    for (uint32_t fi = 0; fi < static_cast<uint32_t>(m->functions.size());
-         ++fi) {
-      const Function& f = m->functions[fi];
-      if (fi != fn && reachable[fi] && f.callable_udf && f.udf_bwd_fn == kNone)
-        rec_fns.push_back(fi);
-    }
+    bool ran_fn_cleanup = false;
     if (!rec_fns.empty()) {
+      // Run fn's cleanup passes before differentiating recursive helpers so
+      // copy propagation sees fn before layout_values aliases CheckIndex slots.
+      run_cleanup_passes(*m, fn);
+      ran_fn_cleanup = true;
       std::map<uint32_t, uint32_t> remap;
-      for (uint32_t fi : rec_fns)
-        pass_inline_stdlib_densities(*m, fi, PassOptions{});
       for (uint32_t fi : rec_fns) {
         AdOptions uopt;
         uopt.multi_sweep = multi_sweep;
@@ -12412,6 +12417,7 @@ std::shared_ptr<StanLirProgram> finish_program(
     opt.contract_fma = fma;
     opt.joint = joint;
     opt.enable_remat = enable_remat;
+    opt.run_cleanup = !ran_fn_cleanup;
     p->ad = build_reverse_ad(*m, fn, opt);
   } else {
     note_strict_env_ignored();
@@ -12613,6 +12619,7 @@ void unpack_callback_args(Builder& b, const mir::FunDef& f, size_t lead,
       v.set_raw_rows(-1);
       v.set_raw_cols(-1);
       v.set_dyn_rank(a.rank);
+      if (v.kind == ViewKind::Array) v.set_raw_dims(vector<int64_t>(a.rank, 0));
       v.is_int = a.is_int;
       v.v = dyn_params[dyn_at++];
       vals.push_back(std::move(v));

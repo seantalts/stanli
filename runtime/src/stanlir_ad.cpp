@@ -431,12 +431,21 @@ void note_strict_env_ignored() {
 }
 
 namespace {
-std::vector<RegionId> collect_reachable_regions_fma(const Module& m) {
+std::vector<RegionId> collect_reachable_regions_fma(const Module& m,
+                                                    uint32_t fn_idx = kNone) {
   std::vector<RegionId> out;
   std::vector<uint8_t> seen(m.regions.size(), 0);
   std::vector<RegionId> stack;
-  for (const Function& f : m.functions)
-    if (f.body.valid() && f.body.v < m.regions.size()) stack.push_back(f.body);
+  if (fn_idx != kNone) {
+    if (fn_idx < m.functions.size()) {
+      const RegionId body = m.functions[fn_idx].body;
+      if (body.valid() && body.v < m.regions.size()) stack.push_back(body);
+    }
+  } else {
+    for (const Function& f : m.functions)
+      if (f.body.valid() && f.body.v < m.regions.size())
+        stack.push_back(f.body);
+  }
   while (!stack.empty()) {
     const RegionId rid = stack.back();
     stack.pop_back();
@@ -455,15 +464,34 @@ std::vector<RegionId> collect_reachable_regions_fma(const Module& m) {
   return out;
 }
 
-void contract_fma_impl(Module& m, const std::vector<uint8_t>* skip_ops) {
-  // Moving a multiply to its add is safe because every value has its own
-  // storage here: AD and version coalescing, which share storage, run later.
-  for (size_t v = 0; v < m.storage_of.size(); ++v)
-    if (m.storage_of[v] != v)
-      throw std::logic_error("StanLIR: contract_fma after storage sharing");
+void contract_fma_impl(Module& m, const std::vector<uint8_t>* skip_ops,
+                       uint32_t fn_idx = kNone) {
   // m.regions is append-only and can retain unreachable orphan regions that
   // share an OpId moved into a live region. Walk only reachable regions.
-  const std::vector<RegionId> reachable = collect_reachable_regions_fma(m);
+  const std::vector<RegionId> reachable =
+      collect_reachable_regions_fma(m, fn_idx);
+  // Moving a multiply to its add is safe because every F64 value in the
+  // target function has its own storage here: AD and version coalescing,
+  // which share storage, run later. Earlier build_reverse_ad calls on helper
+  // functions in the same module may have aliased I32 CheckIndex slots via
+  // layout_values, which never overlap F64 values contracted here.
+  if (fn_idx == kNone) {
+    for (size_t v = 0; v < m.storage_of.size(); ++v)
+      if (m.storage_of[v] != v)
+        throw std::logic_error("StanLIR: contract_fma after storage sharing");
+  } else if (!m.storage_of.empty()) {
+    auto check_v = [&](ValueId v) {
+      if (v.valid() && v.v < m.storage_of.size() && m.storage_of[v.v] != v.v &&
+          m.type(v).elem == Elem::F64)
+        throw std::logic_error("StanLIR: contract_fma after storage sharing");
+    };
+    for (RegionId rid : reachable)
+      for (OpId oi : m.regions[rid.v].ops) {
+        const Op op = m.op(oi);
+        for (int k = 0; k < op.n_in; ++k) check_v(m.in(op, k));
+        for (int k = 0; k < op.n_out; ++k) check_v(m.out(op, k));
+      }
+  }
   // Uses of each value by the ops that reachable regions run, plus function
   // results.
   std::vector<uint32_t> uses(m.types.size(), 0);
@@ -472,8 +500,13 @@ void contract_fma_impl(Module& m, const std::vector<uint8_t>* skip_ops) {
       const Op op = m.op(oi);
       for (int k = 0; k < op.n_in; ++k) ++uses[m.in(op, k).v];
     }
-  for (const Function& f : m.functions)
-    for (ValueId r : f.results) ++uses[r.v];
+  if (fn_idx != kNone) {
+    if (fn_idx < m.functions.size())
+      for (ValueId r : m.functions[fn_idx].results) ++uses[r.v];
+  } else {
+    for (const Function& f : m.functions)
+      for (ValueId r : f.results) ++uses[r.v];
+  }
   const auto real = [&](ValueId v) { return m.type(v).elem == Elem::F64; };
   const auto is_mul = [&](const Op& op) {
     return op.kind == OpKind::Binary && op.sub == (uint16_t)BinaryOp::Mul &&
@@ -5123,9 +5156,9 @@ AdResult build_reverse_ad(Module& m, uint32_t fn_idx, AdOptions opt) {
   if (opt.contract_fma) {
     if (opt.joint && !opt.multi_sweep) {
       const std::vector<uint8_t> skip = collect_runtime_reduce_adds(m, fn_idx);
-      contract_fma_impl(m, &skip);
+      contract_fma_impl(m, &skip, fn_idx);
     } else {
-      contract_fma_impl(m, nullptr);
+      contract_fma_impl(m, nullptr, fn_idx);
     }
   }
   assert_function_valid(m, FuncId{fn_idx}, IrStage::High,
