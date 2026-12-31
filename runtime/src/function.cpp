@@ -17,6 +17,7 @@
 #include <stanli/message_sink.hpp>
 
 #include "lower_host.hpp"
+#include "mir_desugar_complex.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -614,8 +615,9 @@ stanli_function* stanli_function_new_from_mir(const char* mir_text,
     if (mir_text == nullptr || function_name == nullptr)
       throw std::runtime_error("function MIR and name must not be null");
     auto out = std::make_unique<stanli_function>();
-    out->program = std::make_shared<stanli::mir::Program>(
-        stanli::decode_program(mir_text));
+    stanli::mir::Program program = stanli::decode_program(mir_text);
+    stanli::mir::desugar_complex(program);
+    out->program = std::make_shared<stanli::mir::Program>(std::move(program));
     out->requested_name = function_name;
     // Fail at construction for a missing name. Overloads are intentionally
     // selected later, when their argument values are present.
