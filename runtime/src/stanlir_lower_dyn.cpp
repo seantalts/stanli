@@ -1841,7 +1841,12 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
         return b_.dyn_store(acc, {i}, b_.binary(BinaryOp::Div, ev, sum_exp));
       });
     } else {
-      const ValueId log_sum_exp = b_.unary(UnaryOp::Log, sum_exp);
+      // Guard mx == +Inf so log(sum_exp) (NaN from exp(+Inf - +Inf)) does not
+      // clobber finite entries x[i] - +Inf = -Inf into NaN, while preserving
+      // cancellation-free (x[i] - mx) - log(sum_exp) for large finite mx.
+      const ValueId log_sum_exp =
+          b_.select(b_.cmp(CmpOp::Eq, mx, b_.constant(INFINITY)),
+                    b_.constant(0.0), b_.unary(UnaryOp::Log, sum_exp));
       out.v = dyn_1d_loop(b_, out.v, n, [&](ValueId i, ValueId acc) {
         const ValueId shifted =
             b_.binary(BinaryOp::Sub, b_.dyn_load(x.v, {i}), mx);
