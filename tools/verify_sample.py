@@ -421,7 +421,8 @@ def record_local(model, stan, dj, exe, strict, allow_rejects=False):
                     f"CmdStan driver failed for {model} at point {point}: "
                     f"rc={proc.returncode} torn={ref_status.torn}")
             rec = ref_status.points.get(point)
-            err_cls = str(rec.get("error", "")).strip() if isinstance(rec, dict) else ""
+            raw_err = rec.get("error") if isinstance(rec, dict) else None
+            err_cls = raw_err.strip() if isinstance(raw_err, str) else ""
             if not isinstance(rec, dict) or rec.get("ok") is not False or not err_cls:
                 raise RuntimeError(
                     f"CmdStan rejection missing explicit error class for {model} "
