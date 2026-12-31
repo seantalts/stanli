@@ -1916,6 +1916,82 @@ void test_lgamma_bits() {
         }
       }
     }
+    // Run an explicitly kLgammaSortedRec-flagged vector program through both
+    // the interpreter and forced JIT, asserting native execution and bitwise
+    // forward + pullback parity across boundaries (NaN, +-Inf, negative,
+    // < 2.0, 2^53 duplicates, and the 16-step re-anchor boundary).
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    const double pinf = std::numeric_limits<double>::infinity();
+    const std::vector<std::vector<double>> e2e_cases{
+        {big, big, big, big, big + 2.0, qnan, pinf, -pinf},
+        {-2.0, -1.5, 0.0, 0.5, 1.0, 1.5, 2.0, 3.0},
+        {2.0,  3.0,  4.0,  5.0,  6.0,  7.0,  8.0,  9.0,  10.0, 11.0, 12.0,
+         13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21.0, 22.0},
+    };
+    const char* saved_jf = std::getenv("STANLI_JIT_FORCE");
+    const std::string saved_jf_s = saved_jf ? saved_jf : "";
+    for (size_t ci = 0; ci < e2e_cases.size(); ++ci) {
+      const auto& cx = e2e_cases[ci];
+      const int64_t m = (int64_t)cx.size();
+      Stmt vs_rec = block({assign("r", fun("lgamma", {var("v", kVec)}, kVec))});
+      Island rec_is =
+          lower(vs_rec, {{"v", vector_in(m)}, {"r", vector_in(m)}},
+                {{"v", cx}, {"r", std::vector<double>((size_t)m, 0.0)}}, {"r"});
+      if (!lowered("lgamma sorted rec e2e", rec_is)) continue;
+      Module& mod = const_cast<Module&>(*rec_is.res.program->module);
+      int stamped_fwd = 0, stamped_bwd = 0;
+      for (uint32_t oi = 0; oi < (uint32_t)mod.num_ops(); ++oi) {
+        const OpId id{oi};
+        const Op op = mod.op(id);
+        if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Lgamma) {
+          mod.set_op_aux(id, kLgammaSortedRec);
+          ++stamped_fwd;
+        } else if (op.kind == OpKind::AdjAccum &&
+                   (AdjMode)op.sub == AdjMode::UnaryRule &&
+                   (UnaryOp)(op.aux & 0xFFFFu) == UnaryOp::Lgamma) {
+          mod.set_op_aux(id, ((uint32_t)kLgammaSortedRec << 16) |
+                                 (uint32_t)UnaryOp::Lgamma);
+          ++stamped_bwd;
+        }
+      }
+      expect_true("lgamma sorted rec stamped fwd/bwd",
+                  stamped_fwd > 0 && stamped_bwd > 0);
+      const auto sp = rec_is.param_spans.at("v");
+      std::vector<double> in = rec_is.inputs();
+      for (int64_t k = 0; k < m; ++k)
+        in[(size_t)(sp.first + k)] = cx[(size_t)k];
+      const std::vector<double> seed((size_t)rec_is.seed_len, 1.0);
+      Engine ei = Engine::Interp, ej = Engine::Interp;
+      test_unsetenv("STANLI_JIT_FORCE");
+      const Run ri = run(rec_is, in, seed, false, &ei);
+      if (!jit_available()) continue;
+      test_setenv("STANLI_JIT_FORCE", "1");
+      const Run rj = run(rec_is, in, seed, true, &ej);
+      expect_true("lgamma sorted rec runs native", ej == Engine::Native);
+      auto same_bits = [](double a, double b) {
+        if (std::isnan(a) && std::isnan(b)) return true;
+        uint64_t ba = 0, bb = 0;
+        std::memcpy(&ba, &a, sizeof(ba));
+        std::memcpy(&bb, &b, sizeof(bb));
+        return ba == bb;
+      };
+      bool fwd_ok = ri.out.size() == rj.out.size();
+      for (size_t k = 0; fwd_ok && k < ri.out.size(); ++k)
+        fwd_ok = same_bits(ri.out[k], rj.out[k]);
+      bool bwd_ok = ri.grad.size() == rj.grad.size();
+      for (size_t k = 0; bwd_ok && k < ri.grad.size(); ++k)
+        bwd_ok = same_bits(ri.grad[k], rj.grad[k]);
+      expect_true(
+          "lgamma sorted rec JIT/interp fwd bits case " + std::to_string(ci),
+          fwd_ok);
+      expect_true(
+          "lgamma sorted rec JIT/interp bwd bits case " + std::to_string(ci),
+          bwd_ok);
+    }
+    if (saved_jf)
+      test_setenv("STANLI_JIT_FORCE", saved_jf_s.c_str());
+    else
+      test_unsetenv("STANLI_JIT_FORCE");
   }
 }
 
