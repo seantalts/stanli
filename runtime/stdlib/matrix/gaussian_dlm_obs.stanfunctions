@@ -94,11 +94,11 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, matrix V, matrix W,
     real W1 = W[1, 1];
     real acc = 0;
     // Fast subtraction-free Joseph form C = R * (V1 * Q_inv) is exact when
-    // V1 * Q_inv cannot underflow to subnormal/zero; fall back to explicit
-    // Joseph when prior variance could exceed 1e120 or V1 < 1e-100.
+    // V1 > 0 bounds Q away from zero and V1 * Q_inv cannot underflow to
+    // subnormal/zero; fall back to explicit Joseph outside that range.
     int safe_scalar = (abs(G1) <= 1.0 && C <= 1e100 && W1 <= 1e100 &&
                        C + T * W1 <= 1e120 && F1 * F1 <= 1e40 &&
-                       (V1 == 0.0 || (V1 >= 1e-100 && V1 <= 1e150)));
+                       V1 >= 1e-100 && V1 <= 1e150);
     if (safe_scalar) {
       for (t in 1:T) {
         real a = G1 * m;
@@ -528,7 +528,7 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, vector V, matrix W,
       for (j in 1:r) {
         real Fj = F[1, j];
         real vj = V[j];
-        if (!(Fj * Fj <= 1e40) || !(vj == 0.0 || (vj >= 1e-100 && vj <= 1e150)))
+        if (!(Fj * Fj <= 1e40) || !(vj >= 1e-100 && vj <= 1e150))
           safe_scalar = 0;
       }
     }

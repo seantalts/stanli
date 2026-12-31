@@ -6954,6 +6954,49 @@ void test_audit_regressions_source() {
         close(tag + " grad[0]", r.grad[0], static_cast<double>(T), 1e-10);
     }
   }
+
+  // Compensated retained-loop scalar adjoints with near-DBL_MAX cancellation
+  // (a = -0x1.8p971, b = DBL_MAX, c = -(a + b)): sequential two_sum_error_safe
+  // must preserve the finite residual (~-9.9792015476736e291 per trip) rather
+  // than losing it to overflow in (s - a).
+  {
+    const int T = 260;
+    const double a_val = -0x1.8p971;
+    const double b_val = std::numeric_limits<double>::max();
+    const double c_val = -(a_val + b_val);
+    const std::string code = R"(
+      data { int T; real a_v; real b_v; real c_v; }
+      parameters { real x; }
+      model {
+        for (t in 1:T) {
+          real p1 = a_v * x;
+          real p2 = b_v * x;
+          real p3 = c_v * x;
+          target += p1 + p2 + p3;
+        }
+      }
+    )";
+    char buf[256];
+    std::snprintf(buf, sizeof(buf),
+                  "{\"T\": %d, \"a_v\": %.17g, \"b_v\": %.17g, \"c_v\": %.17g}",
+                  T, a_val, b_val, c_val);
+    // Exact residual of (a_val + b_val + c_val) per trip:
+    // a_val + b_val rounds to DBL_MAX, so c_val = -DBL_MAX and exact sum is
+    // a_val per trip.
+    const double want_grad = static_cast<double>(T) * a_val;
+    for (int native = 0; native <= 1; ++native) {
+      if (native && !jit_available()) break;
+      const std::string tag = native ? "comp_scalar_near_max (native)"
+                                     : "comp_scalar_near_max (interp)";
+      const SourceRun r =
+          run_source("comp_scalar_near_max", code, buf, {0.0}, native != 0);
+      expect_true(tag + " runs: " + r.error, r.error.empty());
+      expect_eq(tag + " engine", r.native, native != 0);
+      expect_true(tag + " retains loop", r.loops >= 1);
+      if (r.error.empty() && !r.grad.empty())
+        close(tag + " grad[0]", r.grad[0], want_grad, 1e-12);
+    }
+  }
 }
 #endif
 
