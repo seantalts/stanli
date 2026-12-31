@@ -2784,8 +2784,9 @@ void expect_walnuts_parallel_chains() {
     bool ok_ext = true;
     for (double v : inv_m) ok_ext = ok_ext && std::isfinite(v) && v > 0.0;
     for (int c = 0; c < 2; ++c)
-      ok_ext = ok_ext && std::isfinite(wsec[(size_t)c]) && wsec[(size_t)c] >= 0.0 &&
-               std::isfinite(ssec[(size_t)c]) && ssec[(size_t)c] >= 0.0;
+      ok_ext = ok_ext && std::isfinite(wsec[(size_t)c]) &&
+               wsec[(size_t)c] >= 0.0 && std::isfinite(ssec[(size_t)c]) &&
+               ssec[(size_t)c] >= 0.0;
     for (size_t i = 0; i < (size_t)(2 * 10); ++i)
       ok_ext = ok_ext && (wstats[2 * i] == 0.0 || wstats[2 * i] == 1.0) &&
                wstats[2 * i + 1] >= 0.0 && wstats[2 * i + 1] <= 5.0;
@@ -2800,10 +2801,10 @@ void expect_walnuts_parallel_chains() {
     old_wo.warmup = 10;
     old_wo.samples = 5;
     old_wo.struct_size = offsetof(stanli_walnuts_opts, inv_metric);
-    expect_true("walnuts legacy struct_size succeeds",
-                stanli_sample_walnuts(model, &old_wo, dr.data(), st.data(),
-                                      nullptr, nullptr, nullptr, err,
-                                      sizeof err) == 0);
+    expect_true(
+        "walnuts legacy struct_size succeeds",
+        stanli_sample_walnuts(model, &old_wo, dr.data(), st.data(), nullptr,
+                              nullptr, nullptr, err, sizeof err) == 0);
   }
   stanli_model_free(model);
 

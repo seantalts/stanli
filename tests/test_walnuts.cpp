@@ -456,17 +456,18 @@ int main() {
     expect_in("diag extra count", (double)extra.extra_rows.size(), 100, 100);
     expect_in("diag inv_metric size", (double)extra.inv_metric.size(), 3, 3);
     for (size_t i = 0; i < extra.inv_metric.size(); ++i) {
-      expect_in("inv_metric positive finite " + std::to_string(i),
-                (std::isfinite(extra.inv_metric[i]) && extra.inv_metric[i] > 0.0)
-                    ? 1
-                    : 0,
-                1, 1);
+      expect_in(
+          "inv_metric positive finite " + std::to_string(i),
+          (std::isfinite(extra.inv_metric[i]) && extra.inv_metric[i] > 0.0) ? 1
+                                                                            : 0,
+          1, 1);
     }
-    expect_in("warmup_seconds >= 0",
-              (std::isfinite(extra.warmup_seconds) && extra.warmup_seconds >= 0.0)
-                  ? 1
-                  : 0,
-              1, 1);
+    expect_in(
+        "warmup_seconds >= 0",
+        (std::isfinite(extra.warmup_seconds) && extra.warmup_seconds >= 0.0)
+            ? 1
+            : 0,
+        1, 1);
     expect_in(
         "sampling_seconds >= 0",
         (std::isfinite(extra.sampling_seconds) && extra.sampling_seconds >= 0.0)
@@ -477,10 +478,10 @@ int main() {
       const auto& r = stats.rows[s];
       expect_in("accept_stat in [0,1]", r[1], 0.0, 1.0);
       expect_in("treedepth in [0,max_depth]", r[3], 0.0, cfg.max_depth);
-      expect_in("n_leapfrog >= 1", r[4] >= 1.0 && std::isfinite(r[4]) ? 1 : 0, 1,
+      expect_in("n_leapfrog >= 1", r[4] >= 1.0 && std::isfinite(r[4]) ? 1 : 0,
+                1, 1);
+      expect_in("divergent in {0,1}", (r[5] == 0.0 || r[5] == 1.0) ? 1 : 0, 1,
                 1);
-      expect_in("divergent in {0,1}",
-                (r[5] == 0.0 || r[5] == 1.0) ? 1 : 0, 1, 1);
       expect_in("energy finite", std::isfinite(r[6]) ? 1 : 0, 1, 1);
       const auto& er = extra.extra_rows[s];
       expect_in("rev_fail in {0,1}", (er[0] == 0.0 || er[0] == 1.0) ? 1 : 0, 1,

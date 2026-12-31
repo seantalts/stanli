@@ -2629,8 +2629,8 @@ SEXP stanli_r_walnuts(SEXP m, SEXP optlist, SEXP inits, SEXP keep_cols) {
       PROTECT(transpose_draws_3d_buf(raw_buf, nchain, samples, n, NULL, n));
   SEXP values[7] = {draws,          sampler,          raw,       seconds,
                     warmup_seconds, sampling_seconds, inv_metric};
-  const char* names[] = {"draws",          "sampler",          "unconstrained",
-                         "seconds",        "warmup_seconds",   "sampling_seconds",
+  const char* names[] = {"draws",     "sampler",        "unconstrained",
+                         "seconds",   "warmup_seconds", "sampling_seconds",
                          "inv_metric"};
   SEXP out = named_list(7, names, values);
   UNPROTECT(7);

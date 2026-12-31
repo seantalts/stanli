@@ -1083,7 +1083,7 @@ typedef struct {
   double* inv_metric;       /* chains * n_unconstrained diagonal, or null */
   double* warmup_seconds;   /* chains, or null */
   double* sampling_seconds; /* chains, or null */
-  double* walnuts_stats;    /* chains * samples * 2: rev_fail__, max_halvings__ */
+  double* walnuts_stats; /* chains * samples * 2: rev_fail__, max_halvings__ */
 } stanli_walnuts_opts;
 void stanli_walnuts_opts_init(stanli_walnuts_opts* o);
 int stanli_sample_walnuts(stanli_model* m, const stanli_walnuts_opts* opts,

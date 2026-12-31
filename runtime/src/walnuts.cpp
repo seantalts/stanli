@@ -249,13 +249,13 @@ std::vector<std::vector<double>> run_walnuts(Executor& ex,
 
   if (cfg.retain_draws) draws.reserve((size_t)cfg.samples);
   int64_t eval_count = 0;
-  CollectHandler handler{&draws,        cfg.retain_draws, stats,
-                         extra,         &observe,         &progress,
-                         &cfg.on_stored, &stopped};
+  CollectHandler handler{&draws,   cfg.retain_draws, stats,          extra,
+                         &observe, &progress,        &cfg.on_stored, &stopped};
   handler.eval_count = &eval_count;
   handler.max_depth = cfg.max_depth;
-  ExecLogpGrad logp_grad{&ex,      cfg.stop,           cfg.poll ? &throttle : nullptr,
-                         &stopped, &handler.fatal,     &eval_count};
+  ExecLogpGrad logp_grad{
+      &ex,      cfg.stop,       cfg.poll ? &throttle : nullptr,
+      &stopped, &handler.fatal, &eval_count};
 
   // Stan's find_reasonable_epsilon, on the unit metric: one leapfrog step
   // from the init, double or halve until the Hamiltonian error crosses

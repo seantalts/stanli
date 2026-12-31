@@ -999,10 +999,9 @@ void test_walnuts_exception_and_diagnose_regressions() {
           fd.max_treedepth_by_chain.size() == 2 &&
               fd.max_treedepth_by_chain[0] >= 0 &&
               fd.max_treedepth_by_chain[1] >= 0);
-    check("WALNUTS ebfmi finite",
-          fd.ebfmi_by_chain.size() == 2 &&
-              std::isfinite(fd.ebfmi_by_chain[0]) &&
-              std::isfinite(fd.ebfmi_by_chain[1]));
+    check("WALNUTS ebfmi finite", fd.ebfmi_by_chain.size() == 2 &&
+                                      std::isfinite(fd.ebfmi_by_chain[0]) &&
+                                      std::isfinite(fd.ebfmi_by_chain[1]));
     const auto rep = stanli::diagnostic_report(fd);
     check("WALNUTS report divergent available",
           rep.text.find("Divergent transition counts are unavailable.") ==
