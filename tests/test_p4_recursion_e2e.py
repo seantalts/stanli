@@ -62,6 +62,22 @@ def run_stan(
         return oks, combined
 
 
+def eval_point_0(variant: int) -> float:
+    """Coordinate 0 of stanli_check evaluation point `variant` (check_protocol.hpp)."""
+    if variant == 1:
+        return -0.04
+    if variant == 2:
+        return 0.0
+    if variant in (3, 4):
+        z = 0x9E3779B97F4A7C15
+        z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & ((1 << 64) - 1)
+        z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & ((1 << 64) - 1)
+        z ^= z >> 31
+        u = (z >> 11) * (2.0**-53)
+        return (-1.5 + 3.0 * u) if variant == 3 else (0.1 + 0.8 * u)
+    return 0.1
+
+
 def check_parity(
     sc: pathlib.Path,
     name: str,
@@ -77,11 +93,13 @@ def check_parity(
     if ok_i != ok_j:
         raise AssertionError(f"{name}: interp != JIT\n  interp: {ok_i}\n  jit:    {ok_j}")
     if want_fn is not None:
-        for li in ok_i:
+        pt_ids = [int(p.strip()) for p in pts.split(",") if p.strip()]
+        for pt_id, li in zip(pt_ids, ok_i):
             vals = [float(x) for x in li.split()[1:]]
-            want = want_fn(vals)
+            x_val = eval_point_0(pt_id)
+            want = want_fn(x_val, vals)
             if not want:
-                raise AssertionError(f"{name}: oracle mismatch on {vals}")
+                raise AssertionError(f"{name}: oracle mismatch at pt {pt_id} (x={x_val}): {vals}")
     print(f"PASS {name} ({len(ok_i)} pts, interp==jit)")
 
 
@@ -121,8 +139,10 @@ model {
             f"direct_rec_{d}",
             direct_code,
             f'{{"depth": {d}}}',
-            want_fn=lambda v, wg=want_g: math.isclose(v[1], wg, rel_tol=1e-9, abs_tol=1e-9)
-            and math.isclose(v[0] / wg, v[0] / wg, rel_tol=1e-12),
+            want_fn=lambda x, v, wg=want_g: math.isclose(
+                v[0], x * wg, rel_tol=1e-9, abs_tol=1e-9
+            )
+            and math.isclose(v[1], wg, rel_tol=1e-9, abs_tol=1e-9),
         )
 
     # 2. Mutual recursion f_lp <-> g_lp with target += (lp_prefix non-double-count).
@@ -149,13 +169,16 @@ model {
   target += s;
 }
 """
-    # depth=200: 101 f-calls (w=1), 100 g-calls (w=2) => 301*x from target += and 301*x from return = 602*x.
+    # depth=200: 101 f-calls (w=1), 100 g-calls (w=2) => 301*x from target += and 301*x from return = 602*x, plus 10.
     check_parity(
         sc,
         "mutual_rec_lp_200",
         mutual_code,
         '{"depth": 200}',
-        want_fn=lambda v: math.isclose(v[1], 602.0, rel_tol=1e-10, abs_tol=1e-10),
+        want_fn=lambda x, v: math.isclose(
+            v[0], 10.0 + 602.0 * x, rel_tol=1e-10, abs_tol=1e-10
+        )
+        and math.isclose(v[1], 602.0, rel_tol=1e-10, abs_tol=1e-10),
     )
 
     # 3. Recursive UDF with dynamic vector[m] argument (kDyn).
@@ -178,12 +201,16 @@ model {
   target += sum_rec(m, v);
 }
 """
+    # sum_{i=1}^{120} (x + 0.5*i) = 120*x + 3630.
     check_parity(
         sc,
         "dyn_vec_rec_120",
         dyn_code,
         '{"N": 120}',
-        want_fn=lambda v: math.isclose(v[1], 120.0, rel_tol=1e-10, abs_tol=1e-10),
+        want_fn=lambda x, v: math.isclose(
+            v[0], 120.0 * x + 3630.0, rel_tol=1e-10, abs_tol=1e-10
+        )
+        and math.isclose(v[1], 120.0, rel_tol=1e-10, abs_tol=1e-10),
     )
 
     # 4. reject() at depth 500 -> clean unwind & expected message.
@@ -256,8 +283,68 @@ model {
         "target_rec_lp_5",
         target_code,
         "{}",
-        want_fn=lambda v: math.isclose(v[1], 14.0, rel_tol=1e-10, abs_tol=1e-10),
+        want_fn=lambda x, v: math.isclose(
+            v[0], 14.0 * x, rel_tol=1e-10, abs_tol=1e-10
+        )
+        and math.isclose(v[1], 14.0, rel_tol=1e-10, abs_tol=1e-10),
     )
+
+    # 7. Multi-eval recovery: valid (pt 0, x=0.1) -> reject (pt 1, x=-0.04) -> valid (pt 4, x>0).
+    recover_code = """
+functions {
+  real cond_rec(int n, real x) {
+    if (n <= 0) {
+      if (x < 0.0)
+        reject("negative x at bottom");
+      return x;
+    }
+    return x + cond_rec(n - 1, x);
+  }
+}
+parameters { real x; }
+model {
+  target += cond_rec(50, x);
+}
+"""
+    with tempfile.TemporaryDirectory(prefix="p4scc_recover_") as td:
+        sp = pathlib.Path(td) / "recover.stan"
+        dp = pathlib.Path(td) / "recover.json"
+        sp.write_text(recover_code)
+        dp.write_text("{}")
+        outputs = []
+        for jit in (False, True):
+            env = dict(os.environ, STANLI_VERIFY_IR="1")
+            if jit:
+                env.pop("STANLI_DISABLE_JIT", None)
+                env["STANLI_JIT_FORCE"] = "1"
+            else:
+                env["STANLI_DISABLE_JIT"] = "1"
+                env.pop("STANLI_JIT_FORCE", None)
+            r = subprocess.run(
+                [str(sc), str(sp), str(dp), "--points", "0,1,4"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            lines = [
+                ln for ln in r.stdout.splitlines()
+                if ln.startswith("OK ") or ln.startswith("EVAL_FAIL")
+            ]
+            assert len(lines) == 3, (
+                f"recover (jit={int(jit)}): expected 3 point results, got:\n"
+                f"{r.stdout}\n{r.stderr}"
+            )
+            assert lines[0].startswith("OK "), lines
+            assert lines[1].startswith("EVAL_FAIL") and "negative x at bottom" in lines[1], lines
+            assert lines[2].startswith("OK "), lines
+            for pt_id, ln in ((0, lines[0]), (4, lines[2])):
+                vals = [float(t) for t in ln.split()[1:]]
+                x_val = eval_point_0(pt_id)
+                assert math.isclose(vals[0], 51.0 * x_val, rel_tol=1e-10, abs_tol=1e-10), (pt_id, x_val, vals)
+                assert math.isclose(vals[1], 51.0, rel_tol=1e-10, abs_tol=1e-10), (pt_id, x_val, vals)
+            outputs.append(lines)
+        assert outputs[0] == outputs[1], f"recover interp != jit: {outputs}"
+    print("PASS valid_reject_valid_recovery (interp==jit)")
 
     print("ALL P4-SCC STAN E2E TESTS PASSED!")
     return 0

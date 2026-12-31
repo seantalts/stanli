@@ -133,9 +133,8 @@ Eval eval_interp(const ir::StanLirProgram& prog,
   return out;
 }
 
-Eval eval_jit(const ir::StanLirProgram& prog, const std::vector<double>& params,
-              const std::string& label, bool* ran_jit = nullptr) {
-  ir::InterpRunner runner(*prog.module, prog.ad, prog.plain_fn);
+std::shared_ptr<const ir::JitRunner> compile_jit(const ir::StanLirProgram& prog,
+                                                 const std::string& label) {
   ir::JitPolicy policy;
   policy.mode = ir::JitMode::Force;
   policy.count_runs = true;
@@ -146,6 +145,13 @@ Eval eval_jit(const ir::StanLirProgram& prog, const std::vector<double>& params,
   auto jit = ir::JitRunner::compile(*prog.module, e, policy, label);
   if (!jit || !jit->compiled())
     throw std::runtime_error("JIT compile failed for " + label);
+  return jit;
+}
+
+Eval eval_jit(const ir::StanLirProgram& prog, const std::vector<double>& params,
+              const std::string& label, bool* ran_jit = nullptr) {
+  auto jit = compile_jit(prog, label);
+  ir::InterpRunner runner(*prog.module, prog.ad, prog.plain_fn);
   runner.set_jit(jit);
   Eval out;
   out.grad.assign(params.size(), 0.0);
@@ -495,9 +501,22 @@ void run_throws(const std::string& name, const std::string& src,
     return;
   }
   if (ir::jit_available()) {
+    // Compile JIT outside the runtime-throw try block so a JIT compilation
+    // failure can never masquerade as an expected semantic OOB/rejection.
+    std::shared_ptr<const ir::JitRunner> jit;
+    try {
+      jit = compile_jit(*cm.program.program, name);
+    } catch (const std::exception& e) {
+      record(name, Outcome::EvalError, e.what());
+      return;
+    }
+    ir::InterpRunner runner(*cm.program.program->module, cm.program.program->ad,
+                            cm.program.program->plain_fn);
+    runner.set_jit(jit);
     bool jit_threw = false;
     try {
-      (void)eval_jit(*cm.program.program, p, name);
+      std::vector<double> grad(p.size(), 0.0);
+      (void)runner.gradient(p.data(), 1.0, grad.data());
     } catch (const std::exception&) {
       jit_threw = true;
     }

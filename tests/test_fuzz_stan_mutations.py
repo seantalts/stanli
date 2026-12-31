@@ -129,6 +129,44 @@ class TestFuzzStanMutations(unittest.TestCase):
             fsm.fd_check_pair(-4081.5, 0.0, 0.0, lp_abs=4.5e17, eps=1e-6),
             (True, True),
         )
+        # Non-finite AD (NaN or +/-Inf) with finite, consistent FD MUST fail.
+        self.assertEqual(fsm.fd_check_pair(float("nan"), 0.5, 0.5000001), (False, False))
+        self.assertEqual(fsm.fd_check_pair(float("inf"), -0.5, -0.5), (False, False))
+        # Non-finite AD at a kink (inconsistent FD) still skips cleanly.
+        self.assertEqual(fsm.fd_check_pair(float("nan"), 10.0, 20.0), (True, True))
+
+    def test_check_fd_fails_on_nan_gradient_with_finite_smooth_lp(self):
+        # Stub C library where lp(x) = x^2 (smooth, finite FD = 2x) but AD returns NaN.
+        class _FakeLib:
+            def stanli_model_new_with_opts(self, mir, data, opts, err, err_len):
+                return 1
+
+            def stanli_model_free(self, m):
+                pass
+
+            def stanli_n_unconstrained(self, m):
+                return 1
+
+            def stanli_grad(self, m, buf, propto, lp_ref, grad_buf, err, err_len):
+                x = float(buf[0])
+                lp_ref._obj.value = x * x
+                if grad_buf is not None:
+                    grad_buf[0] = float("nan")
+                return 0
+
+            def stanli_log_prob(self, m, buf, propto, lp_ref, err, err_len):
+                x = float(buf[0])
+                lp_ref._obj.value = x * x
+                return 0
+
+        fl = object.__new__(fsm.StanliLib)
+        fl.lib = _FakeLib()
+        ok, err, checked = fl.check_model_fd("nan_grad", "mir", "{}", seed=1, n_points=1)
+        self.assertFalse(ok)
+        self.assertIsNotNone(err)
+        self.assertIn("FD mismatch", err)
+        self.assertIn("ad=nan", err)
+        self.assertEqual(checked, 0)
 
     def test_emit_only_cli(self):
         with tempfile.TemporaryDirectory() as tmp:

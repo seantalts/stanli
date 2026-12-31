@@ -164,7 +164,7 @@ POINTS = "0,1,2,3,4"
 SWITCHES = ("STANLI_DISABLE_JIT", "STANLI_JIT_FORCE", "STANLI_JIT_STATS",
             "STANLI_JIT_SYNC")
 SUMMARY = re.compile(r"stanli_jit summary: compiled=(\d+) fallback=(\d+) "
-                     r"jit_runs=\d+ interp_runs=(\d+)")
+                     r"jit_runs=(\d+) interp_runs=(\d+)")
 FALLBACK = re.compile(r"stanli_jit: stanlir island fallback=(\w+)")
 TIMEOUT = 900
 
@@ -271,14 +271,20 @@ def compare_pair(case, expected, jit, jit_status, interp, interp_status):
         why = fail_msg if fail_msg is not None else (
             interp.stderr.strip()[-160:] or "-")
         return [f"{at}: exit {interp.returncode}: {why}"]
+    if (interp_status.torn or jit_status.torn
+            or not (interp_status.compile or {}).get("ok")
+            or not interp_status.points):
+        return [f"{at}: empty or torn status record on exit 0"]
     problems = []
     stats = SUMMARY.search(jit.stderr)
     if not stats:
         return [f"{at}: the forced run printed no JIT summary"]
-    compiled, fallbacks, interp_runs = (int(x) for x in stats.groups())
+    compiled, fallbacks, jit_runs, interp_runs = (int(x) for x in stats.groups())
     reasons = sorted(set(FALLBACK.findall(jit.stderr)))
     if compiled == 0:
         problems.append(f"{at}: nothing compiled, so nothing was compared")
+    if jit_runs <= 0:
+        problems.append(f"{at}: jit_runs={jit_runs}, so no native runs executed")
     if fallbacks:
         problems.append(f"{at}: {fallbacks} programs fell back to the "
                         f"interpreter ({', '.join(reasons)})")

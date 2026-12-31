@@ -5149,12 +5149,10 @@ void test_memo_distinct_loop_ops() {
       bool ran0 = false, ran1 = false;
       auto c0 = compile(before, native, &ran0);
       auto c1 = compile(after, native, &ran1);
-#if defined(STANLI_ENABLE_JIT)
-      if (native) {
+      if (native && jit_available()) {
         expect_true(std::string(label) + " before jit ran", ran0);
         expect_true(std::string(label) + " after jit ran", ran1);
       }
-#endif
       const Outcome o0 = evaluate(*c0, x);
       const Outcome o1 = evaluate(*c1, x);
       expect_match(std::string(label) + (native ? " jit lp" : " interp lp"),
@@ -5396,9 +5394,7 @@ void test_memo_distinct_loop_ops() {
   for (bool native : {false, true}) {
     bool ran = false;
     auto c1 = compile(comp_after, native, &ran);
-#if defined(STANLI_ENABLE_JIT)
-    if (native) expect_true("comp after jit ran", ran);
-#endif
+    if (native && jit_available()) expect_true("comp after jit ran", ran);
     const Outcome o1 = evaluate(*c1, {1.0});
     expect_match(native ? "comp jit grad" : "comp interp grad", o1.grad.at(0),
                  0.25, 1e-12);

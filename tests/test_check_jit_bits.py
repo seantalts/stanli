@@ -125,5 +125,38 @@ class EmptySelection(unittest.TestCase):
             self.assertIn("empty model selection", str(ctx.exception))
 
 
+class ComparePair(unittest.TestCase):
+    def test_requires_positive_jit_runs_and_nonempty_status(self):
+        import check_status
+        expected = {"rejected": {}, "drift": {}}
+        ok_status = check_status.CheckStatus(
+            compile={"record": "compile", "ok": True},
+            points={0: {"record": "point", "point": 0, "ok": True, "lp_grad": ["-1", "0"]}},
+        )
+        empty_status = check_status.CheckStatus(compile=None, points={})
+        jit_zero = subprocess.CompletedProcess(
+            [], 0, "", "stanli_jit summary: compiled=1 fallback=0 jit_runs=0 interp_runs=0\n"
+        )
+        jit_ok = subprocess.CompletedProcess(
+            [], 0, "", "stanli_jit summary: compiled=1 fallback=0 jit_runs=5 interp_runs=0\n"
+        )
+        interp = subprocess.CompletedProcess([], 0, "", "")
+
+        probs_zero = check_jit_bits.compare_pair(
+            Case(), expected, jit_zero, ok_status, interp, ok_status
+        )
+        self.assertTrue(any("jit_runs=0" in p for p in probs_zero), probs_zero)
+
+        probs_empty = check_jit_bits.compare_pair(
+            Case(), expected, jit_ok, empty_status, interp, empty_status
+        )
+        self.assertTrue(any("empty or torn" in p for p in probs_empty), probs_empty)
+
+        self.assertEqual(
+            check_jit_bits.compare_pair(Case(), expected, jit_ok, ok_status, interp, ok_status),
+            [],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
