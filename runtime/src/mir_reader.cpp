@@ -2,6 +2,7 @@
 #include <stanli/function_registry.hpp>
 #include <stanli/mir.hpp>
 
+#include "mir_builtin_tuples.hpp"
 #include "mir_reader_internal.hpp"
 #include "mir_tuples.hpp"
 
@@ -572,24 +573,8 @@ void validate_expression(const Expr& e, const Bindings& bindings,
 // The number of values a supported library function returning a tuple
 // returns. Lowering refuses the others.
 std::optional<size_t> library_results(const std::string& name) {
-  struct Entry {
-    const char* name;
-    size_t count;
-  };
-  static constexpr Entry kResults[] = {
-      {"qr", 2},
-      {"qr_thin", 2},
-      {"eigendecompose_sym", 2},
-      {"eigendecompose", 2},
-      {"complex_schur_decompose", 2},
-      {"svd", 3},
-      {"csr_extract", 3},
-      {"generate_laplace_options", 6},
-      {"laplace_latent_solve", 2},
-      {"laplace_latent_solve_tol", 2},
-  };
-  for (const Entry& e : kResults)
-    if (name == e.name) return e.count;
+  if (const auto* spec = mir::find_builtin_tuple(name))
+    return spec->result_count;
   return std::nullopt;
 }
 

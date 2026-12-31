@@ -1,5 +1,6 @@
 #include "mir_desugar_complex.hpp"
 
+#include "mir_builtin_tuples.hpp"
 #include "mir_reader_internal.hpp"
 #include "mir_tuples.hpp"
 
@@ -1586,14 +1587,16 @@ class Desugarer {
         if (r.rhs.fn_lib == Expr::Lib::UserDefined) {
           r.rhs.args = expand_expr_list(s.rhs.args, out);
           r.rhs.fn_overload = remapped_overload(s.rhs.name, s.rhs.fn_overload);
-        } else if (r.rhs.fn_lib == Expr::Lib::StanLib &&
-                   r.rhs.args.size() == 1 &&
-                   (r.rhs.name == "complex_schur_decompose" ||
-                    r.rhs.name == "eigendecompose" ||
-                    (r.rhs.name == "eigendecompose_sym" &&
-                     is_complex_expr(r.rhs.args[0])))) {
-          if (targets.size() != 4)
-            throw CompileError(r.rhs.name + ": expected 2 complex outputs");
+        } else if (const auto* tspec = mir::find_builtin_tuple(r.rhs.name);
+                   r.rhs.fn_lib == Expr::Lib::StanLib &&
+                   r.rhs.args.size() == 1 && tspec &&
+                   tspec->complex_output_mask != 0 && r.rhs.name != "svd" &&
+                   (r.rhs.name != "eigendecompose_sym" ||
+                    is_complex_expr(r.rhs.args[0]))) {
+          if (targets.size() != tspec->result_count * 2)
+            throw CompileError(r.rhs.name + ": expected " +
+                               std::to_string(tspec->result_count) +
+                               " complex outputs");
           const int kind = r.rhs.name == "complex_schur_decompose"
                                ? 3
                                : (r.rhs.name == "eigendecompose" ? 4 : 5);
