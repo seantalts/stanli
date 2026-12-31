@@ -332,6 +332,9 @@ AlgorithmResult run_pathfinder_paths(Executor& ex, const AlgorithmHost& host,
   double khat = std::numeric_limits<double>::quiet_NaN();
   int best_iter = -1;
   double best_elbo = std::numeric_limits<double>::quiet_NaN();
+  detail::RowCollector raw_rows(3);  // lp_approx__, lp__, path__
+  raw_rows.set_columns(ncols);
+  size_t raw_succeeded = 0;
 
   const auto constrain_into = [&](stan::rng_t& rng_local,
                                   const Eigen::VectorXd& u, double* dst) {
@@ -354,68 +357,77 @@ AlgorithmResult run_pathfinder_paths(Executor& ex, const AlgorithmHost& host,
         cur.best_iter = sel_iter;
         cur.best_elbo = sel_elbo;
       };
+      detail::RowCollector path_rows(3);
+      path_rows.set_columns(ncols);
+      if (!do_psis) {
+        ph.on_draw = [&](double lp_approx, double lp, double path_id,
+                         const double* row) {
+          if (host.poll && host.poll()) throw detail::Interrupted{};
+          const double lead[3] = {lp_approx, lp, path_id};
+          path_rows.push(lead, row, ncols);
+        };
+      }
       const int rc = detail::run_pathfinder_single(
           ex, ph, cfg.inits, cfg.seed, cur.stride_id, cfg.init_radius,
           cfg.history_size, cfg.init_alpha, cfg.tol_obj, cfg.tol_rel_obj,
           cfg.tol_grad, cfg.tol_rel_grad, cfg.tol_param, cfg.max_lbfgs_iters,
           cfg.num_elbo_draws, cfg.num_draws, /*save_iterations=*/false, logger,
-          cfg.calculate_lp, cfg.refresh, &cur.est);
+          cfg.calculate_lp, cfg.refresh, do_psis ? &cur.est : nullptr);
       if (rc != stan::services::error_codes::OK) {
         logger.error("Pathfinder iteration: " + std::to_string(iter) +
                      " failed.");
         continue;
       }
-      succeeded.push_back(std::move(cur));
+      if (!do_psis) {
+        for (size_t i = 0; i < path_rows.rows(); ++i) {
+          const double lead[3] = {path_rows.lead(i, 0), path_rows.lead(i, 1),
+                                  path_rows.lead(i, 2)};
+          const double* row =
+              ncols > 0 ? path_rows.values().data() + i * ncols : nullptr;
+          raw_rows.push(lead, row, ncols);
+        }
+        if (best_iter < 0 || cur.best_elbo > best_elbo) {
+          best_iter = cur.best_iter;
+          best_elbo = cur.best_elbo;
+        }
+        ++raw_succeeded;
+      } else {
+        succeeded.push_back(std::move(cur));
+      }
     }
     if (host.poll && host.poll()) throw detail::Interrupted{};
-    if (succeeded.empty()) {
+    const size_t n_ok = do_psis ? succeeded.size() : raw_succeeded;
+    if (n_ok == 0) {
       logger.error("No pathfinders ran successfully.");
       return stan::services::error_codes::SOFTWARE;
     }
-    if (succeeded.size() < (size_t)cfg.num_paths) {
-      logger.warn("Only " + std::to_string(succeeded.size()) + " of the " +
+    if (n_ok < (size_t)cfg.num_paths) {
+      logger.warn("Only " + std::to_string(n_ok) + " of the " +
                   std::to_string(cfg.num_paths) + " pathfinders succeeded.");
+    }
+    if (!do_psis) {
+      const size_t total = raw_rows.rows();
+      out.lp_approx.resize(total);
+      out.lp.resize(total);
+      out.path.resize(total);
+      std::vector<double> ratios(total);
+      for (size_t i = 0; i < total; ++i) {
+        out.lp_approx[i] = raw_rows.lead(i, 0);
+        out.lp[i] = raw_rows.lead(i, 1);
+        out.path[i] = raw_rows.lead(i, 2);
+        ratios[i] = out.lp[i] - out.lp_approx[i];
+      }
+      khat = pareto_khat(std::move(ratios));
+      out.n_columns = (int64_t)ncols;
+      out.n_rows = (int64_t)total;
+      out.values = std::move(raw_rows.values());
+      return stan::services::error_codes::OK;
     }
     for (const auto& pd : succeeded) {
       if (best_iter < 0 || pd.best_elbo > best_elbo) {
         best_iter = pd.best_iter;
         best_elbo = pd.best_elbo;
       }
-    }
-
-    if (!do_psis) {
-      size_t total = 0;
-      for (const auto& pd : succeeded)
-        total += (size_t)pd.est.repeat_draws.cols();
-      out.lp_approx.resize(total);
-      out.lp.resize(total);
-      out.path.resize(total);
-      out.values.resize(total * ncols);
-      std::vector<double> ratios;
-      ratios.reserve(total);
-      size_t row_idx = 0;
-      for (const auto& pd : succeeded) {
-        stan::rng_t local_rng =
-            stan::services::util::create_rng(cfg.seed, pd.stride_id);
-        const Eigen::Index n_draws = pd.est.repeat_draws.cols();
-        for (Eigen::Index j = 0; j < n_draws; ++j) {
-          if (host.poll && host.poll()) throw detail::Interrupted{};
-          const double lpa = pd.est.lp_mat(j, 0);
-          const double lp = pd.est.lp_mat(j, 1);
-          out.lp_approx[row_idx] = lpa;
-          out.lp[row_idx] = lp;
-          out.path[row_idx] = static_cast<double>(pd.stride_id);
-          Eigen::VectorXd u = pd.est.repeat_draws.col(j);
-          if (ncols > 0)
-            constrain_into(local_rng, u, out.values.data() + row_idx * ncols);
-          ratios.push_back(lp - lpa);
-          ++row_idx;
-        }
-      }
-      khat = pareto_khat(std::move(ratios));
-      out.n_columns = (int64_t)ncols;
-      out.n_rows = (int64_t)total;
-      return stan::services::error_codes::OK;
     }
 
     // Flatten fresh unconstrained draws across successful paths and apply PSIS.

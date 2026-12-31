@@ -245,9 +245,10 @@ static void test_pathfinder_single_only() {
   expect("multi-path no-psis runs: " + mp_raw.message,
          mp_raw.return_code == 0 && mp_raw.rows() == 4 * 300);
 
-  // calculate_lp = false skips PSIS resampling even when psis_resample = true,
-  // and verifies fresh proposal draws (all lp values are NaN, none reused from
-  // the ELBO batch).
+  // calculate_lp = false skips PSIS resampling even when psis_resample = true
+  // and routes through ordinary single-path emission (retaining num_elbo_draws
+  // finite-lp draws per path and emitting NaN lp for the remaining fresh
+  // draws).
   cfg.psis_resample = true;
   cfg.calculate_lp = false;
   cfg.num_draws = 15;
@@ -258,10 +259,97 @@ static void test_pathfinder_single_only() {
       run_pathfinder_paths(ex.executor(), host, cfg);
   expect("multi-path calculate_lp=false runs: " + mp_nolp.message,
          mp_nolp.return_code == 0 && mp_nolp.rows() == 4 * 15);
-  bool all_lp_nan = true;
-  for (double v : mp_nolp.lp) all_lp_nan = all_lp_nan && std::isnan(v);
-  expect("multi-path fresh proposal batch has NaN lp when calculate_lp=false",
-         all_lp_nan);
+  int finite_lp = 0;
+  int nan_lp = 0;
+  for (double v : mp_nolp.lp) {
+    if (std::isfinite(v))
+      ++finite_lp;
+    else if (std::isnan(v))
+      ++nan_lp;
+  }
+  expect("multi-path calculate_lp=false retains ELBO draws and emits NaN extra",
+         finite_lp == 4 * 5 && nan_lp == 4 * 10);
+
+  // num_draws <= num_elbo_draws emits only retained ELBO draws.
+  cfg.num_draws = 5;
+  cfg.num_elbo_draws = 10;
+  const AlgorithmResult mp_le = run_pathfinder_paths(ex.executor(), host, cfg);
+  bool le_all_finite = true;
+  for (double v : mp_le.lp) le_all_finite = le_all_finite && std::isfinite(v);
+  expect("multi-path num_draws <= num_elbo_draws runs with finite lp",
+         mp_le.return_code == 0 && mp_le.rows() == 4 * 5 && le_all_finite);
+
+  // Stochastic GQ duplicate reuse: oversample draws so duplicate picks occur,
+  // verify duplicate (path, lp_approx, lp) picks reuse the cached row without
+  // re-consuming the GQ RNG stream.
+  {
+    int gq_calls = 0;
+    AlgorithmHost gq_host;
+    gq_host.names = {"gq_draw"};
+    gq_host.row = [&](const double*, double* out_row, WaRng& rng) {
+      ++gq_calls;
+      out_row[0] = stan::math::normal_rng(0.0, 1.0, rng.gen());
+    };
+    PathfinderRunConfig gcfg;
+    gcfg.seed = 123;
+    gcfg.num_paths = 2;
+    gcfg.num_draws = 5;
+    gcfg.num_elbo_draws = 5;
+    gcfg.psis_resample = true;
+    gcfg.calculate_lp = true;
+    gcfg.num_psis_draws = 40;
+    const AlgorithmResult gr =
+        run_pathfinder_paths(ex.executor(), gq_host, gcfg);
+    bool dup_consistent = true;
+    int dup_pairs = 0;
+    for (size_t i = 0; i < gr.rows(); ++i) {
+      for (size_t j = i + 1; j < gr.rows(); ++j) {
+        if (gr.path[i] == gr.path[j] && gr.lp_approx[i] == gr.lp_approx[j] &&
+            gr.lp[i] == gr.lp[j]) {
+          ++dup_pairs;
+          dup_consistent = dup_consistent && (gr.values[i] == gr.values[j]);
+        }
+      }
+    }
+    expect("multi-path stochastic GQ duplicate reuse",
+           gr.return_code == 0 && gr.rows() == 40 && dup_pairs > 0 &&
+               dup_consistent && gq_calls <= 2 * 5);
+  }
+
+  // 0-parameter model refuses cleanly (no crash or undefined behavior).
+  {
+    DataMap np_data =
+        DataMap::from_json(slurp("tests/fixtures/alg_noparam.json"));
+    CompiledModel np_cm =
+        compile_model(slurp("tests/fixtures/alg_noparam.mir"), np_data);
+    Executor np_ex(std::move(np_cm.program));
+    PathfinderRunConfig zcfg;
+    zcfg.seed = 11;
+    zcfg.num_paths = 2;
+    zcfg.num_draws = 5;
+    zcfg.num_psis_draws = 5;
+    const AlgorithmResult zr = run_pathfinder_paths(np_ex, host, zcfg);
+    expect("multi-path 0-parameter model refuses cleanly",
+           zr.return_code != 0 && zr.rows() == 0);
+  }
+
+  // Original stride_id preserved in path__ (chain_id + iter offset).
+  {
+    PathfinderRunConfig pcfg;
+    pcfg.seed = 77;
+    pcfg.chain_id = 10;
+    pcfg.num_paths = 3;
+    pcfg.num_draws = 5;
+    pcfg.num_elbo_draws = 5;
+    pcfg.psis_resample = false;
+    pcfg.calculate_lp = false;
+    const AlgorithmResult pr = run_pathfinder_paths(ex.executor(), host, pcfg);
+    bool ids_ok = true;
+    for (double pid : pr.path)
+      ids_ok = ids_ok && (pid == 10.0 || pid == 11.0 || pid == 12.0);
+    expect("multi-path stride_id preserves chain_id + iter offset",
+           pr.return_code == 0 && ids_ok && pr.rows() == 3 * 5);
+  }
 
   // All-paths-failed returns nonzero error (starting directly at the mode).
   cfg.calculate_lp = true;
