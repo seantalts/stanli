@@ -750,6 +750,119 @@ void test_r1_regressions() {
   std::printf("PASS test_r1_regressions\n");
 }
 
+void test_r2_regressions() {
+  // 1. P1 #1: CallUdfMode::ReadTarget reads cumulative lp_prefix + lp + lp_comp
+  //    inside recursive _lp activations without double-counting!
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t ufn = b.begin_function(FunctionRole::LogProb);
+    m.functions[ufn].callable_udf = true;
+    const ValueId pn = b.param(Type::scalar(Elem::I32), false, false);
+    const ValueId px = b.param(Type::scalar(Elem::F64), true, true);
+    b.target_add(px);
+    const ValueId cur_t = b.new_value(Type::scalar(Elem::F64));
+    b.emit(OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::ReadTarget), {},
+           {cur_t}, 0, 0, kEffect);
+    const ValueId out = b.if_else(
+        b.cmp(CmpOp::Le, pn, b.constant_i32(0)),
+        [&]() -> std::vector<ValueId> { return {cur_t}; },
+        [&]() -> std::vector<ValueId> {
+          return {emit_call_udf(
+              b, ufn, {b.binary(BinaryOp::ISub, pn, b.constant_i32(1)), px},
+              {Type::scalar()}, kCallUdfLp)};
+        })[0];
+    b.set_results({out});
+
+    const uint32_t mfn = b.begin_function(FunctionRole::LogProb);
+    const ValueId mn = b.param(Type::scalar(Elem::I32), false, false);
+    const ValueId mx = b.param(Type::scalar(Elem::F64), true, true);
+    b.target_add(b.constant(10.0));  // caller prefix
+    const ValueId observed =
+        emit_call_udf(b, ufn, {mn, mx}, {Type::scalar()}, kCallUdfLp);
+    b.set_results({observed});
+
+    AdOptions opt;
+    opt.joint = false;
+    opt.run_cleanup = false;
+    const AdResult uad = build_reverse_ad(m, ufn, opt);
+    m.functions[uad.fwd_fn].callable_udf = true;
+    m.functions[uad.fwd_fn].udf_bwd_fn = uad.bwd_fn;
+    for (uint32_t i = 0; i < static_cast<uint32_t>(m.num_ops()); ++i) {
+      const Op& op = m.op(OpId{i});
+      if (op.kind == OpKind::CallUdf && op.aux == ufn &&
+          op.sub != static_cast<uint16_t>(CallUdfMode::ReadTarget))
+        m.set_op_aux(OpId{i}, uad.fwd_fn);
+    }
+    const AdResult mad = build_reverse_ad(m, mfn, opt);
+    layout_values(m);
+    VerifyError verr;
+    check(verify_module(m, IrStage::Core, &verr),
+          ("ReadTarget verify failed: " + verr.message).c_str());
+
+    InterpRunner runner(m, mad, mfn);
+    const double p[2] = {5.0, 2.0};  // caller prefix 10 + 6 calls * 2.0 = 22.0
+    const double lp = runner.forward(p);
+    double observed_target = 0.0;
+    runner.read_results(mad.fwd_fn, &observed_target);
+    check_near(lp, 22.0, 1e-12, "ReadTarget recursive lp exact");
+    check_near(
+        observed_target, 22.0, 1e-12,
+        "ReadTarget inside base activation observes exact cumulative target()");
+  }
+
+  // 2. P1 #2: mid-dispatch byte_limit enforced during a tape-growing loop in
+  // ONE activation.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t ufn = b.begin_function(FunctionRole::LogProb);
+    m.functions[ufn].callable_udf = true;
+    const ValueId pn = b.param(Type::scalar(Elem::I32), false, false);
+    const ValueId px = b.param(Type::scalar(Elem::F64), false, false);
+    auto acc = b.for_loop(
+        b.constant_i32(1), pn, {px},
+        [&](ValueId, const std::vector<ValueId>& c) {
+          const ValueId v = b.binary(BinaryOp::Add, c[0], b.constant(1.0));
+          b.emit(OpKind::TapePushF64, 0, {v}, {}, 0, 0, kEffect);
+          return std::vector<ValueId>{v};
+        });
+    b.set_results({acc[0]});
+    const uint32_t mfn = b.begin_function(FunctionRole::LogProb);
+    const ValueId mn = b.param(Type::scalar(Elem::I32), false, false);
+    const ValueId mx = b.param(Type::scalar(Elem::F64), false, false);
+    const ValueId out = emit_call_udf(b, ufn, {mn, mx}, {Type::scalar()});
+    b.target_add(out);
+    b.set_results({out});
+    layout_values(m);
+    AdResult ad;
+    ad.fwd_fn = mfn;
+    InterpRunner runner(m, ad, mfn);
+    auto* pool = static_cast<UdfActivationPool*>(runner.frame().udf_ctx);
+    pool->byte_limit = 8192;
+    bool threw = false;
+    try {
+      const double p[2] = {5000.0, 0.0};
+      (void)runner.forward_double(p);
+    } catch (const std::runtime_error& e) {
+      threw = std::string(e.what()).find("memory budget") != std::string::npos;
+    }
+    pool->byte_limit = kMaxActivationBytes;
+    check(threw, "mid-loop tape growth refused cleanly by byte_limit");
+  }
+
+  // 3. P2 #4: bit_cap charged in bytes ((bit_cap + 7) / 8), not raw bits.
+  {
+    UdfActivation a;
+    const size_t base = a.approx_bytes();
+    a.frame.tape.bit_cap = 8000;
+    const size_t with_bits = a.approx_bytes();
+    check(with_bits - base == 1000,
+          "bit_cap=8000 charges exactly 1000 bytes (not 8000)");
+  }
+  std::printf("PASS test_r2_regressions\n");
+}
+
 int main() {
   test_verifier_negative();
   test_direct_depths_and_jit();
@@ -757,6 +870,7 @@ int main() {
   test_reject_unwind_and_budgets();
   test_multi_sweep_dynamic_lp_adj();
   test_r1_regressions();
+  test_r2_regressions();
   if (g_fail != 0) {
     std::fprintf(stderr, "FAILED: %d checks\n", g_fail);
     return 1;

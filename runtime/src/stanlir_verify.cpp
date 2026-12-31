@@ -1925,6 +1925,17 @@ struct Verifier {
           break;
         }
         case OpKind::CallUdf: {
+          if (op.sub == static_cast<uint16_t>(CallUdfMode::ReadTarget)) {
+            if (op.n_in != 0 || op.n_out != 1 || op.aux != 0 || op.law != 0)
+              return fail(
+                  "CallUdf ReadTarget requires 0 in, 1 out, aux=0, law=0",
+                  fn_id, r, oi);
+            const Type& ot = m.type(m.out(op, 0));
+            if (ot.is_dyn() || ot.rank != 0 || ot.elem != Elem::F64)
+              return fail("CallUdf ReadTarget output must be scalar F64", fn_id,
+                          r, oi);
+            break;
+          }
           constexpr uint8_t kValidLaw = kCallUdfLp | kCallUdfCompensated;
           if ((op.law & static_cast<uint8_t>(~kValidLaw)) != 0)
             return fail("CallUdf invalid law bits", fn_id, r, oi);
