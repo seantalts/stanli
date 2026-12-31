@@ -16,9 +16,15 @@ real neg_binomial_2_log_lpmf(int y, real eta, real phi) {
   // For phi > 1e4 * y_safe (including y == 1 at any phi up to DBL_MAX), select
   // the 4-term Faulhaber/Stirling expansion of sum_{k=0}^{y-1} log(phi + k)
   // to avoid lgamma(y + phi) - lgamma(phi) cancellation (< 0.5 ULP).
-  real phi_hi = phi > 1e304 ? one : phi;
+  // Gate the overflow guard and Faulhaber/Stirling expansion on scalar
+  // loop-invariant big_phi (y_safe >= 1 always, so phi <= 1e4 implies
+  // phi <= 1e4 * y_safe and phi <= 1e304). LICM + loop unswitching hoist
+  // big_phi out of vectorized loops and DCE the asymptotic arm when
+  // phi <= 1e4.
+  real big_phi = phi > 1e4 ? one : zero;
+  real phi_hi = big_phi != zero ? (phi > 1e304 ? one : phi) : phi;
   real phi_lg_diff = lgamma(y_safe + phi_hi) - lgamma(phi_hi);
-  real ip = phi > 1e4 * y_safe ? (one / phi) : zero;
+  real ip = big_phi != zero ? (phi > 1e4 * y_safe ? (one / phi) : zero) : zero;
   real ym1 = y_safe - one;
   real s1 = 0.5 * y_safe * ym1;
   real s2 = s1 * (2.0 * y_safe - one) / 3.0;
@@ -26,7 +32,8 @@ real neg_binomial_2_log_lpmf(int y, real eta, real phi) {
   real s4 = s2 * (3.0 * y_safe * y_safe - 3.0 * y_safe - one) / 5.0;
   real phi_asymp = y_safe * log_phi +
                    ip * (s1 + ip * (-0.5 * s2 + ip * (s3 / 3.0 - 0.25 * s4 * ip)));
-  real phi_c = phi > 1e4 * y_safe ? phi_asymp : phi_lg_diff;
+  real phi_c = big_phi != zero ? (phi > 1e4 * y_safe ? phi_asymp : phi_lg_diff)
+                               : phi_lg_diff;
   // Separate -lgamma(y_safe + 1) so propto drops the y-only factorial constant
   // even when phi is active.
   real y_c = lgamma(y_safe + one);

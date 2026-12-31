@@ -623,13 +623,6 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
           }
           case AdjMode::Index: {
             if (in_active_if || x.n_in != 3) return false;
-            // Only allow compensated AdjMode::Index on runtime-bound For loops
-            // so static-bound loops stay completely unchanged.
-            if (comp) {
-              if (!consts)
-                consts = &own_consts.emplace(collect_fn_consts(m, fn));
-              if (!consts->runtime_for_bodies.count(body_reg)) return false;
-            }
             // AdjAccum::Index operand order: (dst, val, idx).
             const ValueId d = m.in(x, 0), v = m.in(x, 1), idx = m.in(x, 2);
             const int64_t d_off = adj_offset(d);
