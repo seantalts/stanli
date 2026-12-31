@@ -119,19 +119,10 @@ static std::shared_ptr<RecUdfState> compute_recursive_udf_sccs(
       }
       if (is_rec) {
         bool any_lp = false;
-        bool any_solver = false;
+        for (size_t w : scc) any_lp = any_lp || node_lp[w];
         for (size_t w : scc) {
-          any_lp = any_lp || node_lp[w];
-          any_solver = any_solver || node_solver[w];
-        }
-        // Higher-order solver callbacks (ODE/quadrature/algebraic) require
-        // static container shapes; leave SCCs containing them on the existing
-        // compile-time specialization/inlining path.
-        if (!any_solver) {
-          for (size_t w : scc) {
-            state->rec_fns.insert(nodes[w]);
-            if (any_lp) state->lp_fns.insert(nodes[w]);
-          }
+          state->rec_fns.insert(nodes[w]);
+          if (any_lp) state->lp_fns.insert(nodes[w]);
         }
       }
     }

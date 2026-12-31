@@ -51,6 +51,20 @@ struct CallbackDepthGuard {
   ~CallbackDepthGuard() { --depth; }
 };
 
+struct ActiveCallbackGuard {
+  std::set<std::pair<const mir::FunDef*, int>>& active;
+  std::pair<const mir::FunDef*, int> key;
+  bool inserted = false;
+  ActiveCallbackGuard(std::set<std::pair<const mir::FunDef*, int>>& s,
+                      const mir::FunDef* fn, int fam)
+      : active(s), key{fn, fam} {
+    inserted = active.insert(key).second;
+  }
+  ~ActiveCallbackGuard() {
+    if (inserted) active.erase(key);
+  }
+};
+
 struct BoolGuard {
   bool& flag;
   bool prev;
@@ -365,12 +379,19 @@ LSH_COLD bool Lowering::region_variadic_algebra(const mir::Expr& e,
   if (x.view.kind != ViewKind::Vector)
     c.refuse(e.name + ": initial guess must be a vector");
   const uint8_t active = in_write_array || parameter_count == 0 ? 0u : 0x1u;
-  compile_callback_program(*spec, CallbackFamily::Algebra, *system, fun_defs,
-                           (int)x.view.len, spec->args,
-                           active == 0 || c.values_only(), higher_order_hook());
-  if (!spec->prog)
-    refuse_callback("the algebraic system " + spec->system_name,
-                    spec->prog_why);
+  const ActiveCallbackGuard cb_guard(active_callbacks_, system,
+                                     (int)CallbackFamily::Algebra);
+  if (!cb_guard.inserted) {
+    spec->prog.reset();
+    spec->prog_why = "deferred recursive solver callback";
+  } else {
+    compile_callback_program(
+        *spec, CallbackFamily::Algebra, *system, fun_defs, (int)x.view.len,
+        spec->args, active == 0 || c.values_only(), higher_order_hook());
+    if (!spec->prog)
+      refuse_callback("the algebraic system " + spec->system_name,
+                      spec->prog_why);
+  }
 
   ir::OuterValue result;
   result.kind = ViewKind::Vector;
@@ -439,16 +460,23 @@ LSH_COLD bool Lowering::region_quadrature(const mir::Expr& e,
           : static_cast<uint8_t>((c.autodiff(e.args[1]) ? 0x1u : 0u) |
                                  (c.autodiff(e.args[2]) ? 0x2u : 0u) |
                                  (spec->parameter_count != 0 ? 0x4u : 0u));
-  compile_callback_program(
-      *spec, CallbackFamily::Quadrature, *integrand, fun_defs, 1, spec->args,
-      variant == 0 || c.values_only(), higher_order_hook());
-  if (!spec->prog) {
-    refuse_callback("the quadrature integrand " + spec->callback_name,
-                    spec->prog_why);
-  } else if (!in_write_array) {
-    spec->direct_adj = direct_callback_program(*spec, &spec->direct_adj_why);
-    spec->direct_adj_enabled =
-        spec->direct_adj && !debug_env("STANLI_NO_QUADRATURE_DIRECT");
+  const ActiveCallbackGuard cb_guard(active_callbacks_, integrand,
+                                     (int)CallbackFamily::Quadrature);
+  if (!cb_guard.inserted) {
+    spec->prog.reset();
+    spec->prog_why = "deferred recursive solver callback";
+  } else {
+    compile_callback_program(
+        *spec, CallbackFamily::Quadrature, *integrand, fun_defs, 1, spec->args,
+        variant == 0 || c.values_only(), higher_order_hook());
+    if (!spec->prog) {
+      refuse_callback("the quadrature integrand " + spec->callback_name,
+                      spec->prog_why);
+    } else if (!in_write_array) {
+      spec->direct_adj = direct_callback_program(*spec, &spec->direct_adj_why);
+      spec->direct_adj_enabled =
+          spec->direct_adj && !debug_env("STANLI_NO_QUADRATURE_DIRECT");
+    }
   }
 
   const ir::RegionValue a = c.value(e.args[1]);
@@ -902,15 +930,23 @@ LSH_COLD bool Lowering::region_ode(const mir::Expr& e, ir::RegionCalls& c,
                 (theta_active ? 0x2u : 0u) |
                 (!call->legacy && c.autodiff(e.args[2]) ? 0x4u : 0u) |
                 (!call->legacy && c.autodiff(e.args[3]) ? 0x8u : 0u));
-  compile_callback_program(*spec, CallbackFamily::Ode, *rhs, fun_defs, (int)S,
-                           spec->args, activity == 0 || c.values_only(),
-                           higher_order_hook());
-  if (!spec->prog)
-    refuse_callback("the ODE right-hand side " + spec->rhs_name,
-                    spec->prog_why);
+  const ActiveCallbackGuard cb_guard(active_callbacks_, rhs,
+                                     (int)CallbackFamily::Ode);
+  if (!cb_guard.inserted) {
+    spec->prog.reset();
+    spec->prog_why = "deferred recursive solver callback";
+  } else {
+    compile_callback_program(*spec, CallbackFamily::Ode, *rhs, fun_defs, (int)S,
+                             spec->args, activity == 0 || c.values_only(),
+                             higher_order_hook());
+    if (!spec->prog)
+      refuse_callback("the ODE right-hand side " + spec->rhs_name,
+                      spec->prog_why);
+  }
   // The generated derivative program, as emit_ode attaches it.
-  if (spec->solver == OdeSpec::RK45 || spec->solver == OdeSpec::CKRK ||
-      spec->solver == OdeSpec::BDF || spec->solver == OdeSpec::ADAMS) {
+  if (spec->prog &&
+      (spec->solver == OdeSpec::RK45 || spec->solver == OdeSpec::CKRK ||
+       spec->solver == OdeSpec::BDF || spec->solver == OdeSpec::ADAMS)) {
     spec->direct_rk = direct_callback_program(*spec, &spec->direct_rk_why);
     spec->direct_rk_enabled =
         spec->direct_rk && !debug_env("STANLI_NO_ODE_DIRECT_RK");
@@ -1019,12 +1055,19 @@ LSH_COLD bool Lowering::region_ode_adjoint(const mir::Expr& e,
                                  (c.autodiff(e.args[2]) ? 0x2u : 0u) |
                                  (c.autodiff(e.args[3]) ? 0x4u : 0u) |
                                  (parameter_count != 0 ? 0x8u : 0u));
-  compile_callback_program(*spec, CallbackFamily::Ode, *rhs, fun_defs, (int)S,
-                           spec->args, activity == 0 || c.values_only(),
-                           higher_order_hook());
-  if (!spec->prog)
-    refuse_callback("the adjoint ODE right-hand side " + spec->rhs_name,
-                    spec->prog_why);
+  const ActiveCallbackGuard cb_guard(active_callbacks_, rhs,
+                                     (int)CallbackFamily::Ode);
+  if (!cb_guard.inserted) {
+    spec->prog.reset();
+    spec->prog_why = "deferred recursive solver callback";
+  } else {
+    compile_callback_program(*spec, CallbackFamily::Ode, *rhs, fun_defs, (int)S,
+                             spec->args, activity == 0 || c.values_only(),
+                             higher_order_hook());
+    if (!spec->prog)
+      refuse_callback("the adjoint ODE right-hand side " + spec->rhs_name,
+                      spec->prog_why);
+  }
 
   ir::OuterValue result;
   result.kind = ViewKind::Array;
@@ -1093,11 +1136,19 @@ LSH_COLD bool Lowering::region_dae(const mir::Expr& e, ir::RegionCalls& c,
           : static_cast<uint8_t>((c.autodiff(e.args[1]) ? 0x1u : 0u) |
                                  (c.autodiff(e.args[2]) ? 0x2u : 0u) |
                                  (parameter_count != 0 ? 0x4u : 0u));
-  compile_callback_program(*spec, CallbackFamily::Dae, *residual, fun_defs,
-                           (int)S, spec->args, activity == 0 || c.values_only(),
-                           higher_order_hook());
-  if (!spec->prog)
-    refuse_callback("the DAE residual " + spec->residual_name, spec->prog_why);
+  const ActiveCallbackGuard cb_guard(active_callbacks_, residual,
+                                     (int)CallbackFamily::Dae);
+  if (!cb_guard.inserted) {
+    spec->prog.reset();
+    spec->prog_why = "deferred recursive solver callback";
+  } else {
+    compile_callback_program(
+        *spec, CallbackFamily::Dae, *residual, fun_defs, (int)S, spec->args,
+        activity == 0 || c.values_only(), higher_order_hook());
+    if (!spec->prog)
+      refuse_callback("the DAE residual " + spec->residual_name,
+                      spec->prog_why);
+  }
 
   ir::OuterValue result;
   result.kind = ViewKind::Array;
@@ -1179,12 +1230,19 @@ LSH_COLD bool Lowering::region_higher_order(const mir::Expr& e,
   args[2].is_int = true;
   args[2].ints = spec->x_i;
   const uint8_t active = in_write_array || !c.autodiff(e.args[2]) ? 0u : 0x1u;
-  compile_callback_program(*spec, CallbackFamily::Algebra, *system, fun_defs,
-                           (int)x.view.len, args,
-                           active == 0 || c.values_only(), higher_order_hook());
-  if (!spec->prog)
-    refuse_callback("the algebraic system " + spec->system_name,
-                    spec->prog_why);
+  const ActiveCallbackGuard cb_guard(active_callbacks_, system,
+                                     (int)CallbackFamily::Algebra);
+  if (!cb_guard.inserted) {
+    spec->prog.reset();
+    spec->prog_why = "deferred recursive solver callback";
+  } else {
+    compile_callback_program(
+        *spec, CallbackFamily::Algebra, *system, fun_defs, (int)x.view.len,
+        args, active == 0 || c.values_only(), higher_order_hook());
+    if (!spec->prog)
+      refuse_callback("the algebraic system " + spec->system_name,
+                      spec->prog_why);
+  }
 
   ir::OuterValue result;
   result.kind = ViewKind::Vector;

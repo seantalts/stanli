@@ -351,6 +351,9 @@ struct Lowering {
   bool in_write_array = false;
   // Nesting depth of solver callbacks lowered through region_higher_order.
   int callback_depth_ = 0;
+  // Active (FunDef*, CallbackFamily) pairs currently compiling, used to defer
+  // recursive solver callbacks to runtime instead of failing at compile time.
+  std::set<std::pair<const mir::FunDef*, int>> active_callbacks_;
 
   explicit Lowering(
       const DataMap& d, PrepTrace& p, PassDumper& dump_to,

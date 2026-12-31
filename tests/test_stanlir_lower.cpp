@@ -4787,6 +4787,79 @@ model {
   check_fail("oob_lo_neg", -2, 4);  // idx = -2 + 1 = -1 -> lo = 0 < 1
 }
 
+void test_recursive_solver_hof_source() {
+  // 1. Recursive UDF calling a solver HOF (ode_rk45) lowers via CallUdf and
+  //    matches finite-difference gradients on interp & JIT.
+  const std::string rec_ode = R"(
+functions {
+  vector decay_rhs(real t, vector y, real k) {
+    return -k * y;
+  }
+  real rec_ode_sum(int n, real y0, real k) {
+    if (n <= 0)
+      return y0;
+    array[1] vector[1] sol = ode_rk45(decay_rhs, [y0]', 0.0, {0.2}, k);
+    return sol[1, 1] + rec_ode_sum(n - 1, sol[1, 1], k);
+  }
+}
+parameters {
+  real y0;
+  real k;
+}
+model {
+  target += rec_ode_sum(3, y0, k);
+}
+)";
+  const std::vector<double> q = {1.5, 0.7};
+  const double eps = 1e-6;
+  for (int native = 0; native < 2; ++native) {
+    if (native && !jit_available()) break;
+    const std::string tag =
+        std::string("rec_ode_sum") + (native ? " (native)" : " (interp)");
+    const SourceRun r =
+        run_source("rec_ode_sum", rec_ode, "{}", q, native != 0);
+    expect_true(tag + ": ok: " + r.error, r.error.empty());
+    if (!r.error.empty()) continue;
+    const double a = std::exp(-0.2 * 0.7);
+    const double want = 1.5 * (a + a * a + 2.0 * a * a * a);
+    close(tag + ": lp", r.lp, want, 1e-5);
+    for (size_t j = 0; j < q.size(); ++j) {
+      std::vector<double> qp = q, qm = q;
+      qp[j] += eps;
+      qm[j] -= eps;
+      const SourceRun rp = run_source("rec_ode_sum", rec_ode, "{}", qp, false);
+      const SourceRun rm = run_source("rec_ode_sum", rec_ode, "{}", qm, false);
+      const double fd = (rp.lp - rm.lp) / (2.0 * eps);
+      close(tag + ": grad[" + std::to_string(j) + "]", r.grad[j], fd, 1e-4);
+    }
+  }
+
+  // 2. Self-recursive solver callback compiles (deferred on cycle) instead of
+  //    failing at compile time with callback nesting limit.
+  const std::string cycle_ode = R"(
+functions {
+  vector cyc_rhs(real t, vector y, real k) {
+    return ode_rk45(cyc_rhs, y, 0.0, {0.1}, k)[1];
+  }
+}
+parameters {
+  real k;
+}
+model {
+  if (k > 100.0)
+    target += ode_rk45(cyc_rhs, [1.0]', 0.0, {0.1}, k)[1, 1];
+  target += -0.5 * square(k);
+}
+)";
+  const SourceRun rc =
+      run_source("cyc_ode_deferred", cycle_ode, "{}", {0.5}, false);
+  expect_true("cyc_ode_deferred: ok: " + rc.error, rc.error.empty());
+  if (rc.error.empty()) {
+    close("cyc_ode_deferred: lp", rc.lp, -0.125, 1e-12);
+    close("cyc_ode_deferred: grad[0]", rc.grad[0], -0.5, 1e-12);
+  }
+}
+
 void test_dyn_solver_callbacks_source() {
   auto check_fd = [&](const std::string& label, const std::string& code,
                       const std::string& data_json,
@@ -6473,6 +6546,7 @@ int main() {
       {"bounded_rowvec_vec_matmul_source",
        test_bounded_rowvec_vec_matmul_source},
       {"dyn_solver_callbacks_source", test_dyn_solver_callbacks_source},
+      {"recursive_solver_hof_source", test_recursive_solver_hof_source},
       {"parity_builtins_source", test_parity_builtins_source},
 #endif
       {"log_sum_exp_nan", test_log_sum_exp_nan},
