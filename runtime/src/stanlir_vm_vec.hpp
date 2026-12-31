@@ -361,6 +361,16 @@ inline constexpr bool binary_uses_block_math(BinaryOp b, int64_t len,
   }
 }
 
+inline bool lgamma_exact_unit_step(double prev_x, double x) {
+  return std::isfinite(prev_x) && std::isfinite(x) && prev_x >= 2.0 &&
+         x > prev_x && (x - prev_x) == 1.0;
+}
+
+inline bool lgamma_sorted_rec_start(const double* xv, uint32_t len) {
+  return len >= 4 && std::isfinite(xv[0]) && std::isfinite(xv[1]) &&
+         xv[1] > xv[0] && (xv[1] - xv[0]) == 1.0;
+}
+
 template <typename Fn>
 inline void run_block_unary_chunked(const double* xv, double* yv, uint32_t len,
                                     Fn fn) {
@@ -547,15 +557,13 @@ inline void run_block_unary_chunked(const double* xv, double* yv, uint32_t len,
       // Consecutive unit-step recurrence (re-anchored every 16 steps) only
       // when explicitly flagged by memo_distinct_loop_ops (preserves bit-exact
       // parity with lgamma_scalar for general UnaryOp::Lgamma).
-      if (uaux == kLgammaSortedRec && len >= 4 && xv[1] == xv[0] + 1.0 &&
-          std::isfinite(xv[0])) {
+      if (uaux == kLgammaSortedRec && lgamma_sorted_rec_start(xv, len)) {
         uint32_t consec = 0;
         double prev_x = 0.0, prev_y = 0.0;
         for (uint32_t n = 0; n < len; ++n) {
           const double x = xv[n];
           double y;
-          if (n > 0 && consec < 16 && x == prev_x + 1.0 && prev_x >= 2.0 &&
-              std::isfinite(prev_x)) {
+          if (n > 0 && consec < 16 && lgamma_exact_unit_step(prev_x, x)) {
             y = prev_y + std::log(prev_x);
             ++consec;
           } else {
@@ -1173,7 +1181,7 @@ template <int OP>
   const AdjUnaryBlockFn block_fn =
       OP == kAnyOp ? adj_unary_block_fn(uop) : adj_unary_block_fn((UnaryOp)OP);
   if (uop == UnaryOp::Lgamma && (r.op_aux >> 16) == kLgammaSortedRec &&
-      r.len >= 4 && xv[1] == xv[0] + 1.0 && std::isfinite(xv[0])) {
+      lgamma_sorted_rec_start(xv, r.len)) {
     // Consecutive unit-step recurrence (re-anchored every 16 steps) avoids
     // repeated digamma evaluations on sorted distinct integer-offset inputs.
     uint32_t consec = 0;
@@ -1181,8 +1189,7 @@ template <int OP>
     for (uint32_t n = 0; n < r.len; ++n) {
       const double x = xv[n];
       double g;
-      if (n > 0 && consec < 16 && x == prev_x + 1.0 && prev_x >= 2.0 &&
-          std::isfinite(prev_x)) {
+      if (n > 0 && consec < 16 && lgamma_exact_unit_step(prev_x, x)) {
         g = prev_g + (1.0 / prev_x);
         ++consec;
       } else {

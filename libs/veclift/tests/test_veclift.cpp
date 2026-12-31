@@ -2063,6 +2063,47 @@ void test_f64_constants() {
     st(b, b.add(acc, b.cf64(0.7)), 0);
     b.ret();
   });
+  check_a64_far("f64v splat constant before 1 MB", [](Builder& b) {
+    const Value k = b.splat(b.cf64(0.3));
+    const Value v = b.load(Type::F64V, b.arg(0), 0);
+    b.store(b.mul(v, k), b.arg(1), 0);
+    Value acc = ld(b, Type::F64, 0);
+    for (int i = 0; i < 300000; ++i)
+      acc = b.add(acc, ld(b, Type::F64, i % 100));
+    st(b, b.add(acc, b.cf64(0.7)), 0);
+    b.ret();
+  });
+  // Guarded F64ToI64 must keep the INT64_MIN fixup if either comparison
+  // escapes the matched Or (raw fcvtzs flips c2 on NaN and c1 on >= 2^63).
+  for (int esc : {0, 1}) {
+    const double probes[] = {
+        std::numeric_limits<double>::quiet_NaN(),
+        9223372036854775808.0,  // 2^63
+        -1.0,
+        3.5,
+        3.0,
+        10.0,
+    };
+    for (int pi = 0; pi < 6; ++pi) {
+      const double rv = probes[pi];
+      check("guard cmp escape esc=" + std::to_string(esc) +
+                " p=" + std::to_string(pi),
+            [esc, rv](Builder& b) {
+              const Value raw = b.cf64(rv);
+              const Value x = b.f64_to_i64(raw);
+              const Value c1 = b.cmp(Cond::Ne, b.i64_to_f64(x), raw);
+              const Value c2 = b.cmp(Cond::Uge, x, b.ci64(10));
+              const Block bad = b.block(), ok = b.block();
+              b.br_cond(b.bor(c1, c2), bad, {}, ok, {});
+              b.set_block(bad);
+              st(b, b.add(esc == 0 ? c1 : c2, b.ci32(100)), 1);
+              b.ret();
+              b.set_block(ok);
+              st(b, x, 2);
+              b.ret();
+            });
+    }
+  }
 }
 
 // Int to f64 conversions while many f64 values are live: x64 zeroes the

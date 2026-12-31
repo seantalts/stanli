@@ -16,6 +16,7 @@
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_verify.hpp>
 #include <stanli/stanlir_lower_mir.hpp>
+#include "../runtime/src/stanlir_vm_vec.hpp"
 #include <stanli/stanlir_runner.hpp>
 
 #include <stan/math/prim.hpp>
@@ -1859,6 +1860,63 @@ void test_lgamma_bits() {
     test_setenv("STANLI_JIT_FORCE", saved.c_str());
   else
     test_unsetenv("STANLI_JIT_FORCE");
+  // kLgammaSortedRec must reject duplicates where x + 1.0 == x (e.g. 2^53).
+  {
+    const double big = 9007199254740992.0;  // 2^53
+    const std::vector<std::vector<double>> cases{
+        {big, big, big, big},
+        {big - 1.0, big, big, big, big + 2.0},
+        {2.0, 3.0, 4.0, 5.0, 6.0},
+    };
+    for (size_t ci = 0; ci < cases.size(); ++ci) {
+      const auto& cx = cases[ci];
+      const uint32_t m = (uint32_t)cx.size();
+      std::vector<double> got(m, 0.0), want_c(m, 0.0);
+      vmvec::vm_vunary_disjoint(got.data(), cx.data(), m, UnaryOp::Lgamma,
+                                kLgammaSortedRec);
+      for (uint32_t k = 0; k < m; ++k)
+        want_c[k] = block_math::lgamma_scalar(cx[k]);
+      if (ci < 2) {
+        expect_values("lgamma sorted rec dup case " + std::to_string(ci), cx,
+                      got, want_c);
+      } else {
+        for (uint32_t k = 0; k < m; ++k) {
+          const double rel =
+              std::abs(got[k] - want_c[k]) / std::max(1.0, std::abs(want_c[k]));
+          expect_true("lgamma sorted rec step " + std::to_string(k),
+                      rel < 1e-13);
+        }
+      }
+      // Pullback (digamma) must also reject duplicates at 2^53.
+      std::vector<double> vals(3 * m, 1.0), adj(m, 0.0), dwant_c(m, 0.0);
+      std::copy(cx.begin(), cx.end(), vals.begin());
+      vmvec::VmUnaryVRule rec{};
+      rec.vx = 0;
+      rec.vy = m;
+      rec.vseed = 2 * m;
+      rec.len = m;
+      rec.ow = 1;
+      rec.op_aux =
+          ((uint32_t)kLgammaSortedRec << 16) | (uint32_t)UnaryOp::Lgamma;
+      vmvec::adj_unary_v<static_cast<int>(UnaryOp::Lgamma)>(rec, vals.data(),
+                                                            adj.data());
+      for (uint32_t k = 0; k < m; ++k)
+        dwant_c[k] = (cx[k] > 0.0 && std::isfinite(cx[k]))
+                         ? block_math::digamma_lane(cx[k])
+                         : block_math::digamma_scalar(cx[k]);
+      if (ci < 2) {
+        expect_values("digamma sorted rec dup case " + std::to_string(ci), cx,
+                      adj, dwant_c);
+      } else {
+        for (uint32_t k = 0; k < m; ++k) {
+          const double rel = std::abs(adj[k] - dwant_c[k]) /
+                             std::max(1.0, std::abs(dwant_c[k]));
+          expect_true("digamma sorted rec step " + std::to_string(k),
+                      rel < 1e-13);
+        }
+      }
+    }
+  }
 }
 
 void test_densities() {

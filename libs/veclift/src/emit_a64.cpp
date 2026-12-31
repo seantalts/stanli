@@ -204,13 +204,22 @@ class A64Emitter final : public Emitter {
     const size_t nb = fn_->blocks.size();
     guarded_f64_to_i64_.assign(ni, 0);
     std::vector<uint32_t> def_blk(ni, kNone);
+    std::vector<uint32_t> use_cnt(ni, 0);
     for (uint32_t b = 0; b < (uint32_t)nb; ++b)
-      for (uint32_t id : fn_->blocks[b].insts) def_blk[id] = b;
+      for (uint32_t id : fn_->blocks[b].insts) {
+        def_blk[id] = b;
+        for_each_operand(*fn_, fn_->insts[id], [&](uint32_t u) {
+          if (u < ni) ++use_cnt[u];
+        });
+      }
     std::vector<uint32_t> seen(nb, 0);
     uint32_t stamp = 0;
     auto check_or_pair = [&](uint32_t b, uint32_t br_id, uint32_t c1_id,
                              uint32_t c2_id) {
       if (c1_id >= ni || c2_id >= ni) return;
+      // Neither comparison may escape the matched Or: raw fcvtzs flips c2
+      // on NaN (0 vs INT64_MIN) and c1 on >= 2^63 (INT64_MAX vs INT64_MIN).
+      if (use_cnt[c1_id] != 1 || use_cnt[c2_id] != 1) return;
       const Inst& c1 = fn_->insts[c1_id];
       const Inst& c2 = fn_->insts[c2_id];
       if (c1.op != Op::Cmp || (veclift::Cond)c1.aux != veclift::Cond::Ne)
