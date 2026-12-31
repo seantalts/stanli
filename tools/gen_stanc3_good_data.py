@@ -592,18 +592,24 @@ def static_errors(out=OUT, ledger_path=LEDGER, overrides_path=OVERRIDES,
                     errors.append(f"ledger entry {rel} has UNTRIAGED cause")
                 has_status = "status" in entry
                 has_points = "points" in entry
-                if has_status + has_points != 1:
-                    errors.append(f"ledger entry {rel} needs exactly one of "
-                                  "status or points")
+                has_x86_points = "x86_64_points" in entry
+                if (has_status and (has_points or has_x86_points)) or not (
+                        has_status or has_points or has_x86_points):
+                    errors.append(f"ledger entry {rel} needs status or "
+                                  "points/x86_64_points")
                 elif has_status and entry["status"] not in LEDGER_STATUSES:
                     errors.append(f"ledger entry {rel}: unknown status "
                                   f"{entry['status']!r}")
-                elif has_points:
-                    pts = entry["points"]
-                    if (not isinstance(pts, dict) or not pts
-                            or not set(pts) <= VALID_POINT_KEYS
-                            or not set(pts.values()) <= LEDGER_POINT_VERDICTS):
-                        errors.append(f"ledger entry {rel}: invalid points {pts!r}")
+                else:
+                    for field in ("points", "x86_64_points"):
+                        if field not in entry:
+                            continue
+                        pts = entry[field]
+                        if (not isinstance(pts, dict) or not pts
+                                or not set(pts) <= VALID_POINT_KEYS
+                                or not set(pts.values()) <= LEDGER_POINT_VERDICTS):
+                            errors.append(
+                                f"ledger entry {rel}: invalid {field} {pts!r}")
 
     if overrides_path and overrides_path.exists():
         overrides = json.loads(overrides_path.read_text())
