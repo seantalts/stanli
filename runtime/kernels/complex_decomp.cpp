@@ -235,23 +235,26 @@ void complex_eigen_sym_fwd(KernelCtx& ctx) {
   check_complex_symmetric("eigendecompose_sym", "m", A);
 
   const uint8_t mode = ctx.variant & kDecompModeMask;
-  const int opts = (!values_only(ctx) || mode != kDecompFirstOnly)
-                       ? Eigen::ComputeEigenvectors
-                       : Eigen::EigenvaluesOnly;
+  const bool need_vecs = !values_only(ctx) || mode != kDecompFirstOnly;
+  const int opts =
+      need_vecs ? Eigen::ComputeEigenvectors : Eigen::EigenvaluesOnly;
   Eigen::SelfAdjointEigenSolver<MatXcd> solver(A, opts);
   VecXcd D = solver.eigenvalues().cast<Cplx>();
-  const MatXcd& V = solver.eigenvectors();
 
-  if (mode == kDecompFull) {
-    pack_mat(V, ctx.out.data, ctx.out.data + nn);
-    pack_vec(D, ctx.out.data + 2 * nn, ctx.out.data + 2 * nn + n);
-  } else if (mode == kDecompFirstOnly) {
+  if (mode == kDecompFirstOnly) {
     pack_vec(D, ctx.out.data, ctx.out.data + n);
   } else {
-    pack_mat(V, ctx.out.data, ctx.out.data + nn);
+    const MatXcd& V = solver.eigenvectors();
+    if (mode == kDecompFull) {
+      pack_mat(V, ctx.out.data, ctx.out.data + nn);
+      pack_vec(D, ctx.out.data + 2 * nn, ctx.out.data + 2 * nn + n);
+    } else {
+      pack_mat(V, ctx.out.data, ctx.out.data + nn);
+    }
   }
 
   if (!values_only(ctx)) {
+    const MatXcd& V = solver.eigenvectors();
     pack_mat(V, ctx.scratch, ctx.scratch + nn);
     const VecXd d = solver.eigenvalues();
     std::copy_n(d.data(), n, ctx.scratch + 2 * nn);

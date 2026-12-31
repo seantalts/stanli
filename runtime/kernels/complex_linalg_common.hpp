@@ -69,8 +69,7 @@ inline void check_complex_symmetric(const char* fn, const char* name,
       const Cplx b = m(j, i);
       if (!std::isfinite(a.real()) || !std::isfinite(a.imag()) ||
           !std::isfinite(b.real()) || !std::isfinite(b.imag()) ||
-          std::abs(a.real() - b.real()) > kTol ||
-          std::abs(a.imag() - b.imag()) > kTol) {
+          std::abs(a - b) > kTol) {
         throw std::domain_error(std::string(fn) + ": " + name +
                                 " is not symmetric");
       }

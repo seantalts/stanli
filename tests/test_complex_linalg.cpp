@@ -1028,6 +1028,67 @@ int main() {
     }
   }
 
+  // Regression: OP_COMPLEX_EIGEN_SYM kDecompFirstOnly with values_only=true
+  // must not call eigenvectors() after EigenvaluesOnly solve.
+  {
+    const int64_t n = 2;
+    const int64_t nn = n * n;
+    MatXcd A(n, n);
+    A << Cplx(2.0, 0.0), Cplx(0.3, 0.4), Cplx(0.3, 0.4), Cplx(-1.0, 0.0);
+    BufPair bp;
+    bp.resize(nn);
+    for (int64_t j = 0; j < n; ++j)
+      for (int64_t i = 0; i < n; ++i) {
+        bp.re[static_cast<size_t>(j * n + i)] = A(i, j).real();
+        bp.im[static_cast<size_t>(j * n + i)] = A(i, j).imag();
+      }
+    const Kernel* kern = find_kernel(OP_COMPLEX_EIGEN_SYM);
+    expect("eigen_sym kernel found", kern != nullptr);
+    if (kern != nullptr) {
+      std::vector<int32_t> idata = {static_cast<int32_t>(n),
+                                    static_cast<int32_t>(n)};
+      std::vector<double> out(2 * n, 0.0);
+      EvalState es;
+      es.values_only = true;
+      ScratchArena arena;
+      es.work = &arena;
+      KernelCtx ctx;
+      ctx.n_in = 2;
+      ctx.in[0] = {bp.re.data(), nn};
+      ctx.in[1] = {bp.im.data(), nn};
+      ctx.out = {out.data(), static_cast<int64_t>(out.size())};
+      ctx.variant = kDecompFirstOnly;
+      ctx.idata = idata.data();
+      ctx.n_idata = 2;
+      ctx.eval_state = &es;
+      kern->forward(ctx);
+      expect("eigen_sym values_only finite",
+             std::isfinite(out[0]) && std::isfinite(out[1]));
+    }
+  }
+  // Regression: check_complex_symmetric uses complex magnitude |a - b| <= 1e-8.
+  {
+    MatXcd bad(2, 2);
+    bad << Cplx(1.0, 0.0), Cplx(8e-9, 8e-9), Cplx(0.0, 0.0), Cplx(2.0, 0.0);
+    bool threw = false;
+    try {
+      check_complex_symmetric("eigendecompose_sym", "m", bad);
+    } catch (const std::domain_error&) {
+      threw = true;
+    }
+    expect("check_complex_symmetric rejects |8e-9+8e-9i| > 1e-8", threw);
+
+    MatXcd ok(2, 2);
+    ok << Cplx(1.0, 0.0), Cplx(6e-9, 6e-9), Cplx(0.0, 0.0), Cplx(2.0, 0.0);
+    bool ok_threw = false;
+    try {
+      check_complex_symmetric("eigendecompose_sym", "m", ok);
+    } catch (...) {
+      ok_threw = true;
+    }
+    expect("check_complex_symmetric accepts |6e-9+6e-9i| <= 1e-8", !ok_threw);
+  }
+
   if (g_failures > 0) {
     std::printf("%d failures\n", g_failures);
     return 1;
