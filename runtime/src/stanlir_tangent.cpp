@@ -125,7 +125,8 @@ class TangentCloner {
   }
 
   // Zero tangent matching `t` (using `primal` shape when `t.is_dyn()`).
-  ValueId zero_of(const Type& t, ValueId primal) {
+  // Takes `t` by value because emitting ops can reallocate `m_.types`.
+  ValueId zero_of(Type t, ValueId primal) {
     if (!is_f64_type(t))
       fail("build_tangent_ir: zero_of requested for non-F64 type");
     if (t.is_dyn()) {
@@ -140,6 +141,29 @@ class TangentCloner {
     const ValueId z = b_.constant(0.0);
     if (t.rank == 0) return z;
     return b_.broadcast(z, inactive_copy(t));
+  }
+
+  // Broadcast a tangent value to match the primal result shape (by value so
+  // emitting ops cannot invalidate `out_t`).
+  ValueId broadcast_to_result(ValueId v, Type out_t, ValueId y_primal) {
+    if (!v.valid()) return v;
+    const Type vt = m_.type(v);
+    if (vt.rank == out_t.rank && vt.dims == out_t.dims &&
+        vt.is_dyn() == out_t.is_dyn())
+      return v;
+    if (out_t.is_dyn()) {
+      if (vt.rank == 0 && y_primal.valid()) {
+        std::vector<ValueId> dims;
+        dims.reserve(out_t.rank);
+        for (uint32_t ax = 0; ax < out_t.rank; ++ax)
+          dims.push_back(b_.dyn_dim(y_primal, ax));
+        return b_.dyn_alloc(dims, Elem::F64, DynInitKind::ScalarFill, v);
+      }
+      fail("build_tangent_ir: unsupported dynamic broadcast shape mismatch");
+    }
+    if (vt.rank == 0) return b_.broadcast(v, inactive_copy(out_t));
+    if (vt.dims == out_t.dims) return v;
+    fail("build_tangent_ir: incompatible tangent broadcast shape");
   }
 
   // Returns tangent value or materializes zero if null.
@@ -201,13 +225,22 @@ class TangentCloner {
     return false;
   }
 
-  void probe_active_in_region(const Region& reg,
+  bool mark_act(std::unordered_map<uint32_t, bool>& act, ValueId sv) const {
+    if (!sv.valid()) return false;
+    bool& slot = act[sv.v];
+    if (slot) return false;
+    slot = true;
+    return true;
+  }
+
+  bool probe_active_in_region(const Region& reg,
                               std::unordered_map<uint32_t, bool>& act) const {
     auto is_act = [&](ValueId sv) {
       if (!sv.valid()) return false;
       auto it = act.find(sv.v);
       return (it != act.end() && it->second) || lookup_t(sv).valid();
     };
+    bool any_changed = false;
     for (OpId oi : reg.ops) {
       const Op op = m_.op(oi);
       if (op.n_out == 0 && op.kind != OpKind::Yield &&
@@ -220,19 +253,28 @@ class TangentCloner {
         for (size_t k = 0; k < n_car; ++k) {
           if (is_act(m_.in(op, 2 + static_cast<int>(k))) &&
               1 + k < body.args.size())
-            act[body.args[1 + k].v] = true;
+            any_changed |= mark_act(act, body.args[1 + k]);
         }
-        probe_active_in_region(body, act);
-        if (!body.ops.empty()) {
-          const Op yld = m_.op(body.ops.back());
-          if (yld.kind == OpKind::Yield) {
-            for (size_t k = 0; k < n_car && k < yld.n_in && k < op.n_out; ++k) {
-              if (is_act(m_.in(yld, static_cast<int>(k)))) {
-                act[m_.out(op, static_cast<int>(k)).v] = true;
-                if (1 + k < body.args.size()) act[body.args[1 + k].v] = true;
+        // Iterate nested For body to a fixed point so multi-step carry swaps
+        // (e.g. (a, b) -> (b, theta)) propagate to all outputs.
+        for (;;) {
+          bool step_changed = probe_active_in_region(body, act);
+          if (!body.ops.empty()) {
+            const Op yld = m_.op(body.ops.back());
+            if (yld.kind == OpKind::Yield) {
+              for (size_t k = 0; k < n_car && k < yld.n_in && k < op.n_out;
+                   ++k) {
+                if (is_act(m_.in(yld, static_cast<int>(k)))) {
+                  step_changed |=
+                      mark_act(act, m_.out(op, static_cast<int>(k)));
+                  if (1 + k < body.args.size())
+                    step_changed |= mark_act(act, body.args[1 + k]);
+                }
               }
             }
           }
+          any_changed |= step_changed;
+          if (!step_changed) break;
         }
         continue;
       }
@@ -242,45 +284,52 @@ class TangentCloner {
         const size_t n_car = op.n_in;
         for (size_t k = 0; k < n_car; ++k) {
           if (is_act(m_.in(op, static_cast<int>(k))) && k < before.args.size())
-            act[before.args[k].v] = true;
+            any_changed |= mark_act(act, before.args[k]);
         }
-        probe_active_in_region(before, act);
-        if (!before.ops.empty()) {
-          const Op by = m_.op(before.ops.back());
-          if (by.kind == OpKind::Yield) {
-            for (size_t k = 0; k + 1 < by.n_in && k < after.args.size(); ++k) {
-              if (is_act(m_.in(by, 1 + static_cast<int>(k))))
-                act[after.args[k].v] = true;
+        // Iterate nested While before/after regions to a fixed point.
+        for (;;) {
+          bool step_changed = probe_active_in_region(before, act);
+          if (!before.ops.empty()) {
+            const Op by = m_.op(before.ops.back());
+            if (by.kind == OpKind::Yield) {
+              for (size_t k = 0; k + 1 < by.n_in && k < after.args.size();
+                   ++k) {
+                if (is_act(m_.in(by, 1 + static_cast<int>(k))))
+                  step_changed |= mark_act(act, after.args[k]);
+              }
             }
           }
-        }
-        probe_active_in_region(after, act);
-        if (!after.ops.empty()) {
-          const Op ay = m_.op(after.ops.back());
-          if (ay.kind == OpKind::Yield) {
-            for (size_t k = 0;
-                 k < n_car && k < ay.n_in && k < before.args.size(); ++k) {
-              if (is_act(m_.in(ay, static_cast<int>(k))))
-                act[before.args[k].v] = true;
+          step_changed |= probe_active_in_region(after, act);
+          if (!after.ops.empty()) {
+            const Op ay = m_.op(after.ops.back());
+            if (ay.kind == OpKind::Yield) {
+              for (size_t k = 0;
+                   k < n_car && k < ay.n_in && k < before.args.size(); ++k) {
+                if (is_act(m_.in(ay, static_cast<int>(k))))
+                  step_changed |= mark_act(act, before.args[k]);
+              }
             }
           }
-        }
-        if (!before.ops.empty()) {
-          const Op by = m_.op(before.ops.back());
-          if (by.kind == OpKind::Yield) {
-            for (size_t k = 0; k < op.n_out && k + 1 < by.n_in; ++k) {
-              if (is_act(m_.in(by, 1 + static_cast<int>(k))))
-                act[m_.out(op, static_cast<int>(k)).v] = true;
+          if (!before.ops.empty()) {
+            const Op by = m_.op(before.ops.back());
+            if (by.kind == OpKind::Yield) {
+              for (size_t k = 0; k < op.n_out && k + 1 < by.n_in; ++k) {
+                if (is_act(m_.in(by, 1 + static_cast<int>(k))))
+                  step_changed |=
+                      mark_act(act, m_.out(op, static_cast<int>(k)));
+              }
             }
           }
+          any_changed |= step_changed;
+          if (!step_changed) break;
         }
         continue;
       }
       if (op.kind == OpKind::If) {
         const Region th = m_.region(op, 0);
         const Region el = m_.region(op, 1);
-        probe_active_in_region(th, act);
-        probe_active_in_region(el, act);
+        any_changed |= probe_active_in_region(th, act);
+        any_changed |= probe_active_in_region(el, act);
         const Op ty = th.ops.empty() ? Op{} : m_.op(th.ops.back());
         const Op ey = el.ops.empty() ? Op{} : m_.op(el.ops.back());
         for (int k = 0; k < op.n_out; ++k) {
@@ -288,14 +337,14 @@ class TangentCloner {
                           k < ty.n_in && is_act(m_.in(ty, k));
           const bool ea = !el.ops.empty() && ey.kind == OpKind::Yield &&
                           k < ey.n_in && is_act(m_.in(ey, k));
-          if (ta || ea) act[m_.out(op, k).v] = true;
+          if (ta || ea) any_changed |= mark_act(act, m_.out(op, k));
         }
         continue;
       }
       if (op.kind == OpKind::DynStore || op.kind == OpKind::DynScatterAdd ||
           op.kind == OpKind::DynScatterAssign) {
         if (op.n_in > 0 && is_act(m_.in(op, op.n_in - 1)))
-          act[m_.in(op, 0).v] = true;
+          any_changed |= mark_act(act, m_.in(op, 0));
         continue;
       }
       bool any_in = false;
@@ -311,9 +360,10 @@ class TangentCloner {
         continue;
       for (int k = 0; k < op.n_out; ++k) {
         const ValueId so = m_.out(op, k);
-        if (is_f64_type(m_.type(so))) act[so.v] = true;
+        if (is_f64_type(m_.type(so))) any_changed |= mark_act(act, so);
       }
     }
+    return any_changed;
   }
 
   void clone_region_body(const Region& reg) {
@@ -367,8 +417,11 @@ class TangentCloner {
         const ValueId da = lookup_t(src_in[0]);
         const ValueId db = lookup_t(src_in[1]);
         if (!da.valid() && !db.valid()) return;
-        const ValueId nt = emit_binary_tangent(
-            static_cast<BinaryOp>(op.sub), in_p[0], in_p[1], outs[0], da, db);
+        const Type out_t = m_.type(src_out[0]);
+        const ValueId nt = broadcast_to_result(
+            emit_binary_tangent(static_cast<BinaryOp>(op.sub), op.law, in_p[0],
+                                in_p[1], outs[0], da, db),
+            out_t, outs[0]);
         set_t(src_out[0], nt);
         return;
       }
@@ -581,7 +634,9 @@ class TangentCloner {
       }
 
       case OpKind::Print:
-        // Do not emit duplicate Print side effects during tangent sweeps.
+        // Policy: Print statements are intentionally suppressed in tangent
+        // sweeps so Newton/Hessian evaluations do not duplicate stdout/stderr
+        // side effects emitted by the primal evaluation.
         return;
 
       case OpKind::DynAlloc: {
@@ -715,8 +770,7 @@ class TangentCloner {
         const KernelSite site = m_.site(op.site_id());
         bool any_active = false;
         for (size_t k = 0; k < src_in.size(); ++k) {
-          if (((site.adjoint_mask >> k) & 1u) != 0 &&
-              lookup_t(src_in[k]).valid()) {
+          if (is_f64_type(m_.type(src_in[k])) && lookup_t(src_in[k]).valid()) {
             any_active = true;
             break;
           }
@@ -1198,8 +1252,8 @@ class TangentCloner {
     }
   }
 
-  ValueId emit_binary_tangent(BinaryOp op, ValueId a, ValueId bb, ValueId y,
-                              ValueId da, ValueId db) {
+  ValueId emit_binary_tangent(BinaryOp op, uint8_t law, ValueId a, ValueId bb,
+                              ValueId y, ValueId da, ValueId db) {
     switch (op) {
       case BinaryOp::Add:
         return add_opt(da, db);
@@ -1220,10 +1274,16 @@ class TangentCloner {
       case BinaryOp::Pow: {
         ValueId t;
         if (da.valid()) {
-          const ValueId bm1 = b_.binary(BinaryOp::Sub, bb, b_.constant(1.0));
+          // Guard b == 0 -> 0 so d/da (a^0) does not produce 0 * Inf = NaN
+          // at a = 0, b = 0 (common at default Laplace mode theta = 0).
+          const ValueId b_zero = b_.cmp(CmpOp::Eq, bb, b_.constant(0.0));
+          const ValueId safe_b = b_.select(b_zero, b_.constant(1.0), bb);
+          const ValueId bm1 =
+              b_.binary(BinaryOp::Sub, safe_b, b_.constant(1.0));
           const ValueId coeff =
               b_.binary(BinaryOp::Mul, bb, b_.binary(BinaryOp::Pow, a, bm1));
-          t = b_.binary(BinaryOp::Mul, coeff, da);
+          t = b_.select(b_zero, b_.constant(0.0),
+                        b_.binary(BinaryOp::Mul, coeff, da));
         }
         if (db.valid()) {
           const ValueId a_pos = b_.cmp(CmpOp::Gt, a, b_.constant(0.0));
@@ -1239,17 +1299,30 @@ class TangentCloner {
         }
         return t;
       }
-      case BinaryOp::Fmax: {
-        const ValueId ge = b_.cmp(CmpOp::Ge, a, bb);
-        const ValueId ta = da.valid() ? da : b_.constant(0.0);
-        const ValueId tb = db.valid() ? db : b_.constant(0.0);
-        return b_.select(ge, ta, tb);
-      }
+      case BinaryOp::Fmax:
       case BinaryOp::Fmin: {
-        const ValueId le = b_.cmp(CmpOp::Le, a, bb);
+        // Match extremum_route() in adjoint_rules.hpp: preserve op.law
+        // tie-breaking (var,double favors lhs on tie; var,var favors rhs),
+        // route fmax(x, NaN) / fmin(x, NaN) to x, and propagate NaN when
+        // both operands are NaN.
+        const bool maximum = (op == BinaryOp::Fmax);
+        const bool a_act = law == 0 || (law & 0x1u) != 0;
+        const bool b_act = law == 0 || (law & 0x2u) != 0;
+        const ValueId a_nan = b_.cmp(CmpOp::Ne, a, a);
+        const ValueId b_nan = b_.cmp(CmpOp::Ne, bb, bb);
+        const ValueId both_nan = b_.binary(BinaryOp::And, a_nan, b_nan);
+        const ValueId beats =
+            (a_act && !b_act) ? b_.cmp(maximum ? CmpOp::Ge : CmpOp::Le, a, bb)
+                              : b_.cmp(maximum ? CmpOp::Gt : CmpOp::Lt, a, bb);
+        const ValueId not_a_nan = b_.unary(UnaryOp::Not, a_nan);
+        const ValueId a_wins = b_.binary(
+            BinaryOp::Or, b_nan, b_.binary(BinaryOp::And, not_a_nan, beats));
         const ValueId ta = da.valid() ? da : b_.constant(0.0);
         const ValueId tb = db.valid() ? db : b_.constant(0.0);
-        return b_.select(le, ta, tb);
+        const ValueId chosen = b_.select(a_wins, ta, tb);
+        return b_.select(both_nan,
+                         b_.constant(std::numeric_limits<double>::quiet_NaN()),
+                         chosen);
       }
       case BinaryOp::Atan2: {
         const ValueId denom =
