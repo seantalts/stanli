@@ -394,6 +394,13 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
         // Complete activation and return to parent.
         StackEntry done = std::move(act_stack.back());
         act_stack.pop_back();
+        struct DoneDropGuard {
+          UdfActivationPool& pool;
+          std::unique_ptr<UdfActivation>& owned;
+          ~DoneDropGuard() {
+            if (owned) udf_drop(pool, std::move(owned));
+          }
+        } done_guard{pool, done.owned};
         const Op done_op = m.op(done.call_oi);
         uint32_t parent_fn =
             act_stack.empty() ? caller_fn : act_stack.back().exec_fn;
@@ -412,15 +419,10 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
             udf_copy_val(m, done.act->frame,
                          callee.results[static_cast<size_t>(k)], parent_f,
                          m.out(done_op, k));
-          try {
-            udf_charge(pool, *done.act);
-            pool.retained.push_back(std::move(done.owned));
-            pool.act_cursor = pool.retained.size();
-            check_overhead_budget();
-          } catch (...) {
-            udf_drop(pool, std::move(done.owned));
-            throw;
-          }
+          udf_charge(pool, *done.act);
+          pool.retained.push_back(std::move(done.owned));
+          pool.act_cursor = pool.retained.size();
+          check_overhead_budget();
         } else {
           const Function& callee = m.functions[done_op.aux];
           const size_t n_res = callee.results.size();
@@ -430,12 +432,7 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
                           m.in(done_op, static_cast<int>(n_res + k)));
           if (done_op.law & kCallUdfLp)
             parent_f.lp_adj += (done.act->frame.lp_adj - done.entry_lp_adj);
-          try {
-            udf_charge(pool, *done.act);
-          } catch (...) {
-            if (done.owned) udf_drop(pool, std::move(done.owned));
-            throw;
-          }
+          udf_charge(pool, *done.act);
           if (done.owned) udf_recycle(pool, std::move(done.owned));
         }
         continue;

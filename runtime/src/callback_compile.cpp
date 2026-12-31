@@ -58,16 +58,16 @@ bool compile_callback_program(
   ir::LowerResult r = ir::compile_callback(family, f, funs, n_y, args,
                                            values_only, higher_order);
   if (r.ok) {
-    spec.prog = std::move(r.program);
-    spec.prog_why.clear();
-    // x_r keeps the data arguments that the program reads at run time, in
-    // order. The ones bound as constants (binds_as_constant) leave it.
+    // Validate x_r before mutating spec.prog / spec.x_r so failures leave spec
+    // unchanged.
     std::vector<double> x_r;
     std::string why;
     if (!filter_callback_xr(args, spec.x_r, nullptr, nullptr, &x_r, &why))
       throw std::logic_error(why);
-    if (x_r.size() != static_cast<size_t>(spec.prog->callback.n_xr))
+    if (x_r.size() != static_cast<size_t>(r.program->callback.n_xr))
       throw std::logic_error("callback x_r does not match its program");
+    spec.prog = std::move(r.program);
+    spec.prog_why.clear();
     spec.x_r = std::move(x_r);
   } else {
     spec.prog.reset();

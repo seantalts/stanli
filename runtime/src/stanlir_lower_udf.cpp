@@ -563,7 +563,10 @@ optional<Val> Lowerer::custom_vjp_call(const mir::FunDef& f,
     stack.pop_back();
     for (OpId oi : m_.region(cur).ops) {
       const Op op = m_.op(oi);
-      if (op_effects(m_, oi) & kEffSideEffect)
+      const uint16_t eff = op.kind == OpKind::CallUdf
+                               ? callee_effects(m_, op.aux)
+                               : op_effects(m_, oi);
+      if (eff & (kEffSideEffect | kEffTargetAdd | kEffRng | kEffNonDet))
         refuse(*g_name + ", the @vjp function of " + f.name + ", may " +
                (op.kind == OpKind::Print ? "print" : "raise an error") +
                " for this model's data, and a pullback cannot");

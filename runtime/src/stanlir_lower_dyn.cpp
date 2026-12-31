@@ -1465,7 +1465,9 @@ optional<Val> Lowerer::try_dyn_reduction(const Expr& e,
   if (!integer && !a.is_int && (!r2 || !args[1].is_int)) {
     uint16_t k_op = 0;
     uint8_t variant = 0;
-    if ((r1 && a.is_dyn()) || (r2 && nm == "dot_product"))
+    if ((r1 && a.is_dyn() &&
+         !(kind == ReductionKind::Mean && !autodiff(e.args[0]))) ||
+        (r2 && nm == "dot_product"))
       reduction_kernel_op(kind, &k_op, &variant);
     if (k_op != 0 && (!r2 || (a.is_dyn() || args[1].is_dyn()))) {
       vector<ValueId> ins;
@@ -1839,14 +1841,12 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
         return b_.dyn_store(acc, {i}, b_.binary(BinaryOp::Div, ev, sum_exp));
       });
     } else {
-      const ValueId lse_fin =
-          b_.binary(BinaryOp::Add, mx, b_.unary(UnaryOp::Log, sum_exp));
-      const ValueId lse =
-          b_.select(b_.cmp(CmpOp::Eq, mx, b_.constant(INFINITY)),
-                    b_.constant(INFINITY), lse_fin);
+      const ValueId log_sum_exp = b_.unary(UnaryOp::Log, sum_exp);
       out.v = dyn_1d_loop(b_, out.v, n, [&](ValueId i, ValueId acc) {
-        return b_.dyn_store(
-            acc, {i}, b_.binary(BinaryOp::Sub, b_.dyn_load(x.v, {i}), lse));
+        const ValueId shifted =
+            b_.binary(BinaryOp::Sub, b_.dyn_load(x.v, {i}), mx);
+        return b_.dyn_store(acc, {i},
+                            b_.binary(BinaryOp::Sub, shifted, log_sum_exp));
       });
     }
     return out;
@@ -1982,14 +1982,6 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
       return acc;
     });
     const ValueId a2 = b_.binary(BinaryOp::Mul, alpha, alpha);
-    const ValueId rho2 = b_.binary(BinaryOp::Mul, rho, rho);
-    // Guard BEFORE dividing -0.5 / rho^2 so subnormal rho (e.g. 1e-160) never
-    // overflows inv_2r2 to -Inf and contaminates either x or active rho
-    // adjoints with 0.0 * -Inf = NaN.
-    const ValueId rho2_underflow =
-        b_.unary(UnaryOp::Not,
-                 b_.cmp(CmpOp::Gt, rho2,
-                        b_.constant(0.5 / std::numeric_limits<double>::max())));
     Val out = dyn_alloc_val(ViewKind::Matrix, ViewKind::Flat, {n, n}, false,
                             DynInitKind::Zero);
     out.v = dyn_mat_2d_loop(
@@ -1998,17 +1990,20 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
               b_, b_.cmp(CmpOp::Eq, i, j),
               [&]() { return b_.dyn_store(acc, {i, j}, a2); },
               [&]() {
+                const ValueId d =
+                    b_.binary(BinaryOp::Sub, b_.dyn_load(x.v, {i}),
+                              b_.dyn_load(x.v, {j}));
+                // Coincident points give alpha^2 with finite derivative even
+                // when rho is subnormal; otherwise scale d / rho before
+                // squaring so rho^2 never underflows to 0 prematurely.
                 const ValueId kv = if_one(
-                    b_, rho2_underflow, [&]() { return b_.constant(0.0); },
+                    b_, b_.cmp(CmpOp::Eq, d, b_.constant(0.0)),
+                    [&]() { return a2; },
                     [&]() {
-                      const ValueId inv_2r2 =
-                          b_.binary(BinaryOp::Div, b_.constant(-0.5), rho2);
-                      const ValueId d =
-                          b_.binary(BinaryOp::Sub, b_.dyn_load(x.v, {i}),
-                                    b_.dyn_load(x.v, {j}));
+                      const ValueId z = b_.binary(BinaryOp::Div, d, rho);
                       const ValueId arg =
-                          b_.binary(BinaryOp::Mul, inv_2r2,
-                                    b_.binary(BinaryOp::Mul, d, d));
+                          b_.binary(BinaryOp::Mul, b_.constant(-0.5),
+                                    b_.binary(BinaryOp::Mul, z, z));
                       return if_one(
                           b_, b_.cmp(CmpOp::Lt, arg, b_.constant(-746.0)),
                           [&]() { return b_.constant(0.0); },
@@ -2794,6 +2789,21 @@ optional<Val> Lowerer::try_dyn_density(const Expr& e, const DensitySpec* spec,
     const bool inc_alpha = !propto || autodiff(e.args[1]);
     const bool inc_theta =
         !propto || autodiff(e.args[0]) || autodiff(e.args[1]);
+    // Validate alpha (positive finite) before checking theta is a simplex,
+    // matching Stan Math and runtime/stdlib/matrix/dirichlet.stanfunctions.
+    const ValueId sum_a =
+        dyn_1d_loop(b_, b_.constant(0.0), n, [&](ValueId k, ValueId acc) {
+          const ValueId ak = b_.dyn_load(alpha.v, {k});
+          const ValueId ak_bad = b_.binary(
+              BinaryOp::Or,
+              b_.unary(UnaryOp::Not, b_.cmp(CmpOp::Gt, ak, b_.constant(0.0))),
+              b_.cmp(CmpOp::Eq, ak, b_.constant(INFINITY)));
+          reject_if_args(
+              b_, ak_bad, MessageError::Domain,
+              {dnm + ": alpha element is ", ", but must be positive finite"},
+              {ak});
+          return b_.binary(BinaryOp::Add, acc, ak);
+        });
     const ValueId sum_th =
         dyn_1d_loop(b_, b_.constant(0.0), n, [&](ValueId k, ValueId acc) {
           const ValueId tk = b_.dyn_load(theta.v, {k});
@@ -2812,30 +2822,65 @@ optional<Val> Lowerer::try_dyn_density(const Expr& e, const DensitySpec* spec,
                b_.constant(1e-8)));
     reject_if_args(b_, simplex_bad, MessageError::Domain,
                    {dnm + ": theta is not a valid simplex"});
-    const ValueId sum_a =
-        dyn_1d_loop(b_, b_.constant(0.0), n, [&](ValueId k, ValueId acc) {
-          const ValueId ak = b_.dyn_load(alpha.v, {k});
-          const ValueId ak_bad = b_.binary(
-              BinaryOp::Or,
-              b_.unary(UnaryOp::Not, b_.cmp(CmpOp::Gt, ak, b_.constant(0.0))),
-              b_.cmp(CmpOp::Eq, ak, b_.constant(INFINITY)));
-          reject_if_args(
-              b_, ak_bad, MessageError::Domain,
-              {dnm + ": alpha element is ", ", but must be positive finite"},
-              {ak});
-          return b_.binary(BinaryOp::Add, acc, ak);
-        });
     ValueId lp = b_.constant(0.0);
     if (inc_alpha) {
-      const ValueId sum_lg_a =
-          dyn_1d_loop(b_, b_.constant(0.0), n, [&](ValueId k, ValueId acc) {
-            return b_.binary(
-                BinaryOp::Add, acc,
-                b_.unary(UnaryOp::Lgamma, b_.dyn_load(alpha.v, {k})));
+      // Cancellation-safe normalizer for max(alpha) < 0.1 matching stdlib
+      // dirichlet_log_normalizer.
+      const ValueId max_a = dyn_1d_loop(
+          b_, b_.dyn_load(alpha.v, {c0()}), n, [&](ValueId k, ValueId acc) {
+            return b_.binary(BinaryOp::Fmax, acc, b_.dyn_load(alpha.v, {k}));
           });
-      lp = b_.binary(
-          BinaryOp::Add, lp,
-          b_.binary(BinaryOp::Sub, b_.unary(UnaryOp::Lgamma, sum_a), sum_lg_a));
+      const ValueId norm = if_one(
+          b_, b_.cmp(CmpOp::Ge, max_a, b_.constant(0.1)),
+          [&]() {
+            const ValueId sum_lg_a = dyn_1d_loop(
+                b_, b_.constant(0.0), n, [&](ValueId k, ValueId acc) {
+                  return b_.binary(
+                      BinaryOp::Add, acc,
+                      b_.unary(UnaryOp::Lgamma, b_.dyn_load(alpha.v, {k})));
+                });
+            return b_.binary(BinaryOp::Sub, b_.unary(UnaryOp::Lgamma, sum_a),
+                             sum_lg_a);
+          },
+          [&]() {
+            const ValueId k_top = b_.for_loop(
+                b_.constant_i32(1), i32_sub1(b_, n),
+                {c0(), b_.dyn_load(alpha.v, {c0()})},
+                [&](ValueId k, const vector<ValueId>& c) {
+                  const ValueId ak = b_.dyn_load(alpha.v, {k});
+                  const ValueId better = b_.cmp(CmpOp::Gt, ak, c[1]);
+                  return vector<ValueId>{b_.select(better, k, c[0]),
+                                         b_.select(better, ak, c[1])};
+                })[0];
+            const ValueId top = b_.dyn_load(alpha.v, {k_top});
+            const ValueId q = dyn_1d_loop(
+                b_, b_.constant(0.0), n, [&](ValueId k, ValueId acc) {
+                  return b_.select(
+                      b_.cmp(CmpOp::Eq, k, k_top), acc,
+                      b_.binary(BinaryOp::Add, acc, b_.dyn_load(alpha.v, {k})));
+                });
+            const ValueId rest_lg = dyn_1d_loop(
+                b_, b_.constant(0.0), n, [&](ValueId k, ValueId acc) {
+                  return b_.select(
+                      b_.cmp(CmpOp::Eq, k, k_top), acc,
+                      b_.binary(BinaryOp::Add, acc,
+                                b_.unary(UnaryOp::Lgamma,
+                                         b_.dyn_load(alpha.v, {k}))));
+                });
+            const ValueId t1 = b_.unary(
+                UnaryOp::Lgamma, b_.binary(BinaryOp::Add, b_.constant(1.0),
+                                           b_.binary(BinaryOp::Add, top, q)));
+            const ValueId t2 =
+                b_.unary(UnaryOp::Lgamma,
+                         b_.binary(BinaryOp::Add, b_.constant(1.0), top));
+            const ValueId t3 =
+                b_.unary(UnaryOp::Log1p, b_.binary(BinaryOp::Div, q, top));
+            return b_.binary(
+                BinaryOp::Sub,
+                b_.binary(BinaryOp::Sub, b_.binary(BinaryOp::Sub, t1, t2), t3),
+                rest_lg);
+          });
+      lp = b_.binary(BinaryOp::Add, lp, norm);
     }
     if (inc_theta) {
       const ValueId th_term =
@@ -3334,6 +3379,7 @@ optional<Val> Lowerer::try_dyn_rep_append(const Expr& e,
 }
 
 optional<Val> Lowerer::try_dyn_matrix_fn(const Expr& e) {
+  if (skip_bounded_expr_ == &e) return nullopt;
   if (e.fn_lib != Expr::Lib::StanLib || e.args.empty()) return nullopt;
   if (!any_arg_may_contain_dyn(e, true)) return nullopt;
   if (e.name == "diag_matrix" && e.args.size() == 1) {

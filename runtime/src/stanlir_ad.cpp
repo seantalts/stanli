@@ -294,6 +294,11 @@ void compute_activity(Module& m, uint32_t fn_idx) {
     const Op op = m.op(oi);
     if (op.kind == OpKind::TargetAdd) {
       sinks.push_back(m.in(op, 0).v);
+    } else if (op.kind == OpKind::CallUdf && (op.law & kCallUdfLp) != 0) {
+      for (int k = 0; k < op.n_in; ++k) {
+        const ValueId av = m.in(op, k);
+        if (m.type(av).elem == Elem::F64) sinks.push_back(av.v);
+      }
     } else if (op.kind == OpKind::CallKernel) {
       // Stan Math runs the pullback of every vari on the tape, one that
       // nothing reads with a zero adjoint, which still turns a

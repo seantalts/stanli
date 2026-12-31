@@ -1004,6 +1004,11 @@ struct Verifier {
           return fail(
               "AdjAccum::DynScatterAddPull operand type/rank/shape mismatch",
               fn_id, r, oi);
+        if (!t0.is_dyn() && !t3.is_dyn() && t0.size() != 1 &&
+            t0.size() != t3.size())
+          return fail(
+              "AdjAccum::DynScatterAddPull static value/index length mismatch",
+              fn_id, r, oi);
         break;
       }
       case AdjMode::DynScatterAssignPull: {

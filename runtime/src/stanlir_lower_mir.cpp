@@ -6841,7 +6841,7 @@ Val Lowerer::eval_extent_int(const Expr& e) {
       }
     }
     ~SnapshotGuard() {
-      if (at) --L.open_snapshots_;
+      if (at && --L.open_snapshots_ == 0) L.value_set_log_.clear();
     }
   } snap(*this, may_fallback);
   const Val v = expr(e);

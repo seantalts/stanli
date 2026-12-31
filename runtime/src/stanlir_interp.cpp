@@ -2042,6 +2042,9 @@ struct ColdCtx {
       }
       if (!dp) return;
       const double* sp = sb.cdata();
+      if (sb.len() != n_idx)
+        throw std::invalid_argument(
+            "StanLIR: DynGatherPull seed length mismatch");
       for (int64_t k = 0; k < n_idx; ++k)
         dp[checked_index(iv[k], dlen)] += sp[k];
       return;
@@ -2070,6 +2073,9 @@ struct ColdCtx {
         lv = L(dv);
       }
       if (!dp) return;
+      if (lv != 1 && lv != n_idx)
+        throw std::invalid_argument(
+            "StanLIR: DynScatterAddPull value length mismatch");
       const double* sp = sb.cdata();
       for (int64_t k = 0; k < n_idx; ++k)
         dp[lv == 1 ? 0 : k] += sp[checked_index(iv[k], sb.len())];
