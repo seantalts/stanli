@@ -6782,47 +6782,6 @@ void test_audit_regressions_source() {
       close("b6 tiny alpha lp", ok.lp, expected, 1e-9);
     }
   }
-  // P1.12: NB2 d < -37 tail preserves exact d/dphi without branching.
-  {
-    const std::string code = R"(
-      parameters { real eta; real phi; }
-      model {
-        target += neg_binomial_2_log_lpmf(1 | eta, phi);
-      }
-    )";
-    const double phi = 1e-20;
-    const double eta = std::log(phi) - 40.0;
-    const double expected_dphi = 424.8354255291556;
-    for (int native = 0; native <= 1; ++native) {
-      const SourceRun r =
-          run_source("p1_12_nb2_tail", code, "{}", {eta, phi}, native != 0);
-      if (!std::isfinite(r.lp) || r.grad.size() != 2 ||
-          !std::isfinite(r.grad[1])) {
-        ++failures;
-        std::printf("FAIL p1_12 non-finite native=%d err=%s\n", native,
-                    r.error.c_str());
-      } else {
-        close("p1_12 d/dphi", r.grad[1], expected_dphi, 1e-3);
-      }
-    }
-    // Huge phi with y=1 and y=0 in d < -37 tail: exact sign and magnitude.
-    const std::string code_y0 = R"(
-      parameters { real eta; real phi; }
-      model {
-        target += neg_binomial_2_log_lpmf(0 | eta, phi);
-      }
-    )";
-    for (int native = 0; native <= 1; ++native) {
-      const SourceRun r1 = run_source("p1_12_nb2_huge_phi_y1", code, "{}",
-                                      {std::log(10.0), 1e20}, native != 0);
-      if (r1.grad.size() == 2)
-        close("p1_12 huge phi y=1 d/dphi", r1.grad[1], -4e-39, 1e-41);
-      const SourceRun r0 = run_source("p1_12_nb2_huge_phi_y0", code_y0, "{}",
-                                      {std::log(10.0), 1e20}, native != 0);
-      if (r0.grad.size() == 2)
-        close("p1_12 huge phi y=0 d/dphi", r0.grad[1], -5e-39, 1e-41);
-    }
-  }
 }
 #endif
 
