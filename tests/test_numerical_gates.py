@@ -110,7 +110,6 @@ class NumericalGatesRegistryTest(unittest.TestCase):
             {m: (g.limit, g.lp_only) for m, g in ng.GATES.items()},
             {
                 "kronecker_gp": (1e-9, True),
-                "stanguide_ode_adjoint": (1e-9, True),
                 "examplemodels_gp_fit_multi_output": (3e-7, True),
                 "cm_ddm": (1.6e-4, True),
                 "examplemodels_dlm_fx_equicorr": (1e-8, True),
@@ -126,8 +125,8 @@ class NumericalGatesRegistryTest(unittest.TestCase):
             {m: (mm.indices, mm.floor, mm.limits)
              for m, mm in ng.MISMATCH_OUTPUTS.items()},
             {
-                "kronecker_gp": ((1, 2), 4.0 * 8.2e-3, {}),
-                "stanguide_ode_adjoint": ((1, 2, 5), 0.0, {}),
+                "kronecker_gp": ((1, 2), 4.0 * 5.0e-2, {}),
+                "rbioacc_odetk": ((1, 2), 4.0 * 7.64e-9, {}),
                 "cm_ddm": ((0, 1, 2, 3, 4, 5, 6, 7, 8), 0.0,
                            {0: 2.5e-7, 1: 1e-5, 2: 1e-5, 3: 1e-5, 5: 1e-5,
                             7: 1e-5, 8: 1e-5}),
