@@ -167,9 +167,9 @@ test_that("multi-path Pathfinder runs without save_single_paths", {
   fit1 <- pathfinder_model(model, seed = 41, num_paths = 4, draws = 100)
   fit2 <- pathfinder_model(model, seed = 41, num_paths = 4, draws = 100)
   expect_approximation_fit(fit1, "pathfinder", 100,
-                           c("lp_approx__", "lp__", "path__"))
-  expect_equal(fit1$values, fit2$values)
-  expect_true(all(is.finite(as.matrix(fit1$values))))
+                           c("lp__", "lp_approx__", "path__"))
+  expect_identical(fit1$draws, fit2$draws)
+  expect_true(all(is.finite(fit1$draws)))
   expect_false("single_path_draws" %in% names(formals(pathfinder_model)))
   # zero num_psis_draws is rejected by the runtime
   opts <- list(seed = 1L, num_paths = 2L, num_draws = 100L,
