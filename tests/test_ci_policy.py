@@ -1209,9 +1209,7 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                              render(build["with"][field], main_context))
         self.assertIn("CCACHE_MAXSIZE=700M",
                       self.step("mac-replay", "Configure and build stanli_check")["run"])
-        self.assertIn("test_stanlir_program_conformance",
-                      self.step("mac-replay", "Configure and build stanli_check")["run"])
-        self.assertIn("test_block_math_ulp",
+        self.assertIn("stanli_tests_math_full",
                       self.step("mac-replay", "Configure and build stanli_check")["run"])
         arm64_fast = self.step("mac-replay", "ARM64 NEON FMA and ULP checks")["run"]
         self.assertIn("test_stanlir_program_conformance", arm64_fast)

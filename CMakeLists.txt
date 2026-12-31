@@ -718,6 +718,15 @@ if(STANLI_EMBED_OBJECT)
   endif()
 endif()
 function(stanli_embed_stanc TGT)
+  get_target_property(_tgt_type ${TGT} TYPE)
+  if(_tgt_type STREQUAL "OBJECT_LIBRARY")
+    if(STANLI_EMBED_OBJECT)
+      target_include_directories(${TGT} PRIVATE ${STANLI_EMBED_INCLUDE})
+      target_compile_definitions(${TGT} PRIVATE STANLI_EMBED_STANC)
+      set_property(GLOBAL PROPERTY "STANLI_SUITE_EMBED_${TGT}" TRUE)
+    endif()
+    return()
+  endif()
   if(STANLI_EMBED_OBJECT)
     target_sources(${TGT} PRIVATE $<TARGET_OBJECTS:stanli_stanc_embed_object>)
     if(WIN32)
@@ -760,6 +769,17 @@ endfunction()
 # cached portable `stanli-compile` binary (used by ASan/TSan jobs to run the
 # high-value memory/buffer/SUNDIALS suites without linking OCaml).
 function(stanli_test_stanc TGT)
+  get_target_property(_tgt_type ${TGT} TYPE)
+  if(_tgt_type STREQUAL "OBJECT_LIBRARY")
+    if(STANLI_EMBED_OBJECT)
+      stanli_embed_stanc(${TGT})
+    elseif(STANLI_PORTABLE_COMPILER)
+      target_compile_definitions(${TGT} PRIVATE
+        STANLI_PORTABLE_COMPILER_PATH="${STANLI_PORTABLE_COMPILER}")
+      set_property(GLOBAL PROPERTY "STANLI_SUITE_PORTABLE_${TGT}" TRUE)
+    endif()
+    return()
+  endif()
   if(STANLI_EMBED_OBJECT)
     stanli_embed_stanc(${TGT})
   elseif(STANLI_PORTABLE_COMPILER)
@@ -1257,14 +1277,32 @@ set(STANLI_TESTS_WITH_MIR_FIXTURES
   test_wa_parallel
   test_wa_parallel_abi
   test_write_array)
+include(cmake/StanliTestDispatch.cmake)
 function(stanli_add_test NAME)
   cmake_parse_arguments(PARSE_ARGV 1 _test "OPTIMIZED;DEBUG_SWITCHES_ONLY;NO_REGISTER" ""
                         "ARGS;SOURCES")
-  add_executable(${NAME} tests/${NAME}.cpp ${_test_SOURCES}
-    $<TARGET_OBJECTS:stanli_tbb_stub>)
-  if(NAME IN_LIST STANLI_TESTS_WITH_MIR_FIXTURES)
-    add_dependencies(${NAME} stanli_mir_fixtures)
+  if(NAME IN_LIST STANLI_TEST_STANDALONE)
+    add_executable(${NAME} tests/${NAME}.cpp ${_test_SOURCES}
+      $<TARGET_OBJECTS:stanli_tbb_stub>)
+    if(NAME IN_LIST STANLI_TESTS_WITH_MIR_FIXTURES)
+      add_dependencies(${NAME} stanli_mir_fixtures)
+    endif()
+    target_link_libraries(${NAME} PRIVATE ${STANLI_TEST_RUNTIME_TARGET})
+    if(STANLI_FAST_TEST_TUS)
+      stanli_configure_test_tu(${NAME})
+    elseif(STANLI_FAST_TEST_TUS_O0)
+      target_compile_options(${NAME} PRIVATE -O0)
+    endif()
+    stanli_maybe_split_mingw_debug(${NAME})
+    if(NOT _test_NO_REGISTER AND NOT (_test_DEBUG_SWITCHES_ONLY AND NOT STANLI_DEBUG_SWITCHES))
+      add_test(NAME ${NAME} COMMAND ${NAME} ${_test_ARGS}
+               WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    endif()
+    return()
   endif()
+  stanli_test_bucket(${NAME} _bucket)
+  add_library(${NAME} OBJECT tests/${NAME}.cpp ${_test_SOURCES})
+  target_compile_definitions(${NAME} PRIVATE "main=${NAME}_main")
   target_link_libraries(${NAME} PRIVATE ${STANLI_TEST_RUNTIME_TARGET})
   if(_test_OPTIMIZED AND STANLI_SANITIZE)
     target_compile_options(${NAME} PRIVATE -O1)
@@ -1275,22 +1313,13 @@ function(stanli_add_test NAME)
   elseif(STANLI_FAST_TEST_TUS_O0)
     target_compile_options(${NAME} PRIVATE -O0)
   endif()
-  if(MINGW AND CMAKE_BUILD_TYPE MATCHES "^(Debug|RelWithDebInfo)$")
-    # Large DWARF sections can make Windows reject the test executable.
-    # Keep debug information in a sidecar that GDB can discover.
-    add_custom_command(TARGET ${NAME} POST_BUILD
-      COMMAND "${CMAKE_OBJCOPY}" --only-keep-debug
-              "$<TARGET_FILE:${NAME}>" "$<TARGET_FILE:${NAME}>.debug"
-      COMMAND "${CMAKE_OBJCOPY}" --strip-debug
-              "--add-gnu-debuglink=$<TARGET_FILE:${NAME}>.debug"
-              "$<TARGET_FILE:${NAME}>"
-      VERBATIM)
-  endif()
+  stanli_register_dispatch_suite(${_bucket} ${NAME})
   # Tests run from the repo root so fixture paths are stable.
   if(_test_NO_REGISTER OR (_test_DEBUG_SWITCHES_ONLY AND NOT STANLI_DEBUG_SWITCHES))
     return()
   endif()
-  add_test(NAME ${NAME} COMMAND ${NAME} ${_test_ARGS}
+  add_test(NAME ${NAME}
+           COMMAND stanli_tests_${_bucket} --suite ${NAME} ${_test_ARGS}
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endfunction()
 
@@ -1546,7 +1575,8 @@ if(STANLI_ENABLE_JIT)
 endif()
 stanli_add_test(test_jit_tier1 OPTIMIZED)
 if(STANLI_DEBUG_SWITCHES)
-  add_test(NAME test_jit_tier1_disabled COMMAND test_jit_tier1)
+  add_test(NAME test_jit_tier1_disabled
+           COMMAND stanli_tests_math_core --suite test_jit_tier1)
   set_tests_properties(test_jit_tier1_disabled PROPERTIES
     ENVIRONMENT "STANLI_DISABLE_JIT_TIER1=1")
   list(APPEND STANLI_DEBUG_SWITCH_TESTS test_jit_tier1_disabled)
@@ -1877,6 +1907,7 @@ if(STANLI_ENABLE_JIT)
   stanli_add_test(test_jit_blas OPTIMIZED)
   stanli_add_test(test_veclift_avx512 OPTIMIZED)
   target_link_libraries(test_veclift_avx512 PRIVATE veclift)
+  set_property(GLOBAL PROPERTY "STANLI_SUITE_VECLIFT_test_veclift_avx512" TRUE)
   stanli_add_test(test_jit_small_linalg OPTIMIZED)
 endif()
 if(NOT EMSCRIPTEN AND NOT WIN32)
@@ -1907,7 +1938,7 @@ add_custom_target(stanli_accelerate_model_mir
                   DEPENDS "${STANLI_ACCELERATE_MODEL_MIR}")
 add_dependencies(stanli_accelerate_model_mir stanli_check)
 stanli_add_test(test_dense_blas OPTIMIZED ARGS "${STANLI_ACCELERATE_MODEL_MIR}")
-add_dependencies(test_dense_blas stanli_accelerate_model_mir)
+set_property(GLOBAL PROPERTY "STANLI_SUITE_ACCEL_test_dense_blas" TRUE)
 list(APPEND STANLI_DEBUG_SWITCH_TESTS test_dense_blas)
 # Its STANLI_DISABLE_FUSED_GLM and STANLI_FUSED_GLM_DIAG cases skip
 # themselves without the switches; the rest runs in every build.
@@ -1981,7 +2012,7 @@ set(STANLI_WA_PARALLEL_SHARDS 4)
 math(EXPR _wa_parallel_last "${STANLI_WA_PARALLEL_SHARDS} - 1")
 foreach(_shard RANGE ${_wa_parallel_last})
   add_test(NAME test_wa_parallel_${_shard}
-           COMMAND $<TARGET_FILE:test_wa_parallel>
+           COMMAND $<TARGET_FILE:stanli_tests_tsan> --suite test_wa_parallel
                    --shard ${_shard}/${STANLI_WA_PARALLEL_SHARDS}
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endforeach()
@@ -1994,7 +2025,7 @@ set(STANLI_STDLIB_MATRIX_SHARDS 8)
 math(EXPR _stdlib_matrix_last "${STANLI_STDLIB_MATRIX_SHARDS} - 1")
 foreach(_shard RANGE ${_stdlib_matrix_last})
   add_test(NAME test_stdlib_matrix_${_shard}
-           COMMAND $<TARGET_FILE:test_stdlib_matrix>
+           COMMAND $<TARGET_FILE:stanli_tests_math_full> --suite test_stdlib_matrix
                    --shard ${_shard}/${STANLI_STDLIB_MATRIX_SHARDS}
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endforeach()
@@ -2030,7 +2061,7 @@ set(STANLI_STDLIB_DENSITY_SHARDS 8)
 math(EXPR _stdlib_density_last "${STANLI_STDLIB_DENSITY_SHARDS} - 1")
 foreach(_shard RANGE ${_stdlib_density_last})
   add_test(NAME test_stdlib_density_${_shard}
-           COMMAND $<TARGET_FILE:test_stdlib_density>
+           COMMAND $<TARGET_FILE:stanli_tests_math_full> --suite test_stdlib_density
                    --shard ${_shard}/${STANLI_STDLIB_DENSITY_SHARDS}
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endforeach()
@@ -2051,7 +2082,8 @@ if(STANLI_EMBED_OBJECT OR STANLI_PORTABLE_COMPILER)
     set_tests_properties(${name} PROPERTIES ENVIRONMENT
                          "${_prefix}STANLI_DISABLE_JIT=1")
     if(STANLI_ENABLE_JIT)
-      add_test(NAME ${name}_jit COMMAND ${name}
+      stanli_test_bucket(${name} _et_bucket)
+      add_test(NAME ${name}_jit COMMAND stanli_tests_${_et_bucket} --suite ${name}
                WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
       set_tests_properties(${name}_jit PROPERTIES ENVIRONMENT
                            "${_prefix}STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
@@ -2096,7 +2128,8 @@ if(STANLI_EMBED_OBJECT)
     set_tests_properties(${name} PROPERTIES ENVIRONMENT
                          "${_prefix}STANLI_DISABLE_JIT=1")
     if(STANLI_ENABLE_JIT)
-      add_test(NAME ${name}_jit COMMAND ${name}
+      stanli_test_bucket(${name} _et_bucket)
+      add_test(NAME ${name}_jit COMMAND stanli_tests_${_et_bucket} --suite ${name}
                WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
       set_tests_properties(${name}_jit PROPERTIES ENVIRONMENT
                            "${_prefix}STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
@@ -2148,7 +2181,9 @@ endif()
 # which only a build that reads the switches can run.
 if(STANLI_DEBUG_SWITCHES)
   foreach(_stanli_split test_wa_parallel test_pass_dump)
-    add_test(NAME ${_stanli_split}_switches COMMAND ${_stanli_split} --switches
+    stanli_test_bucket(${_stanli_split} _split_bucket)
+    add_test(NAME ${_stanli_split}_switches
+             COMMAND stanli_tests_${_split_bucket} --suite ${_stanli_split} --switches
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   endforeach()
 endif()
@@ -2159,13 +2194,14 @@ set_tests_properties(test_ode_prog PROPERTIES TIMEOUT 180)
 # Under the fast-test policy it still gets -O0, but deliberately not the shared
 # PCH: force-including stan-math would pull TBB references across the C boundary
 # this executable is meant to verify in isolation.
-add_executable(test_capi tests/test_capi.cpp)
+add_library(test_capi OBJECT tests/test_capi.cpp)
+target_compile_definitions(test_capi PRIVATE "main=test_capi_main")
 target_link_libraries(test_capi PRIVATE stanli_shared)
-add_dependencies(test_capi stanli_mir_fixtures)
 if(STANLI_FAST_TEST_TUS)
   target_compile_options(test_capi PRIVATE -O0)
 endif()
-add_test(NAME test_capi COMMAND test_capi
+stanli_register_dispatch_suite(capi test_capi)
+add_test(NAME test_capi COMMAND stanli_tests_capi --suite test_capi
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 # Unloading the library while its JIT worker compiles (dlclose or
 # FreeLibrary, as R does).
@@ -2252,13 +2288,16 @@ endif()
 
 # The Laplace whitening builder, through the same boundary. Its models are
 # Stan source, so only a build with the embedded compiler registers it.
-add_executable(test_laplace_capi tests/test_laplace_capi.cpp)
+add_library(test_laplace_capi OBJECT tests/test_laplace_capi.cpp)
+target_compile_definitions(test_laplace_capi PRIVATE "main=test_laplace_capi_main")
 target_link_libraries(test_laplace_capi PRIVATE stanli_shared)
 if(STANLI_FAST_TEST_TUS)
   target_compile_options(test_laplace_capi PRIVATE -O0)
 endif()
+stanli_register_dispatch_suite(capi test_laplace_capi)
 if(STANLI_EMBED_OBJECT)
-  add_test(NAME test_laplace_capi COMMAND test_laplace_capi
+  add_test(NAME test_laplace_capi
+           COMMAND stanli_tests_capi --suite test_laplace_capi
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endif()
 
@@ -2295,23 +2334,30 @@ add_test(NAME test_wa_parallel_abi COMMAND test_wa_parallel_abi
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 
 # fixed_param, Laplace, Pathfinder and ADVI, through the same boundary.
-add_executable(test_capi_algorithms tests/test_capi_algorithms.cpp)
+add_library(test_capi_algorithms OBJECT tests/test_capi_algorithms.cpp)
+target_compile_definitions(test_capi_algorithms PRIVATE "main=test_capi_algorithms_main")
 target_link_libraries(test_capi_algorithms PRIVATE stanli_shared)
-add_dependencies(test_capi_algorithms stanli_mir_fixtures)
 if(STANLI_FAST_TEST_TUS)
   target_compile_options(test_capi_algorithms PRIVATE -O0)
 endif()
-add_test(NAME test_capi_algorithms COMMAND test_capi_algorithms
+stanli_register_dispatch_suite(capi test_capi_algorithms)
+add_test(NAME test_capi_algorithms
+         COMMAND stanli_tests_capi --suite test_capi_algorithms
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 
-add_executable(test_function tests/test_function.cpp)
+add_library(test_function OBJECT tests/test_function.cpp)
+target_compile_definitions(test_function PRIVATE "main=test_function_main")
 target_link_libraries(test_function PRIVATE stanli_shared)
-add_dependencies(test_function stanli_mir_fixtures)
 if(STANLI_FAST_TEST_TUS)
   target_compile_options(test_function PRIVATE -O0)
 endif()
-add_test(NAME test_function COMMAND test_function
+stanli_register_dispatch_suite(capi test_function)
+add_test(NAME test_function
+         COMMAND stanli_tests_capi --suite test_function
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+foreach(_stanli_disp_bucket runtime tsan math_core math_full embed_stanc portable_stanc capi)
+  stanli_finalize_test_dispatcher(${_stanli_disp_bucket})
+endforeach()
 # These C ABI tests compile Stan source in the cases that need the embedded
 # compiler, and the first three check the error path without it. Each one
 # fails when the library disagrees with the build about which it has.
@@ -2798,7 +2844,7 @@ if(Python3_Interpreter_FOUND)
     # whose small programs the default policy may leave to the interpreter.
     foreach(_shard RANGE ${_stdlib_matrix_last})
       add_test(NAME test_stdlib_matrix_jit_${_shard}
-               COMMAND $<TARGET_FILE:test_stdlib_matrix>
+               COMMAND $<TARGET_FILE:stanli_tests_math_full> --suite test_stdlib_matrix
                        --shard ${_shard}/${STANLI_STDLIB_MATRIX_SHARDS}
                WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
       set_tests_properties(test_stdlib_matrix_jit_${_shard} PROPERTIES
@@ -2983,6 +3029,22 @@ endforeach()
 # Aggregate build targets matching the CTest sanitizer labels so CI builds
 # exactly the binaries each label runs, respecting STANLI_ENABLE_JIT and
 # STANLI_EMBED_STANC guards.
+function(stanli_append_exe_target OUT_LIST NAME)
+  get_property(_disp GLOBAL PROPERTY "STANLI_TEST_EXE_${NAME}")
+  if(_disp AND TARGET ${_disp})
+    set(_val "${_disp}")
+  elseif(TARGET ${NAME})
+    set(_val "${NAME}")
+  else()
+    return()
+  endif()
+  set(_cur "${${OUT_LIST}}")
+  if(NOT _val IN_LIST _cur)
+    list(APPEND _cur "${_val}")
+    set(${OUT_LIST} "${_cur}" PARENT_SCOPE)
+  endif()
+endfunction()
+
 set(_stanli_tsan_targets)
 foreach(_stanli_target
         test_capi test_pool test_multichain
@@ -2991,39 +3053,27 @@ foreach(_stanli_target
         test_parfor_loops test_reduce_sum
         test_stanlir_fuse_glm test_jit_unload test_custom_vjp
         test_dyn_threaded)
-  if(TARGET ${_stanli_target})
-    list(APPEND _stanli_tsan_targets ${_stanli_target})
-  endif()
+  stanli_append_exe_target(_stanli_tsan_targets ${_stanli_target})
 endforeach()
 add_custom_target(stanli_tsan_tests DEPENDS ${_stanli_tsan_targets})
 
 set(_stanli_debug_switch_targets)
 foreach(_stanli_target IN LISTS STANLI_DEBUG_SWITCH_TESTS)
-  if(TARGET ${_stanli_target})
-    list(APPEND _stanli_debug_switch_targets ${_stanli_target})
-  endif()
+  stanli_append_exe_target(_stanli_debug_switch_targets ${_stanli_target})
 endforeach()
-if(TARGET test_wa_parallel)
-  list(APPEND _stanli_debug_switch_targets test_wa_parallel)
-endif()
+stanli_append_exe_target(_stanli_debug_switch_targets test_wa_parallel)
 foreach(_stanli_dbg_helper
         test_pass_dump test_jit_tier1 stanli_check stanli_run
         execution_manifest capi_rng_reference)
-  if(TARGET ${_stanli_dbg_helper})
-    list(APPEND _stanli_debug_switch_targets ${_stanli_dbg_helper})
-  endif()
+  stanli_append_exe_target(_stanli_debug_switch_targets ${_stanli_dbg_helper})
 endforeach()
 add_custom_target(stanli_debug_switch_tests DEPENDS ${_stanli_debug_switch_targets})
 
 set(_stanli_san_pr_targets)
 foreach(_stanli_target IN LISTS STANLI_SAN_PR_TESTS)
-  if(TARGET ${_stanli_target})
-    list(APPEND _stanli_san_pr_targets ${_stanli_target})
-  endif()
+  stanli_append_exe_target(_stanli_san_pr_targets ${_stanli_target})
 endforeach()
-if(TARGET test_wa_parallel)
-  list(APPEND _stanli_san_pr_targets test_wa_parallel)
-endif()
+stanli_append_exe_target(_stanli_san_pr_targets test_wa_parallel)
 add_custom_target(stanli_san_pr_tests DEPENDS ${_stanli_san_pr_targets})
 
 foreach(_stanli_dyn_p1_test test_stanlir_dyn test_stanlir_dyn_fuzzer test_dyn_threaded)
