@@ -21,6 +21,15 @@
 #define STANLI_BLOCK_POLY 0
 #endif
 
+// Keep block_exp / block_log1p_unchecked and block-SIMD JIT lowering on the
+// same exp_tab_no_tail / log1p_unit polynomials on WASM, baseline x86-64 SSE2,
+// and ARM64 (AVX2 builds keep Eigen packets in both paths).
+#if STANLI_BLOCK_POLY || defined(__aarch64__) || defined(_M_ARM64)
+#define STANLI_BLOCK_POLY_EXP_LOG1P 1
+#else
+#define STANLI_BLOCK_POLY_EXP_LOG1P 0
+#endif
+
 namespace stanli {
 namespace block_math {
 

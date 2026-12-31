@@ -28,6 +28,7 @@
 #include "jit_veclift_emit.hpp"
 #include "jit_veclift_pullbacks.hpp"
 
+#include <stanli/block_math.hpp>
 #include <veclift/math.hpp>
 
 #include <algorithm>
@@ -335,7 +336,8 @@ struct BlockGen {
     switch (I.k) {
       case K::Unary:
         return (!I.callout && simple_unary(I.sub)) ||
-               (((UnaryOp)I.sub == UnaryOp::Log1p ||
+               (STANLI_BLOCK_POLY_EXP_LOG1P &&
+                ((UnaryOp)I.sub == UnaryOp::Log1p ||
                  (UnaryOp)I.sub == UnaryOp::Exp) &&
                 e.explicit_fma_ok() && !p.has_if_mask && !use_guards_);
       case K::Binary:
@@ -2044,7 +2046,7 @@ struct BlockGen {
     // expected to fail frequently; paired Log1p+Div always benefits from
     // dual-div overlap (e.g. bernoulli_logit).
     if (is_log1p && !pd.valid) return false;
-    if (!e.explicit_fma_ok()) return false;
+    if (!STANLI_BLOCK_POLY_EXP_LOG1P || !e.explicit_fma_ok()) return false;
     const auto me =
         mj::math::MathEmitter::vec(b(), W, block_math::kBlockMathUseFma);
     const Value zero = b().splat(cf(0.0));
