@@ -85,11 +85,11 @@
   "status": "unsupported"
  },
  "function-signatures/math/matrix/csr_extract_v.stan": {
-  "cause": "unsupported function csr_extract_v",
+  "cause": "csr_extract_v: the number of nonzero entries depends on the values, so the matrix must be data",
   "status": "unsupported"
  },
  "function-signatures/math/matrix/csr_extract_w.stan": {
-  "cause": "unsupported function csr_extract_w",
+  "cause": "csr_extract_w: the number of nonzero entries depends on the values, so the matrix must be data",
   "status": "unsupported"
  },
  "function-signatures/math/matrix/eigendecompose.stan": {
@@ -157,12 +157,17 @@
   "cause": "complex numbers are not supported yet (in variable d_cmatrix) | in: (SComplexMatrix ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))) ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
   "status": "unsupported"
  },
+<<<<<<< HEAD
  "function-signatures/math/matrix/to_row_vector_array.stan": {
   "cause": "mir: malformed sized declaration type",
   "status": "unsupported"
  },
  "function-signatures/math/matrix/to_vector_array.stan": {
   "cause": "mir: malformed sized declaration type",
+=======
+ "function-signatures/math/matrix/symmetrize_from_lower_tri.stan": {
+  "cause": "complex numbers are not supported yet (in variable d_cmatrix) | in: (SComplexMatrix ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))) ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
+>>>>>>> origin/main
   "status": "unsupported"
  },
  "laplace_deriv_check.stan": {
