@@ -2354,11 +2354,10 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
               // A runtime outcome may fail on some trips only.
               bool uniform_throw = rcall == nullptr;
               for (size_t k = 0; k < ins.size(); ++k)
-                uniform_throw =
-                    uniform_throw && (len(m, ins[k]) == 1 ||
-                                      (finite_lanes.count(ins[k].v) &&
-                                       density_accepts_any_finite(opcode,
-                                                                  (int)k)));
+                uniform_throw = uniform_throw &&
+                                (len(m, ins[k]) == 1 ||
+                                 (finite_lanes.count(ins[k].v) &&
+                                  density_accepts_any_finite(opcode, (int)k)));
               throwers.push_back(uniform_throw ? 1 : 0);
             }
             s.unit_seed = false;
@@ -3918,8 +3917,6 @@ int pass_lower_elementwise_kernels(Module& m, uint32_t fn_idx) {
 namespace {
 // ---------------------------------------------------------------------------
 // Unrolling small density loops (fast mode)
-
-void clone_region(Module& m, RegionId src, RegionId dst, DenseValueMap& vmap);
 }  // namespace
 namespace pass_detail {
 // Copies op `oi`: new values for its outputs, new regions (cloned) for its
