@@ -1954,7 +1954,6 @@ void test_inline_extremum_and_pow_pb() {
 
 }  // namespace
 
-
 // Regression: emit_unary_chunk_fast() must not read an uninitialized p.iv bank
 // tile when a 64-lane block loop evaluates exp(iv) directly on the loop index.
 void test_exp_of_iv_block_loop() {

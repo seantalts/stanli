@@ -1106,9 +1106,11 @@ struct BlockGen {
         const Value ok = b().band(b().cmp(Cond::Ge, x, zero),
                                   b().cmp(Cond::Le, x, vsplat(1.0)));
         const Value xs = b().vselect(ok, x, zero);
-        // Runtime target.has_fma may differ from non-FMA portable C++ by <= 1 ULP
-    // (e.g. x = 0.327), matching build_block_inv_logit / build_block_log1p_exp.
-    const auto me = mj::math::MathEmitter::vec(b(), W, e.target_.has_fma);
+        // Runtime target.has_fma may differ from non-FMA portable C++ by <= 1
+        // ULP
+        // (e.g. x = 0.327), matching build_block_inv_logit /
+        // build_block_log1p_exp.
+        const auto me = mj::math::MathEmitter::vec(b(), W, e.target_.has_fma);
         const Value r = me.log1p_unit(xs);
         const Value fast = b().vselect(b().cmp(Cond::Eq, xs, zero), xs, r);
         const mj::Block cold = e.block({}, true);
