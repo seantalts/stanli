@@ -5146,8 +5146,15 @@ void test_memo_distinct_loop_ops() {
                           const std::vector<double>& x, const char* label,
                           double tol = 1e-12) {
     for (bool native : {false, true}) {
-      auto c0 = compile(before, native);
-      auto c1 = compile(after, native);
+      bool ran0 = false, ran1 = false;
+      auto c0 = compile(before, native, &ran0);
+      auto c1 = compile(after, native, &ran1);
+#if defined(STANLI_ENABLE_JIT)
+      if (native) {
+        expect_true(std::string(label) + " before jit ran", ran0);
+        expect_true(std::string(label) + " after jit ran", ran1);
+      }
+#endif
       const Outcome o0 = evaluate(*c0, x);
       const Outcome o1 = evaluate(*c1, x);
       expect_match(std::string(label) + (native ? " jit lp" : " interp lp"),
@@ -5249,7 +5256,7 @@ void test_memo_distinct_loop_ops() {
     const ValueId y = b.constant_vec(ysz);
     b.for_loop(
         i32(b, 0), i32(b, 39), {}, [&](ValueId i, const std::vector<ValueId>&) {
-          b.target_add(b.binary(BinaryOp::Atan2, phi, b.extract(y, {i})));
+          b.target_add(b.binary(BinaryOp::Atan2, b.extract(y, {i}), phi));
           return std::vector<ValueId>{};
         });
   });
@@ -5259,6 +5266,11 @@ void test_memo_distinct_loop_ops() {
                pass_detail::memo_distinct_loop_ops(sz_after.m, sz_after.fn), 1);
   pass_dce_and_cleanup(sz_after.m, sz_after.fn);
   check_parity(sz_before, sz_after, {-1.0}, "signed_zero_memo");
+  {
+    auto c1 = compile(sz_after, false);
+    const Outcome o1 = evaluate(*c1, {-1.0});
+    expect_match("signed zero lp cancels to 0", o1.lp, 0.0, 1e-12);
+  }
 
   // (f) Sibling If branches with identical rank patterns must not share
   // rank vectors across branches (verifier dominance check).
@@ -5324,6 +5336,72 @@ void test_memo_distinct_loop_ops() {
   expect_count("loop with post-op reject skipped",
                pass_detail::memo_distinct_loop_ops(rej_after.m, rej_after.fn),
                0);
+
+  // (h) Preliminary binary op preserves kDivSafeGrouping (zero numerator over
+  // subnormal denominator must yield grad=0, not -Inf*0=NaN).
+  for (bool multi : {false, true}) {
+    std::vector<double> ydiv(40, 0.0);
+    if (multi)
+      for (int i = 1; i < 40; i += 2) ydiv[(size_t)i] = -0.0;
+    const Prog div_before = build([&](Builder& b) {
+      const ValueId phi = b.param(Type::scalar());
+      const ValueId y = b.constant_vec(ydiv);
+      b.for_loop(i32(b, 0), i32(b, 39), {},
+                 [&](ValueId i, const std::vector<ValueId>&) {
+                   const ValueId q = b.binary(BinaryOp::Div, b.extract(y, {i}),
+                                              phi, /*law=*/kDivSafeGrouping);
+                   b.target_add(b.unary(UnaryOp::Exp, q));
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog div_after = div_before;
+    clear_extract_may_throw(div_after);
+    expect_count(multi ? "div law memo fires M>1" : "div law memo fires M=1",
+                 pass_detail::memo_distinct_loop_ops(div_after.m, div_after.fn),
+                 1);
+    pass_dce_and_cleanup(div_after.m, div_after.fn);
+    check_parity(div_before, div_after, {1e-310},
+                 multi ? "div_safe_subnormal_m2" : "div_safe_subnormal_m1", 0.0);
+  }
+
+  // (i) Hoisted table producers stamp kRequiresCompensatedAdjoint so M>1
+  // indexed adjoint accumulation does not lose precision under cancellation.
+  std::vector<double> y256(256);
+  std::vector<double> w256(256, 0.0);
+  for (int i = 0; i < 256; ++i)
+    y256[(size_t)i] = 1.0 + static_cast<double>(i % 4);
+  w256[0] = 1e16;
+  w256[4] = 0.5;
+  w256[8] = -1e16;
+  const Prog comp_before = build([&](Builder& b) {
+    const ValueId phi = b.param(Type::scalar());
+    const ValueId y = b.constant_vec(y256);
+    const ValueId w = b.constant_vec(w256);
+    b.for_loop(i32(b, 0), i32(b, 255), {},
+               [&](ValueId i, const std::vector<ValueId>&) {
+                 const ValueId v =
+                     b.unary(UnaryOp::Log, add(b, phi, b.extract(y, {i})));
+                 b.target_add(mul(b, v, b.extract(w, {i})));
+                 return std::vector<ValueId>{};
+               });
+  });
+  Prog comp_after = comp_before;
+  clear_extract_may_throw(comp_after);
+  expect_count("comp memo fires",
+               pass_detail::memo_distinct_loop_ops(comp_after.m, comp_after.fn),
+               1);
+  pass_dce_and_cleanup(comp_after.m, comp_after.fn);
+  // Exact derivative at phi=1, y[0]=1 is 0.5 / (1 + 1) = 0.25.
+  for (bool native : {false, true}) {
+    bool ran = false;
+    auto c1 = compile(comp_after, native, &ran);
+#if defined(STANLI_ENABLE_JIT)
+    if (native) expect_true("comp after jit ran", ran);
+#endif
+    const Outcome o1 = evaluate(*c1, {1.0});
+    expect_match(native ? "comp jit grad" : "comp interp grad", o1.grad.at(0),
+                 0.25, 1e-12);
+  }
 }
 
 }  // namespace

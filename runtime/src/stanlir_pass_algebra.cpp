@@ -2624,11 +2624,15 @@ bool collect_distinct_trip_values(const Module& m, const FnInfo& I,
                                   std::vector<double>* out_vals,
                                   std::vector<double>* out_ranks) {
   const int64_t n = hi - lo + 1;
-  if (n < 32) return false;
+  constexpr int64_t kMaxTrips = 1 << 20;  // cap rank vector allocation (8 MiB)
+  if (n < 32 || n > kMaxTrips) return false;
   constexpr int64_t kMaxDistinct = 1024;
   std::unordered_map<uint64_t, int32_t> seen;
   out_vals->clear();
   out_ranks->clear();
+  // Probe first trip before reserving the full rank vector.
+  double v0 = 0.0;
+  if (!eval_trip_const(m, I, body_r, iv, expr, lo, 0, &v0)) return false;
   out_ranks->reserve(static_cast<size_t>(n));
   for (int64_t t = lo; t <= hi; ++t) {
     double v = 0.0;
@@ -2758,6 +2762,9 @@ int memo_distinct_loop_ops(Module& m, uint32_t fn_idx) {
       bool matched = false;
       bool has_pre_bin = false;
       BinaryOp pre_bin = BinaryOp::Add;
+      uint32_t pre_aux = 0;
+      uint8_t pre_law = 0;
+      uint8_t pre_flags = 0;
       bool pre_inv_left = false;
       ValueId pre_inv{};
       bool is_bin = false;
@@ -2796,12 +2803,18 @@ int memo_distinct_loop_ops(Module& m, uint32_t fn_idx) {
             if (ia && !ib && !const_data(m, I, xa)) {
               matched = has_pre_bin = true;
               pre_bin = (BinaryOp)xop.sub;
+              pre_aux = xop.aux;
+              pre_law = xop.law;
+              pre_flags = xop.flags;
               pre_inv_left = true;
               pre_inv = xa;
               data_expr = xb;
             } else if (ib && !ia && !const_data(m, I, xb)) {
               matched = has_pre_bin = true;
               pre_bin = (BinaryOp)xop.sub;
+              pre_aux = xop.aux;
+              pre_law = xop.law;
+              pre_flags = xop.flags;
               pre_inv_left = false;
               pre_inv = xb;
               data_expr = xa;
@@ -2831,25 +2844,37 @@ int memo_distinct_loop_ops(Module& m, uint32_t fn_idx) {
       const auto d_const = new_const(m, vt, d_vals.data());
       before[foi.v].push_back(d_const.first);
 
+      // Widening a scalar loop op into a hoisted table can disable ReverseAd's
+      // automatic compensation threshold on the indexed accumulation, so always
+      // stamp kRequiresCompensatedAdjoint on hoisted producers.
+      const uint8_t hoist_flags =
+          static_cast<uint8_t>(op.flags | kRequiresCompensatedAdjoint);
       ValueId tbl{};
       if (is_bin) {
         tbl = add_value(m, vt);
         const ValueId i0 = bin_inv_left ? bin_inv : d_const.second;
         const ValueId i1 = bin_inv_left ? d_const.second : bin_inv;
-        before[foi.v].push_back(
-            add_op(m, OpKind::Binary, op.sub, {i0, i1}, {tbl}, op.aux, op.law));
+        const OpId top =
+            add_op(m, OpKind::Binary, op.sub, {i0, i1}, {tbl}, op.aux, op.law);
+        m.set_op_flags(top, hoist_flags);
+        before[foi.v].push_back(top);
       } else {
         ValueId ux = d_const.second;
         if (has_pre_bin) {
           ux = add_value(m, vt);
           const ValueId i0 = pre_inv_left ? pre_inv : d_const.second;
           const ValueId i1 = pre_inv_left ? d_const.second : pre_inv;
-          before[foi.v].push_back(
-              add_op(m, OpKind::Binary, (uint16_t)pre_bin, {i0, i1}, {ux}));
+          const OpId pop = add_op(m, OpKind::Binary, (uint16_t)pre_bin,
+                                  {i0, i1}, {ux}, pre_aux, pre_law);
+          m.set_op_flags(
+              pop, static_cast<uint8_t>(pre_flags | kRequiresCompensatedAdjoint));
+          before[foi.v].push_back(pop);
         }
         tbl = add_value(m, vt);
-        before[foi.v].push_back(
-            add_op(m, OpKind::Unary, op.sub, {ux}, {tbl}, op.aux, op.law));
+        const OpId top =
+            add_op(m, OpKind::Unary, op.sub, {ux}, {tbl}, op.aux, op.law);
+        m.set_op_flags(top, hoist_flags);
+        before[foi.v].push_back(top);
       }
 
       if (M == 1) {
