@@ -528,7 +528,7 @@ STANLI_BLOCK_NOINLINE void block_log(const double* in, double* out,
 STANLI_BLOCK_NOINLINE void block_exp(const double* in, double* out,
                                      int nb) noexcept {
   if (unary_preamble(in, out, nb, jit_tier1::Op::block_exp, block_exp)) return;
-#if STANLI_BLOCK_POLY
+#if STANLI_BLOCK_POLY_EXP_LOG1P
   run_unary_checked(
       in, out, nb, [](double x) { return std::fabs(x) <= 700.0; },
       exp_tab_no_tail, [](double x) { return std::exp(x); });
@@ -542,7 +542,7 @@ STANLI_BLOCK_NOINLINE void block_log1p_unchecked(const double* in, double* out,
   if (unary_preamble(in, out, nb, jit_tier1::Op::block_log1p_unchecked,
                      block_log1p_unchecked))
     return;
-#if STANLI_BLOCK_POLY
+#if STANLI_BLOCK_POLY_EXP_LOG1P
   int special = 0;
   for (int i = 0; i < nb; ++i) {
     const double u = in[i];

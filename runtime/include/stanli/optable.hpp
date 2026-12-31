@@ -59,6 +59,7 @@ double cold_binomial_coefficient_log(double n, double k);
   X(OP_QUADRATURE)                    \
   X(OP_LAPLACE_MARGINAL)              \
   X(OP_LAPLACE_LATENT_RNG)            \
+  X(OP_LAPLACE_LATENT_SOLVE)          \
   X(OP_ODE)                           \
   X(OP_RNG)                           \
   X(OP_REDUCE_SUM)                    \
