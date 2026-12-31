@@ -214,6 +214,92 @@ ARKODE_STDIO_PREAMBLE = (
 )
 
 
+def _strip_c_for_stdio_audit(text: str) -> str:
+    """Strip C comments, string/char literal bodies, and inactive
+    ``#ifndef NO_FPRINTF_OUTPUT`` branches while preserving ``#else`` branches
+    and nested preprocessor blocks."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if c == "/" and nxt == "*":
+            i += 2
+            while i < n and not (text[i] == "*" and i + 1 < n and text[i + 1] == "/"):
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i += 2
+            out.append(" ")
+        elif c == "/" and nxt == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+        elif c in ('"', "'"):
+            quote = c
+            i += 1
+            while i < n:
+                ch = text[i]
+                if ch == "\\":
+                    if i + 1 < n and text[i + 1] == "\n":
+                        out.append("\n")
+                    i += 2
+                    continue
+                if ch == quote:
+                    i += 1
+                    break
+                if ch == "\n":
+                    out.append("\n")
+                i += 1
+            out.append(" ")
+        else:
+            out.append(c)
+            i += 1
+
+    # Filter inactive `#ifndef NO_FPRINTF_OUTPUT` arms while checking `#else`.
+    kept: list[str] = []
+    # Stack entries: (is_no_fprintf_guard, suppressing_current_arm)
+    stack: list[tuple[bool, bool]] = []
+    for line in "".join(out).splitlines(keepends=True):
+        s = line.lstrip()
+        if s.startswith("#"):
+            m = re.match(r"#\s*(ifndef|ifdef|if|elif|else|endif)\b(.*)", s)
+            if m:
+                kw, rest = m.group(1), m.group(2).strip()
+                if kw == "ifndef":
+                    is_guard = re.match(r"^NO_FPRINTF_OUTPUT\b", rest) is not None
+                    stack.append((is_guard, is_guard))
+                    continue
+                if kw in ("ifdef", "if"):
+                    stack.append((False, False))
+                    continue
+                if kw == "else":
+                    if stack:
+                        is_guard, sup = stack[-1]
+                        if is_guard:
+                            stack[-1] = (True, not sup)
+                    continue
+                if kw == "elif":
+                    if stack and stack[-1][0]:
+                        stack[-1] = (True, False)
+                    continue
+                if kw == "endif":
+                    if stack:
+                        stack.pop()
+                    continue
+        if not any(sup for _, sup in stack):
+            kept.append(line)
+    return "".join(kept)
+
+
+FORBIDDEN_ARKODE_C_TOKENS = re.compile(
+    r"\b(?:sprintf|vsprintf|stderr|stdout|printf|vprintf|fprintf|vfprintf|"
+    r"puts|putchar|exit|_exit|_Exit|abort|rand|srand|random|srandom|"
+    r"__sprintf_chk|__vsprintf_chk|__printf_chk|__vprintf_chk)\b"
+)
+
+
 def sanitize_arkode_c(name: str, text: str) -> str:
     """Neutralize CRAN-forbidden stdio calls on staged ARKODE C copies."""
     if name == "arkode.c":
@@ -245,14 +331,9 @@ def sanitize_arkode_c(name: str, text: str) -> str:
             raise PackagingError(
                 f"expected >=30 sprintf(name,...) calls in staged {name}, "
                 f"found {n_sub}")
-    # Fail loudly if any unguarded forbidden C stdio token remains in code.
-    stripped = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
-    stripped = re.sub(r"//[^\n]*", "", stripped)
-    # Remove the NO_FPRINTF_OUTPUT-guarded blocks before checking stderr.
-    stripped = re.sub(
-        r"#ifndef\s+NO_FPRINTF_OUTPUT\b.*?#endif", "", stripped, flags=re.S)
-    bad = re.findall(r"\b(?:sprintf|vsprintf|stderr|stdout|printf|fprintf)\b",
-                     stripped)
+    # Fail loudly if any unguarded forbidden C token remains in code.
+    stripped = _strip_c_for_stdio_audit(text)
+    bad = FORBIDDEN_ARKODE_C_TOKENS.findall(stripped)
     if bad:
         raise PackagingError(
             f"staged {name} still contains CRAN-forbidden stdio tokens: "

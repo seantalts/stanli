@@ -1081,7 +1081,7 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                     "needs.browser-compiler.result": build}), expected)
 
     def gate(self, heavy, results, artifact_run="", mac_replay="false",
-             san_pr="false", probe_hit="false"):
+             san_pr="false", cran_check="false", probe_hit="false"):
         job = self.jobs["pr-gate"]
         # Every dependency belongs to this required status, including Windows,
         # R, and producer parity; a failed prerequisite still schedules it.
@@ -1092,6 +1092,7 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                    "needs.changes.outputs.artifact_run": artifact_run,
                    "needs.changes.outputs.mac_replay": mac_replay,
                    "needs.changes.outputs.san_pr": san_pr,
+                   "needs.changes.outputs.cran_check": cran_check,
                    "needs.embed-probe.outputs.hit": probe_hit}
         context.update({"needs." + key + ".result": value
                         for key, value in results.items()})
@@ -1111,6 +1112,7 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                         "browser-compiler": "success" if heavy == "true" else "skipped",
                         "wasm": "success" if heavy == "true" else "skipped",
                         "r-tests": "success" if heavy == "true" else "skipped",
+                        "cran-check": "skipped",
                         "stanc-embed-windows": "success" if heavy == "true" else "skipped",
                         "embed-probe": "success" if heavy == "true" else "skipped"}
             self.assertEqual(self.gate(heavy, expected), 0)
@@ -1129,7 +1131,7 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                  "mac-replay": "skipped", "san-pr-asan": "skipped",
                  "san-pr-tsan": "skipped", "windows": "success",
                  "browser-compiler": "success", "wasm": "success",
-                 "r-tests": "success",
+                 "r-tests": "success", "cran-check": "skipped",
                  "stanc-embed-windows": "skipped", "embed-probe": "success"}
         self.assertEqual(self.gate("true", heavy, probe_hit="true"), 0)
         for hit in ("false", ""):
@@ -1152,7 +1154,7 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                  "san-pr-tsan": "skipped",
                  "windows": "success",
                  "browser-compiler": "success", "wasm": "success",
-                 "r-tests": "success",
+                 "r-tests": "success", "cran-check": "skipped",
                  "stanc-embed-windows": "success", "embed-probe": "success"}
         self.assertEqual(self.gate("true", heavy, mac_replay="true"), 0)
         for result in ("failure", "cancelled", "skipped", ""):
@@ -1176,7 +1178,7 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                  "san-pr-tsan": "success",
                  "windows": "success",
                  "browser-compiler": "success", "wasm": "success",
-                 "r-tests": "success",
+                 "r-tests": "success", "cran-check": "skipped",
                  "stanc-embed-windows": "success", "embed-probe": "success"}
         self.assertEqual(self.gate("true", heavy, san_pr="true"), 0)
         for leg in ("san-pr-asan", "san-pr-tsan"):
@@ -1191,6 +1193,34 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
         docs = dict({name: "skipped" for name in heavy},
                     changes="success", static_checks="success")
         self.assertNotEqual(self.gate("false", docs, san_pr="true"), 0)
+
+    def test_required_gate_needs_cran_check_when_selected(self):
+        heavy = {"changes": "success", "static_checks": "success",
+                 "build": "success", "oracle": "success",
+                 "mac-replay": "skipped", "san-pr-asan": "skipped",
+                 "san-pr-tsan": "skipped", "windows": "success",
+                 "browser-compiler": "success", "wasm": "success",
+                 "r-tests": "success", "cran-check": "success",
+                 "stanc-embed-windows": "success", "embed-probe": "success"}
+        self.assertEqual(self.gate("true", heavy, cran_check="true"), 0)
+        for result in ("failure", "cancelled", "skipped", ""):
+            with self.subTest(result=result):
+                self.assertNotEqual(self.gate(
+                    "true", dict(heavy, **{"cran-check": result}),
+                    cran_check="true"), 0)
+        self.assertNotEqual(self.gate("true", heavy, cran_check="false"), 0)
+        for invalid in ("", "unknown"):
+            self.assertNotEqual(self.gate("true", heavy, cran_check=invalid), 0)
+        # R-only PRs select cran_check without a heavy build.
+        r_only = dict({name: "skipped" for name in heavy},
+                      changes="success", static_checks="success",
+                      **{"r-tests": "success", "cran-check": "success"})
+        self.assertEqual(self.gate("false", r_only, "101", cran_check="true"), 0)
+        for result in ("failure", "cancelled", "skipped", ""):
+            with self.subTest(r_only_result=result):
+                self.assertNotEqual(self.gate(
+                    "false", dict(r_only, **{"cran-check": result}), "101",
+                    cran_check="true"), 0)
 
     def test_mac_replay_runs_on_selected_pull_requests_only(self):
         job = self.jobs["mac-replay"]
@@ -1284,7 +1314,7 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                     "san-pr-tsan": "skipped",
                     "windows": "skipped",
                     "browser-compiler": "skipped", "wasm": "skipped",
-                    "r-tests": "success",
+                    "r-tests": "success", "cran-check": "skipped",
                     "stanc-embed-windows": "skipped", "embed-probe": "skipped"}
         self.assertEqual(self.gate("false", expected, "101"), 0)
         self.assertNotEqual(self.gate("true", expected, "101"), 0)

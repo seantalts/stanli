@@ -3575,7 +3575,7 @@ jobs:
     name: manylinux_2_28_x86_64
     if: always() && github.event_name == 'pull_request'
     needs: [changes, static_checks, build, oracle, mac-replay, san-pr-asan,
-            san-pr-tsan, windows, browser-compiler, wasm, r-tests,
+            san-pr-tsan, windows, browser-compiler, wasm, r-tests, cran-check,
             embed-probe, stanc-embed-windows]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -3597,6 +3597,8 @@ jobs:
           COMPILER_RESULT: ${{ needs.browser-compiler.result }}
           WASM_RESULT: ${{ needs.wasm.result }}
           R_RESULT: ${{ needs.r-tests.result }}
+          CRAN_CHECK: ${{ needs.changes.outputs.cran_check }}
+          CRAN_CHECK_RESULT: ${{ needs.cran-check.result }}
           WINDOWS_EMBED_RESULT: ${{ needs.stanc-embed-windows.result }}
           EMBED_PROBE_RESULT: ${{ needs.embed-probe.result }}
           EMBED_PROBE_HIT: ${{ needs.embed-probe.outputs.hit }}
@@ -3622,6 +3624,12 @@ jobs:
             false)
               test "$SAN_PR_ASAN_RESULT" = skipped
               test "$SAN_PR_TSAN_RESULT" = skipped ;;
+            *) exit 1 ;;
+          esac
+          # The staged CRAN tarball check gates PRs whenever selected.
+          case "$CRAN_CHECK" in
+            true) test "$CRAN_CHECK_RESULT" = success ;;
+            false) test "$CRAN_CHECK_RESULT" = skipped ;;
             *) exit 1 ;;
           esac
           if [ -n "$ARTIFACT_RUN" ]; then
@@ -4383,22 +4391,46 @@ jobs:
           set -- cran/stanli_*.tar.gz
           [ "$#" -eq 1 ] && [ -f "$1" ]
           lib="$RUNNER_TEMP/cran-lib"
-          rm -rf "$lib"
-          mkdir -p "$lib"
-          R CMD INSTALL --no-multiarch -l "$lib" "$1"
-          shlib=$(Rscript -e 'cat(system.file("lib", "libStanHeaders.a", package = "StanHeaders"))')
-          # Ensure no newly introduced CRAN-forbidden symbol beyond StanHeaders.
-          forbidden='^(stdout|stderr|__stdoutp|__stderrp|printf|vprintf|puts|putchar|__printf_chk|__vprintf_chk|sprintf|vsprintf|__sprintf_chk|__vsprintf_chk|abort|exit|_exit|_Exit|__assert_fail|__assert_fail_base|__assert_rtn|__assert|__assert_c99|rand|srand|random|srandom|srandom_r|rand_r|srand48)$'
-          so="$lib/stanli/libs/stanli.so"
-          [ -f "$so" ]
-          so_syms=$(nm -u "$so" | awk '{print $NF}' | sed 's/@.*//' | sort -u | grep -E "$forbidden" || true)
-          sh_syms=$(nm -u "$shlib" 2>/dev/null | awk '{print $NF}' | sed 's/@.*//' | sort -u | grep -E "$forbidden" || true)
-          extra=$(comm -23 <(printf '%s\n' "$so_syms") <(printf '%s\n' "$sh_syms") | sed '/^$/d')
-          if [ -n "$extra" ]; then
-            echo "CRAN-forbidden symbols not from libStanHeaders.a:" >&2
-            echo "$extra" >&2
-            exit 1
-          fi
+          src_work="$RUNNER_TEMP/cran-src"
+          rm -rf "$lib" "$src_work"
+          mkdir -p "$lib" "$src_work"
+          tar -xzf "$1" -C "$src_work"
+          R CMD INSTALL --no-multiarch -l "$lib" "$src_work/stanli"
+          # Inspect the package's own compiled object files directly before
+          # linking so libStanHeaders.a cannot mask new package references.
+          python3 - "$src_work/stanli/src" <<'PY'
+          import pathlib, re, subprocess, sys
+          forbidden = re.compile(
+              r"^(stdout|stderr|__stdoutp|__stderrp|printf|vprintf|fprintf|"
+              r"vfprintf|puts|putchar|__printf_chk|__vprintf_chk|sprintf|"
+              r"vsprintf|__sprintf_chk|__vsprintf_chk|abort|exit|_exit|_Exit|"
+              r"__assert_fail|__assert_fail_base|__assert_rtn|__assert|"
+              r"__assert_c99|rand|srand|random|srandom|srandom_r|rand_r|"
+              r"srand48)$"
+          )
+          objs = sorted(pathlib.Path(sys.argv[1]).rglob("*.o"))
+          if not objs:
+              sys.exit("no compiled object files found in staged package")
+          found = {}
+          for obj in objs:
+              proc = subprocess.run(
+                  ["nm", "-u", str(obj)], capture_output=True, text=True
+              )
+              if proc.returncode != 0:
+                  sys.exit(f"nm failed on {obj}: {proc.stderr.strip()}")
+              for line in proc.stdout.splitlines():
+                  parts = line.split()
+                  if not parts:
+                      continue
+                  sym = parts[-1].split("@", 1)[0]
+                  if forbidden.match(sym):
+                      found.setdefault(sym, []).append(str(obj))
+          if found:
+              print("CRAN-forbidden symbols in package objects:", file=sys.stderr)
+              for sym, files in sorted(found.items()):
+                  print(f"  {sym}: {', '.join(files)}", file=sys.stderr)
+              sys.exit(1)
+          PY
           R_LIBS="$lib:$R_LIBS_USER" Rscript - <<'EOF'
           library(stanli)
           tf <- tempfile(fileext = ".stan")

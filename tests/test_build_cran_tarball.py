@@ -922,6 +922,45 @@ class ArkodeStagingTest(unittest.TestCase):
         with self.assertRaises(cran.PackagingError):
             cran.sanitize_arkode_c("arkode_adapt.c", "fprintf(fp, \"x\");")
 
+        # Harmless string literals (including "//" and "printf") must pass.
+        ok = 'const char *msg = "printf http://example.org";\n'
+        self.assertIn(ok, cran.sanitize_arkode_c("arkode_adapt.c", ok))
+
+        # "//" inside a string literal must not hide forbidden code after it.
+        with self.assertRaises(cran.PackagingError):
+            cran.sanitize_arkode_c(
+                "arkode_adapt.c",
+                'const char *u = "http://x"; fprintf(fp, "y");\n')
+
+        # Nested #ifdef inside #ifndef NO_FPRINTF_OUTPUT stays suppressed,
+        # while the #else branch IS checked.
+        nested_ok = (
+            '#ifndef NO_FPRINTF_OUTPUT\n'
+            '#ifdef SUNDIALS_DEBUG\n'
+            'fprintf(stderr, "dbg");\n'
+            '#endif\n'
+            'fprintf(stderr, "err");\n'
+            '#endif\n'
+        )
+        self.assertIn("#define NO_FPRINTF_OUTPUT 1",
+                      cran.sanitize_arkode_c("arkode_adapt.c", nested_ok))
+        else_bad = (
+            '#ifndef NO_FPRINTF_OUTPUT\n'
+            'fprintf(stderr, "suppressed");\n'
+            '#else\n'
+            'fprintf(stderr, "exposed");\n'
+            '#endif\n'
+        )
+        with self.assertRaises(cran.PackagingError):
+            cran.sanitize_arkode_c("arkode_adapt.c", else_bad)
+
+        # Full forbidden-symbol coverage.
+        for bad_call in ('puts("x");', 'exit(1);', 'abort();',
+                         'int r = rand();', 'srand(1);'):
+            with self.subTest(bad_call=bad_call):
+                with self.assertRaises(cran.PackagingError):
+                    cran.sanitize_arkode_c("arkode_adapt.c", bad_call)
+
         io_src = "ark_mem->errfp                   = stderr;\n" + "".join(
             f'sprintf(name,"ARK_E{i}");\n' for i in range(30))
         io_out = cran.sanitize_arkode_c("arkode_io.c", io_src)
