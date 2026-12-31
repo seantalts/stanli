@@ -3534,46 +3534,12 @@ int main() {
       expect_true("poisson_log_glm scalar y dalpha",
                   std::fabs(r.grad[(size_t)(N * P)] - av.adj()) <= 1e-12);
     }
-    // 2. neg_binomial_2_log_glm extreme phi=1e300, eta=-100 (no premature
-    //    underflow of exp(eta - log(phi)) before multiplying by y + phi).
-    {
-      const std::vector<double> X = {0.0};
-      const std::vector<double> alpha = {-100.0};
-      const std::vector<double> beta = {0.0};
-      const std::vector<double> phi = {1e300};
-      std::vector<int> idata = {0};
-      append_glm_layout(idata, 1, 1, 0);
-      auto r = testutil::run_one_op(OP_NEG_BINOMIAL_2_LOG_GLM_LPMF,
-                                    {X, alpha, beta, phi},
-                                    {false, true, false, false}, idata, 0x02u);
-      const double want = -std::exp(-100.0);
-      expect_true("nb2_glm phi=1e300 eta=-100 dalpha",
-                  std::fabs(r.grad[0] - want) <= std::fabs(want) * 1e-12);
-    }
-    // 3. neg_binomial_2_log_glm eta=1000: preserves Stan Math NaN pullback.
-    {
-      const std::vector<double> X = {0.0};
-      const std::vector<double> alpha = {1000.0};
-      const std::vector<double> beta = {0.0};
-      const std::vector<double> phi = {2.0};
-      std::vector<int> idata = {1};
-      append_glm_layout(idata, 1, 1, 0);
-      auto r = testutil::run_one_op(OP_NEG_BINOMIAL_2_LOG_GLM_LPMF,
-                                    {X, alpha, beta, phi},
-                                    {false, true, false, false}, idata, 0x02u);
-      expect_true("nb2_glm eta=1000 dalpha is NaN", std::isnan(r.grad[0]));
-    }
     // 4. Scalar NaN intercept diagnostic has no [1] index.
-    for (uint16_t op : {OP_BERNOULLI_LOGIT_GLM_LPMF, OP_POISSON_LOG_GLM_LPMF,
-                        OP_NEG_BINOMIAL_2_LOG_GLM_LPMF}) {
+    for (uint16_t op : {OP_BERNOULLI_LOGIT_GLM_LPMF, OP_POISSON_LOG_GLM_LPMF}) {
       const double qnan = std::numeric_limits<double>::quiet_NaN();
       std::vector<std::vector<double>> args = {{1.0}, {qnan}, {0.5}};
       std::vector<bool> active = {false, true, true};
       uint8_t variant = 0x06u;
-      if (op == OP_NEG_BINOMIAL_2_LOG_GLM_LPMF) {
-        args.push_back({2.0});
-        active.push_back(false);
-      }
       std::vector<int> idata = {1};
       append_glm_layout(idata, 1, 1, 0);
       std::string msg;

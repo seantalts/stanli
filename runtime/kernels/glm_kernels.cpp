@@ -1,11 +1,10 @@
 // Pure-double forward + closed-form reverse-AD kernels for:
 //   - OP_BERNOULLI_LOGIT_GLM_LPMF
 //   - OP_POISSON_LOG_GLM_LPMF
-//   - OP_NEG_BINOMIAL_2_LOG_GLM_LPMF
 //   - OP_NORMAL_ID_GLM_LPDF
 //
 // Zero Stan Math autodiff tape (no rvar, no var, no nested_rev_autodiff) and
-// no <stan/math/prim.hpp> aggregate: only Eigen + prim/err + digamma.
+// no <stan/math/prim.hpp> aggregate: only Eigen + prim/err + lgamma.
 #include <stanli/block_math.hpp>
 #include <stanli/block_math_prim.hpp>
 #include <stanli/math_checks.hpp>
@@ -16,7 +15,6 @@
 #include <stanli/pairwise_sum.hpp>
 #include <stan/math/prim/fun/Eigen.hpp>
 #include <stan/math/prim/fun/constants.hpp>
-#include <stan/math/prim/fun/digamma.hpp>
 #include <stan/math/prim/fun/lgamma.hpp>
 
 #include <algorithm>
@@ -48,12 +46,6 @@ inline bool all_nonnegative_int(const int* p, int64_t n) {
 inline bool all_binary_int(const int* p, int64_t n) {
   for (int64_t i = 0; i < n; ++i)
     if (p[i] < 0 || p[i] > 1) return false;
-  return true;
-}
-
-inline bool all_positive_finite(const double* p, int64_t n) {
-  for (int64_t i = 0; i < n; ++i)
-    if (!(p[i] > 0.0 && std::isfinite(p[i]))) return false;
   return true;
 }
 
@@ -466,194 +458,6 @@ void poisson_log_glm_fwd(KernelCtx& ctx) {
     } else {
       ctx.scratch[ctx.in[0].len + ctx.in[1].len + ctx.in[2].len] = 0.0;
     }
-  }
-}
-
-// ============================================================================
-// OP_NEG_BINOMIAL_2_LOG_GLM_LPMF
-// ============================================================================
-
-void neg_binomial_2_log_glm_fwd(KernelCtx& ctx) {
-  static constexpr const char* kFn = "neg_binomial_2_log_glm_lpmf";
-  const GlmShape s = parse_glm_shape(ctx);
-  check_glm_sizes(kFn, s, ctx, true);
-
-  if (!all_finite(ctx.in[2].data, ctx.in[2].len))
-    stanli::checks::check_finite(
-        kFn, "Weight vector",
-        Eigen::Map<const Eigen::VectorXd>(ctx.in[2].data, ctx.in[2].len));
-  if (!all_finite(ctx.in[1].data, ctx.in[1].len))
-    check_finite_intercept(kFn, ctx.in[1]);
-
-  if ((!s.scalar_y && s.y_len == 0) || ctx.in[3].len == 0) {
-    ctx.out.data[0] = 0.0;
-    set_glm_disconnected(ctx, 4);
-    return;
-  }
-
-  if (!all_nonnegative_int(ctx.idata, s.y_len)) {
-    if (s.scalar_y)
-      stanli::checks::check_nonnegative(kFn, "Failures variables",
-                                        ctx.idata[0]);
-    else
-      stanli::checks::check_nonnegative(
-          kFn, "Failures variables",
-          Eigen::Map<const Eigen::VectorXi>(ctx.idata, s.y_len));
-  }
-  if (!all_positive_finite(ctx.in[3].data, ctx.in[3].len)) {
-    if (ctx.in[3].len == 1)
-      stanli::checks::check_positive_finite(kFn, "Precision parameter",
-                                            ctx.in[3].data[0]);
-    else
-      stanli::checks::check_positive_finite(
-          kFn, "Precision parameter",
-          Eigen::Map<const Eigen::VectorXd>(ctx.in[3].data, ctx.in[3].len));
-  }
-
-  const DensityMode mode = density_mode(ctx);
-  const unsigned mask = mode.active & 0xFu;
-  if ((mode.propto && mask == 0) || s.n_instances == 0) {
-    ctx.out.data[0] = 0.0;
-    set_glm_disconnected(ctx, 4);
-    return;
-  }
-
-  const int64_t N = s.n_instances;
-  const bool active_xab = (mask & 0x7u) != 0;
-  const bool active_phi = (mask & 0x8u) != 0;
-  const bool need_grad =
-      !values_only(ctx) && ctx.scratch != nullptr && mask != 0;
-  const bool need_xab_grad = need_grad && active_xab;
-  const bool need_phi_grad = need_grad && active_phi;
-  const bool d_in_s_alpha =
-      need_xab_grad && ((mask & 2u) != 0) && ctx.in[1].len == N && N > 1;
-
-  ScratchMark scratch(ctx_scratch(ctx));
-  double* theta_buf = scratch.alloc<double>(static_cast<size_t>(N));
-  double* d_buf = nullptr;
-  if (need_xab_grad) {
-    d_buf = d_in_s_alpha ? (ctx.scratch + ctx.in[0].len)
-                         : scratch.alloc<double>(static_cast<size_t>(N));
-  }
-
-  compute_linear_predictor(s, ctx.in[0].data, ctx.in[1].data, ctx.in[1].len,
-                           ctx.in[2].data, theta_buf);
-  if (!all_finite(theta_buf, N))
-    stanli::checks::check_finite(
-        kFn, "Matrix of independent variables",
-        Eigen::Map<const Eigen::VectorXd>(theta_buf, N));
-
-  const bool include_y_const = !mode.propto;
-  const bool include_phi_const = !mode.propto || active_phi;
-  const bool include_y_theta = !mode.propto || active_xab;
-  const bool phi_scalar = ctx.in[3].len == 1;
-  const double* phi_ptr = ctx.in[3].data;
-  const double phi0 = phi_ptr[0];
-  const double log_phi0 = phi_scalar ? std::log(phi0) : 0.0;
-  const double dig_phi0 =
-      (phi_scalar && need_phi_grad) ? stan::math::digamma(phi0) : 0.0;
-
-  double* s_phi =
-      need_phi_grad
-          ? (ctx.scratch + ctx.in[0].len + ctx.in[1].len + ctx.in[2].len)
-          : nullptr;
-
-  double* lse_term = scratch.alloc<double>(static_cast<size_t>(N));
-  double* lph_buf =
-      !phi_scalar ? scratch.alloc<double>(static_cast<size_t>(N)) : nullptr;
-  double* te_buf =
-      need_grad ? scratch.alloc<double>(static_cast<size_t>(N)) : nullptr;
-  if (!phi_scalar) {
-    Eigen::Map<Eigen::ArrayXd, Eigen::Aligned16>(lph_buf, N) =
-        Eigen::Map<const Eigen::ArrayXd>(phi_ptr, N).log();
-  }
-  if (need_grad) {
-    Eigen::Map<Eigen::ArrayXd, Eigen::Aligned16>(te_buf, N) =
-        Eigen::Map<const Eigen::ArrayXd>(theta_buf, N).exp();
-  }
-
-  block_math::CompensatedSum d_sum;
-  block_math::CompensatedSum g_phi_sum;
-  const int* y_ptr = ctx.idata;
-  const bool vec_lgy = include_y_const && !s.scalar_y;
-  const bool vec_lgyp = include_phi_const && (!s.scalar_y || !phi_scalar);
-  double lgy_sum = 0.0;
-  double vec_phi_const = 0.0;
-  double yth_sum = 0.0;
-  double lgyp_sum = 0.0;
-  for (int64_t i = 0; i < N; ++i) {
-    const int yi = s.scalar_y ? y_ptr[0] : y_ptr[i];
-    const double yd = static_cast<double>(yi);
-    const double ph = phi_scalar ? phi0 : phi_ptr[i];
-    const double lph = phi_scalar ? log_phi0 : lph_buf[i];
-    const double th = theta_buf[i];
-    const double y_plus_phi = yd + ph;
-
-    const double lse = (th > lph) ? th + std::log1p(std::exp(lph - th))
-                                  : lph + std::log1p(std::exp(th - lph));
-
-    if (vec_lgy) lgy_sum += lgamma_int(yi);
-    if (include_phi_const && !phi_scalar)
-      vec_phi_const += ph * lph - stan::math::lgamma(ph);
-    lse_term[i] = y_plus_phi * lse;
-    if (include_y_theta) yth_sum += yd * th;
-    if (vec_lgyp) lgyp_sum += stan::math::lgamma(y_plus_phi);
-
-    if (need_grad) {
-      const double te = te_buf[i];
-      if (need_xab_grad) {
-        const double d_i = yd - te * y_plus_phi / (te + ph);
-        d_buf[i] = d_i;
-        d_sum.add(d_i);
-      }
-      if (need_phi_grad) {
-        const double dig_ph = phi_scalar ? dig_phi0 : stan::math::digamma(ph);
-        const double g_phi_i = 1.0 - y_plus_phi / (te + ph) + lph - lse +
-                               stan::math::digamma(y_plus_phi) - dig_ph;
-        if (phi_scalar)
-          g_phi_sum.add(g_phi_i);
-        else
-          s_phi[i] = g_phi_i;
-      }
-    }
-  }
-
-  // Match Stan Math's exact reduction order for bitwise parity.
-  double logp = 0.0;
-  if (include_y_const) {
-    if (vec_lgy)
-      logp -= lgy_sum;
-    else
-      logp -= lgamma_int(y_ptr[0]) * static_cast<double>(N);
-  }
-  if (include_phi_const) {
-    if (phi_scalar)
-      logp +=
-          static_cast<double>(N) * (phi0 * log_phi0 - stan::math::lgamma(phi0));
-    else
-      logp += vec_phi_const;
-  }
-  logp -= Eigen::Map<const Eigen::ArrayXd, Eigen::Aligned16>(lse_term, N).sum();
-  if (include_y_theta) logp += yth_sum;
-  if (include_phi_const) {
-    if (vec_lgyp)
-      logp += lgyp_sum;
-    else
-      logp += stan::math::lgamma(static_cast<double>(y_ptr[0]) + phi0) *
-              static_cast<double>(N);
-  }
-
-  ctx.out.data[0] = logp;
-  if (!values_only(ctx) && ctx.scratch != nullptr) {
-    if (active_xab) {
-      write_glm_xab_partials(s, mask & 0x7u, ctx, d_buf, d_sum.value(),
-                             d_in_s_alpha);
-    }
-    if (active_phi && phi_scalar) {
-      s_phi[0] = g_phi_sum.value();
-    }
-    ctx.scratch[ctx.in[0].len + ctx.in[1].len + ctx.in[2].len + ctx.in[3].len] =
-        mask != 0 ? 1.0 : 0.0;
   }
 }
 

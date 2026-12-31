@@ -87,7 +87,7 @@ struct Case {
 };
 
 bool has_aux(GlmFamily f) {
-  return f == GlmFamily::NormalId || f == GlmFamily::NegBinomial2Log;
+  return f == GlmFamily::NormalId;
 }
 
 uint16_t opcode_of(GlmFamily f) {
@@ -98,8 +98,6 @@ uint16_t opcode_of(GlmFamily f) {
       return OP_NORMAL_ID_GLM_LPDF;
     case GlmFamily::PoissonLog:
       return OP_POISSON_LOG_GLM_LPMF;
-    case GlmFamily::NegBinomial2Log:
-      return OP_NEG_BINOMIAL_2_LOG_GLM_LPMF;
   }
   return 0;
 }
@@ -268,11 +266,6 @@ Built build(const Case& c, const Values& v) {
                        (c.aux_param ? 16u : 0u));
     op = g.add_op(OP_NORMAL_ID_GLM_LPDF, {b.y, b.X, alpha, b.beta, b.aux}, b.lp,
                   idata);
-  } else if (c.fam == GlmFamily::NegBinomial2Log) {
-    active = (uint8_t)((c.x_param ? 1u : 0u) | (alpha_active ? 2u : 0u) |
-                       (c.beta_param ? 4u : 0u) | (c.aux_param ? 8u : 0u));
-    op = g.add_op(OP_NEG_BINOMIAL_2_LOG_GLM_LPMF, {b.X, alpha, b.beta, b.aux},
-                  b.lp, idata);
   } else {
     active = (uint8_t)((c.x_param ? 1u : 0u) | (alpha_active ? 2u : 0u) |
                        (c.beta_param ? 4u : 0u));
@@ -397,7 +390,7 @@ Built build_fused(const Case& c, const Values& v) {
   fused.idata = g.idata_pool.back().data();
   fused.n_idata = (int64_t)g.idata_pool.back().size();
   std::shared_ptr<FusedGlmOutcomeData> od;
-  if (c.fam == GlmFamily::PoissonLog || c.fam == GlmFamily::NegBinomial2Log)
+  if (c.fam == GlmFamily::PoissonLog)
     od = std::make_shared<FusedGlmOutcomeData>(
         fused_glm_outcome_data(c.fam, v.y_int.data(), c.N));
   for (int k = 0; k < c.gathers && k < 2; ++k) {
@@ -501,13 +494,6 @@ double term_scale(const Case& c, const Values& v) {
       case GlmFamily::NormalId: {
         const double z = (v.y_real[(size_t)n] - eta) / aux;
         S += 0.5 * z * z + std::fabs(std::log(aux)) + 0.92;
-        break;
-      }
-      case GlmFamily::NegBinomial2Log: {
-        const double y = v.y_int[(size_t)n];
-        S += (y + aux) * (std::fabs(eta) + std::fabs(std::log(aux)) + 1) +
-             std::fabs(y * eta) + std::lgamma(y + aux) + std::lgamma(y + 1) +
-             std::fabs(aux * std::log(aux)) + std::fabs(std::lgamma(aux));
         break;
       }
     }
@@ -780,7 +766,7 @@ void family_matrix(GlmFamily fam) {
     c.eta_target = target;
     check(c);
   }
-  if (fam == GlmFamily::PoissonLog || fam == GlmFamily::NegBinomial2Log) {
+  if (fam == GlmFamily::PoissonLog) {
     Case c = base_case(F + " large counts", fam);
     c.y_big = 1000;
     check(c);
@@ -871,7 +857,7 @@ void sorted_cases(GlmFamily fam) {
 // lane in chunk order and the gathers' adjoints per group.
 void check_chunked() {
   const GlmFamily fams[] = {GlmFamily::BernoulliLogit, GlmFamily::PoissonLog,
-                            GlmFamily::NormalId, GlmFamily::NegBinomial2Log};
+                            GlmFamily::NormalId};
   for (int64_t chunks : {2, 3, 7}) {
     ChunkScope force(ChunkLayer::Row, chunks);
     chunked = true;
@@ -904,7 +890,7 @@ void check_chunked() {
 void check_team_bits() {
   if (!thread_safe_build()) return;
   const GlmFamily fams[] = {GlmFamily::BernoulliLogit, GlmFamily::PoissonLog,
-                            GlmFamily::NormalId, GlmFamily::NegBinomial2Log};
+                            GlmFamily::NormalId};
   for (GlmFamily fam : fams)
     for (int sorted = 0; sorted <= 1; ++sorted) {
       Case c = base_case(std::string(glm_family_name(fam)) + " team" +
@@ -1043,7 +1029,7 @@ double unit(uint64_t* s) {
 }
 
 bool has_aux_arg(GlmFamily f) {
-  return f == GlmFamily::NormalId || f == GlmFamily::NegBinomial2Log;
+  return f == GlmFamily::NormalId;
 }
 
 GlmFn build_glm_fn(const IrCase& c) {
@@ -1393,7 +1379,7 @@ void check_vectorize_then_fuse() {
 void check_stanlir_pass() {
   using namespace irglm;
   for (GlmFamily fam : {GlmFamily::BernoulliLogit, GlmFamily::NormalId,
-                        GlmFamily::PoissonLog, GlmFamily::NegBinomial2Log}) {
+                        GlmFamily::PoissonLog}) {
     const std::string f = glm_family_name(fam);
     for (int g = 0; g <= 2; ++g)
       for (bool contract : {true, false}) {
@@ -1468,7 +1454,7 @@ void check_stanlir_pass() {
   // The vector form of alpha that lowering gives a lifted loop: the
   // gathers fuse, and the kernel form also takes the Intercept as `a`.
   for (GlmFamily fam : {GlmFamily::BernoulliLogit, GlmFamily::NormalId,
-                        GlmFamily::PoissonLog, GlmFamily::NegBinomial2Log}) {
+                        GlmFamily::PoissonLog}) {
     const std::string f = glm_family_name(fam);
     for (int g = 1; g <= 2; ++g)
       for (bool contract : {true, false})
@@ -1519,7 +1505,7 @@ void check_stanlir_pass() {
   // OP_FUSED_GLM_GATHER with a scalar constant 0.0 base, no Z1, and r's
   // defining Mul/Add left outside the fused kernel.
   for (GlmFamily fam : {GlmFamily::BernoulliLogit, GlmFamily::NormalId,
-                        GlmFamily::PoissonLog, GlmFamily::NegBinomial2Log}) {
+                        GlmFamily::PoissonLog}) {
     const std::string tag =
         std::string("stanlir bare gather ") + glm_family_name(fam);
     GlmFn I;
@@ -2414,8 +2400,6 @@ void check_concurrent_lgamma_factorial() {
   for (int i = 0; i < 16; ++i) y.push_back(1000 + i);  // out-of-table (>= 512)
   const FusedGlmOutcomeData ref_p = fused_glm_outcome_data(
       GlmFamily::PoissonLog, y.data(), (int64_t)y.size());
-  const FusedGlmOutcomeData ref_nb = fused_glm_outcome_data(
-      GlmFamily::NegBinomial2Log, y.data(), (int64_t)y.size());
   const double ref_out = block_math::lgamma_factorial(1000);
   const double ref_in = block_math::lgamma_factorial(42);
 
@@ -2429,12 +2413,9 @@ void check_concurrent_lgamma_factorial() {
       for (int it = 0; it < kIters; ++it) {
         const FusedGlmOutcomeData p = fused_glm_outcome_data(
             GlmFamily::PoissonLog, y.data(), (int64_t)y.size());
-        const FusedGlmOutcomeData nb = fused_glm_outcome_data(
-            GlmFamily::NegBinomial2Log, y.data(), (int64_t)y.size());
         const double out_v = block_math::lgamma_factorial(1000);
         const double in_v = block_math::lgamma_factorial(42);
         if (!same_bits(p.lgamma_y_sum, ref_p.lgamma_y_sum) ||
-            !same_bits(nb.lgamma_y_sum, ref_nb.lgamma_y_sum) ||
             !same_bits(out_v, ref_out) || !same_bits(in_v, ref_in)) {
           ok[(size_t)t] = 0;
           return;
@@ -2649,175 +2630,6 @@ void check_bernoulli_bounded_scatter() {
   }
 }
 
-void check_negbin_subnormal_tail() {
-  const Kernel* k = find_kernel(OP_FUSED_GLM_GATHER);
-  expect_true("negbin subnormal tail kernel present", k != nullptr);
-  const int64_t N = 4, K = 1;
-  std::vector<int32_t> idata;
-  for (int i = 0; i < N; ++i) idata.push_back(0);  // y = 0
-  idata.push_back((int32_t)N);
-  idata.push_back((int32_t)K);
-  idata.push_back(0);  // offset
-  const int32_t n_glm_idata = static_cast<int32_t>(N + 3);
-  const int32_t glm_variant = DensityMode{0x0fu, false, false}.byte();
-  idata.push_back(static_cast<int32_t>(GlmFamily::NegBinomial2Log));
-  idata.push_back(0);  // n_gathers
-  idata.push_back(kFusedGlmOutcomesValid);
-  idata.push_back(n_glm_idata);
-  idata.push_back(glm_variant);
-  for (int r = 0; r < kFusedGlmRoles; ++r) {
-    if (r == kRoleAux) {
-      idata.push_back(3);
-      idata.push_back(0);
-      idata.push_back(1);
-    } else {
-      idata.push_back(-1);
-      idata.push_back(0);
-      idata.push_back(0);
-    }
-  }
-  const int32_t y_arr[4] = {0, 0, 0, 0};
-  FusedGlmOutcomeData od =
-      fused_glm_outcome_data(GlmFamily::NegBinomial2Log, y_arr, N);
-  // Check predictor gradients (X, beta, base) for subnormal phi = 1e-310
-  // (where 1/(exp(th)+phi) and 1/phi overflow; digamma(1e-310) is -inf so
-  // phi's own partial matches Stan Math), plus finite adj_phi at 1e-305.
-  for (const auto& tc : std::vector<std::pair<double, double>>{
-           {-740.0, 1e-310}, {-713.0, 1e-310}, {-740.0, 1e-305}}) {
-    const double th = tc.first;
-    const double phi_val = tc.second;
-    std::vector<double> X = {1.0, 2.0, 1.5, 0.5};
-    std::vector<double> beta = {0.0};
-    std::vector<double> base = {th};
-    std::vector<double> phi = {phi_val};
-    const KernelShape shape{
-        OP_FUSED_GLM_GATHER,   0,  0, 4, {N, K, 1, 1}, 0, idata.data(),
-        (int64_t)idata.size(), &od};
-    std::vector<double> scratch((size_t)k->scratch_size(shape), 0.0);
-    double out_val = 0.0;
-    double adj_x[4] = {}, adj_b[1] = {}, adj_base[1] = {}, adj_phi[1] = {};
-    KernelCtx ctx{};
-    ctx.scratch = scratch.data();
-    ctx.idata = idata.data();
-    ctx.n_idata = (int64_t)idata.size();
-    ctx.udata = &od;
-    ctx.n_in = 4;
-    ctx.in[0] = {X.data(), N};
-    ctx.in[1] = {beta.data(), K};
-    ctx.in[2] = {base.data(), 1};
-    ctx.in[3] = {phi.data(), 1};
-    ctx.in_adj[0] = {adj_x, N};
-    ctx.in_adj[1] = {adj_b, K};
-    ctx.in_adj[2] = {adj_base, 1};
-    ctx.in_adj[3] = {adj_phi, 1};
-    ctx.out = {&out_val, 1};
-    ctx.out_adj = 1.0;
-    k->forward(ctx);
-    k->backward(ctx);
-    const std::string tag = "negbin subnormal th=" + std::to_string((int)th) +
-                            " phi=" + std::to_string(phi_val) + " ";
-    expect_true(tag + "finite lp", std::isfinite(out_val));
-    expect_true(tag + "finite beta/base grad",
-                std::isfinite(adj_b[0]) && std::isfinite(adj_base[0]));
-    if (std::isfinite(1.0 / phi_val))
-      expect_true(tag + "finite phi grad", std::isfinite(adj_phi[0]));
-    expect_true(tag + "finite X grad",
-                std::isfinite(adj_x[0]) && std::isfinite(adj_x[1]) &&
-                    std::isfinite(adj_x[2]) && std::isfinite(adj_x[3]));
-  }
-}
-
-void check_negbin_large_y_exact() {
-  const Kernel* k = find_kernel(OP_FUSED_GLM_GATHER);
-  expect_true("negbin large-y kernel present", k != nullptr);
-  const int64_t N = 4, K = 1;
-  const int32_t y_rep[4] = {10000000, 10000000, 12000000, 12000000};
-  const int32_t y_uniq[4] = {10000000, 10000001, 10000002, 10000003};
-  const auto run_case = [&](const int32_t* y_arr, bool expect_distinct,
-                            double th, const std::string& tag) {
-    std::vector<int32_t> idata(y_arr, y_arr + N);
-    idata.push_back((int32_t)N);
-    idata.push_back((int32_t)K);
-    idata.push_back(0);
-    const int32_t n_glm_idata = static_cast<int32_t>(N + 3);
-    const int32_t glm_variant = DensityMode{0x07u, false, false}.byte();
-    idata.push_back(static_cast<int32_t>(GlmFamily::NegBinomial2Log));
-    idata.push_back(0);
-    idata.push_back(kFusedGlmOutcomesValid);
-    idata.push_back(n_glm_idata);
-    idata.push_back(glm_variant);
-    for (int r = 0; r < kFusedGlmRoles; ++r) {
-      if (r == kRoleAux) {
-        idata.push_back(3);
-        idata.push_back(0);
-        idata.push_back(1);
-      } else {
-        idata.push_back(-1);
-        idata.push_back(0);
-        idata.push_back(0);
-      }
-    }
-    FusedGlmOutcomeData od =
-        fused_glm_outcome_data(GlmFamily::NegBinomial2Log, y_arr, N);
-    expect_true(tag + " distinct expectation",
-                (!od.distinct.empty()) == expect_distinct);
-    expect_true(tag + " max_y > 1000", od.max_y > 1000);
-    const double phi_val = 0.5;
-    std::vector<double> X = {1.0, -0.5, 0.75, -1.25};
-    std::vector<double> beta = {0.0};
-    std::vector<double> base = {th};
-    std::vector<double> phi = {phi_val};
-    const KernelShape shape{
-        OP_FUSED_GLM_GATHER,   0,  0, 4, {N, K, 1, 1}, 0, idata.data(),
-        (int64_t)idata.size(), &od};
-    std::vector<double> scratch((size_t)k->scratch_size(shape), 0.0);
-    double out_val = 0.0, adj_x[4] = {}, adj_b[1] = {}, adj_base[1] = {};
-    KernelCtx ctx{};
-    ctx.scratch = scratch.data();
-    ctx.idata = idata.data();
-    ctx.n_idata = (int64_t)idata.size();
-    ctx.udata = &od;
-    ctx.n_in = 4;
-    ctx.in[0] = {X.data(), N};
-    ctx.in[1] = {beta.data(), K};
-    ctx.in[2] = {base.data(), 1};
-    ctx.in[3] = {phi.data(), 1};
-    ctx.in_adj[0] = {adj_x, N};
-    ctx.in_adj[1] = {adj_b, K};
-    ctx.in_adj[2] = {adj_base, 1};
-    ctx.out = {&out_val, 1};
-    ctx.out_adj = 1.0;
-    k->forward(ctx);
-    k->backward(ctx);
-    expect_true(tag + " finite grads",
-                std::isfinite(adj_b[0]) && std::isfinite(adj_base[0]));
-    const double e = std::exp(th);
-    const double ep = e + phi_val;
-    const double lph = std::log(phi_val);
-    const double u = std::exp(-std::fabs(th - lph));
-    const double pmu = (th < lph ? u : 1.0) * (1.0 / (1.0 + u));
-    double want_b = 0.0, want_base = 0.0, pmu_b = 0.0;
-    for (int i = 0; i < N; ++i) {
-      const double yd = (double)y_arr[i];
-      const double yp = yd + phi_val;
-      const double eyp = e * yp;
-      const double di = (std::isfinite(eyp) && std::isfinite(ep))
-                            ? (yd - eyp / ep)
-                            : (yd - yp * (e / ep));
-      want_b += X[i] * di;
-      want_base += di;
-      pmu_b += X[i] * (yd - yp * pmu);
-    }
-    expect_true(tag + " exact beta grad", adj_b[0] == want_b);
-    expect_true(tag + " exact base grad", adj_base[0] == want_base);
-    if (th < 100.0)
-      expect_true(tag + " exact differs from pmu", want_b != pmu_b);
-  };
-  run_case(y_rep, true, 16.1234567, "negbin large-y repeated");
-  run_case(y_rep, true, 700.0, "negbin large-y repeated th=700 overflow");
-  run_case(y_uniq, false, 16.1234567, "negbin large-y unique");
-}
-
 void check_propto_nonfinite_x() {
   // All-data propto=true GLMs must reject non-finite X in both the direct
   // unfused kernel and the fused GLM gather kernel across Bernoulli, Poisson,
@@ -2994,15 +2806,12 @@ int main() {
   family_matrix(GlmFamily::BernoulliLogit);
   family_matrix(GlmFamily::PoissonLog);
   family_matrix(GlmFamily::NormalId);
-  family_matrix(GlmFamily::NegBinomial2Log);
   for (GlmFamily fam : {GlmFamily::BernoulliLogit, GlmFamily::PoissonLog,
-                        GlmFamily::NormalId, GlmFamily::NegBinomial2Log})
+                        GlmFamily::NormalId})
     sorted_cases(fam);
   check_chunked();
   check_bernoulli_fused_tightening();
   check_bernoulli_bounded_scatter();
-  check_negbin_subnormal_tail();
-  check_negbin_large_y_exact();
   check_team_bits();
   check_concurrent_lgamma_factorial();
   check_env();

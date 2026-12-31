@@ -9,7 +9,10 @@ real neg_binomial_2_log_lpmf(int y, real eta, real phi) {
   real zero = 0.0;
   real one = 1.0;
   real y_safe = y == zero ? one : y;
-  real lb = -lbeta(phi, y_safe + one) - log(y_safe + phi);
+  // Separate lgamma(y_safe + phi) - lgamma(phi) from -lgamma(y_safe + 1) so
+  // propto drops the y-only factorial constant even when phi is active.
+  real phi_c = lgamma(y_safe + phi) - lgamma(phi);
+  real y_c = lgamma(y_safe + one);
   // Combined cancellation-free form: avoids +y*eta - y*eta cancellation in
   // both value and d/deta when eta >= log(phi).
   real log_phi = log(phi);
@@ -20,5 +23,7 @@ real neg_binomial_2_log_lpmf(int y, real eta, real phi) {
   real log_mu_term = (d < 0.0 ? d : 0.0) - l1pe;
   real log_phi_term = (d < 0.0 ? 0.0 : neg_d) - l1pe;
   real y_term = y * log_mu_term;
-  return (y == zero ? zero : lb) + (y == 0.0 ? 0.0 : y_term) + phi * log_phi_term;
+  return ((y == zero ? zero : phi_c) + (y == 0.0 ? 0.0 : y_term) +
+          phi * log_phi_term) -
+         (y == zero ? zero : y_c);
 }

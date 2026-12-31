@@ -1305,7 +1305,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
             const uint16_t opc = m.site(cu.site_id()).opcode;
             constexpr uint16_t kGlmOpcodes[] = {
                 OP_BERNOULLI_LOGIT_GLM_LPMF,   OP_NORMAL_ID_GLM_LPDF,
-                OP_POISSON_LOG_GLM_LPMF,       OP_NEG_BINOMIAL_2_LOG_GLM_LPMF,
+                OP_POISSON_LOG_GLM_LPMF,
                 OP_CATEGORICAL_LOGIT_GLM_LPMF, OP_ORDERED_LOGISTIC_LPMF};
             const bool is_glm =
                 std::find(std::begin(kGlmOpcodes), std::end(kGlmOpcodes),
