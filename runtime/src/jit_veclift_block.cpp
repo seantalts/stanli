@@ -28,6 +28,8 @@
 #include "jit_veclift_emit.hpp"
 #include "jit_veclift_pullbacks.hpp"
 
+#include <veclift/math.hpp>
+
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -176,6 +178,8 @@ struct DenseTileSet : private DenseTileMap<uint8_t> {
   auto end() const { return keys_.end(); }
 };
 }  // namespace
+
+double block_cold_log1p(double x) noexcept { return std::log1p(x); }
 
 struct BlockGen {
   using K = blk::K;
@@ -329,7 +333,9 @@ struct BlockGen {
   bool inline_ok(const Instr& I) const {
     switch (I.k) {
       case K::Unary:
-        return !I.callout && simple_unary(I.sub);
+        return (!I.callout && simple_unary(I.sub)) ||
+               ((UnaryOp)I.sub == UnaryOp::Log1p && e.explicit_fma_ok() &&
+                !p.has_if_mask && !use_guards_);
       case K::Binary:
         return !I.callout && simple_binary(I.sub);
       case K::BinVS:
@@ -443,8 +449,14 @@ struct BlockGen {
       const bool f = inline_ok(p.code[i]);
       const uint16_t g = use_guards_ ? p.code[i].guards : 0;
       size_t j = i + 1;
-      if (f)
-        while (j < n && inline_ok(p.code[j]) &&
+      auto is_heavy_inline = [](const Instr& I) {
+        return I.k == K::Unary && (UnaryOp)I.sub == UnaryOp::Log1p;
+      };
+      if (f && is_heavy_inline(p.code[i])) {
+        // Isolate heavy inline transcendentals into their own fused run so
+        // they get the full 16-YMM register file without spilling chunk sums.
+      } else if (f)
+        while (j < n && inline_ok(p.code[j]) && !is_heavy_inline(p.code[j]) &&
                (!use_guards_ || p.code[j].guards == g))
           ++j;
       else if (g != 0)
@@ -1083,6 +1095,42 @@ struct BlockGen {
       case UnaryOp::Trunc:
         y = b().trunc(x);
         break;
+      case UnaryOp::Log1p: {
+        // Fast path for u in [0, 1] matching jit_block_log1p bit-for-bit;
+        // lanes outside [0, 1] (or NaN) call std::log1p per lane instead of
+        // replaying the whole 64-lane block (e.g. student_t tails).
+        const Value zero = vsplat(0.0);
+        const Value ok = b().band(b().cmp(Cond::Ge, x, zero),
+                                  b().cmp(Cond::Le, x, vsplat(1.0)));
+        const Value xs = b().vselect(ok, x, zero);
+        const auto me = mj::math::MathEmitter::vec(b(), W, true);
+        const Value r = me.log1p_unit(xs);
+        const Value fast = b().vselect(b().cmp(Cond::Eq, xs, zero), xs, r);
+        const mj::Block cold = e.block({}, true);
+        const mj::Block cont = e.block({Type::F64V});
+        b().br_cond(b().all(ok), cont, {fast}, cold, {});
+        b().set_block(cold);
+        Value cv = fast;
+        const int sl = lanes_of(it);
+        for (int j = 0; j < sl; ++j) {
+          const Value xl = b().extract(x, j);
+          const Value ok_j = b().band(b().cmp(Cond::Ge, xl, cf(0.0)),
+                                      b().cmp(Cond::Le, xl, cf(1.0)));
+          const mj::Block fix = e.block({}, true);
+          const mj::Block nxt = e.block({Type::F64V});
+          b().br_cond(ok_j, nxt, {cv}, fix, {});
+          b().set_block(fix);
+          const Value yl = b().call((const void*)&block_cold_log1p,
+                                    mj::sig_of(&block_cold_log1p), {xl}, true);
+          b().br(nxt, {b().insert(cv, yl, j)});
+          b().set_block(nxt);
+          cv = b().param(nxt, 0);
+        }
+        b().br(cont, {cv});
+        b().set_block(cont);
+        y = b().param(cont, 0);
+        break;
+      }
       case UnaryOp::INeg: {
         // int_negate(to_int(x)): INT32_MIN wraps to itself; canonicalize -0.0.
         IRange rx{};
@@ -1887,6 +1935,22 @@ struct BlockGen {
           run_overflow.push_back(&cs);
       }
       DenseTileMap<Value> splats = collect_run_splats(R.first, R.last);
+      // Tiles accumulated purely in registers inside this run and not read by
+      // any other run or AccIndex need no bank store in chunk_run (emit_tiles
+      // for partial/fallback blocks still stores them normally).
+      DenseTileSet skip_store;
+      for (const ChunkSum* cs : run_in_reg) {
+        auto try_skip = [&](int32_t t) {
+          if (t < 0) return;
+          for (int r : reader_runs[(size_t)t])
+            if (r != (int)ri) return;
+          for (const Instr& I : p.code)
+            if (I.k == K::AccIndex && (I.a == t || I.b == t)) return;
+          skip_store.insert(t);
+        };
+        try_skip(cs->t);
+        try_skip(cs->mask);
+      }
       // Per in_reg sum: its tile, its mask (or -1), and where its accumulators
       // and its any-lane flag sit in the loop's parameters.
       struct Sum {
@@ -1951,7 +2015,7 @@ struct BlockGen {
         for (size_t k = R.first; k < R.last; ++k) lane_instr(it, p.code[k]);
         DenseTileSet stored;
         for (int32_t t : it.wrote)
-          if (live_out(t, (int)ri)) {
+          if (live_out(t, (int)ri) && !skip_store.count(t)) {
             step_st(it, it.cur[t], t);
             stored.insert(t);
           }
