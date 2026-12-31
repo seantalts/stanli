@@ -1940,6 +1940,7 @@ void test_p1a_hermitian_add_diag_symmetrize_and_print() {
       parameters { real a; }
       model {
         print("res=", first_eff(a), " ", second_eff(a));
+        print("real_only=", first_eff(a), " ", get_real(second_eff(a)[1]));
         target += -0.5 * a * a;
       }
     )";
@@ -1957,6 +1958,13 @@ void test_p1a_hermitian_add_diag_symmetrize_and_print() {
                 p1 != std::string::npos && p2 != std::string::npos && p1 < p2);
     expect_true("cx_print_eval_order: formatted result after effects",
                 p3 != std::string::npos && p2 < p3);
+    const std::size_t q1 = printed.find("FIRST", p3 + 1);
+    const std::size_t q2 = printed.find("SECOND", p3 + 1);
+    const std::size_t q3 = printed.find("real_only=1.5 0.5", p3 + 1);
+    expect_true("cx_print_eval_order: real_only FIRST before SECOND",
+                q1 != std::string::npos && q2 != std::string::npos && q1 < q2);
+    expect_true("cx_print_eval_order: real_only result after effects",
+                q3 != std::string::npos && q2 < q3);
   }
 }
 

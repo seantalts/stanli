@@ -1414,7 +1414,26 @@ class Desugarer {
           const bool any_cx =
               std::any_of(s.fn_args.begin(), s.fn_args.end(), is_complex_expr);
           if (!any_cx) {
-            for (Expr& a : r.fn_args) a = desugar_real_expr(a, out);
+            // Preserve left-to-right effect order even when no argument's
+            // result type is complex, because a real-typed argument can still
+            // contain a complex sub-expression that emits pre-statements.
+            std::size_t materialized = 0;
+            for (std::size_t i = 0; i < r.fn_args.size(); ++i) {
+              std::vector<Stmt> pre;
+              Expr ra = desugar_real_expr(r.fn_args[i], pre);
+              if (!pre.empty()) {
+                for (std::size_t j = materialized; j < i; ++j) {
+                  Expr& prev = r.fn_args[j];
+                  if (prev.kind != Expr::LitStr &&
+                      prev.unsized.leaf != UnsizedLeaf::Unknown)
+                    prev = bind_temp(prev, out);
+                }
+                materialized = i;
+                out.insert(out.end(), std::make_move_iterator(pre.begin()),
+                           std::make_move_iterator(pre.end()));
+              }
+              r.fn_args[i] = std::move(ra);
+            }
             out.push_back(std::move(r));
             return;
           }
