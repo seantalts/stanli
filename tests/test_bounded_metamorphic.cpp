@@ -1119,13 +1119,15 @@ void sweep_densities_and_suspects() {
         "parameters { vector[4] v; }\nmodel { target += "
         "dot_product([1.0, 2.0, 3.0, 4.0]', sort_desc(v)); }\n";
     run_pair("suspect__sort_desc_unsorted", om, "{}", pu.oracle,
-             t_bv + "  target += dot_product([1.0, 2.0, 3.0, 4.0]', "
-                    "sort_desc(b));\n}\n",
+             t_bv +
+                 "  target += dot_product([1.0, 2.0, 3.0, 4.0]', "
+                 "sort_desc(b));\n}\n",
              R"({"lo_in":2,"hi_in":5})", pu.target, pu.map_idx, pu.poison,
              expect_for("suspect__sort_desc_unsorted"));
     run_pair("suspect__rt_sort_desc_unsorted", om, "{}", pu.oracle,
-             t_pre + "  target += dot_product([1.0, 2.0, 3.0, 4.0]', "
-                     "sort_desc(v[lo:hi]));\n}\n",
+             t_pre +
+                 "  target += dot_product([1.0, 2.0, 3.0, 4.0]', "
+                 "sort_desc(v[lo:hi]));\n}\n",
              dj, pu.target, pu.map_idx, pu.poison,
              expect_for("suspect__rt_sort_desc_unsorted"));
     const Padded pt = mk_padded({-0.2, 1.4, -0.2, 0.7});
@@ -1137,8 +1139,8 @@ void sweep_densities_and_suspects() {
              R"({"lo_in":2,"hi_in":5})", pt.target, pt.map_idx, pt.poison,
              expect_for("suspect__sort_desc_tie"));
     run_pair("suspect__rt_sort_desc_tie", omt, "{}", pt.oracle,
-             t_pre + "  target += sum(square(sort_desc(v[lo:hi])));\n}\n",
-             dj, pt.target, pt.map_idx, pt.poison,
+             t_pre + "  target += sum(square(sort_desc(v[lo:hi])));\n}\n", dj,
+             pt.target, pt.map_idx, pt.poison,
              expect_for("suspect__rt_sort_desc_tie"));
   }
 

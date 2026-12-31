@@ -2496,7 +2496,8 @@ void test_option2_acceptance() {
                  check_close("r1_gp_tiny_ls lp", e.lp, 3.0 * 2.25, 1e-12);
                  check_close("r1_gp_tiny_ls dsigma", e.grad[3], 9.0, 1e-12);
                });
-    // Subnormal rho=1e-160 makes rho^2 nonzero (~1e-320) while -0.5/rho^2 == -Inf.
+    // Subnormal rho=1e-160 makes rho^2 nonzero (~1e-320) while -0.5/rho^2 ==
+    // -Inf.
     check_eval("r2_gp_subnormal_ls", R"(
       data { int k; }
       parameters { vector[3] x; real sigma; real fk; }
@@ -2511,7 +2512,8 @@ void test_option2_acceptance() {
                  check_close("r2_gp_subnormal_ls dx0", e.grad[0], 0.0, 1e-12);
                  check_close("r2_gp_subnormal_ls dx1", e.grad[1], 0.0, 1e-12);
                  check_close("r2_gp_subnormal_ls dx2", e.grad[2], 0.0, 1e-12);
-                 check_close("r2_gp_subnormal_ls dsigma", e.grad[3], 9.0, 1e-12);
+                 check_close("r2_gp_subnormal_ls dsigma", e.grad[3], 9.0,
+                             1e-12);
                });
     // Empty ordered_logistic (array[0] int, vector[0], cutpoints) returns 0
     // for both lpmf and lupmf while still validating cutpoints.
