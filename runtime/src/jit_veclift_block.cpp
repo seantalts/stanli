@@ -3104,7 +3104,7 @@ struct BlockGen {
                       {e.F_, ci(bank_bytes)});
       e.fail_if(b().cmp(Cond::Eq, bank, ci(0)));
     }
-    lp_adj = b().load(Type::F64, e.F_, fo::lp_adj, Emitter::kFramePtrTag);
+    lp_adj = b().load(Type::F64, e.F_, fo::lp_adj, Emitter::kFrameTag);
     {
       Value v = vsplat(0.0);
       for (int j = 1; j < W; ++j) v = b().insert(v, cf((double)j), j);
