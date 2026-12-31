@@ -4665,14 +4665,14 @@ bool unswitch_cond_is_profitable(const Module& m, RegionId body, ValueId cond,
 }
 
 void unswitch_bump_cloned_depths(const Module& m, OpId orig, OpId copy,
-                                 int min_depth,
-                                 std::unordered_map<uint32_t, int>* depths) {
-  auto record = [&](OpId id) {
-    int& d = (*depths)[id.v];
-    if (min_depth > d) d = min_depth;
-  };
+                                 int new_depth,
+                                 std::unordered_map<uint32_t, int>* depths,
+                                 bool is_root = true) {
   const Op oop = m.op(orig), cop = m.op(copy);
-  if (oop.kind == OpKind::For) record(copy);
+  if (is_root && oop.kind == OpKind::For) {
+    int& d = (*depths)[copy.v];
+    if (new_depth > d) d = new_depth;
+  }
   if (oop.n_regions != cop.n_regions) return;
   for (int k = 0; k < oop.n_regions; ++k) {
     const auto& oops = m.region(oop.region_id(k)).ops;
@@ -4682,12 +4682,14 @@ void unswitch_bump_cloned_depths(const Module& m, OpId orig, OpId copy,
       const Op xo = m.op(oops[i]), xc = m.op(cops[i]);
       if (xo.kind == OpKind::For && xc.kind == OpKind::For) {
         const auto it = depths->find(oops[i].v);
-        const int inner_d = (it != depths->end() ? it->second : 0) + 1;
-        int& cd = (*depths)[cops[i].v];
-        if (inner_d > cd) cd = inner_d;
+        if (it != depths->end()) {
+          int& cd = (*depths)[cops[i].v];
+          if (it->second > cd) cd = it->second;
+        }
       }
       if (xo.n_regions > 0)
-        unswitch_bump_cloned_depths(m, oops[i], cops[i], min_depth, depths);
+        unswitch_bump_cloned_depths(m, oops[i], cops[i], new_depth, depths,
+                                    false);
     }
   }
 }
