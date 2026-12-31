@@ -209,6 +209,53 @@ class TangentCloner {
     return outs;
   }
 
+  // Walk a CallUdf callee (and any transitively called CallUdf callees) to
+  // reject target +=, RNG, CustomVjp, and non-Forward/LP CallUdf ops.
+  const char* check_udf_forbidden_effects(uint32_t root_fn) const {
+    std::vector<uint8_t> visited(m_.functions.size(), 0);
+    std::vector<uint32_t> work{root_fn};
+    auto scan = [&](const auto& self, const Region& reg) -> const char* {
+      for (OpId oi : reg.ops) {
+        const Op op = m_.op(oi);
+        if (op.kind == OpKind::TargetAdd)
+          return "build_tangent_ir: target += inside CallUdf callee is not "
+                 "supported";
+        if (op.kind == OpKind::Rng)
+          return "build_tangent_ir: RNG calls inside CallUdf callee are not "
+                 "supported";
+        if (op.kind == OpKind::CustomVjp)
+          return "build_tangent_ir: custom VJP regions inside CallUdf callee "
+                 "are not supported";
+        if (op.kind == OpKind::CallUdf) {
+          if (op.sub != static_cast<uint16_t>(CallUdfMode::Forward) ||
+              (op.law & kCallUdfLp) != 0)
+            return "build_tangent_ir: unsupported CallUdf mode/law inside "
+                   "callee";
+          if (op.aux >= m_.functions.size())
+            return "build_tangent_ir: CallUdf callee FuncId out of range";
+          if (!visited[op.aux]) work.push_back(op.aux);
+        }
+        for (int k = 0; k < op.n_regions; ++k) {
+          if (const char* why = self(self, m_.region(op, k))) return why;
+        }
+      }
+      return nullptr;
+    };
+    while (!work.empty()) {
+      const uint32_t fn_id = work.back();
+      work.pop_back();
+      if (fn_id >= m_.functions.size())
+        return "build_tangent_ir: CallUdf callee FuncId out of range";
+      if (visited[fn_id]) continue;
+      visited[fn_id] = 1;
+      const Function& fn = m_.functions[fn_id];
+      if (!fn.callable_udf)
+        return "build_tangent_ir: CallUdf target is not marked callable_udf";
+      if (const char* why = scan(scan, m_.region(fn.body))) return why;
+    }
+    return nullptr;
+  }
+
   // Pre-scan a region tree to check whether any source value in `sv_set` can
   // receive a non-zero tangent given current `tmap_`.
   bool region_reads_active(const Region& reg) const {
@@ -789,6 +836,25 @@ class TangentCloner {
         if (!any_active) return;
         fail("build_tangent_ir: unsupported active CallKernel opcode " +
              std::to_string(site.opcode));
+      }
+
+      case OpKind::CallUdf: {
+        if (op.sub != static_cast<uint16_t>(CallUdfMode::Forward) ||
+            (op.law & kCallUdfLp) != 0)
+          fail("build_tangent_ir: unsupported CallUdf mode/law");
+        if (op.aux >= m_.functions.size())
+          fail("build_tangent_ir: CallUdf callee FuncId out of range");
+        if (const char* why = check_udf_forbidden_effects(op.aux)) fail(why);
+        bool any_active = false;
+        for (size_t k = 0; k < src_in.size(); ++k) {
+          if (is_f64_type(m_.type(src_in[k])) && lookup_t(src_in[k]).valid()) {
+            any_active = true;
+            break;
+          }
+        }
+        if (any_active) fail("build_tangent_ir: unsupported active CallUdf");
+        clone_op_primal(op, in_p, src_out);
+        return;
       }
 
       case OpKind::TargetAdd:

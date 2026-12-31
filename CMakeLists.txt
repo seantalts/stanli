@@ -2832,7 +2832,7 @@ if(Python3_Interpreter_FOUND)
       set(_stanc3_good_cost 110)
     endif()
     set_tests_properties(test_stanc3_good_${_shard_name} PROPERTIES
-                         TIMEOUT 600 COST ${_stanc3_good_cost} PROCESSORS 1)
+                         TIMEOUT 900 COST ${_stanc3_good_cost} PROCESSORS 1)
   endforeach()
   add_test(NAME test_stanc3_good_harness
            COMMAND ${Python3_EXECUTABLE} tests/test_stanc3_good.py

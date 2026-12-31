@@ -592,16 +592,16 @@ def static_errors(out=OUT, ledger_path=LEDGER, overrides_path=OVERRIDES,
                     errors.append(f"ledger entry {rel} has UNTRIAGED cause")
                 has_status = "status" in entry
                 has_points = "points" in entry
-                has_x86_points = "x86_64_points" in entry
-                if (has_status and (has_points or has_x86_points)) or not (
-                        has_status or has_points or has_x86_points):
+                has_non_darwin_arm64 = "non_darwin_arm64_points" in entry
+                if (has_status and (has_points or has_non_darwin_arm64)) or not (
+                        has_status or has_points or has_non_darwin_arm64):
                     errors.append(f"ledger entry {rel} needs status or "
-                                  "points/x86_64_points")
+                                  "points/non_darwin_arm64_points")
                 elif has_status and entry["status"] not in LEDGER_STATUSES:
                     errors.append(f"ledger entry {rel}: unknown status "
                                   f"{entry['status']!r}")
                 else:
-                    for field in ("points", "x86_64_points"):
+                    for field in ("points", "non_darwin_arm64_points"):
                         if field not in entry:
                             continue
                         pts = entry[field]
