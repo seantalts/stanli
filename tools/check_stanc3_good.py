@@ -351,6 +351,60 @@ def _multiset_close(a, b, tol):
     return True
 
 
+def _col_rank(cols, tol=1e-7):
+    """Numerical column rank via pivoted modified Gram-Schmidt (2 passes)."""
+    if not cols:
+        return 0
+    n = len(cols[0])
+    rem = [list(c) for c in cols]
+    basis = []
+    while rem:
+        norms = [math.sqrt(sum(abs(x) ** 2 for x in v)) for v in rem]
+        best = max(range(len(rem)), key=lambda i: norms[i])
+        if norms[best] <= tol:
+            break
+        q = [x / norms[best] for x in rem.pop(best)]
+        basis.append(q)
+        for v in rem:
+            for _ in range(2):
+                dot = sum(q[i].conjugate() * v[i] for i in range(n))
+                for i in range(n):
+                    v[i] -= dot * q[i]
+    return len(basis)
+
+
+def _check_eigenspace_rank(V, ref_V, got_lams, ref_lams, name, tol, scale, errs):
+    """Verify full-matrix and per-eigenvalue-cluster eigenvector span rank."""
+    n = len(V)
+    got_cols = [[V[i][j] for i in range(n)] for j in range(n)]
+    ref_cols = [[ref_V[i][j] for i in range(n)] for j in range(n)]
+    ref_rank = _col_rank(ref_cols)
+    got_rank = _col_rank(got_cols)
+    if got_rank < ref_rank:
+        errs.append(
+            f"decomp {name} rank-deficient eigenvectors "
+            f"(rank {got_rank} < reference {ref_rank})")
+        return
+    cluster_tol = max(1e-7, tol * scale * 10.0)
+    used = [False] * n
+    for i in range(n):
+        if used[i]:
+            continue
+        lam = ref_lams[i]
+        ref_idx = [j for j in range(n) if abs(ref_lams[j] - lam) <= cluster_tol]
+        for j in ref_idx:
+            used[j] = True
+        if len(ref_idx) <= 1:
+            continue
+        got_idx = [j for j in range(n) if abs(got_lams[j] - lam) <= cluster_tol]
+        r_ref = _col_rank([ref_cols[j] for j in ref_idx])
+        r_got = _col_rank([got_cols[j] for j in got_idx])
+        if r_got < r_ref:
+            errs.append(
+                f"decomp {name} eigenspace cluster rank {r_got} < reference "
+                f"{r_ref} for eigenvalue {lam}")
+
+
 def _check_finite(A, name, errs):
     if any(not (math.isfinite(x.real) and math.isfinite(x.imag))
            for row in A for x in row):
@@ -457,10 +511,11 @@ def verify_decomp_invariant(kind, ref_wa, got_wa, tol=DECOMP_TOL):
     elif kind == "eigen":
         A, _ = _read_mat(rm, "p_cmatrix", True)
         V, lv = _read_mat(gm, "tp_eigendec:1", True)
+        ref_V, _ = _read_mat(rm, "tp_eigendec:1", True)
         d, ld = _read_vec(gm, "tp_eigendec:2", True)
         ref_d, _ = _read_vec(rm, "tp_eigendec:2", True)
         skip |= lv | ld
-        if A is None or V is None or d is None or ref_d is None:
+        if A is None or V is None or ref_V is None or d is None or ref_d is None:
             return skip, ["decomp eigen missing expected outputs"]
         if _check_finite(V, "eigen.V", errs) and _check_finite(
                 [d], "eigen.d", errs):
@@ -477,6 +532,8 @@ def verify_decomp_invariant(kind, ref_wa, got_wa, tol=DECOMP_TOL):
                 errs.append(f"decomp eigen A*V != V*diag(d) ({rec:.3g})")
             if not _multiset_close(d, ref_d, tol * scale):
                 errs.append("decomp eigen eigenvalues differ from reference")
+            _check_eigenspace_rank(V, ref_V, d, ref_d, "eigen.V", tol, scale,
+                                   errs)
     elif kind == "eigenvectors":
         A, _ = _read_mat(rm, "p_cmatrix", True)
         V, lv = _read_mat(gm, "transformed_param_matrix", True)
@@ -507,11 +564,13 @@ def verify_decomp_invariant(kind, ref_wa, got_wa, tol=DECOMP_TOL):
                 if res > tol * scale:
                     errs.append(f"decomp eigenvectors col {j} residual "
                                 f"{res:.3g}")
-            if len(got_lams) == n and not _multiset_close(
-                    got_lams, ref_lams, tol * scale):
-                errs.append(
-                    "decomp eigenvectors Rayleigh spectrum differs from "
-                    "reference")
+            if len(got_lams) == n:
+                if not _multiset_close(got_lams, ref_lams, tol * scale):
+                    errs.append(
+                        "decomp eigenvectors Rayleigh spectrum differs from "
+                        "reference")
+                _check_eigenspace_rank(V, ref_V, got_lams, ref_lams,
+                                       "eigenvectors.V", tol, scale, errs)
     elif kind == "svd":
         Ar, _ = _read_mat(rm, "p_matrix", False)
         Ur, lur = _read_mat(gm, "transformed_param_svd_tuple:1", False)
@@ -563,6 +622,14 @@ def point_verdict(want, rec, section, cmdstan_nan_zero_indices=None,
             return "message_mismatch", [f"CmdStan: {want['threw']}",
                                         f"stanli: {stanli_msg}"]
         if ok is True and not accepted(lp_grad):
+            if not lp_grad:
+                return "one_side_threw", [
+                    f"CmdStan threw: {want['threw']}",
+                    "stanli returned ok without lp_grad"]
+            if want["threw"]:
+                return "one_side_threw", [
+                    f"CmdStan threw: {want['threw']}",
+                    "stanli returned all-NaN instead of throwing"]
             return "both_threw", []
         return "one_side_threw", [f"CmdStan threw: {want['threw']}",
                                   "stanli returned values"]
@@ -660,6 +727,9 @@ def classify(ref, run, unstable=(), status=None, cmdstan_nan_grad=None,
     if run is None:
         return "timeout", {}, ["stanli did not finish"]
     code, out, err = run
+    if code not in (0, 1) or records.torn:
+        tail = (err or out).strip().splitlines()[-1:] or [f"exit {code}"]
+        return "crashed", {}, [f"exit {code}: {tail[0][:200]}"]
     comp = records.compile
     if outcome == "stanc_fail":
         if comp is not None and comp.get("ok") is False:
@@ -677,7 +747,7 @@ def classify(ref, run, unstable=(), status=None, cmdstan_nan_grad=None,
         if not unsupported(comp):
             return "one_side_threw", {}, [f"stanli rejects the data: {msg}"]
         return "unsupported", {}, [msg]
-    if code not in (0, 1) or records.torn or not records.points:
+    if not records.points:
         tail = (err or out).strip().splitlines()[-1:] or [f"exit {code}"]
         return "crashed", {}, [f"exit {code}: {tail[0][:200]}"]
     if outcome == "data_fail":
@@ -737,6 +807,21 @@ def classify(ref, run, unstable=(), status=None, cmdstan_nan_grad=None,
     return "verified", {}, []
 
 
+_LP_GRAD_RE = re.compile(r"^lp_grad\[(\d+)\]")
+
+
+def _mismatch_allowed(msg, pattern):
+    """Whether one point-mismatch detail matches an allowed_mismatches pattern.
+
+    The special pattern "lp_grad[1:]" matches any gradient lane lp_grad[k]
+    with integer k >= 1 and NEVER matches lp_grad[0] (the log density itself).
+    """
+    if pattern == "lp_grad[1:]":
+        mo = _LP_GRAD_RE.match(msg)
+        return mo is not None and int(mo.group(1)) >= 1
+    return msg.startswith(pattern)
+
+
 def ledger_verdict(status, points, entry, details=None):
     """None when the computed result matches the ledger, else a message."""
     if entry and "points" in entry:
@@ -761,7 +846,7 @@ def ledger_verdict(status, points, entry, details=None):
             for d in details:
                 _, sep, body = d.partition(": ")
                 msg = body if sep else d
-                if not any(msg.startswith(p) for p in allowed):
+                if not any(_mismatch_allowed(msg, p) for p in allowed):
                     unexpected.append(d)
             if unexpected:
                 return ("REGRESSED: unexpected mismatch outside "
@@ -963,6 +1048,18 @@ def validate_ledger(ledger, known_models, statuses, point_verdicts,
                         and not set(pts) <= valid_points)
                     or not set(pts.values()) <= set(point_verdicts)):
                 problems.append(f"ledger entry {path}: invalid points {pts!r}")
+        if "allowed_mismatches" in entry:
+            am = entry["allowed_mismatches"]
+            if (not isinstance(am, list) or not am
+                    or any(not isinstance(p, str) or not p for p in am)):
+                problems.append(
+                    f"ledger entry {path}: allowed_mismatches must be a "
+                    "non-empty list of non-empty strings")
+            elif "lp_grad[" in am:
+                problems.append(
+                    f"ledger entry {path}: allowed_mismatches must not use "
+                    "broad 'lp_grad[' (use 'lp_grad[1:]' to keep lp_grad[0] "
+                    "strictly checked)")
     return problems
 
 

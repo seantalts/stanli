@@ -56,9 +56,13 @@ class NumericComparison:
     worst_ulp: Optional[int]
     worst_path: Optional[str]
     reason: str
+    failed_paths: Tuple[str, ...] = ()
+    shape_mismatch: bool = False
 
     def to_dict(self) -> Dict[str, object]:
-        return dataclasses.asdict(self)
+        data = dataclasses.asdict(self)
+        data["failed_paths"] = list(self.failed_paths)
+        return data
 
 
 @dataclasses.dataclass(frozen=True)
@@ -185,11 +189,12 @@ def compare_numeric(got: NumericValue, reference: NumericValue, gate: Gate,
         got_shape, reference_shape = _shape(got), _shape(reference)
     except (TypeError, ValueError) as exc:
         return NumericComparison(False, 0, math.inf, math.inf, None, root,
-                                 str(exc))
+                                 str(exc), (root,), True)
     if got_shape != reference_shape:
         return NumericComparison(
             False, 0, math.inf, math.inf, None, root,
-            f"shape mismatch: stanli {got_shape}, reference {reference_shape}")
+            f"shape mismatch: stanli {got_shape}, reference {reference_shape}",
+            (root,), True)
 
     got_values = _flatten(got, root)
     reference_values = _flatten(reference, root)
@@ -200,6 +205,7 @@ def compare_numeric(got: NumericValue, reference: NumericValue, gate: Gate,
     worst_ulp = 0
     worst_path: Optional[str] = None
     first_failure: Optional[str] = None
+    failed_paths: List[str] = []
     for (path, actual), (_, expected) in zip(got_values, reference_values):
         if math.isnan(actual) or math.isnan(expected):
             lane_agrees = (math.isnan(actual) and math.isnan(expected)
@@ -228,12 +234,14 @@ def compare_numeric(got: NumericValue, reference: NumericValue, gate: Gate,
             worst_ulp = max(worst_ulp, ulp)
         if not lane_agrees:
             agrees = False
+            failed_paths.append(path)
             if first_failure is None:
                 first_failure = f"{path}: {lane_reason}"
     reason = ("all numeric lanes satisfy the gate" if agrees
               else first_failure or "numeric mismatch")
     return NumericComparison(agrees, len(got_values), worst_abs,
-                             worst_relative, worst_ulp, worst_path, reason)
+                             worst_relative, worst_ulp, worst_path, reason,
+                             tuple(failed_paths), False)
 
 
 def compare_observations(got: Observation, reference: Observation,
@@ -353,6 +361,8 @@ def _combine(comparisons: Sequence[NumericComparison]) -> NumericComparison:
         worst_path=worst_abs_item.worst_path,
         reason=("all numeric lanes satisfy the gate" if agrees
                 else first_failure or "numeric mismatch"),
+        failed_paths=tuple(p for item in comparisons for p in item.failed_paths),
+        shape_mismatch=any(item.shape_mismatch for item in comparisons),
     )
 
 

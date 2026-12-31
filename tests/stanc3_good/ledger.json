@@ -10,12 +10,21 @@
   "status": "data_message_mismatch"
  },
  "code-gen/laplace_functionals.stan": {
+  "allowed_mismatches": [
+   "lp_grad[3]",
+   "write_array[theta2.",
+   "write_array[mean_chol_tol:"
+  ],
   "cause": "Points 0-3 agree completely (lp_grad, theta, theta2, mean_chol, mean_chol_tol); point 4 agrees to 4.02e-9 on lp_grad[3] and <= 4.42e-8 on write_array[theta2, mean_chol_tol] (tol=1e-6, mls=0 final Newton polish step vs Stan Math returning prior step).",
   "points": {
    "4": "mismatch"
   }
  },
  "code-gen/laplace_poisson_log.stan": {
+  "allowed_mismatches": [
+   "write_array[theta.",
+   "write_array[theta2."
+  ],
   "cause": "lp_grad agrees on all 5 points and write_array agrees on points 0-2; points 3-4 write_array RNG draws agree to <= 5.3e-8 (stanli runs one final Newton polish step after |obj_curr - obj_prev| < tolerance, reaching the fixed point where K * theta_grad matches to ~1e-13 vs Stan Math returning the prior step where K * theta_grad differs by ~1e-7).",
   "points": {
    "3": "mismatch",
@@ -65,7 +74,7 @@
  },
  "function-signatures/math/matrix/eigendecompose.stan": {
   "allowed_mismatches": [
-   "lp_grad["
+   "lp_grad[1:]"
   ],
   "cause": "At point 2 (all-zero input matrix, repeated zero eigenvalues), CmdStan produces 42 NaN gradients on unused transformed parameters while stanli produces finite 0. On all points, eigendecomposition outputs are verified via basis-invariant checks (A V = V diag(d), unit-norm columns, matching eigenvalue multiset).",
   "decomp_invariant": "eigen",
@@ -93,7 +102,7 @@
  },
  "function-signatures/math/matrix/eigenvectors.stan": {
   "allowed_mismatches": [
-   "lp_grad["
+   "lp_grad[1:]"
   ],
   "cause": "At point 2 (all-zero input matrix, repeated zero eigenvalues), CmdStan produces 42 NaN gradients on unused transformed parameters while stanli produces finite 0. On all points, eigenvector outputs are verified via basis-invariant checks (unit-norm columns and Rayleigh-quotient residual ||A v - lam v||).",
   "decomp_invariant": "eigenvectors",
@@ -136,7 +145,7 @@
  },
  "function-signatures/math/matrix/svd.stan": {
   "allowed_mismatches": [
-   "lp_grad["
+   "lp_grad[1:]"
   ],
   "cause": "At points 1, 2, and 4 (degenerate/rank-deficient inputs), CmdStan produces 72 NaN gradients on unused transformed parameters while stanli produces finite 0. On all points, real and complex SVD outputs are verified via basis-invariant checks (U^H U = V^H V = I, ordered non-negative singular values matching reference, U diag(s) V^H = A).",
   "decomp_invariant": "svd",
@@ -148,7 +157,7 @@
  },
  "function-signatures/math/matrix/svd_U.stan": {
   "allowed_mismatches": [
-   "lp_grad["
+   "lp_grad[1:]"
   ],
   "cause": "At points 1, 2, and 4 (degenerate/rank-deficient inputs), CmdStan produces 72 NaN gradients on unused transformed parameters while stanli produces finite 0. On all points, real and complex svd_U outputs are verified via basis-invariant checks (U^H U = I and U^H (A A^H) U diagonal with reference spectrum).",
   "decomp_invariant": "svd_U",
@@ -160,7 +169,7 @@
  },
  "function-signatures/math/matrix/svd_V.stan": {
   "allowed_mismatches": [
-   "lp_grad["
+   "lp_grad[1:]"
   ],
   "cause": "At points 1, 2, and 4 (degenerate/rank-deficient inputs), CmdStan produces 72 NaN gradients on unused transformed parameters while stanli produces finite 0. On all points, real and complex svd_V outputs are verified via basis-invariant checks (V^H V = I and V^H (A^H A) V diagonal with reference spectrum).",
   "decomp_invariant": "svd_V",

@@ -62,6 +62,47 @@ def _profile_points(profile: Optional[str], width: int) \
     return (zero, first, second)
 
 
+def _lane_matches_allowed(path: str, allowed: Sequence[str]) -> bool:
+    return any(path == pattern or path.startswith(pattern)
+               for pattern in allowed)
+
+
+def _divergent_mismatch_in_scope(case: ConstructCase, index: int,
+                                 outcome: OutcomeComparison) -> Optional[str]:
+    """Return None if `outcome` is an in-scope numeric divergence, else why not."""
+    comp = outcome.details.get("comparison")
+    if not isinstance(comp, Mapping):
+        return ("mismatch is structural or non-numeric (e.g. output names, "
+                "missing outputs, or rejection mismatch)")
+    if comp.get("shape_mismatch") or int(comp.get("compared", 0)) <= 0:
+        return "mismatch involves shape or non-numeric output corruption"
+    reason = str(comp.get("reason", ""))
+    if any(tok in reason for tok in (
+            "shape mismatch", "NaN outside", "nonfinite", "signed-infinity")):
+        return f"mismatch is outside finite numeric scope ({reason})"
+    if comp.get("worst_ulp") is None:
+        return "mismatch involves non-finite lanes"
+    stanli = outcome.details.get("stanli")
+    reference = outcome.details.get("reference")
+    if isinstance(stanli, Mapping) and isinstance(reference, Mapping):
+        if stanli.get("output_names") != reference.get("output_names"):
+            return "output names differ"
+    allowed = case.divergent_lanes.get(index)
+    if allowed:
+        failed_paths = comp.get("failed_paths")
+        if not failed_paths:
+            worst_path = comp.get("worst_path")
+            failed_paths = [worst_path] if isinstance(worst_path, str) else []
+        if not failed_paths:
+            return "mismatch omitted failing lane paths"
+        outside = [str(p) for p in failed_paths
+                   if not _lane_matches_allowed(str(p), allowed)]
+        if outside:
+            return (f"mismatch on lane {outside[0]!r} outside cataloged "
+                    f"divergent_lanes {list(allowed)!r}")
+    return None
+
+
 def _apply_divergent_points(case: ConstructCase,
                             outcomes: Sequence[OutcomeComparison]) \
         -> List[OutcomeComparison]:
@@ -69,7 +110,10 @@ def _apply_divergent_points(case: ConstructCase,
 
     A divergent point is one where the reference and stanli are expected
     to differ for a recorded cause, such as a branch on a sum that is
-    exactly zero. If the point starts to agree, the entry is out of date.
+    exactly zero. Structural mismatches (output names, shapes, missing
+    outputs, unexpected non-finite lanes) and mismatches on unrelated lanes
+    always remain MISMATCH. If the point starts to agree, the entry is out
+    of date.
     """
     result = []
     for outcome in outcomes:
@@ -78,11 +122,18 @@ def _apply_divergent_points(case: ConstructCase,
         if cause is None:
             result.append(outcome)
         elif outcome.status == ResultStatus.MISMATCH:
-            result.append(dataclasses.replace(
-                outcome, status=ResultStatus.VERIFIED,
-                reason=f"point {index} differs as cataloged: {cause}",
-                details={**outcome.details, "divergence": cause,
-                         "divergence_reason": outcome.reason}))
+            out_of_scope = _divergent_mismatch_in_scope(case, index, outcome)
+            if out_of_scope is not None:
+                result.append(dataclasses.replace(
+                    outcome,
+                    reason=(f"point {index} is listed in divergent_points but "
+                            f"{out_of_scope}: {outcome.reason}")))
+            else:
+                result.append(dataclasses.replace(
+                    outcome, status=ResultStatus.VERIFIED,
+                    reason=f"point {index} differs as cataloged: {cause}",
+                    details={**outcome.details, "divergence": cause,
+                             "divergence_reason": outcome.reason}))
         elif outcome.status == ResultStatus.VERIFIED:
             result.append(dataclasses.replace(
                 outcome, status=ResultStatus.MISMATCH,
