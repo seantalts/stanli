@@ -2009,6 +2009,90 @@ void test_exp_of_iv_block_loop() {
               std::fabs(jlp - ref) <= 1e-12 * std::fabs(ref));
 }
 
+// Bit-exact interp == JIT parity across every unary op governed by
+// BlockMathPolicy (Exp, Log, Log1p, Log1m) in a 64-lane kForBlock loop.
+void test_block_math_policy_unary_parity() {
+  constexpr int N = 64;
+  struct OpCase {
+    const char* name;
+    UnaryOp op;
+    double lo;
+    double hi;
+  };
+  const OpCase ops[] = {
+      {"Exp", UnaryOp::Exp, -3.5, 3.5},
+      {"Log", UnaryOp::Log, 0.05, 8.0},
+      {"Log1p", UnaryOp::Log1p, 0.0, 1.0},
+      {"Log1m", UnaryOp::Log1m, -0.8, 0.9},
+  };
+  for (const OpCase& oc : ops) {
+    auto M = make([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(N));
+      b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   const ValueId xi = b.extract(x, {iv});
+                   b.target_add(b.unary(oc.op, xi));
+                   return std::vector<ValueId>{};
+                 });
+    });
+    const OpId for_oi = M->m.region(M->m.functions[M->lp].body).ops.back();
+    M->m.or_op_law(for_oi, kForBlock);
+    AdOptions aopt;
+    aopt.joint = true;
+    M->ad = build_reverse_ad(M->m, M->lp, aopt);
+    lower_to_core(M->m);
+    const std::string tag = std::string("block_math_policy ") + oc.name;
+    JitPolicy pol;
+    pol.mode = JitMode::Force;
+    JitEntries en;
+    en.fwd = M->ad.fwdbwd_fn;
+    const auto code = JitRunner::compile(M->m, en, pol, tag.c_str());
+    expect_true(tag + " compiles: " + (code ? code->fallback() : "null"),
+                code && code->compiled());
+    if (!code || !code->compiled()) continue;
+    expect_true(tag + " runs native", code->runs_native(M->ad.fwdbwd_fn));
+    std::vector<double> pt(N);
+    for (int i = 0; i < N; ++i)
+      pt[(size_t)i] = oc.lo + (oc.hi - oc.lo) * ((double)i / (double)(N - 1));
+    auto eval = [&](const std::shared_ptr<const JitRunner>& jit,
+                    std::vector<double>& g) {
+      SiteStorage storage(M->m);
+      EvalState eval_state;
+      IrFrame f;
+      std::vector<double> vals((size_t)M->m.n_vals, 0.0);
+      std::vector<double> adj((size_t)M->m.functions[M->ad.fwdbwd_fn].n_adj,
+                              0.0);
+      prefill_frame(M->m, vals);
+      f.vals = vals.data();
+      f.n_vals = M->m.n_vals;
+      f.adj = adj.data();
+      f.lp_adj = 1.0;
+      storage.bind(M->m, f, eval_state);
+      JitRunner::bind_sites(M->m, f);
+      const ValueId p = M->m.functions[M->ad.fwdbwd_fn].params[0];
+      std::memcpy(vals.data() + M->m.val_offset[p.v], pt.data(),
+                  (size_t)N * sizeof(double));
+      const int rc = jit ? jit->run(M->m, M->ad.fwdbwd_fn, f)
+                         : interpret(M->m, M->ad.fwdbwd_fn, f);
+      expect_true(tag + (jit ? " jit" : " interp") + " rc == 0", rc == 0);
+      g.resize(N);
+      const uint32_t cell =
+          M->m.functions[M->ad.fwdbwd_fn].val_to_adj_cell[p.v];
+      std::memcpy(
+          g.data(),
+          adj.data() + M->m.functions[M->ad.fwdbwd_fn].adj_cell_offset[cell],
+          (size_t)N * sizeof(double));
+      return f.lp;
+    };
+    std::vector<double> gi, gj;
+    const double ilp = eval(nullptr, gi);
+    const double jlp = eval(code, gj);
+    expect_true(tag + " lp interp==JIT", std::memcmp(&ilp, &jlp, 8) == 0);
+    expect_true(tag + " grad interp==JIT",
+                std::memcmp(gi.data(), gj.data(), (size_t)N * 8) == 0);
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"available", test_available},
@@ -2038,6 +2122,7 @@ int main() {
       {"inline_unary_pullback_edges", test_inline_unary_pullback_edges},
       {"inline_extremum_and_pow_pb", test_inline_extremum_and_pow_pb},
       {"exp_of_iv_block_loop", test_exp_of_iv_block_loop},
+      {"block_math_policy_unary_parity", test_block_math_policy_unary_parity},
   };
   for (const auto& c : cases) {
     const int before = failures;

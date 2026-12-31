@@ -846,12 +846,12 @@ void test_block_poly_bits() {
     if (i != 40)
       check(same(all[i], mixed[i]), "block_log1p_unchecked mixed block" + at);
   }
-#if STANLI_BLOCK_POLY
-  // The polynomial build sends a lane outside [0, 1] to libm; the Eigen
-  // build computes every lane with its packet log1p.
-  check(same(mixed[40], std::log1p(opaque(3.0))),
-        "block_log1p_unchecked libm lane");
-#endif
+  if constexpr (BlockMathPolicy::use_poly(BlockMathOp::Log1p)) {
+    // The polynomial build sends a lane outside [0, 1] to libm; the Eigen
+    // build computes every lane with its packet log1p.
+    check(same(mixed[40], std::log1p(opaque(3.0))),
+          "block_log1p_unchecked libm lane");
+  }
   check(same(all[5], -0.0) && same(all[9], 0.0), "block_log1p_unchecked zeros");
 }
 
@@ -861,8 +861,9 @@ void test_block_poly_bits() {
 // zeros, subnormals, and the values on both sides of each libm fallback
 // boundary. Each lane must be within `ulps` ULP of the reference; the lanes
 // past nb must not change. Where a wrapper computes each lane on its own
-// (always for block_inv_logit and block_log1p_exp; with STANLI_BLOCK_POLY for
-// the others, which use Eigen's packet functions otherwise), a lane must
+// (always for block_inv_logit and block_log1p_exp; with
+// BlockMathPolicy::use_poly for the others, which use Eigen's packet functions
+// otherwise), a lane must
 // also give the same bits in a mixed block as in a block of its own, and a
 // lane past the fallback boundary must give the fallback's exact bits.
 void test_block_wrappers() {
@@ -894,7 +895,7 @@ void test_block_wrappers() {
        block_exp,
        [](double x) { return std::exp(opaque(x)); },
        2,
-       STANLI_BLOCK_POLY != 0,
+       BlockMathPolicy::use_poly(BlockMathOp::Exp),
        [](double x) { return !(std::fabs(x) <= 700.0); },
        {-0.0, 0.0, kDenorm, -kDenorm, 0.5 * kMinNorm, 1.0, -1.0, 0.5, 700.0,
         -700.0, above700, below700, 709.0, 710.0, -740.0, -1000.0, kInf, -kInf,
@@ -903,7 +904,7 @@ void test_block_wrappers() {
        block_log,
        [](double x) { return std::log(opaque(x)); },
        1,
-       STANLI_BLOCK_POLY != 0,
+       BlockMathPolicy::use_poly(BlockMathOp::Log),
        [](double x) { return !(x >= kMinNorm && x <= kMax); },
        {-0.0, 0.0, kDenorm, 1e-310, kMinNorm, std::nextafter(kMinNorm, 0.0),
         0.5, 1.0, 2.0, 1e300, kMax, kInf, -1.0, -kDenorm, -kInf, kNaN}},
@@ -911,7 +912,7 @@ void test_block_wrappers() {
        block_log1p_unchecked,
        [](double x) { return std::log1p(opaque(x)); },
        2,
-       STANLI_BLOCK_POLY != 0,
+       BlockMathPolicy::use_poly(BlockMathOp::Log1p),
        [](double x) { return !(x >= 0.0 && x <= 1.0); },
        {-0.0, 0.0, kDenorm, -kDenorm, 1e-310, 1e-300, 0.25, 0.5, 1.0,
         std::nextafter(1.0, 2.0), -0.5, -1.0, -2.0, 3.0, 1e10, kInf, kNaN}},

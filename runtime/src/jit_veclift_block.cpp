@@ -28,7 +28,7 @@
 #include "jit_veclift_emit.hpp"
 #include "jit_veclift_pullbacks.hpp"
 
-#include <stanli/block_math.hpp>
+#include <stanli/block_math_prim.hpp>
 #include <veclift/math.hpp>
 
 #include <algorithm>
@@ -332,14 +332,24 @@ struct BlockGen {
   // Whether I runs inside a fused run (as lane arithmetic). Every block
   // that this lowering runs is a full one (full = true in run_tiles), so an
   // instruction with a callout calls it.
+  static bool inline_poly_unary(UnaryOp u) noexcept {
+    switch (u) {
+      case UnaryOp::Exp:
+        return block_math::BlockMathPolicy::use_poly(
+            block_math::BlockMathOp::Exp);
+      case UnaryOp::Log1p:
+        return block_math::BlockMathPolicy::use_poly(
+            block_math::BlockMathOp::Log1p);
+      default:
+        return false;
+    }
+  }
   bool inline_ok(const Instr& I) const {
     switch (I.k) {
       case K::Unary:
         return (!I.callout && simple_unary(I.sub)) ||
-               (STANLI_BLOCK_POLY_EXP_LOG1P &&
-                ((UnaryOp)I.sub == UnaryOp::Log1p ||
-                 (UnaryOp)I.sub == UnaryOp::Exp) &&
-                e.explicit_fma_ok() && !p.has_if_mask && !use_guards_);
+               (inline_poly_unary((UnaryOp)I.sub) && e.explicit_fma_ok() &&
+                !p.has_if_mask && !use_guards_);
       case K::Binary:
         return !I.callout && simple_binary(I.sub);
       case K::BinVS:
@@ -1109,7 +1119,9 @@ struct BlockGen {
                                   b().cmp(Cond::Le, x, vsplat(1.0)));
         const Value xs = b().vselect(ok, x, zero);
         const auto me =
-            mj::math::MathEmitter::vec(b(), W, block_math::kBlockMathUseFma);
+            mj::math::MathEmitter::vec(b(), W,
+                                       block_math::BlockMathPolicy::use_fma(
+                                           block_math::BlockMathOp::Log1p));
         const Value r = me.log1p_unit(xs);
         const Value fast = b().vselect(b().cmp(Cond::Eq, xs, zero), xs, r);
         const mj::Block cold = e.block({}, true);
@@ -1144,8 +1156,9 @@ struct BlockGen {
         const Value tab_ptr = ci(static_cast<int64_t>(
             reinterpret_cast<uintptr_t>(mj::math_tables::kExpTab)));
         const mj::MemTag tag_tab{15, true, true};
-        const auto me =
-            mj::math::MathEmitter::vec(b(), W, block_math::kBlockMathUseFma);
+        const auto me = mj::math::MathEmitter::vec(
+            b(), W,
+            block_math::BlockMathPolicy::use_fma(block_math::BlockMathOp::Exp));
         const Value fast = me.exp_tab_no_tail(xs, tab_ptr, tag_tab);
         const mj::Block cold = e.block({}, true);
         const mj::Block cont = e.block({Type::F64V});
@@ -2046,9 +2059,12 @@ struct BlockGen {
     // expected to fail frequently; paired Log1p+Div always benefits from
     // dual-div overlap (e.g. bernoulli_logit).
     if (is_log1p && !pd.valid) return false;
-    if (!STANLI_BLOCK_POLY_EXP_LOG1P || !e.explicit_fma_ok()) return false;
-    const auto me =
-        mj::math::MathEmitter::vec(b(), W, block_math::kBlockMathUseFma);
+    if (!inline_poly_unary(u) || !e.explicit_fma_ok()) return false;
+    const auto me = mj::math::MathEmitter::vec(
+        b(), W,
+        block_math::BlockMathPolicy::use_fma(
+            is_exp ? block_math::BlockMathOp::Exp
+                   : block_math::BlockMathOp::Log1p));
     const Value zero = b().splat(cf(0.0));
     const Value one = b().splat(cf(1.0));
     const Value exp_max = b().splat(cf(block_math::kExpNormalMaxAbs));
