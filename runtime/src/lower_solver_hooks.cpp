@@ -138,6 +138,13 @@ LSH_COLD ir::RegionValue Lowering::region_callback_theta(
             } else {
               value = c.value(e.args[i]);
             }
+            if (value.view.is_dyn) {
+              binding.is_dyn = true;
+              binding.rank = value.view.dyn_rank;
+              binding.matrix_leaf = value.view.matrix_leaf;
+              binding.is_param = !value.view.is_int && c.autodiff(e.args[i]);
+              return std::make_pair(std::move(value), int64_t{0});
+            }
             if (e.args[i].unsized.depth) binding.dims = value.view.dims;
             if (value.view.kind == ViewKind::Matrix) {
               binding.rows = value.view.rows;
@@ -201,6 +208,101 @@ LSH_COLD ir::RegionValue Lowering::region_callback_theta(
             c.refuse(e.name + ": " + message);
           },
           in_write_array);
+  bool any_dyn = false;
+  for (const ir::RegionValue& value : active)
+    if (value.view.is_dyn) any_dyn = true;
+  if (any_dyn) {
+    // Pack [dims_hdr..., static_theta..., dyn_0..., dyn_1...] into one
+    // Type::dyn_vec(F64) buffer. Static solvers never enter this branch.
+    ir::Builder& b = c.builder();
+    int64_t static_total = 0;
+    int64_t hdr_len = 0;
+    std::vector<ir::ValueId> static_parts;
+    std::vector<const ir::RegionValue*> dyn_vals;
+    std::vector<ir::ValueId> dyn_lens;
+    ir::ValueId total_i32 = b.constant_i32(0);
+    bool has_active_dyn = false;
+    for (const ir::RegionValue& value : active) {
+      if (value.view.is_dyn) {
+        hdr_len += value.view.dyn_rank;
+        dyn_vals.push_back(&value);
+        ir::ValueId dlen = b.constant_i32(1);
+        for (uint32_t d = 0; d < value.view.dyn_rank; ++d)
+          dlen = b.binary(ir::BinaryOp::IMul, dlen, b.dyn_dim(value.v, d));
+        dyn_lens.push_back(dlen);
+        total_i32 = b.binary(ir::BinaryOp::IAdd, total_i32, dlen);
+        if (!value.view.is_int) has_active_dyn = true;
+        continue;
+      }
+      if (value.view.len > std::numeric_limits<int>::max() - static_total)
+        c.refuse(e.name + ": active callback arguments are too large");
+      static_total += value.view.len;
+      if (value.view.len == 0) continue;
+      ir::ValueId x = c.materialize(value);
+      if (value.view.is_int) x = b.cast(ir::CastOp::ToF64, x);
+      static_parts.push_back(x);
+    }
+    const int64_t prefix_len = hdr_len + static_total;
+    total_i32 = b.binary(ir::BinaryOp::IAdd, total_i32,
+                         b.constant_i32((int32_t)prefix_len));
+    ir::ValueId packed =
+        b.dyn_alloc({total_i32}, ir::Elem::F64, ir::DynInitKind::Zero);
+    // 1. Write runtime dimension header (inactive I32 -> F64).
+    int32_t h_at = 0;
+    for (const ir::RegionValue* dv : dyn_vals) {
+      for (uint32_t d = 0; d < dv->view.dyn_rank; ++d) {
+        packed = b.dyn_store(packed, {b.constant_i32(h_at++)},
+                             b.cast(ir::CastOp::ToF64, b.dyn_dim(dv->v, d)));
+      }
+    }
+    // 2. Write static theta elements.
+    if (static_total > 0) {
+      const ir::ValueId st =
+          static_parts.size() == 1 ? static_parts[0] : b.concat(static_parts);
+      packed = b.for_loop(
+          b.constant_i32(0), b.constant_i32((int32_t)(static_total - 1)),
+          {packed}, [&](ir::ValueId i, const std::vector<ir::ValueId>& carry) {
+            const ir::ValueId elem = b.extract(st, {i});
+            return std::vector<ir::ValueId>{
+                b.dyn_store(carry[0],
+                            {b.binary(ir::BinaryOp::IAdd,
+                                      b.constant_i32((int32_t)hdr_len), i)},
+                            elem)};
+          })[0];
+    }
+    // 3. Copy each dynamic argument in flat storage order via DynView.
+    ir::ValueId off = b.constant_i32((int32_t)prefix_len);
+    for (size_t di = 0; di < dyn_vals.size(); ++di) {
+      const ir::RegionValue* dv = dyn_vals[di];
+      const ir::ValueId dlen = dyn_lens[di];
+      const ir::ValueId flat =
+          dv->view.dyn_rank == 1
+              ? dv->v
+              : b.dyn_view(dv->v, b.constant_i32(0), dlen,
+                           dv->view.is_int ? ir::Elem::I32 : ir::Elem::F64);
+      const ir::ValueId cur_off = off;
+      packed = b.for_loop(
+          b.constant_i32(0),
+          b.binary(ir::BinaryOp::ISub, dlen, b.constant_i32(1)), {packed},
+          [&](ir::ValueId i, const std::vector<ir::ValueId>& carry) {
+            ir::ValueId elem = b.dyn_load(flat, {i});
+            if (dv->view.is_int) elem = b.cast(ir::CastOp::ToF64, elem);
+            return std::vector<ir::ValueId>{b.dyn_store(
+                carry[0], {b.binary(ir::BinaryOp::IAdd, cur_off, i)}, elem)};
+          })[0];
+      off = b.binary(ir::BinaryOp::IAdd, off, dlen);
+    }
+    *parameter_count =
+        has_active_dyn || static_total > 0 ? std::max(1, (int)static_total) : 0;
+    ir::RegionValue out_rv;
+    out_rv.v = packed;
+    out_rv.view.kind = ViewKind::Vector;
+    out_rv.view.is_dyn = true;
+    out_rv.view.dyn_rank = 1;
+    out_rv.view.len = -1;
+    out_rv.view.active = has_active_dyn || static_total > 0;
+    return out_rv;
+  }
   int64_t total = 0;
   std::vector<ir::ValueId> parts;
   for (const ir::RegionValue& value : active) {

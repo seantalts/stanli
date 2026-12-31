@@ -190,6 +190,7 @@ class StanLirRunner {
   // reverse sweep per output, as `io` says (InterpRunner::
   // callback_jacobian); its parameters are the program's inputs.
   void callback_jacobian(const JacobianIo& io);
+  InterpRunner& interp() noexcept { return interp_; }
 
  private:
   void on_run(uint8_t g = 0) {

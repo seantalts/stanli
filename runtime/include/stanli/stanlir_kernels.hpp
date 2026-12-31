@@ -126,6 +126,7 @@ struct DynKernelSpec {
 };
 
 const DynKernelSpec* dyn_kernel_spec(uint16_t opcode) noexcept;
+bool is_dyn_solver_opcode(uint16_t opcode) noexcept;
 
 // Optional dynamic-op execution telemetry (compiled out unless
 // STANLI_DYN_TELEMETRY=1 is defined).

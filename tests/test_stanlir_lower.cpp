@@ -4787,6 +4787,125 @@ model {
   check_fail("oob_lo_neg", -2, 4);  // idx = -2 + 1 = -1 -> lo = 0 < 1
 }
 
+void test_dyn_solver_callbacks_source() {
+  auto check_fd = [&](const std::string& label, const std::string& code,
+                      const std::string& data_json,
+                      const std::vector<double>& q, double eps = 1e-6,
+                      double tol = 1e-5) {
+    for (int native = 0; native < 2; ++native) {
+      if (native && !jit_available()) break;
+      const std::string tag = label + (native ? " (native)" : " (interp)");
+      const SourceRun r = run_source(label, code, data_json, q, native != 0);
+      expect_true(tag + ": ok: " + r.error, r.error.empty());
+      if (!r.error.empty()) continue;
+      expect_true(tag + ": finite lp", std::isfinite(r.lp));
+      for (size_t j = 0; j < q.size(); ++j) {
+        std::vector<double> qp = q, qm = q;
+        qp[j] += eps;
+        qm[j] -= eps;
+        const SourceRun rp = run_source(label, code, data_json, qp, false);
+        const SourceRun rm = run_source(label, code, data_json, qm, false);
+        expect_true(tag + ": fd+ ok: " + rp.error, rp.error.empty());
+        expect_true(tag + ": fd- ok: " + rm.error, rm.error.empty());
+        const double fd = (rp.lp - rm.lp) / (2.0 * eps);
+        const double scale = std::max(1.0, std::fabs(fd));
+        if (!(std::fabs(r.grad[j] - fd) <= tol * scale)) {
+          ++failures;
+          std::printf("FAIL %s: grad[%zu] got=%.12g fd=%.12g err=%.3e\n",
+                      tag.c_str(), j, r.grad[j], fd, std::fabs(r.grad[j] - fd));
+        }
+      }
+    }
+  };
+
+  // 1. ODE with dynamic matrix (kMatrixLeaf, rank 2) + dynamic vector.
+  check_fd("dyn_ode_rk45",
+           R"(
+functions {
+  vector rhs(real t, vector y, vector v, matrix M) {
+    real rate = sum(v) + M[1, 1] + M[rows(M), cols(M)];
+    return -rate * y;
+  }
+}
+parameters {
+  vector[3] u;
+  matrix[3, 2] A;
+}
+model {
+  int k = u[1] > 0 ? 2 : 1;
+  vector[k] vk = u[1:k];
+  matrix[k, 2] Mk = A[1:k, :];
+  array[1] vector[1] sol = ode_rk45(rhs, [1.0]', 0.0, {0.5}, vk, Mk);
+  target += sol[1, 1];
+}
+)",
+           "{}", {0.3, -0.2, 0.5, 0.1, 0.4, -0.1, 0.2, -0.3, 0.6});
+
+  // 2. Algebra solver (solve_newton) with dynamic vector.
+  check_fd("dyn_solve_newton",
+           R"(
+functions {
+  vector sys(vector y, vector v) {
+    return [y[1] - sum(v)]';
+  }
+}
+parameters {
+  vector[3] u;
+}
+model {
+  int k = u[1] > 0 ? 3 : 2;
+  vector[k] vk = u[1:k];
+  vector[1] root = solve_newton(sys, [0.0]', vk);
+  target += root[1] * root[1];
+}
+)",
+           "{}", {0.4, -0.5, 0.7});
+
+  // 3. Quadrature (integrate_1d_gauss_kronrod) with dynamic vector.
+  check_fd("dyn_integrate_1d",
+           R"(
+functions {
+  real integrand(real x, real xc, vector v) {
+    return sum(v) * x * x;
+  }
+}
+parameters {
+  vector[3] u;
+}
+model {
+  int k = u[1] > 0 ? 2 : 3;
+  vector[k] vk = u[1:k];
+  target += integrate_1d_gauss_kronrod(integrand, 0.0, 1.0, vk);
+}
+)",
+           "{}", {0.5, 0.2, -0.4});
+
+  // 4. Laplace marginal with dynamic vector passed into ll_fun.
+  check_fd("dyn_laplace_ll_fun",
+           R"(
+functions {
+  real ll_fun(vector theta, vector v, real s) {
+    real acc = 0.0;
+    for (i in 1:num_elements(v)) acc += v[i];
+    return -0.5 * (square(theta[1]) + square(theta[2])) + (acc + s) * theta[1];
+  }
+  matrix K_fun(real alpha, real beta) {
+    return [[square(alpha) + beta, 0.1], [0.1, square(alpha) + beta]];
+  }
+}
+parameters {
+  vector[3] u;
+  real alpha;
+}
+model {
+  int k = u[1] > 0 ? 2 : 3;
+  vector[k] vk = u[1:k];
+  target += laplace_marginal(ll_fun, (vk, 0.5), 1, K_fun, (alpha, 1.0));
+}
+)",
+           "{}", {0.3, -0.2, 0.1, 0.5});
+}
+
 void test_bounded_rowvec_vec_matmul_source() {
   const std::string code = R"(
 parameters {
@@ -6262,17 +6381,17 @@ void test_laplace_ll_contracts() {
   ll.body = {ret(index(var("theta", kVec), {single(var("k", kInt))}, kReal))};
   FunMap funs;
 
-  // 1. Dynamic callback argument must be refused.
+  // 1. Dynamic callback argument with rank == 0 must be refused.
   {
     std::vector<CallbackArg> args(1);
     args[0].is_dyn = true;
-    args[0].len = 1;
+    args[0].rank = 0;
     const LaplaceLlResult res =
         compile_laplace_ll_programs(ll, funs, 3, args, {}, false);
     if (res.ok || res.why.find("dynamic") == std::string::npos) {
       ++failures;
-      std::printf("FAIL LaplaceLl dyn refusal: ok=%d why=%s\n", res.ok,
-                  res.why.c_str());
+      std::printf("FAIL LaplaceLl dyn invalid rank refusal: ok=%d why=%s\n",
+                  res.ok, res.why.c_str());
     }
   }
 
@@ -6353,6 +6472,7 @@ int main() {
        test_runtime_slice_mixed_bounds_source},
       {"bounded_rowvec_vec_matmul_source",
        test_bounded_rowvec_vec_matmul_source},
+      {"dyn_solver_callbacks_source", test_dyn_solver_callbacks_source},
       {"parity_builtins_source", test_parity_builtins_source},
 #endif
       {"log_sum_exp_nan", test_log_sum_exp_nan},

@@ -714,6 +714,21 @@ static void init_activation_sites(const Module& m, UdfActivation& act) {
   if (any_state_stack) act.state_stacks.resize(m.sites.size());
 }
 
+bool is_dyn_solver_opcode(uint16_t opcode) noexcept {
+  switch (opcode) {
+    case OP_ODE:
+    case OP_ODE_ADJOINT:
+    case OP_DAE:
+    case OP_ALGEBRA_SOLVER:
+    case OP_QUADRATURE:
+    case OP_LAPLACE_MARGINAL:
+    case OP_LAPLACE_LATENT_RNG:
+    case OP_LAPLACE_LATENT_SOLVE:
+      return true;
+    default:
+      return false;
+  }
+}
 UdfActivation::UdfActivation() noexcept = default;
 UdfActivation::~UdfActivation() = default;
 

@@ -602,7 +602,48 @@ struct Verifier {
       if (m.types[m.in(op, k).v].is_dyn()) any_dyn = true;
     for (int k = 0; k < op.n_out; ++k)
       if (m.types[m.out(op, k).v].is_dyn()) any_dyn = true;
-    if (any_dyn) {
+    if (any_dyn && is_dyn_solver_opcode(site.opcode)) {
+      // Stateful solver kernels accept dynamic F64 rank-1 packed theta inputs
+      // while keeping all outputs static.
+      if (!is_bwd) {
+        for (int k = 0; k < op.n_in; ++k) {
+          const Type& it = m.types[m.in(op, k).v];
+          if (it.is_dyn() && (it.elem != Elem::F64 || it.rank != 1))
+            return fail("dynamic solver CallKernel input must be rank-1 F64",
+                        fn_id, r, oi);
+        }
+        for (int k = 0; k < op.n_out; ++k) {
+          if (m.types[m.out(op, k).v].is_dyn())
+            return fail("dynamic solver CallKernel output must be static",
+                        fn_id, r, oi);
+        }
+      } else {
+        const int n_fwd_in = static_cast<int>(op.law);
+        if (2 * n_fwd_in > static_cast<int>(op.n_in) ||
+            (static_cast<int>(op.n_in) - 2 * n_fwd_in) % 2 != 0)
+          return fail("dynamic solver backward CallKernel arity mismatch",
+                      fn_id, r, oi);
+        for (int k = 0; k < n_fwd_in; ++k) {
+          const Type& orig_t = m.types[m.in(op, k).v];
+          const Type& val_t = m.types[m.in(op, n_fwd_in + k).v];
+          if (orig_t.is_dyn() != val_t.is_dyn() ||
+              (orig_t.is_dyn() &&
+               (orig_t.elem != Elem::F64 || orig_t.rank != 1 ||
+                val_t.rank != 1 || val_t.elem != Elem::F64)))
+            return fail(
+                "dynamic solver backward CallKernel input pair mismatch", fn_id,
+                r, oi);
+        }
+        const int k_out = (static_cast<int>(op.n_in) - 2 * n_fwd_in) / 2;
+        for (int j = 0; j < k_out; ++j) {
+          if (m.types[m.in(op, 2 * n_fwd_in + j).v].is_dyn() ||
+              m.types[m.in(op, 2 * n_fwd_in + k_out + j).v].is_dyn())
+            return fail(
+                "dynamic solver backward CallKernel output must be static",
+                fn_id, r, oi);
+        }
+      }
+    } else if (any_dyn) {
       const DynKernelSpec* dspec = dyn_kernel_spec(site.opcode);
       if (dspec == nullptr)
         return failf(fn_id, r, oi,

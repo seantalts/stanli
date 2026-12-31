@@ -325,7 +325,8 @@ void algebra_fwd(KernelCtx& ctx) {
   KinsolCache& cache =
       ctx.state ? static_cast<AlgebraState*>(ctx.state)->kinsol : local_cache;
   if (spec.prog) runner.bind(spec.prog);
-  AlgebraSystem system(spec, runner, ctx.in[1].data);
+  const double* theta = runner.bind_dyn_theta(ctx.in[1].data, ctx.in[1].len);
+  AlgebraSystem system(spec, runner, theta);
   const Eigen::VectorXd guess =
       Eigen::Map<const Eigen::VectorXd>(ctx.in[0].data, ctx.in[0].len);
   const Eigen::VectorXd solved =
@@ -368,16 +369,31 @@ void algebra_bwd(KernelCtx& ctx) {
       ctx.state ? static_cast<AlgebraState*>(ctx.state)->runner : local_runner;
   if (!spec.prog) missing_callback_program("algebraic system");
   cb.bind(spec.prog);
-  cb.pack(0.0, ctx.out.data, nullptr, ctx.in[1].data, spec.x_r.data());
+  int64_t tlen = 0;
+  const double* theta = cb.bind_dyn_theta(ctx.in[1].data, ctx.in[1].len, &tlen);
+  const int64_t hdr_len = ctx.in[1].len - tlen;
+  const bool has_dyn = !spec.prog->callback.dyn_args.empty();
+  if (has_dyn) {
+    cb.dyn_grad_buf.assign(static_cast<size_t>(cb.dyn_theta_len), 0.0);
+    cb.dyn_theta_grad =
+        cb.dyn_grad_buf.empty() ? nullptr : cb.dyn_grad_buf.data();
+  } else {
+    cb.dyn_theta_grad = nullptr;
+  }
+  cb.pack(0.0, ctx.out.data, nullptr, theta, spec.x_r.data());
   cb.out.resize((size_t)spec.prog->n_outputs());
   cb.forward(cb.in.data(), cb.out.data());
   cb.grad.resize(cb.in.size());
   cb.backward(eta.data(), cb.grad.data());
   const int64_t n_x = spec.prog->callback.n_y;
   const int64_t n_theta = spec.prog->callback.n_theta;
-  double* y_adj = ctx.in_adj[1].data;
-  for (int64_t i = 0; i < n_theta && i < ctx.in[1].len; ++i)
+  double* y_adj = ctx.in_adj[1].data + hdr_len;
+  for (int64_t i = 0; i < n_theta && i < tlen; ++i)
     y_adj[i] += cb.grad[(size_t)(1 + n_x + i)];
+  if (has_dyn) {
+    for (int64_t i = 0; i < cb.dyn_theta_len && n_theta + i < tlen; ++i)
+      y_adj[n_theta + i] += cb.dyn_grad_buf[(size_t)i];
+  }
 }
 
 int64_t algebra_scratch(const KernelShape& shape) {

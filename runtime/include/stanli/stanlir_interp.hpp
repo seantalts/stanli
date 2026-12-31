@@ -22,6 +22,8 @@
 namespace stanli {
 namespace ir {
 
+struct CallbackArgLayout;
+
 // Runs a function of `m` on `frame`: 0, or 1 with frame.exception set.
 int32_t interpret(const Module& m, uint32_t fn_idx, IrFrame& frame) noexcept;
 // Runs op `oi` alone (a control op with its regions), as function fn_idx's
@@ -251,6 +253,20 @@ class InterpRunner {
   // seed. Multi-sweep pairs allow any number of backward sweeps.
   void callback_forward(const double* params, double* results);
   void callback_backward(const double* seeds, double* grad);
+  // Dynamic-container callback variants (used only when callback.dyn_args is
+  // non-empty; zero overhead on the static path above).
+  void callback_values_dyn(const double* params, const double* dyn_hdr,
+                           const double* dyn_theta, int64_t dyn_theta_len,
+                           const std::vector<CallbackArgLayout>& dyn_args,
+                           double* results);
+  void callback_forward_dyn(const double* params, const double* dyn_hdr,
+                            const double* dyn_theta, int64_t dyn_theta_len,
+                            const std::vector<CallbackArgLayout>& dyn_args,
+                            double* results);
+  void callback_backward_dyn(const double* seeds, double* grad,
+                             double* dyn_theta_grad, const double* dyn_hdr,
+                             int64_t dyn_theta_len,
+                             const std::vector<CallbackArgLayout>& dyn_args);
   // callback_forward on io.inputs, then the Jacobian rows, written where
   // `io` says: row r from one reverse sweep with result element r's
   // adjoint 1 and every other cell that the sweep can touch 0

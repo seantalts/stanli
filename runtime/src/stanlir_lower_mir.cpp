@@ -639,8 +639,11 @@ Val val_of(const OuterValue& ov) {
   v.set_raw_rows(ov.rows);
   v.set_raw_cols(ov.cols);
   v.set_raw_dims(ov.dims);
-  if (v.kind == ViewKind::Array && v.raw_dims().empty())
+  if (ov.is_dyn) {
+    v.set_dyn_rank(ov.dyn_rank);
+  } else if (v.kind == ViewKind::Array && v.raw_dims().empty()) {
     v.set_raw_dims({v.raw_len()});
+  }
   v.is_int = ov.is_int;
   return v;
 }
@@ -650,10 +653,20 @@ OuterValue outer_of(const Val& v) {
   OuterValue o;
   o.kind = v.kind;
   o.leaf = v.leaf;
-  o.len = v.scalar() ? 1 : v.static_len();
-  o.rows = v.static_rows();
-  o.cols = v.static_cols();
-  o.dims = v.static_dims();
+  if (v.is_dyn()) {
+    o.is_dyn = true;
+    o.dyn_rank = v.dyn_rank();
+    o.matrix_leaf = (v.kind == ViewKind::Matrix ||
+                     (v.kind == ViewKind::Array && v.leaf == ViewKind::Matrix));
+    o.len = -1;
+    o.rows = -1;
+    o.cols = -1;
+  } else {
+    o.len = v.scalar() ? 1 : v.static_len();
+    o.rows = v.static_rows();
+    o.cols = v.static_cols();
+    o.dims = v.static_dims();
+  }
   o.is_int = v.is_int;
   return o;
 }
@@ -2926,8 +2939,13 @@ class Lowerer {
   }
   void pack_ins_lens(const vector<Val>& args, vector<ValueId>& ins,
                      vector<int64_t>& lens, bool check_nonempty = false,
-                     const string& err_name = {}) {
+                     const string& err_name = {}, bool allow_dyn = false) {
     for (const Val& a : args) {
+      if (allow_dyn && a.is_dyn()) {
+        ins.push_back(a.v);
+        lens.push_back(0);
+        continue;
+      }
       const int64_t n = a.static_len();
       if (check_nonempty && !a.scalar() && n == 0)
         refuse_cat("a bound of ", err_name, " evaluated to nothing");
@@ -7597,7 +7615,7 @@ Val Lowerer::kernel(uint16_t opcode, const vector<Val>& args, Val out,
   }
   vector<ValueId> ins;
   vector<int64_t> lens;
-  pack_ins_lens(args, ins, lens);
+  pack_ins_lens(args, ins, lens, false, {}, is_dyn_solver_opcode(opcode));
   KernelSite site;
   if (!bind_kernel_site(opcode, variant, lens, out_len, std::move(idata),
                         std::move(udata), &site))
@@ -10305,7 +10323,7 @@ Val Lowerer::transform(const Expr& e, const CallableTransformSpec& tr) {
   out.is_int = false;
   vector<ValueId> ins;
   vector<int64_t> lens;
-  pack_ins_lens(args, ins, lens);
+  pack_ins_lens(args, ins, lens, false, {}, is_dyn_solver_opcode(opcode));
   const int64_t out_len = out.scalar() ? 1 : out.static_len();
   const vector<ValueId> ys = emit_bound_kernel(
       b_, opcode, variant, ins, lens, out_len, std::move(idata), nullptr,
@@ -12567,12 +12585,40 @@ std::string validate_callback_signature(const mir::FunDef& f, size_t n_args,
 void unpack_callback_args(Builder& b, const mir::FunDef& f, size_t lead,
                           const vector<CallbackArg>& args, ValueId param_v,
                           ValueId xr_v, int64_t n_param, int64_t n_xr,
-                          vector<Val>& vals, vector<bool>& vars) {
+                          const vector<ValueId>& dyn_params, vector<Val>& vals,
+                          vector<bool>& vars) {
   int64_t param_at = 0, xr_at = 0;
+  size_t dyn_at = 0;
   for (size_t k = 0; k < args.size(); ++k) {
     const CallbackArg& a = args[k];
     const mir::UnsizedView& view = f.arg_views[k + lead];
-    if (a.is_dyn) refuse("dynamic callback arguments are not supported yet");
+    if (a.is_dyn) {
+      if (dyn_at >= dyn_params.size())
+        refuse("dynamic callback argument mismatch");
+      Val v;
+      if (view.depth) {
+        v.kind = ViewKind::Array;
+        v.leaf = leaf_of_unsized(view.leaf);
+      } else if (view.leaf == UnsizedLeaf::Vector) {
+        v.kind = ViewKind::Vector;
+      } else if (view.leaf == UnsizedLeaf::RowVector) {
+        v.kind = ViewKind::RowVector;
+      } else if (view.leaf == UnsizedLeaf::Matrix) {
+        v.kind = ViewKind::Matrix;
+        v.leaf = ViewKind::Matrix;
+      } else {
+        refuse("dynamic callback argument must be a container");
+      }
+      v.set_raw_len(-1);
+      v.set_raw_rows(-1);
+      v.set_raw_cols(-1);
+      v.set_dyn_rank(a.rank);
+      v.is_int = a.is_int;
+      v.v = dyn_params[dyn_at++];
+      vals.push_back(std::move(v));
+      vars.push_back(a.is_param && !a.is_int);
+      continue;
+    }
     if (a.is_int && !a.is_param) {
       vals.push_back(make_known_callback_int(a, view, false));
       vars.push_back(false);
@@ -12654,8 +12700,14 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
         // alone folds when it is lowered.
         std::vector<CallbackArgLayout> dyn_args;
         for (const CallbackArg& a : args) {
-          if (a.is_dyn)
-            refuse("dynamic callback arguments are not supported yet");
+          if (a.is_dyn) {
+            if (a.rank < 1 || a.rank > kMaxDynRank)
+              refuse("dynamic callback argument rank out of range");
+            dyn_args.push_back(CallbackArgLayout{true, a.rank, a.matrix_leaf,
+                                                 a.is_int,
+                                                 a.is_param && !a.is_int, 0});
+            continue;
+          }
           if ((a.is_int && !a.is_param) || binds_as_constant(a)) continue;
           (a.is_param ? n_th : n_xr) += a.len;
         }
@@ -12677,6 +12729,15 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
         const ValueId th =
             n_th ? add_in("theta", n_th, true, false) : ValueId{};
         const ValueId xr = n_xr ? add_in("x_r", n_xr, false, false) : ValueId{};
+        vector<ValueId> dyn_params;
+        dyn_params.reserve(dyn_args.size());
+        for (size_t di = 0; di < dyn_args.size(); ++di) {
+          const CallbackArgLayout& da = dyn_args[di];
+          Type dt = Type::dyn(da.rank, da.is_int ? Elem::I32 : Elem::F64);
+          if (da.matrix_leaf) dt.flags |= kMatrixLeaf;
+          const ValueId dv = b.param(dt, da.active, da.active);
+          dyn_params.push_back(dv);
+        }
 
         vector<Val> vals;
         vector<bool> vars;
@@ -12699,7 +12760,7 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
           push_arg(std::move(ypv), true);
         }
         unpack_callback_args(b, f, spec.real_lead_formals, args, th, xr, n_th,
-                             n_xr, vals, vars);
+                             n_xr, dyn_params, vals, vars);
         // f returns n_y values, as its state does: a vector, or an array of
         // reals in the integrate_ode_* interface (an integrand returns a real;
         // a covariance function returns an n_y x n_y matrix).
@@ -12977,12 +13038,22 @@ LaplaceLlResult compile_laplace_ll_programs(
     return out;
   }
 
-  // Pack runtime x_r (skipping data args bound as constants) and reject dyn.
+  // Pack runtime x_r (skipping data args bound as constants) and collect dyn.
   int64_t n_eta = 0, n_xr = 0;
   std::vector<double> packed_xr;
   if (!filter_callback_xr(args, x_r_in, &n_eta, &n_xr, &packed_xr, &out.why,
                           spec.what))
     return out;
+  std::vector<CallbackArgLayout> dyn_args;
+  for (const CallbackArg& a : args) {
+    if (!a.is_dyn) continue;
+    if (a.rank < 1 || a.rank > kMaxDynRank) {
+      out.why = "dynamic callback argument rank out of range";
+      return out;
+    }
+    dyn_args.push_back(CallbackArgLayout{true, a.rank, a.matrix_leaf, a.is_int,
+                                         a.is_param && !a.is_int, 0});
+  }
 
   out.n_theta = n_theta;
   out.n_eta = n_eta;
@@ -13028,6 +13099,13 @@ LaplaceLlResult compile_laplace_ll_programs(
           const ValueId xr_p =
               n_xr > 0 ? b.param(Type::vec((int32_t)n_xr), false, false)
                        : ValueId{};
+          vector<ValueId> dyn_params;
+          dyn_params.reserve(dyn_args.size());
+          for (const CallbackArgLayout& da : dyn_args) {
+            Type dt = Type::dyn(da.rank, da.is_int ? Elem::I32 : Elem::F64);
+            if (da.matrix_leaf) dt.flags |= kMatrixLeaf;
+            dyn_params.push_back(b.param(dt, da.active, da.active));
+          }
 
           vector<Val> vals;
           vector<bool> vars;
@@ -13036,7 +13114,7 @@ LaplaceLlResult compile_laplace_ll_programs(
           vals.push_back(std::move(tv));
           vars.push_back(true);
           unpack_callback_args(b, f, spec.real_lead_formals, args, eta_p, xr_p,
-                               n_eta, n_xr, vals, vars);
+                               n_eta, n_xr, dyn_params, vals, vars);
 
           const std::optional<Val> r = L.callee_body(f, vals, vars, false);
           if (!r || !r->scalar())
@@ -13076,6 +13154,7 @@ LaplaceLlResult compile_laplace_ll_programs(
     if (has_v1) p.ins.push_back(LiveIn{"v1", n_theta, false, false});
     if (has_v2) p.ins.push_back(LiveIn{"v2", n_theta, false, false});
     p.outs.push_back(LiveOut{"ll", 1});
+    p.callback.dyn_args = dyn_args;
   };
 
   // 1. Primal program: (theta, [eta], [x_r]) -> ll
@@ -13608,6 +13687,8 @@ bool exact_direct_callback(const StanLirProgram& program, std::string* why) {
     return false;
   };
   if (why) why->clear();
+  if (!program.callback.dyn_args.empty())
+    return no("dynamic callback arguments");
   if (!program.module || program.plain_fn == kNone)
     return no("no plain function");
   const Module& m = *program.module;

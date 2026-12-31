@@ -71,6 +71,10 @@ struct OuterValue {
   bool active = true;
   // CmdStan holds it as a var.
   bool static_var = true;
+  // Dynamic container metadata (valid when is_dyn is true).
+  bool is_dyn = false;
+  uint8_t dyn_rank = 0;
+  bool matrix_leaf = false;
 };
 
 // One CSV column of write_array (an FnWriteParam), in emission order: the

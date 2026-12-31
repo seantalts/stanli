@@ -68,16 +68,67 @@ class CallbackRunner {
   // Values only: f(t, y, y', theta, x_r).
   void values(double* f) {
     ++forwards;
-    runner().forward_values(in.data(), f);
+    if (!program_ || program_->callback.dyn_args.empty()) {
+      runner().forward_values(in.data(), f);
+    } else {
+      runner().interp().callback_values_dyn(in.data(), dyn_hdr, dyn_theta,
+                                            dyn_theta_len,
+                                            program_->callback.dyn_args, f);
+    }
   }
   // f, with the program's state kept for reverse sweeps (backward).
   void forward(const double* packed, double* f) {
     ++forwards;
-    runner().callback_forward(packed, f);
+    if (!program_ || program_->callback.dyn_args.empty()) {
+      runner().callback_forward(packed, f);
+    } else {
+      runner().interp().callback_forward_dyn(packed, dyn_hdr, dyn_theta,
+                                             dyn_theta_len,
+                                             program_->callback.dyn_args, f);
+    }
   }
   // One reverse sweep after the latest forward: grad = seeds^T d f / d in.
   void backward(const double* seeds, double* g) {
-    runner().callback_backward(seeds, g);
+    if (!program_ || program_->callback.dyn_args.empty()) {
+      runner().callback_backward(seeds, g);
+    } else {
+      runner().interp().callback_backward_dyn(seeds, g, dyn_theta_grad, dyn_hdr,
+                                              dyn_theta_len,
+                                              program_->callback.dyn_args);
+    }
+  }
+  // Dynamic callback argument side-band (all null/0 on static solves).
+  const double* dyn_hdr = nullptr;
+  const double* dyn_theta = nullptr;
+  int64_t dyn_theta_len = 0;
+  double* dyn_theta_grad = nullptr;
+  std::vector<double> dyn_grad_buf;
+  // Unpack a dynamic callback's packed theta buffer
+  // [dims_hdr..., static_theta..., dyn_data...] and return the pointer to
+  // static_theta (and its total length = raw_len - hdr_len). Returns `raw`
+  // unchanged when dyn_args is empty.
+  const double* bind_dyn_theta(const double* raw, int64_t raw_len,
+                               int64_t* out_len = nullptr) {
+    if (!program_ || program_->callback.dyn_args.empty()) {
+      dyn_hdr = nullptr;
+      dyn_theta = nullptr;
+      dyn_theta_len = 0;
+      if (out_len) *out_len = raw_len;
+      return raw;
+    }
+    const ir::CallbackLayout& L = program_->callback;
+    int64_t hdr_len = 0;
+    for (const ir::CallbackArgLayout& a : L.dyn_args) hdr_len += a.rank;
+    if (raw_len < hdr_len + L.n_theta)
+      throw std::invalid_argument(
+          "dynamic callback packed theta buffer is too short");
+    dyn_hdr = raw;
+    const double* theta = raw + hdr_len;
+    const int64_t tlen = raw_len - hdr_len;
+    dyn_theta = theta + L.n_theta;
+    dyn_theta_len = tlen - L.n_theta;
+    if (out_len) *out_len = tlen;
+    return theta;
   }
   // Counts the forward runs, so that a sweep can tell whether the program's
   // state is still that of the forward it needs.
@@ -86,7 +137,8 @@ class CallbackRunner {
   // Direct function-pointer fast path for steady-state native callbacks,
   // hoisted once per solve. Empty when unavailable (caller falls back).
   ir::FastCallbackFn fast() {
-    if (!program_) return ir::FastCallbackFn{};
+    if (!program_ || !program_->callback.dyn_args.empty())
+      return ir::FastCallbackFn{};
     return runner().fast_callback();
   }
 
@@ -97,7 +149,7 @@ class CallbackRunner {
                                       const double* y, const double* yp,
                                       const double* th, const double* xr,
                                       double* out) {
-    if (!fc.has_values()) return false;
+    if (!fc.has_values() || !L.dyn_args.empty()) return false;
     const double* inputs[5] = {&t, y, nullptr, nullptr, nullptr};
     size_t n_inputs = 2;
     if (L.n_yp) inputs[n_inputs++] = yp;
@@ -142,6 +194,13 @@ class CallbackRunner {
     forward(in.data(), f);
     seed.assign(n_out, 0.0);
     grad.resize(in.size());
+    const ir::CallbackLayout& L = program_->callback;
+    if (!L.dyn_args.empty()) {
+      dyn_grad_buf.assign(static_cast<size_t>(dyn_theta_len), 0.0);
+      dyn_theta_grad = dyn_grad_buf.empty() ? nullptr : dyn_grad_buf.data();
+    } else {
+      dyn_theta_grad = nullptr;
+    }
     for (size_t r = 0; r < n_out; ++r) {
       seed[r] = 1.0;
       backward(seed.data(), grad.data());
@@ -157,10 +216,10 @@ class CallbackRunner {
   void pack(double t, const double* y, const double* yp, const double* th,
             const double* xr) {
     const ir::CallbackLayout& L = program_->callback;
-    const int64_t n_in = program_->n_inputs();
-    if (n_in != 1 + L.n_y + L.n_yp + L.n_theta + L.n_xr)
+    const int64_t static_in = 1 + L.n_y + L.n_yp + L.n_theta + L.n_xr;
+    if (L.dyn_args.empty() && program_->n_inputs() != static_in)
       throw std::logic_error("callback program inputs do not match its layout");
-    in.resize((size_t)n_in);
+    in.resize((size_t)static_in);
     double* at = in.data();
     *at++ = t;
     for (int64_t i = 0; i < L.n_y; ++i) *at++ = y[i];

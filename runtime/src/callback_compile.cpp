@@ -22,10 +22,7 @@ bool filter_callback_xr(const std::vector<RhsArg>& args,
   std::vector<double> out;
   size_t at = 0;
   for (const RhsArg& a : args) {
-    if (a.is_dyn) {
-      if (why) *why = "dynamic callback arguments are not supported yet";
-      return false;
-    }
+    if (a.is_dyn) continue;
     if (a.is_int && !a.is_param) continue;
     if (a.is_param) {
       th += a.len;
