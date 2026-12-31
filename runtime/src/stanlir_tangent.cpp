@@ -209,38 +209,11 @@ class TangentCloner {
     return outs;
   }
 
-  // Walk a CallUdf callee (and any transitively called CallUdf callees) to
-  // reject target +=, RNG, CustomVjp, and non-Forward/LP CallUdf ops.
+  // Validate a CallUdf callee (and any transitively called CallUdf callees)
+  // via shared callee_effects() plus CallUdf mode/law/callable_udf checks.
   const char* check_udf_forbidden_effects(uint32_t root_fn) const {
     std::vector<uint8_t> visited(m_.functions.size(), 0);
     std::vector<uint32_t> work{root_fn};
-    auto scan = [&](const auto& self, const Region& reg) -> const char* {
-      for (OpId oi : reg.ops) {
-        const Op op = m_.op(oi);
-        if (op.kind == OpKind::TargetAdd)
-          return "build_tangent_ir: target += inside CallUdf callee is not "
-                 "supported";
-        if (op.kind == OpKind::Rng)
-          return "build_tangent_ir: RNG calls inside CallUdf callee are not "
-                 "supported";
-        if (op.kind == OpKind::CustomVjp)
-          return "build_tangent_ir: custom VJP regions inside CallUdf callee "
-                 "are not supported";
-        if (op.kind == OpKind::CallUdf) {
-          if (op.sub != static_cast<uint16_t>(CallUdfMode::Forward) ||
-              (op.law & kCallUdfLp) != 0)
-            return "build_tangent_ir: unsupported CallUdf mode/law inside "
-                   "callee";
-          if (op.aux >= m_.functions.size())
-            return "build_tangent_ir: CallUdf callee FuncId out of range";
-          if (!visited[op.aux]) work.push_back(op.aux);
-        }
-        for (int k = 0; k < op.n_regions; ++k) {
-          if (const char* why = self(self, m_.region(op, k))) return why;
-        }
-      }
-      return nullptr;
-    };
     while (!work.empty()) {
       const uint32_t fn_id = work.back();
       work.pop_back();
@@ -251,7 +224,35 @@ class TangentCloner {
       const Function& fn = m_.functions[fn_id];
       if (!fn.callable_udf)
         return "build_tangent_ir: CallUdf target is not marked callable_udf";
-      if (const char* why = scan(scan, m_.region(fn.body))) return why;
+      const uint16_t eff = callee_effects(m_, fn_id);
+      if (eff & kEffTargetAdd)
+        return "build_tangent_ir: target += inside CallUdf callee is not "
+               "supported";
+      if (eff & kEffRng)
+        return "build_tangent_ir: RNG calls inside CallUdf callee are not "
+               "supported";
+      if (eff & kEffCustomVjp)
+        return "build_tangent_ir: custom VJP regions inside CallUdf callee "
+               "are not supported";
+      std::vector<RegionId> stack{fn.body};
+      while (!stack.empty()) {
+        const RegionId r = stack.back();
+        stack.pop_back();
+        for (OpId oi : m_.region(r).ops) {
+          const Op op = m_.op(oi);
+          if (op.kind == OpKind::CallUdf) {
+            if (op.sub != static_cast<uint16_t>(CallUdfMode::Forward) ||
+                (op.law & kCallUdfLp) != 0)
+              return "build_tangent_ir: unsupported CallUdf mode/law inside "
+                     "callee";
+            if (op.aux >= m_.functions.size())
+              return "build_tangent_ir: CallUdf callee FuncId out of range";
+            if (!visited[op.aux]) work.push_back(op.aux);
+          }
+          for (int k = 0; k < op.n_regions; ++k)
+            stack.push_back(op.region_id(k));
+        }
+      }
     }
     return nullptr;
   }
