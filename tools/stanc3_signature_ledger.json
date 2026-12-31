@@ -130,7 +130,6 @@
     "eigenvectors": "complex eigenvectors not implemented",
     "fft": "complex FFT not implemented",
     "fft2": "complex 2D FFT not implemented",
-    "generate_laplace_options": "tuple Laplace options constructor not implemented",
     "inv_fft": "complex inverse FFT not implemented",
     "inv_fft2": "complex inverse 2D FFT not implemented",
     "solve_sylvester": "complex Sylvester solver not implemented"
