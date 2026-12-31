@@ -174,14 +174,14 @@ optional<Val> Lowerer::try_recursive_udf_call(const Expr& e,
     refuse_cat("call of ", f.name, " with the wrong number of arguments");
 
   const bool propto = frame().propto && mir::inherits_propto(e);
+  vector<Val> raw_args;
   vector<Type> param_types;
-  vector<ValueId> arg_ids;
   vector<bool> vars;
+  raw_args.reserve(e.args.size());
   param_types.reserve(e.args.size());
-  arg_ids.reserve(e.args.size());
   vars.reserve(e.args.size());
-  std::string sig_key = mir::function_key(f);
-  sig_key += propto ? "|p1|" : "|p0|";
+  bool any_dyn = false;
+  bool any_known = false;
 
   for (size_t k = 0; k < e.args.size(); ++k) {
     const Expr& a = e.args[k];
@@ -189,6 +189,61 @@ optional<Val> Lowerer::try_recursive_udf_call(const Expr& e,
     const mir::UnsizedView& view = f.arg_views[k];
     const Type pt = canonical_rec_view_type(view);
     const bool act = pt.elem != Elem::I32 && autodiff(a);
+    if (av.is_dyn()) any_dyn = true;
+    if (av.known) any_known = true;
+    raw_args.push_back(std::move(av));
+    param_types.push_back(pt);
+    vars.push_back(act);
+  }
+
+  // Speculative bounded inlining for data-known recursive calls: try inlining
+  // directly into the caller within (max_depth, max_ops) so constant folding
+  // and kForBlock SIMD see straight-line IR; bail out cleanly to CallUdf on
+  // depth/op-budget overflow, runtime-guarded branches/loops, or kDyn values.
+  if (spec_inline_) {
+    if (any_dyn || runtime_ifs_ > 0 || runtime_loops_ > 0 ||
+        spec_inline_->depth + 1 > spec_inline_->max_depth ||
+        ++spec_inline_->calls > spec_inline_->max_calls ||
+        m_.num_ops() - spec_inline_->start_ops > spec_inline_->max_ops)
+      throw SpecInlineBail{};
+    DepthGuard depth_guard(spec_inline_->depth);
+    optional<Val> out = function_body(f, raw_args, vars, propto);
+    if (out && out->is_dyn()) throw SpecInlineBail{};
+    if (void_call) return known_scalar(0, true);
+    if (!out) refuse_cat(f.name, " returned no value");
+    return *out;
+  }
+
+  if (whole_model_ && !any_dyn && any_known && runtime_ifs_ == 0 &&
+      runtime_loops_ == 0) {
+    const LoopSnapshot snap = take_snapshot();
+    const size_t start_ops = m_.num_ops();
+    spec_inline_ = RecInlineBudget{1, 32, start_ops, 512, 1, 512};
+    try {
+      optional<Val> out = function_body(f, raw_args, vars, propto);
+      if (out && out->is_dyn()) throw SpecInlineBail{};
+      spec_inline_.reset();
+      if (void_call) return known_scalar(0, true);
+      if (!out) refuse_cat(f.name, " returned no value");
+      return *out;
+    } catch (const SpecInlineBail&) {
+      restore_snapshot(snap);
+      spec_inline_.reset();
+    } catch (...) {
+      spec_inline_.reset();
+      throw;
+    }
+  }
+
+  vector<ValueId> arg_ids;
+  arg_ids.reserve(raw_args.size());
+  std::string sig_key = mir::function_key(f);
+  sig_key += propto ? "|p1|" : "|p0|";
+
+  for (size_t k = 0; k < raw_args.size(); ++k) {
+    Val av = raw_args[k];
+    const Type& pt = param_types[k];
+    const bool act = vars[k];
     ValueId aid;
     if (pt.is_dyn()) {
       Val dv = to_dyn(av, pt.rank, pt.elem);
@@ -200,9 +255,7 @@ optional<Val> Lowerer::try_recursive_udf_call(const Expr& e,
       av = to_real(av);
       aid = av.known ? b_.constant(av.kv[0]) : materialize(av);
     }
-    param_types.push_back(pt);
     arg_ids.push_back(aid);
-    vars.push_back(act);
     sig_key += (act ? '1' : '0');
     sig_key += ':';
     sig_key += std::to_string(static_cast<int>(pt.elem));

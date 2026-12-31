@@ -2781,6 +2781,16 @@ class Lowerer {
   std::map<string, Expr> pending_formal_exprs_;
   std::shared_ptr<RecUdfState> rec_udfs_;
   bool rec_udfs_checked_ = false;
+  struct RecInlineBudget {
+    int depth = 0;
+    int max_depth = 32;
+    size_t start_ops = 0;
+    size_t max_ops = 512;
+    size_t calls = 0;
+    size_t max_calls = 512;
+  };
+  struct SpecInlineBail {};
+  optional<RecInlineBudget> spec_inline_;
   // The constrained parameters in read order (log_prob's results).
   vector<Val> param_vals_;
   // The sum of the Jacobian terms so far, in read order (CmdStan's lp__).
@@ -2994,8 +3004,9 @@ class Lowerer {
       scope_log_.seen.clear();
     }
   }
-  // Runtime Ifs being lowered.
+  // Runtime Ifs and rolled loops being lowered.
   int runtime_ifs_ = 0;
+  int runtime_loops_ = 0;
   // The user functions whose bodies are being inlined, outermost first.
   // function_body pushes and pops it (ActiveUdfGuard), so its size is the
   // inlining depth, and a refusal that a try_int catches cannot leave it
@@ -4281,6 +4292,7 @@ void Lowerer::rolled_for(const Stmt& s, const Val& lo, const Val& hi) {
   const ValueId lo_v = materialize(lo), hi_v = materialize(hi);
   const vector<ValueId> outs = b_.for_loop(
       lo_v, hi_v, init, [&](ValueId i, const vector<ValueId>& carried) {
+        DepthGuard in_loop(runtime_loops_);
         rebind_carried_vals(*this, names, shapes, carried);
         push_scope();
         bind(kBreak, known_scalar(0, true), false);
@@ -4339,6 +4351,7 @@ void Lowerer::while_loop(const Stmt* loop, const Stmt& body,
   const vector<ValueId> outs = b_.while_loop(
       init,
       [&](const vector<ValueId>& carried) {
+        DepthGuard in_loop(runtime_loops_);
         rebind_carried_vals(*this, names, shapes, carried);
         ValueId c;
         if (loop) {
@@ -4353,6 +4366,7 @@ void Lowerer::while_loop(const Stmt* loop, const Stmt& body,
         return std::make_pair(c, carried);
       },
       [&](const vector<ValueId>& forwarded) {
+        DepthGuard in_loop(runtime_loops_);
         rebind_carried_vals(*this, names, shapes, forwarded);
         push_scope();
         bind(kContinue, known_scalar(0, true), false);
