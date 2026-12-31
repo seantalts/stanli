@@ -417,12 +417,23 @@ js_engine_init_error <- function(engine, message) {
          label, ": ", msg, ".", advice)
 }
 
-# js_of_ocaml 6.4.1 emits ES2020 optional chaining (parsed during source()) and
-# ES2022 Object.hasOwn (called at runtime, so V8 8.0-9.2 parses stanc.js without
-# error but fails later).
+# Trivial compilation run once per newly initialized engine context to confirm
+# that the runtime both parses and executes stanc.js and returns valid MIR.
+js_init_probe_code <- "parameters { real x; } model { x ~ normal(0, 1); }"
+
+is_transient_js_init_error <- function(message) {
+  msg <- as.character(message)[1L]
+  is_js_stack_overflow(msg) ||
+    grepl("out of memory|memory allocation|cannot allocate|allocation failed|interrupted|timed? out",
+          msg, ignore.case = TRUE)
+}
+
 js_has_object_has_own <- function(engine, ctx) {
   expr <- 'typeof Object.hasOwn === "function"'
-  ok <- if (identical(engine, "V8")) ctx$eval(expr) else ctx$call("eval", expr)
+  ok <- tryCatch(
+    if (identical(engine, "V8")) ctx$eval(expr) else ctx$call("eval", expr),
+    error = function(e) NULL
+  )
   isTRUE(ok) || identical(tolower(as.character(ok)), "true")
 }
 
@@ -432,6 +443,7 @@ js_compiler_load <- function(engine, js) {
   loaded <- FALSE
   on.exit({
     if (!loaded) {
+      stanc_js_ctx$compilers[[engine]] <- NULL
       if (is.null(stanc_js_ctx$stack_size)) stanc_js_ctx$stack_size <- list()
       stanc_js_ctx$stack_size[[engine]] <- old_stack_size
     }
@@ -447,17 +459,38 @@ js_compiler_load <- function(engine, js) {
     QuickJSR::JSContext$new(stack_size = stack_size)
   }
   ctx$source(js)
-  if (!js_has_object_has_own(engine, ctx)) {
-    stop("JavaScript runtime does not support Object.hasOwn (ES2022)",
-         call. = FALSE)
-  }
-  compile <- tryCatch(
-    js_compiler_init(engine, ctx),
-    error = function(e) {
-      stanc_js_ctx$compilers[[engine]] <- NULL
-      stop(e)
-    }
+  compile <- js_compiler_init(engine, ctx)
+  probe_req <- jsonlite::toJSON(
+    list(name = "stanli_probe", named = FALSE, file = "",
+         model_only = FALSE, sync_lookup = FALSE, v8_lookup_token = NULL),
+    auto_unbox = TRUE
   )
+  take_mir <- attr(compile, "take_mir")
+  probe_err <- tryCatch({
+    probe_out <- if (is.function(take_mir)) {
+      compile(as.character(probe_req), js_init_probe_code)
+    } else {
+      compile(as.character(probe_req))
+    }
+    probe_parsed <- jsonlite::fromJSON(probe_out, simplifyVector = TRUE)
+    if (!isTRUE(probe_parsed$ok)) stop(probe_parsed$error, call. = FALSE)
+    probe_mir <- if (is.function(take_mir)) take_mir() else probe_parsed$result
+    if (!is.character(probe_mir) || length(probe_mir) != 1L ||
+        is.na(probe_mir) || !startsWith(probe_mir, "STANLI6:")) {
+      stop("JavaScript compiler probe did not return valid MIR", call. = FALSE)
+    }
+    NULL
+  }, error = function(e) conditionMessage(e))
+  if (!is.null(probe_err)) {
+    has_own <- js_has_object_has_own(engine, ctx)
+    if (identical(has_own, FALSE) &&
+        !grepl("Object\\.hasOwn", probe_err)) {
+      probe_err <- paste0(
+        probe_err, " (runtime does not support Object.hasOwn / ES2022)"
+      )
+    }
+    stop(probe_err, call. = FALSE)
+  }
   attr(compile, "engine") <- engine
   attr(compile, "mir_cache") <- mir_cache_new()
   if (!is.null(stack_end)) {
@@ -470,8 +503,9 @@ js_compiler_load <- function(engine, js) {
 
 # One context per engine per session: loading 3.0 MB of JavaScript takes a
 # moment and the compiler is stateless afterwards. When engine is NULL, walk
-# installed js_engines in preference order, remembering engines that failed
-# initialization so they are probed at most once per session.
+# installed js_engines in preference order, remembering engines with permanent
+# initialization incompatibilities so they are probed at most once per session
+# while allowing transient stack/resource failures to be retried later.
 js_compiler <- function(engine = NULL) {
   if (!is.null(engine)) {
     cached <- stanc_js_ctx$compilers[[engine]]
@@ -516,8 +550,9 @@ js_compiler <- function(engine = NULL) {
         structure(conditionMessage(e), class = "stanli_js_init_error")
     )
     if (!inherits(res, "stanli_js_init_error")) return(res)
-    errors <- c(errors, js_engine_init_error(cand, unclass(res)))
-    if (i < length(candidates)) {
+    raw_msg <- unclass(res)
+    errors <- c(errors, js_engine_init_error(cand, raw_msg))
+    if (i < length(candidates) && !is_transient_js_init_error(raw_msg)) {
       stanc_js_ctx$unusable_engines <- unique(
         c(stanc_js_ctx$unusable_engines, cand))
     }

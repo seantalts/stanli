@@ -1236,17 +1236,26 @@ bool try_run_arkode_erk_fast(const OdeSpec& spec, const DirectSolveSetup& setup,
         h_step = h;
         hit_tstop = false;
         if (!dense_output && tn + h_step > t_final) {
-          // Match SUNDIALS arkStopTests (arkode.c:2113) + arkEvolve
-          // (arkode.c:808): ark_mem->h is still h_prev (pre-eta), so eta =
-          // hprime / h_prev and h = h_prev * eta.
+          // Match SUNDIALS arkInitialSetup (arkode.c:1944) on the first step
+          // and arkStopTests (arkode.c:2113) + arkEvolve (arkode.c:808) on
+          // subsequent steps: during initial setup, clip h directly; afterward,
+          // ark_mem->h is still h_prev (pre-eta), so eta = hprime / h_prev and
+          // h = h_prev * eta.
           const double hprime = (t_final - tn) * (1.0 - 4.0 * kUround);
           if (hprime <= 0.0) {
             std::copy_n(yn, n, workspace.state.data());
             hit_tstop = true;
             break;
           }
-          eta_cur = hprime / h_prev;
-          h_step = h_prev * eta_cur;
+          if (init_setup && nef == 0) {
+            h = hprime;
+            h_prev = hprime;
+            h_step = hprime;
+            eta_cur = 1.0;
+          } else {
+            eta_cur = hprime / h_prev;
+            h_step = h_prev * eta_cur;
+          }
           hit_tstop = true;
         }
         if (!is_ckrk) {

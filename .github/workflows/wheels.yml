@@ -4111,6 +4111,8 @@ jobs:
       contents: write  # create the release and attach assets to it
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/download-artifact@v4
         with:
@@ -4200,11 +4202,43 @@ jobs:
           if not m or not m.group(1).strip():
               sys.exit(1)
           body = m.group(1).strip()
-          tags = subprocess.run(
-              ["git", "tag", "--list", "v*", "--sort=-v:refname"],
-              capture_output=True, text=True, check=True,
-          ).stdout.splitlines()
-          prev = next((t for t in tags if t != cur and not t.startswith("r-")), "")
+
+          def parse_ver(tag, prefix):
+              pat = rf"^{re.escape(prefix)}(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?$"
+              hit = re.match(pat, tag)
+              if not hit:
+                  return None
+              nums = tuple(int(p) for p in hit.group(1).split("."))
+              pre = hit.group(2)
+              if pre is None:
+                  return (nums, 1, ())
+              parts = []
+              for p in pre.split("."):
+                  if p.isdigit():
+                      parts.append((0, int(p), ""))
+                  else:
+                      parts.append((1, 0, p))
+              return (nums, 0, tuple(parts))
+
+          prefix = "v"
+          cur_key = parse_ver(cur, prefix)
+          prev = ""
+          if cur_key is not None:
+              cur_is_pre = cur_key[1] == 0
+              tags = subprocess.run(
+                  ["git", "tag", "--list", f"{prefix}*"],
+                  capture_output=True, text=True, check=True,
+              ).stdout.splitlines()
+              candidates = []
+              for t in tags:
+                  key = parse_ver(t, prefix)
+                  if key is None or key >= cur_key:
+                      continue
+                  if not cur_is_pre and key[1] == 0:
+                      continue
+                  candidates.append((key, t))
+              if candidates:
+                  prev = max(candidates, key=lambda item: item[0])[1]
           if prev:
               body += f"\n\n**Full Changelog**: https://github.com/seantalts/stanli/compare/{prev}...{cur}"
           print(body)
@@ -4237,6 +4271,8 @@ jobs:
       contents: write  # create the release and attach the package to it
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: The tag matches the R package version
         env:
@@ -4348,11 +4384,43 @@ jobs:
           if not m or not m.group(1).strip():
               sys.exit(1)
           body = m.group(1).strip()
-          tags = subprocess.run(
-              ["git", "tag", "--list", "r-v*", "--sort=-v:refname"],
-              capture_output=True, text=True, check=True,
-          ).stdout.splitlines()
-          prev = next((t for t in tags if t != cur), "")
+
+          def parse_ver(tag, prefix):
+              pat = rf"^{re.escape(prefix)}(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?$"
+              hit = re.match(pat, tag)
+              if not hit:
+                  return None
+              nums = tuple(int(p) for p in hit.group(1).split("."))
+              pre = hit.group(2)
+              if pre is None:
+                  return (nums, 1, ())
+              parts = []
+              for p in pre.split("."):
+                  if p.isdigit():
+                      parts.append((0, int(p), ""))
+                  else:
+                      parts.append((1, 0, p))
+              return (nums, 0, tuple(parts))
+
+          prefix = "r-v"
+          cur_key = parse_ver(cur, prefix)
+          prev = ""
+          if cur_key is not None:
+              cur_is_pre = cur_key[1] == 0
+              tags = subprocess.run(
+                  ["git", "tag", "--list", f"{prefix}*"],
+                  capture_output=True, text=True, check=True,
+              ).stdout.splitlines()
+              candidates = []
+              for t in tags:
+                  key = parse_ver(t, prefix)
+                  if key is None or key >= cur_key:
+                      continue
+                  if not cur_is_pre and key[1] == 0:
+                      continue
+                  candidates.append((key, t))
+              if candidates:
+                  prev = max(candidates, key=lambda item: item[0])[1]
           if prev:
               body += f"\n\n**Full Changelog**: https://github.com/seantalts/stanli/compare/{prev}...{cur}"
           print(body)

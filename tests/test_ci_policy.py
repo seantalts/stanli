@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 
 import yaml
@@ -2697,6 +2698,122 @@ class SilentFailureGuardTest(unittest.TestCase):
             ):
                 orphans.append(path.name)
         self.assertEqual(orphans, [], f"unwired Python tests: {orphans}")
+
+
+class ReleaseNotesTest(unittest.TestCase):
+    """Verify changelog extraction and predecessor tag selection in both
+    runtime-release and r-release workflows."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.jobs = workflow("wheels.yml")["jobs"]
+
+    def _run_extractor(self, job_name, step_match, ver, tag, changelog, tags):
+        job = self.jobs[job_name]
+        checkout = next(
+            s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")
+        )
+        self.assertEqual(
+            str(checkout.get("with", {}).get("fetch-depth")),
+            "0",
+            f"{job_name} checkout must fetch full tag history",
+        )
+        step = next(
+            s for s in job["steps"] if step_match in s.get("run", "")
+        )
+        m = re.search(
+            r"python3 - \"\$ver\" \"\$GITHUB_REF_NAME\" > \"\$notes_file\" <<'PY'\n(.*?)\nPY",
+            step["run"],
+            re.S,
+        )
+        self.assertIsNotNone(m, f"release-notes python block not found in {job_name}")
+        script = textwrap.dedent(m.group(1))
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=tmp, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=tmp, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp, check=True)
+            (tmp / "CHANGELOG.md").write_text(changelog, encoding="utf-8")
+            subprocess.run(["git", "add", "CHANGELOG.md"], cwd=tmp, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=tmp, check=True)
+            for t in tags:
+                subprocess.run(["git", "tag", t], cwd=tmp, check=True)
+            return subprocess.run(
+                [sys.executable, "-c", script, ver, tag],
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+            )
+
+    def test_runtime_release_extraction_and_predecessor_policy(self):
+        cl = (
+            "# Changelog\n\n"
+            "## 0.48.0\n\n- Fixed bug A.\n\n"
+            "## 0.47.1\n\n- Maintenance fix.\n\n"
+            "## 0.48.0-rc.2\n\n- RC2 note.\n"
+        )
+        # First release on stream omits compare link.
+        r_first = self._run_extractor(
+            "runtime-release", "release-notes.md", "0.48.0", "v0.48.0", cl, ["v0.48.0", "r-v0.47.0.1"]
+        )
+        self.assertEqual(r_first.returncode, 0, r_first.stderr)
+        self.assertEqual(r_first.stdout.strip(), "- Fixed bug A.")
+
+        # Stable release skips prerelease tags and picks previous stable tag.
+        r_stable = self._run_extractor(
+            "runtime-release",
+            "release-notes.md",
+            "0.48.0",
+            "v0.48.0",
+            cl,
+            ["v0.47.0", "v0.48.0-rc.1", "v0.48.0-rc.2", "v0.48.0", "r-v0.47.9.1"],
+        )
+        self.assertEqual(r_stable.returncode, 0, r_stable.stderr)
+        self.assertIn("compare/v0.47.0...v0.48.0", r_stable.stdout)
+
+        # Maintenance release ignores higher v0.48.0 tag and picks v0.47.0.
+        r_maint = self._run_extractor(
+            "runtime-release",
+            "release-notes.md",
+            "0.47.1",
+            "v0.47.1",
+            cl,
+            ["v0.47.0", "v0.47.1", "v0.48.0"],
+        )
+        self.assertEqual(r_maint.returncode, 0, r_maint.stderr)
+        self.assertIn("compare/v0.47.0...v0.47.1", r_maint.stdout)
+
+        # Prerelease compares against previous prerelease < current.
+        r_pre = self._run_extractor(
+            "runtime-release",
+            "release-notes.md",
+            "0.48.0-rc.2",
+            "v0.48.0-rc.2",
+            cl,
+            ["v0.47.0", "v0.48.0-rc.1", "v0.48.0-rc.2", "v0.48.0"],
+        )
+        self.assertEqual(r_pre.returncode, 0, r_pre.stderr)
+        self.assertIn("compare/v0.48.0-rc.1...v0.48.0-rc.2", r_pre.stdout)
+
+        # Missing section exits nonzero so the step falls back to --generate-notes.
+        r_miss = self._run_extractor(
+            "runtime-release", "release-notes.md", "0.99.0", "v0.99.0", cl, ["v0.48.0"]
+        )
+        self.assertNotEqual(r_miss.returncode, 0)
+
+    def test_r_release_uses_r_tag_stream_and_ignores_runtime_tags(self):
+        cl = "## 0.48.0.2\n\n- R wrapper fix.\n"
+        r_res = self._run_extractor(
+            "r-release",
+            "r-release-notes.md",
+            "0.48.0.2",
+            "r-v0.48.0.2",
+            cl,
+            ["v0.48.0", "v0.49.0", "r-v0.48.0.1", "r-v0.48.0.2", "r-v0.49.0.1"],
+        )
+        self.assertEqual(r_res.returncode, 0, r_res.stderr)
+        self.assertIn("- R wrapper fix.", r_res.stdout)
+        self.assertIn("compare/r-v0.48.0.1...r-v0.48.0.2", r_res.stdout)
 
 
 if __name__ == "__main__":

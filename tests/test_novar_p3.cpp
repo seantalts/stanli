@@ -584,6 +584,37 @@ model {
   }
   expect_eq("ODE sites with an exact direct Jacobian", exact, 4);
   expect_eq("ODE sites without one", inexact, 4);
+
+  // Short first output interval (t_final - t0 << initial h = 0.1) exercises
+  // initial-setup step clipping matching SUNDIALS arkInitialSetup.
+  const std::string short_src = R"(
+functions {
+  vector exp_rhs(real t, vector y, real k) {
+    return k * y;
+  }
+}
+parameters {
+  vector[1] y0;
+  real k;
+  real t0;
+  array[1] real ts;
+}
+model {
+  array[1] vector[1] s = ode_ckrk(exp_rhs, y0, t0, ts, k);
+  target += normal_lpdf(s[1] | 0, 1);
+}
+)";
+  const CompiledModel short_m = compile_source("novar_ode_short", short_src);
+  const auto short_sites = sites_of(short_m, OP_ODE);
+  expect_eq("ODE short CKRK sites", (double)short_sites.size(), 1.0);
+  const auto& short_spec =
+      *static_cast<const OdeSpec*>(short_sites[0]->udata.get());
+  OdeCall short_call{{1.0}, {1.0}, {0.0}, {3e-5}, {}};
+  expect_same("ODE ode_ckrk short first interval",
+              run_kernel(*short_sites[0], &short_spec, 0,
+                         ode_inputs(short_spec, short_call), 0, weights_for(1),
+                         true, false),
+              ode_oracle_masked(short_spec, short_call, weights_for(1), 0));
 }
 
 void test_ode_legacy() {
