@@ -199,19 +199,19 @@ Val Lowerer::to_dyn(const Val& x, uint8_t target_rank,
           const bool mat_leaf = x.leaf == ViewKind::Matrix;
           if (r == 3) {
             const ValueId off =
-                mat_leaf ? i32_add(b_,
-                                   b_.binary(BinaryOp::IMul, i0,
-                                             b_.binary(BinaryOp::IMul, d1, d2)),
-                                   i32_add(b_, i1,
-                                           b_.binary(BinaryOp::IMul, i2, d1)))
-                         : i32_add(b_,
-                                   b_.binary(BinaryOp::IMul,
-                                             i32_add(b_,
-                                                     b_.binary(BinaryOp::IMul,
-                                                               i0, d1),
-                                                     i1),
-                                             d2),
-                                   i2);
+                mat_leaf
+                    ? i32_add(
+                          b_,
+                          b_.binary(BinaryOp::IMul, i0,
+                                    b_.binary(BinaryOp::IMul, d1, d2)),
+                          i32_add(b_, i1, b_.binary(BinaryOp::IMul, i2, d1)))
+                    : i32_add(b_,
+                              b_.binary(
+                                  BinaryOp::IMul,
+                                  i32_add(b_, b_.binary(BinaryOp::IMul, i0, d1),
+                                          i1),
+                                  d2),
+                              i2);
             const ValueId e = b_.extract(xv, {off});
             return b_.dyn_store(a2, {i0, i1, i2}, want_int ? to_i32(b_, e) : e);
           }
@@ -219,19 +219,20 @@ Val Lowerer::to_dyn(const Val& x, uint8_t target_rank,
             const ValueId o01 =
                 i32_add(b_, b_.binary(BinaryOp::IMul, i0, d1), i1);
             const ValueId off =
-                mat_leaf ? i32_add(b_,
-                                   b_.binary(BinaryOp::IMul, o01,
-                                             b_.binary(BinaryOp::IMul, d2, d3)),
-                                   i32_add(b_, i2,
-                                           b_.binary(BinaryOp::IMul, i3, d2)))
-                         : i32_add(b_,
-                                   b_.binary(BinaryOp::IMul,
-                                             i32_add(b_,
-                                                     b_.binary(BinaryOp::IMul,
-                                                               o01, d2),
-                                                     i2),
-                                             d3),
-                                   i3);
+                mat_leaf
+                    ? i32_add(
+                          b_,
+                          b_.binary(BinaryOp::IMul, o01,
+                                    b_.binary(BinaryOp::IMul, d2, d3)),
+                          i32_add(b_, i2, b_.binary(BinaryOp::IMul, i3, d2)))
+                    : i32_add(
+                          b_,
+                          b_.binary(
+                              BinaryOp::IMul,
+                              i32_add(b_, b_.binary(BinaryOp::IMul, o01, d2),
+                                      i2),
+                              d3),
+                          i3);
             const ValueId e = b_.extract(xv, {off});
             return b_.dyn_store(a3, {i0, i1, i2, i3},
                                 want_int ? to_i32(b_, e) : e);
@@ -594,8 +595,9 @@ bool Lowerer::try_dyn_declare(const Stmt& s) {
   const ViewKind leaf = is_arr ? leaf_of_base(type.elem_base) : ViewKind::Flat;
   if (type.dims.empty()) return false;
   if (type.dims.size() > 4) {
-    if (!std::all_of(type.dims.begin(), type.dims.end(),
-                     [&](const Expr& d) { return is_pure_static_known_int(d); }))
+    if (!std::all_of(type.dims.begin(), type.dims.end(), [&](const Expr& d) {
+          return is_pure_static_known_int(d);
+        }))
       refuse("dynamic container rank > 4 is not supported");
     return false;
   }
@@ -751,9 +753,9 @@ optional<Val> Lowerer::try_dyn_indexed(const Val& base, const vector<Expr>& idx,
       return elem_v;
     }
   }
-  // Dynamic rectangular nested array (array[nk] vector[m], array[nk] matrix[r,c],
-  // array[a,b] matrix[r,c]): peel leading outer indices via contiguous DynView
-  // preserving kMatrixLeaf for matrix leaves.
+  // Dynamic rectangular nested array (array[nk] vector[m], array[nk]
+  // matrix[r,c], array[a,b] matrix[r,c]): peel leading outer indices via
+  // contiguous DynView preserving kMatrixLeaf for matrix leaves.
   if (base.is_dyn() && base.kind == ViewKind::Array &&
       base.leaf != ViewKind::Flat && !idx.empty()) {
     const uint8_t rk = base.dyn_rank();
@@ -776,14 +778,14 @@ optional<Val> Lowerer::try_dyn_indexed(const Val& base, const vector<Expr>& idx,
           elem_dims.push_back(dd);
           stride = b_.binary(BinaryOp::IMul, stride, dd);
         }
-        const ValueId lo0 = b_.binary(BinaryOp::IMul, i32_sub1(b_, c_i), stride);
+        const ValueId lo0 =
+            b_.binary(BinaryOp::IMul, i32_sub1(b_, c_i), stride);
         const ViewKind ekind = ad == 1 ? base.leaf : ViewKind::Array;
         const ViewKind eleaf = ad == 1 ? ViewKind::Flat : base.leaf;
-        const ValueId vv =
-            elem_dims.size() == 1
-                ? b_.dyn_view(base.v, lo0, stride, elem)
-                : b_.dyn_view_nd(base.v, lo0, stride, elem_dims, elem,
-                                 mat_leaf);
+        const ValueId vv = elem_dims.size() == 1
+                               ? b_.dyn_view(base.v, lo0, stride, elem)
+                               : b_.dyn_view_nd(base.v, lo0, stride, elem_dims,
+                                                elem, mat_leaf);
         Val elem_v = make_dyn_val(
             vv, ekind, eleaf, static_cast<uint8_t>(elem_dims.size()),
             base.is_int, ekind == ViewKind::Array ? elem_dims.size() : 0);
@@ -793,9 +795,9 @@ optional<Val> Lowerer::try_dyn_indexed(const Val& base, const vector<Expr>& idx,
         return elem_v;
       }
       // Contiguous leading outer range slice (arr[lo:hi], arr[lo:], arr[:]).
-      const bool rest_all = std::all_of(
-          idx.begin() + 1, idx.end(),
-          [](const Expr& ax) { return ax.kind == Expr::IndexAll; });
+      const bool rest_all =
+          std::all_of(idx.begin() + 1, idx.end(),
+                      [](const Expr& ax) { return ax.kind == Expr::IndexAll; });
       if (rest_all &&
           (idx[0].kind == Expr::IndexAll ||
            (idx[0].kind == Expr::IndexBetween && idx[0].args.size() == 2) ||
@@ -828,11 +830,9 @@ optional<Val> Lowerer::try_dyn_indexed(const Val& base, const vector<Expr>& idx,
           out_dims.push_back(dd);
           inner_stride = b_.binary(BinaryOp::IMul, inner_stride, dd);
         }
-        const ValueId lo_elem =
-            b_.select(b_.cmp(CmpOp::Gt, cnt, c0()),
-                      b_.binary(BinaryOp::IMul, i32_sub1(b_, lo_c),
-                                inner_stride),
-                      c0());
+        const ValueId lo_elem = b_.select(
+            b_.cmp(CmpOp::Gt, cnt, c0()),
+            b_.binary(BinaryOp::IMul, i32_sub1(b_, lo_c), inner_stride), c0());
         const ValueId len_elem = b_.binary(BinaryOp::IMul, cnt, inner_stride);
         const ValueId vv =
             b_.dyn_view_nd(base.v, lo_elem, len_elem, out_dims, elem, mat_leaf);
@@ -1176,9 +1176,9 @@ bool Lowerer::try_dyn_assign(const Stmt& s, Binding* target, const Val& base,
         rem_dims.push_back(want);
       }
       if (rv.v == db.v) {
-        Val snap = dyn_alloc_val(rv.kind, rv.leaf, rem_dims, rv.is_int,
-                                 DynInitKind::Zero, ValueId{},
-                                 rv.raw_dims().size());
+        Val snap =
+            dyn_alloc_val(rv.kind, rv.leaf, rem_dims, rv.is_int,
+                          DynInitKind::Zero, ValueId{}, rv.raw_dims().size());
         vector<ValueId> sidx(rem_rk);
         auto copy_rec = [&](auto&& self, size_t p, ValueId acc) -> ValueId {
           if (p == rem_rk)

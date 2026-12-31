@@ -26,8 +26,8 @@ struct RhsArg {
   bool is_dyn = false;
   uint8_t rank = 0;
   bool matrix_leaf = false;  // runtime theta region, including value-only ints
-  int len = 0;            // reals or runtime integers
-  std::vector<int> ints;  // ints
+  int len = 0;               // reals or runtime integers
+  std::vector<int> ints;     // ints
   // Plain matrix geometry, captured before flattening. Negative means absent;
   // zero extents are valid. Scalar/vector/one-dimensional array bindings keep
   // their established length-only representation. No per-argument allocation.
