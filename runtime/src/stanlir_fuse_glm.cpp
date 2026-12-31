@@ -51,21 +51,8 @@ FusedGlmOutcomeData fused_glm_outcome_data(GlmFamily f, const int* y,
   // lgamma_reentrant so fused and unfused paths agree bit-for-bit on MinGW
   // as well as POSIX.
   for (int64_t n = 0; n < N; ++n) {
-    if (y[n] > out.max_y) out.max_y = y[n];
     const double v = block_math::lgamma_factorial(y[n]);
     out.lgamma_y_sum = n == 0 ? v : out.lgamma_y_sum + v;
-  }
-  if (f == GlmFamily::NegBinomial2Log && N > 0) {
-    std::vector<int> d(y, y + N);
-    std::sort(d.begin(), d.end());
-    d.erase(std::unique(d.begin(), d.end()), d.end());
-    if ((int64_t)d.size() < N) {
-      out.rank.resize((size_t)N);
-      for (int64_t n = 0; n < N; ++n)
-        out.rank[(size_t)n] = static_cast<int32_t>(
-            std::lower_bound(d.begin(), d.end(), y[n]) - d.begin());
-      out.distinct = std::move(d);
-    }
   }
   return out;
 }
@@ -94,17 +81,16 @@ FusedGlmGroupIndex build_fused_glm_group_index(const int* J, int64_t N,
 
 const char* glm_family_name(GlmFamily f) {
   static constexpr const char* kNames[] = {"bernoulli_logit", "normal_id",
-                                           "poisson_log", "neg_binomial_2_log"};
+                                           "poisson_log"};
   const int idx = static_cast<int>(f);
-  return (idx >= 0 && idx < 4) ? kNames[idx] : "unknown";
+  return (idx >= 0 && idx < 3) ? kNames[idx] : "unknown";
 }
 
 const char* glm_function_name(GlmFamily f) {
   static constexpr const char* kNames[] = {
-      "bernoulli_logit_glm_lpmf", "normal_id_glm_lpdf", "poisson_log_glm_lpmf",
-      "neg_binomial_2_log_glm_lpmf"};
+      "bernoulli_logit_glm_lpmf", "normal_id_glm_lpdf", "poisson_log_glm_lpmf"};
   const int idx = static_cast<int>(f);
-  return (idx >= 0 && idx < 4) ? kNames[idx] : "unknown";
+  return (idx >= 0 && idx < 3) ? kNames[idx] : "unknown";
 }
 
 FusedGlmLayout fused_glm_layout(const int* idata, int64_t n_idata) {
@@ -112,7 +98,7 @@ FusedGlmLayout fused_glm_layout(const int* idata, int64_t n_idata) {
     throw std::logic_error("fused GLM op has no layout");
   const int* h = idata + n_idata - kFusedGlmTrailer;
   FusedGlmLayout L;
-  if (h[0] < 0 || h[0] > 3 || h[1] < 0 || h[1] > 2 ||
+  if (h[0] < 0 || h[0] > 2 || h[1] < 0 || h[1] > 2 ||
       (h[2] & ~kFusedGlmFlagsAll) != 0 || h[3] < kGlmHeader || h[4] < 0 ||
       h[4] > 0xff)
     throw std::logic_error("malformed fused GLM layout");
@@ -152,7 +138,6 @@ bool family_of(uint16_t opcode, GlmFamily* f) {
       {OP_BERNOULLI_LOGIT_GLM_LPMF, GlmFamily::BernoulliLogit},
       {OP_NORMAL_ID_GLM_LPDF, GlmFamily::NormalId},
       {OP_POISSON_LOG_GLM_LPMF, GlmFamily::PoissonLog},
-      {OP_NEG_BINOMIAL_2_LOG_GLM_LPMF, GlmFamily::NegBinomial2Log},
   };
   for (const auto& [op, fam] : kTable)
     if (opcode == op) {
@@ -170,7 +155,6 @@ struct GlmArgs {
 
 GlmArgs glm_args(GlmFamily f) {
   if (f == GlmFamily::NormalId) return {1, 2, 3, 4, 0, 5};
-  if (f == GlmFamily::NegBinomial2Log) return {0, 1, 2, 3, -1, 4};
   return {0, 1, 2, -1, -1, 3};
 }
 
@@ -1286,7 +1270,7 @@ bool IrGlmFuser::emit_fused(OpId oi, GlmFamily family, const GlmLayout& layout,
     }
   }
   auto outcome_data = std::make_shared<FusedGlmOutcomeData>(
-      (family == GlmFamily::PoissonLog || family == GlmFamily::NegBinomial2Log)
+      (family == GlmFamily::PoissonLog)
           ? fused_glm_outcome_data(family, layout.outcomes, N)
           : FusedGlmOutcomeData{});
   for (int k = 0; k < P.n_gathers && k < 2; ++k) {

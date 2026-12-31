@@ -1,0 +1,346 @@
+// neg_binomial_2_log_glm_lpmf(y | x, alpha, beta, phi), after Stan Math's
+// prim/prob/neg_binomial_2_log_glm_lpmf.hpp.
+//
+// Lowers through plain Stan (x * beta + alpha -> OP_MATVEC +
+// neg_binomial_2_log_lupmf), so propto (~ / _lupmf) inherits through
+// frame().propto and explicit _lpmf (propto=false) includes normalizing
+// constants matching Stan Math (including N_instances scaling for scalar y).
+// Note: when all inputs are data under propto=true, stdlib_call runs
+// density_check_only_prefix and returns 0 (matching the rest of
+// runtime/stdlib/).
+
+void nbg_check_size(string fn, string arg, int actual, int expected) {
+  if (actual != expected)
+    fatal_error(
+        fn, ": ", arg, " has dimension = ", actual,
+        ", expecting dimension = ", expected,
+        "; a function was called with arguments of different scalar, array, ",
+        "vector, or matrix types, and they were not consistently sized;  all ",
+        "arguments must be scalars or multidimensional values of the same ",
+        "shape.");
+}
+
+void nbg_check_nonneg_int(string fn, string arg, int x) {
+  if (!(x >= 0))
+    reject(fn, ": ", arg, " is ", x, ", but must be nonnegative!");
+}
+
+void nbg_check_finite_row(string fn, string arg, row_vector x) {
+  for (i in 1:cols(x)) {
+    if (is_inf(x[i]) || is_nan(x[i]))
+      reject(fn, ": ", arg, "[", i, "] is ", x[i], ", but must be finite!");
+  }
+}
+
+// 1. (int, row_vector, real, vector, real)
+real neg_binomial_2_log_glm_lpmf(int y, row_vector x, real alpha, vector beta,
+                                 real phi) {
+  nbg_check_size("neg_binomial_2_log_glm_lpmf", "Weight vector", rows(beta),
+                 cols(x));
+  check_finite_vector("neg_binomial_2_log_glm_lpmf", "Weight vector", beta);
+  check_finite("neg_binomial_2_log_glm_lpmf", "Intercept", alpha);
+  nbg_check_nonneg_int("neg_binomial_2_log_glm_lpmf", "Failures variables", y);
+  check_positive_finite("neg_binomial_2_log_glm_lpmf", "Precision parameter",
+                        phi);
+  real t0 = (x * beta) + alpha;
+  if (is_inf(t0) || is_nan(t0))
+    nbg_check_finite_row("neg_binomial_2_log_glm_lpmf",
+                         "Matrix of independent variables", x);
+  return neg_binomial_2_log_lupmf(y | t0, phi);
+}
+
+// 2. (int, row_vector, real, vector, vector)
+real neg_binomial_2_log_glm_lpmf(int y, row_vector x, real alpha, vector beta,
+                                 vector phi) {
+  nbg_check_size("neg_binomial_2_log_glm_lpmf", "Weight vector", rows(beta),
+                 cols(x));
+  nbg_check_size("neg_binomial_2_log_glm_lpmf",
+                 "Vector of precision parameters", rows(phi), 1);
+  check_finite_vector("neg_binomial_2_log_glm_lpmf", "Weight vector", beta);
+  check_finite("neg_binomial_2_log_glm_lpmf", "Intercept", alpha);
+  if (rows(phi) == 0) return 0.0;
+  nbg_check_nonneg_int("neg_binomial_2_log_glm_lpmf", "Failures variables", y);
+  check_positive_finite_vector("neg_binomial_2_log_glm_lpmf",
+                               "Precision parameter", phi);
+  real t0 = (x * beta) + alpha;
+  if (is_inf(t0) || is_nan(t0))
+    nbg_check_finite_row("neg_binomial_2_log_glm_lpmf",
+                         "Matrix of independent variables", x);
+  return neg_binomial_2_log_lupmf(y | t0, phi);
+}
+
+// 3. (int, row_vector, vector, vector, real)
+real neg_binomial_2_log_glm_lpmf(int y, row_vector x, vector alpha, vector beta,
+                                 real phi) {
+  nbg_check_size("neg_binomial_2_log_glm_lpmf", "Weight vector", rows(beta),
+                 cols(x));
+  nbg_check_size("neg_binomial_2_log_glm_lpmf", "Vector of intercepts",
+                 rows(alpha), 1);
+  check_finite_vector("neg_binomial_2_log_glm_lpmf", "Weight vector", beta);
+  check_finite_vector("neg_binomial_2_log_glm_lpmf", "Intercept", alpha);
+  if (rows(alpha) == 0) return 0.0;
+  nbg_check_nonneg_int("neg_binomial_2_log_glm_lpmf", "Failures variables", y);
+  check_positive_finite("neg_binomial_2_log_glm_lpmf", "Precision parameter",
+                        phi);
+  real t0 = (x * beta) + alpha[1];
+  if (is_inf(t0) || is_nan(t0))
+    nbg_check_finite_row("neg_binomial_2_log_glm_lpmf",
+                         "Matrix of independent variables", x);
+  return neg_binomial_2_log_lupmf(y | t0, phi);
+}
+
+// 4. (int, row_vector, vector, vector, vector)
+real neg_binomial_2_log_glm_lpmf(int y, row_vector x, vector alpha, vector beta,
+                                 vector phi) {
+  nbg_check_size("neg_binomial_2_log_glm_lpmf", "Weight vector", rows(beta),
+                 cols(x));
+  nbg_check_size("neg_binomial_2_log_glm_lpmf",
+                 "Vector of precision parameters", rows(phi), 1);
+  nbg_check_size("neg_binomial_2_log_glm_lpmf", "Vector of intercepts",
+                 rows(alpha), 1);
+  check_finite_vector("neg_binomial_2_log_glm_lpmf", "Weight vector", beta);
+  check_finite_vector("neg_binomial_2_log_glm_lpmf", "Intercept", alpha);
+  if (rows(alpha) == 0 || rows(phi) == 0) return 0.0;
+  nbg_check_nonneg_int("neg_binomial_2_log_glm_lpmf", "Failures variables", y);
+  check_positive_finite_vector("neg_binomial_2_log_glm_lpmf",
+                               "Precision parameter", phi);
+  real t0 = (x * beta) + alpha[1];
+  if (is_inf(t0) || is_nan(t0))
+    nbg_check_finite_row("neg_binomial_2_log_glm_lpmf",
+                         "Matrix of independent variables", x);
+  return neg_binomial_2_log_lupmf(y | t0, phi);
+}
+
+// 5. (int, matrix, real, vector, real)
+real neg_binomial_2_log_glm_lpmf(int y, matrix x, real alpha, vector beta,
+                                 real phi) {
+  int K = rows(x);
+  nbg_check_size("neg_binomial_2_log_glm_lpmf", "Weight vector", rows(beta),
+                 cols(x));
+  check_finite_vector("neg_binomial_2_log_glm_lpmf", "Weight vector", beta);
+  check_finite("neg_binomial_2_log_glm_lpmf", "Intercept", alpha);
+  nbg_check_nonneg_int("neg_binomial_2_log_glm_lpmf", "Failures variables", y);
+  check_positive_finite("neg_binomial_2_log_glm_lpmf", "Precision parameter",
+                        phi);
+  if (K == 0) return 0.0;
+  vector[K] theta = x * beta + alpha;
+  return neg_binomial_2_log_lupmf(y | theta, phi);
+}
+
+// 6. (int, matrix, real, vector, vector)
+real neg_binomial_2_log_glm_lpmf(int y, matrix x, real alpha, vector beta,
+                                 vector phi) {
+  int K = rows(x);
+  nbg_check_size("neg_binomial_2_log_glm_lpmf", "Weight vector", rows(beta),
+                 cols(x));
+  nbg_check_size("neg_binomial_2_log_glm_lpmf",
+                 "Vector of precision parameters", rows(phi), K);
+  check_finite_vector("neg_binomial_2_log_glm_lpmf", "Weight vector", beta);
+  check_finite("neg_binomial_2_log_glm_lpmf", "Intercept", alpha);
+  nbg_check_nonneg_int("neg_binomial_2_log_glm_lpmf", "Failures variables", y);
+  check_positive_finite_vector("neg_binomial_2_log_glm_lpmf",
+                               "Precision parameter", phi);
+  if (K == 0) return 0.0;
+  vector[K] theta = x * beta + alpha;
+  return neg_binomial_2_log_lupmf(y | theta, phi);
+}
+
+// 7. (int, matrix, vector, vector, real)
+real neg_binomial_2_log_glm_lpmf(int y, matrix x, vector alpha, vector beta,
+                                 real phi) {
+  int K = rows(x);
+  nbg_check_size("neg_binomial_2_log_glm_lpmf", "Weight vector", rows(beta),
+                 cols(x));
+  nbg_check_size("neg_binomial_2_log_glm_lpmf", "Vector of intercepts",
+                 rows(alpha), K);
+  check_finite_vector("neg_binomial_2_log_glm_lpmf", "Weight vector", beta);
+  nbg_check_nonneg_int("neg_binomial_2_log_glm_lpmf", "Failures variables", y);
+  check_positive_finite("neg_binomial_2_log_glm_lpmf", "Precision parameter",
+                        phi);
+  if (K == 0) return 0.0;
+  vector[K] theta = x * beta + alpha;
+  return neg_binomial_2_log_lupmf(y | theta, phi);
+}
+
+// 8. (int, matrix, vector, vector, vector)
+real neg_binomial_2_log_glm_lpmf(int y, matrix x, vector alpha, vector beta,
+                                 vector phi) {
+  int K = rows(x);
+  nbg_check_size("neg_binomial_2_log_glm_lpmf", "Weight vector", rows(beta),
+                 cols(x));
+  nbg_check_size("neg_binomial_2_log_glm_lpmf",
+                 "Vector of precision parameters", rows(phi), K);
+  nbg_check_size("neg_binomial_2_log_glm_lpmf", "Vector of intercepts",
+                 rows(alpha), K);
+  check_finite_vector("neg_binomial_2_log_glm_lpmf", "Weight vector", beta);
+  nbg_check_nonneg_int("neg_binomial_2_log_glm_lpmf", "Failures variables", y);
+  check_positive_finite_vector("neg_binomial_2_log_glm_lpmf",
+                               "Precision parameter", phi);
+  if (K == 0) return 0.0;
+  vector[K] theta = x * beta + alpha;
+  return neg_binomial_2_log_lupmf(y | theta, phi);
+}
+
+// 9. (array[] int, row_vector, real, vector, real)
+real neg_binomial_2_log_glm_lpmf(array[] int y, row_vector x, real alpha,
+                                 vector beta, real phi) {
+  int K = size(y);
+  nbg_check_size("neg_binomial_2_log_glm_lpmf", "Weight vector", rows(beta),
+                 cols(x));
+  check_finite_vector("neg_binomial_2_log_glm_lpmf", "Weight vector", beta);
+  check_finite("neg_binomial_2_log_glm_lpmf", "Intercept", alpha);
+  if (K == 0) return 0.0;
+  check_nonnegative_int_array("neg_binomial_2_log_glm_lpmf",
+                              "Failures variables", y);
+  check_positive_finite("neg_binomial_2_log_glm_lpmf", "Precision parameter",
+                        phi);
+  real t0 = (x * beta) + alpha;
+  if (is_inf(t0) || is_nan(t0))
+    nbg_check_finite_row("neg_binomial_2_log_glm_lpmf",
+                         "Matrix of independent variables", x);
+  return neg_binomial_2_log_lupmf(y | t0, phi);
+}
+
+// 10. (array[] int, row_vector, real, vector, vector)
+real neg_binomial_2_log_glm_lpmf(array[] int y, row_vector x, real alpha,
+                                 vector beta, vector phi) {
+  int K = size(y);
+  nbg_check_size("neg_binomial_2_log_glm_lpmf", "Weight vector", rows(beta),
+                 cols(x));
+  nbg_check_size("neg_binomial_2_log_glm_lpmf",
+                 "Vector of precision parameters", rows(phi), K);
+  check_finite_vector("neg_binomial_2_log_glm_lpmf", "Weight vector", beta);
+  check_finite("neg_binomial_2_log_glm_lpmf", "Intercept", alpha);
+  if (K == 0) return 0.0;
+  check_nonnegative_int_array("neg_binomial_2_log_glm_lpmf",
+                              "Failures variables", y);
+  check_positive_finite_vector("neg_binomial_2_log_glm_lpmf",
+                               "Precision parameter", phi);
+  real t0 = (x * beta) + alpha;
+  if (is_inf(t0) || is_nan(t0))
+    nbg_check_finite_row("neg_binomial_2_log_glm_lpmf",
+                         "Matrix of independent variables", x);
+  return neg_binomial_2_log_lupmf(y | t0, phi);
+}
+
+// 11. (array[] int, row_vector, vector, vector, real)
+real neg_binomial_2_log_glm_lpmf(array[] int y, row_vector x, vector alpha,
+                                 vector beta, real phi) {
+  int K = size(y);
+  nbg_check_size("neg_binomial_2_log_glm_lpmf", "Weight vector", rows(beta),
+                 cols(x));
+  nbg_check_size("neg_binomial_2_log_glm_lpmf", "Vector of intercepts",
+                 rows(alpha), K);
+  check_finite_vector("neg_binomial_2_log_glm_lpmf", "Weight vector", beta);
+  if (K == 0) return 0.0;
+  check_nonnegative_int_array("neg_binomial_2_log_glm_lpmf",
+                              "Failures variables", y);
+  check_positive_finite("neg_binomial_2_log_glm_lpmf", "Precision parameter",
+                        phi);
+  real xb = x * beta;
+  vector[K] theta = xb + alpha;
+  return neg_binomial_2_log_lupmf(y | theta, phi);
+}
+
+// 12. (array[] int, row_vector, vector, vector, vector)
+real neg_binomial_2_log_glm_lpmf(array[] int y, row_vector x, vector alpha,
+                                 vector beta, vector phi) {
+  int K = size(y);
+  nbg_check_size("neg_binomial_2_log_glm_lpmf", "Weight vector", rows(beta),
+                 cols(x));
+  nbg_check_size("neg_binomial_2_log_glm_lpmf",
+                 "Vector of precision parameters", rows(phi), K);
+  nbg_check_size("neg_binomial_2_log_glm_lpmf", "Vector of intercepts",
+                 rows(alpha), K);
+  check_finite_vector("neg_binomial_2_log_glm_lpmf", "Weight vector", beta);
+  if (K == 0) return 0.0;
+  check_nonnegative_int_array("neg_binomial_2_log_glm_lpmf",
+                              "Failures variables", y);
+  check_positive_finite_vector("neg_binomial_2_log_glm_lpmf",
+                               "Precision parameter", phi);
+  real xb = x * beta;
+  vector[K] theta = xb + alpha;
+  return neg_binomial_2_log_lupmf(y | theta, phi);
+}
+
+// 13. (array[] int, matrix, real, vector, real)
+real neg_binomial_2_log_glm_lpmf(array[] int y, matrix x, real alpha,
+                                 vector beta, real phi) {
+  int K = rows(x);
+  nbg_check_size("neg_binomial_2_log_glm_lpmf", "Vector of dependent variables",
+                 size(y), K);
+  nbg_check_size("neg_binomial_2_log_glm_lpmf", "Weight vector", rows(beta),
+                 cols(x));
+  check_finite_vector("neg_binomial_2_log_glm_lpmf", "Weight vector", beta);
+  check_finite("neg_binomial_2_log_glm_lpmf", "Intercept", alpha);
+  if (K == 0) return 0.0;
+  check_nonnegative_int_array("neg_binomial_2_log_glm_lpmf",
+                              "Failures variables", y);
+  check_positive_finite("neg_binomial_2_log_glm_lpmf", "Precision parameter",
+                        phi);
+  vector[K] theta = x * beta + alpha;
+  return neg_binomial_2_log_lupmf(y | theta, phi);
+}
+
+// 14. (array[] int, matrix, real, vector, vector)
+real neg_binomial_2_log_glm_lpmf(array[] int y, matrix x, real alpha,
+                                 vector beta, vector phi) {
+  int K = rows(x);
+  nbg_check_size("neg_binomial_2_log_glm_lpmf", "Vector of dependent variables",
+                 size(y), K);
+  nbg_check_size("neg_binomial_2_log_glm_lpmf", "Weight vector", rows(beta),
+                 cols(x));
+  nbg_check_size("neg_binomial_2_log_glm_lpmf",
+                 "Vector of precision parameters", rows(phi), K);
+  check_finite_vector("neg_binomial_2_log_glm_lpmf", "Weight vector", beta);
+  check_finite("neg_binomial_2_log_glm_lpmf", "Intercept", alpha);
+  if (K == 0) return 0.0;
+  check_nonnegative_int_array("neg_binomial_2_log_glm_lpmf",
+                              "Failures variables", y);
+  check_positive_finite_vector("neg_binomial_2_log_glm_lpmf",
+                               "Precision parameter", phi);
+  vector[K] theta = x * beta + alpha;
+  return neg_binomial_2_log_lupmf(y | theta, phi);
+}
+
+// 15. (array[] int, matrix, vector, vector, real)
+real neg_binomial_2_log_glm_lpmf(array[] int y, matrix x, vector alpha,
+                                 vector beta, real phi) {
+  int K = rows(x);
+  nbg_check_size("neg_binomial_2_log_glm_lpmf", "Vector of dependent variables",
+                 size(y), K);
+  nbg_check_size("neg_binomial_2_log_glm_lpmf", "Weight vector", rows(beta),
+                 cols(x));
+  nbg_check_size("neg_binomial_2_log_glm_lpmf", "Vector of intercepts",
+                 rows(alpha), K);
+  check_finite_vector("neg_binomial_2_log_glm_lpmf", "Weight vector", beta);
+  if (K == 0) return 0.0;
+  check_nonnegative_int_array("neg_binomial_2_log_glm_lpmf",
+                              "Failures variables", y);
+  check_positive_finite("neg_binomial_2_log_glm_lpmf", "Precision parameter",
+                        phi);
+  vector[K] theta = x * beta + alpha;
+  return neg_binomial_2_log_lupmf(y | theta, phi);
+}
+
+// 16. (array[] int, matrix, vector, vector, vector)
+real neg_binomial_2_log_glm_lpmf(array[] int y, matrix x, vector alpha,
+                                 vector beta, vector phi) {
+  int K = rows(x);
+  nbg_check_size("neg_binomial_2_log_glm_lpmf", "Vector of dependent variables",
+                 size(y), K);
+  nbg_check_size("neg_binomial_2_log_glm_lpmf", "Weight vector", rows(beta),
+                 cols(x));
+  nbg_check_size("neg_binomial_2_log_glm_lpmf",
+                 "Vector of precision parameters", rows(phi), K);
+  nbg_check_size("neg_binomial_2_log_glm_lpmf", "Vector of intercepts",
+                 rows(alpha), K);
+  check_finite_vector("neg_binomial_2_log_glm_lpmf", "Weight vector", beta);
+  if (K == 0) return 0.0;
+  check_nonnegative_int_array("neg_binomial_2_log_glm_lpmf",
+                              "Failures variables", y);
+  check_positive_finite_vector("neg_binomial_2_log_glm_lpmf",
+                               "Precision parameter", phi);
+  vector[K] theta = x * beta + alpha;
+  return neg_binomial_2_log_lupmf(y | theta, phi);
+}

@@ -29,7 +29,6 @@ enum class GlmFamily : int {
   BernoulliLogit = 0,
   NormalId = 1,
   PoissonLog = 2,
-  NegBinomial2Log = 3,
 };
 
 const char* glm_family_name(GlmFamily f);
@@ -163,16 +162,6 @@ struct FusedGlmOutcomeData {
   // sum(lgamma(y + 1)), added in Stan Math's order (row by row). Used
   // without propto.
   double lgamma_y_sum = 0.0;
-  // Maximum integer outcome in y[0..N), used to switch NegBinomial2Log's
-  // gradient residual to exact e * yp / (e + phi) for large counts.
-  int max_y = 0;
-  // neg_binomial_2_log_glm: the distinct outcomes in ascending order, and
-  // each row's index into them, when there are fewer distinct outcomes than
-  // rows. With a scalar phi, lgamma(y + phi) and digamma(y + phi) then take
-  // one evaluation per distinct outcome rather than one per row, with the
-  // same arguments and so the same values. Empty otherwise.
-  std::vector<int> distinct;
-  std::vector<int32_t> rank;
   // Pre-grouped CSR row indices for unsorted gather terms (empty when unused).
   FusedGlmGroupIndex groups[2];
   // Pre-decoded layout metadata so fused_glm_fwd/bwd avoid re-validating

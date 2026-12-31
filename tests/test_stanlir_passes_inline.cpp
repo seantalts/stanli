@@ -2007,8 +2007,10 @@ void test_grad_densities_codex_r1() {
     }
   }
 
-  // 3. Verify vectorized neg_binomial_2_log_lpmf clears kMayThrow on Lbeta so
-  //    block_lbeta SIMD dispatch remains active.
+  // 3. Verify vectorized neg_binomial_2_log_lpmf emits Lgamma (post-Faulhaber
+  //    phi_lg_diff = lgamma(y_safe + phi_hi) - lgamma(phi_hi)) and clears
+  //    kMayThrow on Lgamma / Lbeta so block dispatch and hoisting remain
+  //    active.
   {
     Prog nb = build([&](Builder& b) {
       const ValueId eta = b.param(Type::vec(8), true, true);
@@ -2026,12 +2028,14 @@ void test_grad_densities_codex_r1() {
       b.target_add(lp);
     });
     pass_inline_stdlib_densities(nb.m, nb.fn, PassOptions{});
-    int n_lbeta = 0, n_throw = 0;
+    int n_lgamma = 0, n_throw = 0;
     std::function<void(RegionId)> scan = [&](RegionId r) {
       for (OpId oi : nb.m.region(r).ops) {
         const stanli::ir::Op op = nb.m.op(oi);
-        if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Lbeta) {
-          ++n_lbeta;
+        if ((op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Lgamma) ||
+            (op.kind == OpKind::Binary &&
+             (BinaryOp)op.sub == BinaryOp::Lbeta)) {
+          if (op.kind == OpKind::Unary) ++n_lgamma;
           if (op.flags & kMayThrow) ++n_throw;
         }
         for (int k = 0; k < op.n_regions; ++k) scan(op.region_id(k));
@@ -2043,9 +2047,9 @@ void test_grad_densities_codex_r1() {
       dump_region(nb.m, nb.m.functions[nb.fn].body, 0, out);
       std::fprintf(stderr, "%s\n", out.c_str());
     }
-    expect_true("codex r1 #2: nb2_log_lpmf emits Lbeta", n_lbeta > 0);
-    expect_count("codex r1 #2: nb2_log_lpmf clears Lbeta kMayThrow", n_throw,
-                 0);
+    expect_true("codex r1 #2: nb2_log_lpmf emits Lgamma", n_lgamma > 0);
+    expect_count("codex r1 #2: nb2_log_lpmf clears Lgamma/Lbeta kMayThrow",
+                 n_throw, 0);
   }
 }
 

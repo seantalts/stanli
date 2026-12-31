@@ -27,7 +27,6 @@ double cold_binomial_coefficient_log(double n, double k);
   X(OP_MATVEC)                        \
   X(OP_BERNOULLI_LOGIT_GLM_LPMF)      \
   X(OP_POISSON_LOG_GLM_LPMF)          \
-  X(OP_NEG_BINOMIAL_2_LOG_GLM_LPMF)   \
   X(OP_LOGIT)                         \
   X(OP_MEAN)                          \
   X(OP_SD)                            \

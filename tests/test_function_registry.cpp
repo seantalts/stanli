@@ -471,18 +471,6 @@ static void check_glm_singleton_vectors() {
              stan_error([&] {
                stan::math::bernoulli_logit_glm_lpmf(y3, x32, v1, v2);
              }));
-  check_case("neg_binomial_2_log_glm vector[1] phi",
-             plan_error("neg_binomial_2_log_glm_lpmf",
-                        {ints(y3, false), mat(3, 2), scalar(), vec(2), vec(1)}),
-             stan_error([&] {
-               stan::math::neg_binomial_2_log_glm_lpmf(y3, x32, 0.5, v2, v1);
-             }));
-  check_case("neg_binomial_2_log_glm vector[1] alpha",
-             plan_error("neg_binomial_2_log_glm_lpmf",
-                        {ints(y3, false), mat(3, 2), vec(1), vec(2), scalar()}),
-             stan_error([&] {
-               stan::math::neg_binomial_2_log_glm_lpmf(y3, x32, v1, v2, 1.0);
-             }));
 }
 
 // A density's size check must name the arguments, and report the message,

@@ -1,5 +1,5 @@
-// OP_FUSED_GLM_GATHER: one of bernoulli_logit_glm, normal_id_glm,
-// poisson_log_glm and neg_binomial_2_log_glm with its intercept built in
+// OP_FUSED_GLM_GATHER: one of bernoulli_logit_glm, normal_id_glm and
+// poisson_log_glm with its intercept built in
 // the same op:
 //   alpha[n] = ((base[n] + a) + r1[J1[n]] * Z1[n]) + r2[J2[n]] * Z2[n]
 // or, with kFusedGlmGroupedTerms, (base[n] + a) + (t1 + t2). base and each
@@ -24,8 +24,8 @@
 // the order that Stan Math's Eigen expressions use (see "sums in Stan
 // Math's order" below). normal_id_glm then gives the unfused op's values bit
 // for bit, apart from the adjoint of a scalar inside a vector alpha
-// (fused_glm_bwd). bernoulli_logit_glm, poisson_log_glm, and
-// neg_binomial_2_log_glm's log1p_exp keep a table-driven exp and log1p
+// (fused_glm_bwd). bernoulli_logit_glm and poisson_log_glm keep a
+// table-driven exp and log1p
 // (fused_glm_math.hpp), each within about one ULP, and differ from Stan Math
 // by a few ULP for that reason. When a domain check
 // fails or a sum is not finite, the kernel rebuilds alpha and calls Stan
@@ -45,13 +45,8 @@
 
 #include <stan/math/prim/fun/Eigen.hpp>
 #include <stan/math/prim/fun/as_value_column_array_or_scalar.hpp>
-#include <stan/math/prim/fun/digamma.hpp>
-#include <stan/math/prim/fun/lgamma.hpp>
-#include <stan/math/prim/fun/log1p_exp.hpp>
-#include <stan/math/prim/fun/multiply_log.hpp>
 #include <stan/math/prim/prob/bernoulli_logit_glm_lpmf.hpp>
 #include <stan/math/prim/prob/bernoulli_logit_lpmf.hpp>
-#include <stan/math/prim/prob/neg_binomial_2_log_glm_lpmf.hpp>
 #include <stan/math/prim/prob/normal_id_glm_lpdf.hpp>
 #include <stan/math/prim/prob/poisson_log_glm_lpmf.hpp>
 
@@ -109,7 +104,7 @@ ArgBits arg_bits(GlmFamily f) {
     b.alpha = 2;
     b.beta = 3;
     b.aux = 4;
-  } else if (f != GlmFamily::NegBinomial2Log) {
+  } else {
     b.aux = -1;
   }
   return b;
@@ -1026,15 +1021,6 @@ double stan_reference(const Site& s) {
         return stan::math::poisson_log_glm_lpmf<false>(y, X, al, beta);
       });
     }
-    case GlmFamily::NegBinomial2Log: {
-      const Map<const Eigen::VectorXi> y(s.y_int, s.N);
-      return with_alpha([&](const auto& al) {
-        return with_aux([&](const auto& phi) {
-          return stan::math::neg_binomial_2_log_glm_lpmf<false>(y, X, al, beta,
-                                                                phi);
-        });
-      });
-    }
     case GlmFamily::NormalId: {
       const Map<const Eigen::VectorXd> y(s.y_real, s.N);
       return with_alpha([&](const auto& al) {
@@ -1142,37 +1128,9 @@ bool early_checks(const Site& s) {
       }
       return false;
     }
-    case GlmFamily::NegBinomial2Log: {
-      // beta and alpha first, then y and phi, all before the propto return.
-      bool bad = false;
-      for (int64_t k = 0; k < s.K; ++k) bad |= !std::isfinite(s.beta[k]);
-      if (!(s.flags & kFusedGlmOutcomesValid))
-        for (int64_t n = 0; n < N; ++n) bad |= s.y_int[n] < 0;
-      const int64_t np = s.aux_vec ? N : 1;
-      for (int64_t n = 0; n < np; ++n)
-        bad |= !(s.aux[n] > 0.0 && std::isfinite(s.aux[n]));
-      const bool none = propto && !s.active(s.bits.x) &&
-                        !s.active(s.bits.alpha) && !s.active(s.bits.beta) &&
-                        !s.active(s.bits.aux);
-      if (none && !bad)
-        for (int64_t n = 0; n < N; ++n) bad |= !std::isfinite(alpha_at(s, n));
-      if (bad) expect_throw(s);
-      return none;
-    }
   }
   return false;
 }
-
-// A sum that starts from its first term, as Stan Math's row-by-row sums
-// (expressions without packet access) do.
-struct Seq {
-  double v = 0.0;
-  bool any = false;
-  void add(double x) {
-    v = any ? v + x : x;
-    any = true;
-  }
-};
 
 // ---- row chunks -------------------------------------------------------------
 // Above the work of row_plan's threshold, the forward cuts the rows into
@@ -1204,9 +1162,6 @@ RowCost glm_row_cost(GlmFamily family, int64_t rows, int64_t cols,
       break;
     case GlmFamily::NormalId:
       base = 1.5;
-      break;
-    case GlmFamily::NegBinomial2Log:
-      base = 13.0;
       break;
   }
   return {rows, base + 0.4 * double(cols) + 0.5 * double(n_gathers),
@@ -1266,8 +1221,6 @@ struct FwdSums {
   Redux4 total, dsum;
   Pair2* cols = nullptr;  // K of them, or none
   Inner8 col1;
-  Seq nb_yt, nb_lg, nb_ap, nb_phi;
-  bool theta_bad = false;
   double tail[4] = {0.0, 0.0, 0.0, 0.0};
   // Per sorted gather: the open run and the chunk's finished groups, which
   // start at the chunk's first row in the caller's entry buffer.
@@ -1325,80 +1278,8 @@ void fused_glm_fwd(KernelCtx& ctx) {
   Inner8 col1;
   double S = 0.0, dsum_v = 0.0;
   // Family constants.
-  double inv_sigma = 0.0, log_phi = 0.0, inv_phi = 0.0, lg_phi = 0.0;
-  bool inc_phi = false, inc_xab = false, exact_big_y = false;
+  double inv_sigma = 0.0;
   if (s.family == GlmFamily::NormalId && !s.aux_vec) inv_sigma = 1.0 / s.aux[0];
-  // neg_binomial_2_log_glm adds three sums of its own besides sum(d):
-  // sum((y + phi) * lse) in redux order (two plain arrays), and sum(y *
-  // theta) and sum(lgamma(y + phi)) row by row (expressions without packet
-  // access), as is the scalar phi's partial. Seq keeps that order.
-  Seq nb_yt, nb_lg, nb_ap, nb_phi;
-  double dg_phi = 0.0;
-  // lgamma(y + phi) and digamma(y + phi) per distinct outcome, with a
-  // scalar phi (FusedGlmOutcomeData).
-  double* lg_memo = nullptr;
-  double* dg_memo = nullptr;
-  const int32_t* rank = nullptr;
-  if (s.family == GlmFamily::NegBinomial2Log) {
-    if (!s.aux_vec) {
-      log_phi = std::log(s.aux[0]);
-      inv_phi = 1.0 / s.aux[0];
-    }
-    inc_phi = !propto || s.active(s.bits.aux);
-    inc_xab = !propto || s.active(s.bits.x) || s.active(s.bits.alpha) ||
-              s.active(s.bits.beta);
-    exact_big_y = record && s.outcome && s.outcome->max_y > 1000;
-    if (!s.aux_vec) {
-      const double phi = s.aux[0];
-      if (inc_phi) lg_phi = stan::math::lgamma(phi);
-      if (aux_partial) dg_phi = stan::math::digamma(phi);
-      const std::vector<int>& D = s.outcome->distinct;
-      if (!D.empty() && (inc_phi || aux_partial)) {
-        rank = s.outcome->rank.data();
-        if (inc_phi) lg_memo = scratch.alloc<double>(D.size());
-        if (aux_partial) dg_memo = scratch.alloc<double>(D.size());
-        int consec = 0;
-        for (size_t j = 0; j < D.size(); ++j) {
-          if (j == 0 && D[0] == 0) {
-            if (inc_phi) lg_memo[0] = lg_phi;
-            if (aux_partial) dg_memo[0] = dg_phi;
-            consec = 0;
-            continue;
-          }
-          // For consecutive integer outcomes D[j] == D[j-1] + 1 with
-          // D[j-1] + phi >= 2 (avoiding sign cancellation near lgamma's zero
-          // crossing), step via lgamma(x+1) = lgamma(x) + log(x) and
-          // digamma(x+1) = digamma(x) + 1/x (re-anchored every 16 steps).
-          if (j > 0 && D[j] == D[j - 1] + 1 && consec < 16) {
-            const double prev = D[j - 1] + phi;
-            if (prev >= 2.0 && std::isfinite(prev)) {
-              const bool is_zero = D[j - 1] == 0;
-              if (inc_phi)
-                lg_memo[j] =
-                    lg_memo[j - 1] + (is_zero ? log_phi : std::log(prev));
-              if (aux_partial)
-                dg_memo[j] =
-                    dg_memo[j - 1] + (is_zero ? inv_phi : (1.0 / prev));
-              ++consec;
-              continue;
-            }
-          }
-          const double yp = D[j] + phi;
-          if (inc_phi) lg_memo[j] = stan::math::lgamma(yp);
-          if (aux_partial) dg_memo[j] = stan::math::digamma(yp);
-          consec = 0;
-        }
-      }
-    }
-    // A vector phi's sum(multiply_log(phi, phi) - lgamma(phi)) continues
-    // from the log factorials, row by row.
-    if (s.aux_vec && inc_phi && !propto) {
-      nb_phi.v = -s.outcome->lgamma_y_sum;
-      nb_phi.any = true;
-    }
-  }
-  bool theta_bad = false;
-
   // The other families' sums, after their elements (block_sums): lp, d and
   // up to four columns of X^T d in one pass, the rest of the columns after.
   const int64_t sum_cols = beta_sums && K >= 2 ? std::min<int64_t>(K, 4) : 0;
@@ -1406,8 +1287,6 @@ void fused_glm_fwd(KernelCtx& ctx) {
   // Rows [r0, r1) into the sums A. Its locals shadow the caller's sums, so
   // that they stay in registers; all scratch buffers are allocated on the
   // calling thread's arena before row_for and never touched concurrently.
-  const double* lg_memo_p = lg_memo;
-  const double* dg_memo_p = dg_memo;
   bool part[2] = {false, false};
   // Whether the backward reads d row by row. When it does not, a block
   // keeps its d in L1; the blocks with the last eight rows still store
@@ -1419,34 +1298,22 @@ void fused_glm_fwd(KernelCtx& ctx) {
     // closure, a double could alias the rows' stores and be loaded again
     // on every row.
     const bool record_in = record, propto_in = propto, beta_sums_in = beta_sums,
-               aux_partial_in = aux_partial, inc_phi_in = inc_phi,
-               inc_xab_in = inc_xab, exact_big_y_in = exact_big_y,
-               keep_d_in = keep_d;
-    const double inv_sigma_in = inv_sigma, log_phi_in = log_phi,
-                 inv_phi_in = inv_phi, dg_phi_in = dg_phi;
-    const int32_t* rank_in = rank;
+               aux_partial_in = aux_partial, keep_d_in = keep_d;
+    const double inv_sigma_in = inv_sigma;
     const int64_t N_in = N, K_in = K, sum_cols_in = sum_cols;
     const BlockSumsFn sums_fn_in = sums_fn;
     const bool record = record_in, propto = propto_in, beta_sums = beta_sums_in,
-               aux_partial = aux_partial_in, inc_phi = inc_phi_in,
-               inc_xab = inc_xab_in, exact_big_y = exact_big_y_in,
-               keep_d = keep_d_in;
-    const double inv_sigma = inv_sigma_in, log_phi = log_phi_in,
-                 inv_phi = inv_phi_in, dg_phi = dg_phi_in;
-    const int32_t* rank = rank_in;
+               aux_partial = aux_partial_in, keep_d = keep_d_in;
+    const double inv_sigma = inv_sigma_in;
     const int64_t N = N_in, K = K_in, sum_cols = sum_cols_in;
     const BlockSumsFn sums_fn = sums_fn_in;
     (void)record;
     (void)propto;
     (void)K;
-    (void)inc_xab;
+    (void)aux_partial;
     Redux4 total = A.total, dsum = A.dsum;
     Inner8 col1 = A.col1;
-    Seq nb_yt = A.nb_yt, nb_lg = A.nb_lg, nb_ap = A.nb_ap, nb_phi = A.nb_phi;
-    bool theta_bad = false;
     Pair2* const cols = A.cols;
-    const double* lg_memo = lg_memo_p;
-    const double* dg_memo = dg_memo_p;
     alignas(64) double eta[kBlock];
     alignas(64) double al[kBlock];
     alignas(64) double lp[kBlock];
@@ -1647,206 +1514,6 @@ void fused_glm_fwd(KernelCtx& ctx) {
           }
           break;
         }
-        case GlmFamily::NegBinomial2Log: {
-          const int* y = s.y_int + b;
-          double* theta = eta;
-          for (int64_t i = 0; i < m; ++i) {
-            theta[i] = eta[i] + al[i];
-            theta_bad |= !std::isfinite(theta[i]);
-          }
-          // A vector phi's log (Stan Math's log of an array).
-          alignas(64) double lphv[kBlock];
-          if (s.aux_vec)
-            Eigen::Map<Eigen::ArrayXd, Eigen::Aligned16>(lphv, m) =
-                Eigen::Map<const Eigen::ArrayXd>(s.aux + b, m).log();
-          // Compute log_sum_exp(theta, log(phi)) = max + log1p(u) and, when
-          // recording gradients, derive p_mu = e/(e+phi) and p_phi =
-          // phi/(e+phi) directly from u = exp(-|theta - lph|) with zero extra
-          // exp(theta) pass. Lanes with |diff| > kCutoff or NaN fall back to
-          // Stan Math.
-          alignas(64) double lsev[kBlock];
-          alignas(64) double lse_u[kBlock];
-          alignas(64) double pmu[kBlock];
-          alignas(64) double pph[kBlock];
-          bool lse_outside = false;
-          {
-            int64_t i = 0;
-#ifdef STANLI_FGLM_NEON
-            const float64x2_t cut = vdupq_n_f64(fglm::kCutoff);
-            const float64x2_t lph_s = vdupq_n_f64(log_phi);
-            uint64x2_t all_in = vdupq_n_u64(~uint64_t{0});
-            for (; i + 2 <= m; i += 2) {
-              const float64x2_t th = vld1q_f64(theta + i);
-              const float64x2_t lph = s.aux_vec ? vld1q_f64(lphv + i) : lph_s;
-              const float64x2_t mx = vbslq_f64(vcgtq_f64(th, lph), th, lph);
-              const float64x2_t ad = vabsq_f64(vsubq_f64(th, lph));
-              const uint64x2_t in = vcleq_f64(ad, cut);
-              all_in = vandq_u64(all_in, in);
-              const float64x2_t ac = vbslq_f64(in, ad, cut);
-              vst1q_f64(lsev + i, mx);
-              vst1q_f64(lse_u + i, fglm::exp_neg_upto_20_neon(ac));
-            }
-            lse_outside =
-                (vgetq_lane_u64(all_in, 0) & vgetq_lane_u64(all_in, 1)) == 0;
-#elif defined(STANLI_FGLM_SSE2)
-            const __m128d cut = _mm_set1_pd(fglm::kCutoff);
-            const __m128d lph_s = _mm_set1_pd(log_phi);
-            const __m128d abs_mask =
-                _mm_castsi128_pd(_mm_set1_epi64x(0x7fffffffffffffffLL));
-            for (; i + 2 <= m; i += 2) {
-              const __m128d th = _mm_loadu_pd(theta + i);
-              const __m128d lph = s.aux_vec ? _mm_loadu_pd(lphv + i) : lph_s;
-              const __m128d gt = _mm_cmpgt_pd(th, lph);
-              const __m128d mx =
-                  _mm_or_pd(_mm_and_pd(gt, th), _mm_andnot_pd(gt, lph));
-              const __m128d ad = _mm_and_pd(_mm_sub_pd(th, lph), abs_mask);
-              const __m128d in = _mm_cmple_pd(ad, cut);
-              lse_outside |= (_mm_movemask_pd(in) != 3);
-              const __m128d ac =
-                  _mm_or_pd(_mm_and_pd(in, ad), _mm_andnot_pd(in, cut));
-              _mm_storeu_pd(lsev + i, mx);
-              _mm_storeu_pd(lse_u + i, fglm::exp_neg_upto_20_sse2(ac));
-            }
-#endif
-            for (; i < m; ++i) {
-              const double th = theta[i];
-              const double lph = s.aux_vec ? lphv[i] : log_phi;
-              const double ad = std::fabs(th - lph);
-              lse_outside |= !(ad <= fglm::kCutoff);
-              const double ac = ad <= fglm::kCutoff ? ad : fglm::kCutoff;
-              lsev[i] = th > lph ? th : lph;
-#ifdef STANLI_FGLM_TABLES
-              lse_u[i] = fglm::exp_neg_upto_20_tab(ac);
-#else
-              lse_u[i] = fglm::exp_neg_upto_20(ac);
-#endif
-            }
-            i = 0;
-#ifdef STANLI_FGLM_NEON
-            const float64x2_t one = vdupq_n_f64(1.0);
-            const float64x2_t lph_s2 = vdupq_n_f64(log_phi);
-            for (; i + 2 <= m; i += 2) {
-              const float64x2_t u = vld1q_f64(lse_u + i);
-              const float64x2_t u1 = vaddq_f64(one, u);
-              if (record) {
-                const float64x2_t inv_u1 = vdivq_f64(one, u1);
-                const float64x2_t th = vld1q_f64(theta + i);
-                const float64x2_t lph =
-                    s.aux_vec ? vld1q_f64(lphv + i) : lph_s2;
-                const uint64x2_t lt = vcltq_f64(th, lph);
-                vst1q_f64(pmu + i, vmulq_f64(vbslq_f64(lt, u, one), inv_u1));
-                if (aux_partial)
-                  vst1q_f64(pph + i, vmulq_f64(vbslq_f64(lt, one, u), inv_u1));
-              }
-              const float64x2_t mx = vld1q_f64(lsev + i);
-              vst1q_f64(lsev + i,
-                        vaddq_f64(mx, fglm::log1p_unit_u1_neon(u, u1)));
-            }
-#elif defined(STANLI_FGLM_SSE2)
-            const __m128d one = _mm_set1_pd(1.0);
-            const __m128d lph_s2 = _mm_set1_pd(log_phi);
-            for (; i + 2 <= m; i += 2) {
-              const __m128d u = _mm_loadu_pd(lse_u + i);
-              const __m128d u1 = _mm_add_pd(one, u);
-              if (record) {
-                const __m128d inv_u1 = _mm_div_pd(one, u1);
-                const __m128d th = _mm_loadu_pd(theta + i);
-                const __m128d lph = s.aux_vec ? _mm_loadu_pd(lphv + i) : lph_s2;
-                const __m128d lt = _mm_cmplt_pd(th, lph);
-                _mm_storeu_pd(pmu + i,
-                              _mm_mul_pd(_mm_or_pd(_mm_and_pd(lt, u),
-                                                   _mm_andnot_pd(lt, one)),
-                                         inv_u1));
-                if (aux_partial)
-                  _mm_storeu_pd(pph + i,
-                                _mm_mul_pd(_mm_or_pd(_mm_and_pd(lt, one),
-                                                     _mm_andnot_pd(lt, u)),
-                                           inv_u1));
-              }
-              const __m128d mx = _mm_loadu_pd(lsev + i);
-              _mm_storeu_pd(lsev + i,
-                            _mm_add_pd(mx, fglm::log1p_unit_u1_sse2(u, u1)));
-            }
-#endif
-            for (; i < m; ++i) {
-              const double u = lse_u[i];
-              if (record) {
-                const double lph = s.aux_vec ? lphv[i] : log_phi;
-                const double inv_u1 = 1.0 / (1.0 + u);
-                const bool lt = theta[i] < lph;
-                pmu[i] = (lt ? u : 1.0) * inv_u1;
-                if (aux_partial) pph[i] = (lt ? 1.0 : u) * inv_u1;
-              }
-#ifdef STANLI_FGLM_TABLES
-              lsev[i] += fglm::log1p_unit_tab(u);
-#else
-              lsev[i] += fglm::log1p_unit(u);
-#endif
-            }
-            if (lse_outside) [[unlikely]] {
-              for (int64_t j = 0; j < m; ++j) {
-                const double th = theta[j];
-                const double lph = s.aux_vec ? lphv[j] : log_phi;
-                if (!(std::fabs(th - lph) <= fglm::kCutoff)) {
-                  lsev[j] = th > lph ? th + stan::math::log1p_exp(lph - th)
-                                     : lph + stan::math::log1p_exp(th - lph);
-                  if (record) {
-                    const double phi = s.aux_vec ? s.aux[b + j] : s.aux[0];
-                    const double e = std::exp(th);
-                    const double ep = e + phi;
-                    pmu[j] = e / ep;
-                    if (aux_partial) pph[j] = phi / ep;
-                  }
-                }
-              }
-            }
-          }
-          for (int64_t i = 0; i < m; ++i) {
-            const double phi = s.aux_vec ? s.aux[b + i] : s.aux[0];
-            const double lph = s.aux_vec ? lphv[i] : log_phi;
-            const double th = theta[i];
-            const double lse = lsev[i];
-            const int yi = y[i];
-            const double yd = static_cast<double>(yi);
-            const double yp = yi + phi;
-            lp[i] = yp * lse;
-            if (inc_xab) nb_yt.add(yi * th);
-            if (inc_phi) {
-              if (s.aux_vec)
-                nb_phi.add(stan::math::multiply_log(phi, phi) -
-                           stan::math::lgamma(phi));
-              nb_lg.add(rank ? lg_memo[(size_t)rank[b + i]]
-                             : stan::math::lgamma(yp));
-            }
-            if (!record) continue;
-            if (exact_big_y) [[unlikely]] {
-              const double e = std::exp(th);
-              const double eyp = e * yp;
-              const double ep = e + phi;
-              d[i] = (std::isfinite(eyp) && std::isfinite(ep))
-                         ? (yd - eyp / ep)
-                         : (yd - yp * pmu[i]);
-            } else {
-              d[i] = yd - yp * pmu[i];
-            }
-            if (aux_partial) {
-              const double dg_yp =
-                  rank ? dg_memo[(size_t)rank[b + i]] : stan::math::digamma(yp);
-              const double iphi = s.aux_vec ? (1.0 / phi) : inv_phi;
-              const double yp_over_ep =
-                  (std::fabs(th - lph) <= fglm::kCutoff && std::isfinite(iphi))
-                      ? (yp * pph[i] * iphi)
-                      : (yp / (std::exp(th) + phi));
-              if (s.aux_vec) {
-                sc.auxp[b + i] = 1 - yp_over_ep + lph - lse + dg_yp -
-                                 stan::math::digamma(phi);
-              } else {
-                nb_ap.add(-yp_over_ep + lph - lse + dg_yp - dg_phi);
-              }
-            }
-          }
-          break;
-        }
       }
       // The sums of the block's full groups; the last block also finishes
       // them with its tail rows.
@@ -1878,11 +1545,6 @@ void fused_glm_fwd(KernelCtx& ctx) {
     A.total = total;
     A.dsum = dsum;
     A.col1 = col1;
-    A.nb_yt = nb_yt;
-    A.nb_lg = nb_lg;
-    A.nb_ap = nb_ap;
-    A.nb_phi = nb_phi;
-    A.theta_bad = theta_bad;
   };
   const RowPlan plan = plan_of(s);
   // Serial bits: one chunk runs the loop exactly as before the partition,
@@ -1899,7 +1561,6 @@ void fused_glm_fwd(KernelCtx& ctx) {
   // with one chunk the compiler keeps it in registers.
   FwdSums one;
   one.cols = col_pool;
-  one.nb_phi = nb_phi;
   FwdSums* all = nullptr;
   if (P > 1) {
     all = scratch.alloc<FwdSums>(static_cast<size_t>(P));
@@ -1907,7 +1568,6 @@ void fused_glm_fwd(KernelCtx& ctx) {
       all[c] = FwdSums();
       all[c].cols = col_pool + c * ncols;
     }
-    all[0].nb_phi = nb_phi;
   }
   if (P > 1 && record && s.active(s.bits.alpha)) {
     for (int k = 0; k < s.n_gathers && k < 2; ++k) {
@@ -1953,11 +1613,6 @@ void fused_glm_fwd(KernelCtx& ctx) {
       for (int l = 0; l < 2; ++l) A.cols[k].a[l] += o.cols[k].a[l];
     for (int q = 0; q < 4; ++q)
       for (int l = 0; l < 2; ++l) A.col1.p[q][l] += o.col1.p[q][l];
-    if (o.nb_yt.any) A.nb_yt.add(o.nb_yt.v);
-    if (o.nb_lg.any) A.nb_lg.add(o.nb_lg.v);
-    if (o.nb_ap.any) A.nb_ap.add(o.nb_ap.v);
-    if (o.nb_phi.any) A.nb_phi.add(o.nb_phi.v);
-    A.theta_bad = A.theta_bad || o.theta_bad;
   }
   if (P > 1) {
     one = all[0];
@@ -1967,11 +1622,6 @@ void fused_glm_fwd(KernelCtx& ctx) {
   S = A.total.finish(N, A.tail);
   dsum_v = A.dsum.finish(N, sc.d + N / 4 * 4);
   col1 = A.col1;
-  nb_yt = A.nb_yt;
-  nb_lg = A.nb_lg;
-  nb_ap = A.nb_ap;
-  nb_phi = A.nb_phi;
-  theta_bad = A.theta_bad;
   // Per sorted gather, sum(d * Z) per group: the chunks' groups in chunk
   // order, each a compensated sum.
   double part_valid = 0.0;
@@ -2021,22 +1671,6 @@ void fused_glm_fwd(KernelCtx& ctx) {
       if (aux_partial && !s.aux_vec) sc.auxp[0] = (S - N) * inv_sigma;
       break;
     }
-    case GlmFamily::NegBinomial2Log:
-      // Stan Math's order: the log factorials, the phi terms, then the
-      // three sums.
-      fallback = theta_bad;
-      if (!propto) logp -= s.outcome->lgamma_y_sum;
-      if (inc_phi) {
-        if (s.aux_vec)
-          logp = nb_phi.v;
-        else
-          logp += N * (stan::math::multiply_log(s.aux[0], s.aux[0]) - lg_phi);
-      }
-      logp -= S;
-      if (inc_xab) logp += nb_yt.v;
-      if (inc_phi) logp += nb_lg.v;
-      if (aux_partial && !s.aux_vec) sc.auxp[0] = N + nb_ap.v;
-      break;
   }
   if (fallback) logp = stan_reference(s);
   if (record) {

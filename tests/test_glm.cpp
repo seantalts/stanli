@@ -36,7 +36,7 @@ static void check_empty_glm(uint16_t opcode, const std::string& name) {
   const int X_slot = g.add_slot(0, false);
   const int alpha_slot = g.add_slot(1, true);
   const int beta_slot = g.add_slot(K, true);
-  const bool has_phi = opcode == OP_NEG_BINOMIAL_2_LOG_GLM_LPMF;
+  const bool has_phi = false;
   const int phi_slot = has_phi ? g.add_slot(1, true) : -1;
   const int infinity_slot = g.add_slot(1, false);
   const int lp_slot = g.add_slot(1, false);
@@ -68,11 +68,8 @@ static void check_empty_glm(uint16_t opcode, const std::string& name) {
   var lp_ref;
   if (opcode == OP_BERNOULLI_LOGIT_GLM_LPMF) {
     lp_ref = stan::math::bernoulli_logit_glm_lpmf<false>(y, X, alpha, beta);
-  } else if (opcode == OP_POISSON_LOG_GLM_LPMF) {
-    lp_ref = stan::math::poisson_log_glm_lpmf<false>(y, X, alpha, beta);
   } else {
-    lp_ref =
-        stan::math::neg_binomial_2_log_glm_lpmf<false>(y, X, alpha, beta, phi);
+    lp_ref = stan::math::poisson_log_glm_lpmf<false>(y, X, alpha, beta);
   }
   var value_ref = lp_ref * std::numeric_limits<double>::infinity();
   value_ref.grad();
@@ -96,7 +93,7 @@ static void check_glm(const std::string& tag, uint16_t opcode, bool propto,
   using namespace stanli;
   using stan::math::var;
   const int rows = 6, cols = 3;
-  const bool has_phi = opcode == OP_NEG_BINOMIAL_2_LOG_GLM_LPMF;
+  const bool has_phi = false;
   const bool bern = opcode == OP_BERNOULLI_LOGIT_GLM_LPMF;
 
   std::vector<double> X((size_t)rows * cols), a((size_t)alpha_len),
@@ -153,14 +150,9 @@ static void check_glm(const std::string& tag, uint16_t opcode, bool propto,
       return propto
                  ? stan::math::bernoulli_logit_glm_lpmf<true>(y, x, alpha, bv)
                  : stan::math::bernoulli_logit_glm_lpmf<false>(y, x, alpha, bv);
-    } else if (opcode == OP_POISSON_LOG_GLM_LPMF) {
-      return propto ? stan::math::poisson_log_glm_lpmf<true>(y, x, alpha, bv)
-                    : stan::math::poisson_log_glm_lpmf<false>(y, x, alpha, bv);
     }
-    return propto ? stan::math::neg_binomial_2_log_glm_lpmf<true>(y, x, alpha,
-                                                                  bv, phi)
-                  : stan::math::neg_binomial_2_log_glm_lpmf<false>(y, x, alpha,
-                                                                   bv, phi);
+    return propto ? stan::math::poisson_log_glm_lpmf<true>(y, x, alpha, bv)
+                  : stan::math::poisson_log_glm_lpmf<false>(y, x, alpha, bv);
   };
   const auto with_alpha = [&](const auto& x) {
     return alpha_len == 1 ? call(x, av(0)) : call(x, av);
@@ -185,8 +177,7 @@ static void check_glms() {
   using namespace stanli;
   const std::pair<const char*, uint16_t> glms[] = {
       {"bern glm", OP_BERNOULLI_LOGIT_GLM_LPMF},
-      {"pois glm", OP_POISSON_LOG_GLM_LPMF},
-      {"nb2 glm", OP_NEG_BINOMIAL_2_LOG_GLM_LPMF}};
+      {"pois glm", OP_POISSON_LOG_GLM_LPMF}};
   for (bool propto : {false, true}) {
     const std::string p = propto ? " propto" : "";
     for (const auto& [name, opcode] : glms)
@@ -2024,7 +2015,6 @@ int main() {
 
   check_empty_glm(OP_BERNOULLI_LOGIT_GLM_LPMF, "bernoulli_logit_glm");
   check_empty_glm(OP_POISSON_LOG_GLM_LPMF, "poisson_log_glm");
-  check_empty_glm(OP_NEG_BINOMIAL_2_LOG_GLM_LPMF, "neg_binomial_2_log_glm");
 
   test_categorical_existing_adjoint();
   test_categorical_native_scalar();
