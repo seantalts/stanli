@@ -1829,12 +1829,13 @@ static void check_ordered_probit_edges() {
     for (int i = 0; i < 7; ++i)
       expect_eq_or_both_nan("oprobit reuse grad", g_rec[i], g_first[i]);
 
+    const Executor& base_ex = ex.executor();
     std::vector<std::thread> threads;
     double tv[4] = {};
     double tg[4][7] = {};
     for (int t = 0; t < 4; ++t) {
       threads.emplace_back([&, t] {
-        Executor copy(ex.executor());
+        Executor copy(base_ex);
         load_base(copy);
         for (int iter = 0; iter < 50; ++iter) tv[t] = copy.gradient(tg[t]);
       });
