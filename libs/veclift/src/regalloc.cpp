@@ -63,14 +63,10 @@ Remat remat_inst(const Function& fn, const Inst& in, const RegInfo& ri) {
     case Op::Alloca:
       return Remat::Alloca;
     case Op::Vsplat: {
-      // x86-64 loads any splat from a literal. AArch64 builds only the
-      // constants that one instruction gives (movi, fmov): two (the scalar,
-      // then dup) would cost more than a reload from the slot.
+      // Both x86-64 and AArch64 load any constant splat in one instruction
+      // (movi/fmov immediate, or a pc-relative 128-bit literal pool load).
       if (in.a >= fn.insts.size() || !fn.is_const(in.a)) return Remat::None;
-      const uint64_t bits = fn.const_bits(in.a);
-      uint32_t imm8;
-      return !ri.a64 || bits == 0 || a64::fp_imm8(bits, &imm8) ? Remat::Splat
-                                                               : Remat::None;
+      return Remat::Splat;
     }
     case Op::Add:
       return is_int_scalar(in.type) && imm_b(fn, in, ri) ? Remat::Add

@@ -116,6 +116,28 @@ class Asm {
         w[l.first] |= (uint32_t)(d & 0x7FFFF) << 5;
       }
     }
+    // The 128-bit literal pool: each distinct splatted constant once, 16-byte
+    // aligned.
+    if (!qlits_.empty()) {
+      while (w.size() & 3) put(0);
+      std::unordered_map<uint64_t, size_t> qpool;
+      for (const auto& l : qlits_) {
+        auto ins = qpool.emplace(l.second, w.size());
+        if (ins.second) {
+          put((uint32_t)l.second);
+          put((uint32_t)(l.second >> 32));
+          put((uint32_t)l.second);
+          put((uint32_t)(l.second >> 32));
+        }
+        const size_t at = ins.first->second;
+        const int64_t d = (int64_t)at - (int64_t)l.first;
+        if (d >= (1 << 18)) {
+          far_needed = true;
+          return fail("literal pool out of range (+-1 MB)"), false;
+        }
+        w[l.first] |= (uint32_t)(d & 0x7FFFF) << 5;
+      }
+    }
     return err.empty();
   }
 
@@ -358,6 +380,22 @@ class Asm {
     lits_.push_back({w.size(), bits});
     put(0x5C000000u | (uint32_t)t);
   }
+  // q = both 64-bit lanes set to bits, loaded pc-relative from a 16-byte
+  // aligned pool appended by finish() (one instruction, no scratch register).
+  void ldr_lit_q(int t, uint64_t bits) {
+    if (far) {
+      while ((w.size() + 2) & 3) put(0xD503201Fu);  // nop: 16-byte align
+      put(0x9C000000u | 2u << 5 | (uint32_t)t);     // ldr qT, [pc + 8]
+      put(0x14000005u);                             // b over 16-byte literal
+      put((uint32_t)bits);
+      put((uint32_t)(bits >> 32));
+      put((uint32_t)bits);
+      put((uint32_t)(bits >> 32));
+      return;
+    }
+    qlits_.push_back({w.size(), bits});
+    put(0x9C000000u | (uint32_t)t);
+  }
 
   // --- scalar FP (double) -------------------------------------------------
   void fadd(int d, int n, int m) { rrr(0x1E602800u, d, n, m); }
@@ -491,7 +529,8 @@ class Asm {
   };
   std::vector<int64_t> labels_;
   std::vector<Fix> fixes_;
-  std::vector<std::pair<size_t, uint64_t>> lits_;  // ldr_lit_d: (at, bits)
+  std::vector<std::pair<size_t, uint64_t>> lits_;   // ldr_lit_d: (at, bits)
+  std::vector<std::pair<size_t, uint64_t>> qlits_;  // ldr_lit_q: (at, bits)
 };
 
 }  // namespace a64

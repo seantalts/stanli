@@ -1540,9 +1540,9 @@ void test_remat() {
       auto kind = [&](Value v) { return a.loc[v.id].kind; };
       const std::string on = std::string(" on ") + t.name();
       expect(kind(slot) == Loc::Imm, "alloca built at its uses" + on);
-      // AArch64 builds only the splats that one instruction gives.
+      // Both x86-64 and AArch64 build any constant splat in one instruction.
       expect(kind(splat) == Loc::Imm && kind(zsplat) == Loc::Imm &&
-                 (kind(isplat) == Loc::Imm) == (t.isa == Isa::X64),
+                 kind(isplat) == Loc::Imm,
              "splats of f64, zero and i64 constants built" + on);
       expect(kind(live) == Loc::Imm, "add of a live base built" + on);
       expect(kind(dead) != Loc::Imm, "add of a dead base not built" + on);

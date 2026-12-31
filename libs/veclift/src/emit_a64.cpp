@@ -135,14 +135,13 @@ class A64Emitter final : public Emitter {
       case Remat::Alloca:
         return alloca_addr(r, al_->alloca_off[v]);
       case Remat::Splat: {
-        // One instruction (remat_inst admits no other constant): movi for
-        // zero, else fmov. Otherwise the scalar, then a lane copy.
+        // One instruction: movi for zero, fmov for fp_imm8, else a pc-relative
+        // 128-bit literal load (matching x86-64's RIP-relative load).
         const uint64_t bits = fn_->const_bits(in.a);
         uint32_t imm8 = 0;
         if (bits == 0) return as_.movi_2d_zero(r);
         if (a64::fp_imm8(bits, &imm8)) return as_.fmov_2d(r, imm8);
-        fconst(r, bits);
-        return as_.dup_elem0(r, r);
+        return as_.ldr_lit_q(r, bits);
       }
       case Remat::Add: {
         // add/sub immediate, which leave the flags as they are (|k| <
