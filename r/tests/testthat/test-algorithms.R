@@ -161,24 +161,25 @@ test_that("pathfinder_model draws from a single path", {
   expect_error(pathfinder_model(model, init = c(1, -2, 0)), "pathfinder failed")
 })
 
-test_that("multi-path Pathfinder is refused", {
+test_that("multi-path Pathfinder runs without save_single_paths", {
   skip_without_runtime()
   model <- gaussian_model()
-  # Stan 2.40's multi-path service reads past the end of an array, so it is
-  # never called: more than one path is an error that says so.
-  for (paths in c(2, 4))
-    expect_error(pathfinder_model(model, num_paths = paths),
-                 "multi-path Pathfinder is not available.*num_paths = 1")
-  # the runtime refuses it too, for callers that do not come through here
+  fit1 <- pathfinder_model(model, seed = 41, num_paths = 4, draws = 100)
+  fit2 <- pathfinder_model(model, seed = 41, num_paths = 4, draws = 100)
+  expect_approximation_fit(fit1, "pathfinder", 100,
+                           c("lp_approx__", "lp__", "path__"))
+  expect_equal(fit1$values, fit2$values)
+  expect_true(all(is.finite(as.matrix(fit1$values))))
+  expect_false("single_path_draws" %in% names(formals(pathfinder_model)))
+  # zero num_psis_draws is rejected by the runtime
   opts <- list(seed = 1L, num_paths = 2L, num_draws = 100L,
-               num_psis_draws = 100L, num_elbo_draws = 25L,
+               num_psis_draws = 0L, num_elbo_draws = 25L,
                max_lbfgs_iters = 1000L, history_size = 5L, init_alpha = 0.001,
                tol_obj = 1e-12, tol_rel_obj = 1e4, tol_grad = 1e-8,
                tol_rel_grad = 1e7, tol_param = 1e-8, init_radius = 2,
                psis_resample = TRUE, calculate_lp = TRUE, refresh = 0L)
   expect_error(.Call("stanli_r_pathfinder", model$ptr, opts, numeric(0)),
-               "num_paths must be 1")
-  expect_false("single_path_draws" %in% names(formals(pathfinder_model)))
+               "num_psis_draws")
 })
 
 test_that("variational_model fits both ADVI families", {

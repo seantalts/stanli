@@ -3332,6 +3332,8 @@ int stanli_pathfinder_opts_check(const stanli_pathfinder_opts* o, char* err,
     r.chain_ids(x.chain_id, 1);
     r.at_least("num_paths", x.num_paths, 1);
     r.at_least("num_draws", x.num_draws, 1);
+    if (x.num_paths > 1 && x.psis_resample != 0 && x.calculate_lp != 0)
+      r.at_least("num_psis_draws", x.num_psis_draws, 1);
     r.at_least("num_elbo_draws", x.num_elbo_draws, 1);
     r.at_least("max_lbfgs_iters", x.max_lbfgs_iters, 1);
     lbfgs_rules(r, x);

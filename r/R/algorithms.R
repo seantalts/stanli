@@ -397,15 +397,8 @@ pathfinder_model <- function(model, seed = NULL, num_paths = 1, draws = 1000,
                              init = NULL, init_radius = 2, refresh = 0) {
   seed <- resolve_run_seed(seed)
   num_paths <- check_integer(num_paths, "num_paths", min = 1L)
-  if (num_paths != 1L)
-    stop("multi-path Pathfinder is not available in this version: Stan ",
-         "2.40's multi-path service reads past the end of an array while ",
-         "resampling. Use num_paths = 1 for single-path Pathfinder.",
-         call. = FALSE)
   # The runtime checks the ranges; its options call draws num_draws.
   draws <- check_integer(draws, "draws", min = 1L)
-  # The runtime's options keep the two multi-path fields (the resampled draw
-  # count and the resampling switch); they are filled and not read.
   opts <- list(
     seed = as.integer(seed),
     num_paths = num_paths,

@@ -2715,9 +2715,9 @@ SEXP stanli_r_pathfinder(SEXP m, SEXP optlist, SEXP inits) {
   err[0] = '\0';
   check_opts(p_pathfinder_opts_check(&o, err, sizeof err), err);
 
-  /* Zero for the options that pass the check and that the run refuses. */
+  /* Zero for the options that pass the check and overflow the draw count. */
   const int64_t cap = p_pathfinder_max_draws(&o);
-  if (cap < 1) error("num_paths must be 1");
+  if (cap < 1) error("invalid pathfinder draw count");
   const int64_t width = p_n_output_columns(mm);
   double* raw = (double*)R_alloc((size_t)(cap * width), sizeof(double));
   double* lp = (double*)R_alloc((size_t)cap, sizeof(double));

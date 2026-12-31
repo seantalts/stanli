@@ -224,13 +224,35 @@ static void test_pathfinder_single_only() {
                                  r.lp.size() == 300 && r.path.size() == 300);
 
   cfg.num_paths = 4;
-  expect("multi-path capacity is zero", pathfinder_max_draws(cfg) == 0);
+  cfg.num_psis_draws = 250;
+  cfg.psis_resample = true;
+  expect("multi-path capacity (psis)", pathfinder_max_draws(cfg) == 250);
+  const AlgorithmResult mp1 = run_pathfinder_paths(ex.executor(), host, cfg);
+  const AlgorithmResult mp2 = run_pathfinder_paths(ex.executor(), host, cfg);
+  expect("multi-path runs: " + mp1.message, mp1.return_code == 0);
+  expect("multi-path rows", mp1.rows() == 250 && mp1.n_columns == D &&
+                                mp1.lp.size() == 250 && mp1.path.size() == 250);
+  bool all_finite = true;
+  for (double v : mp1.values) all_finite = all_finite && std::isfinite(v);
+  for (double v : mp1.lp) all_finite = all_finite && std::isfinite(v);
+  expect("multi-path draws finite", all_finite);
+  expect("multi-path reproducible by seed",
+         mp1.values == mp2.values && mp1.lp == mp2.lp && mp1.path == mp2.path);
+
+  cfg.psis_resample = false;
+  expect("multi-path capacity (no psis)", pathfinder_max_draws(cfg) == 4 * 300);
+  const AlgorithmResult mp_raw = run_pathfinder_paths(ex.executor(), host, cfg);
+  expect("multi-path no-psis runs: " + mp_raw.message,
+         mp_raw.return_code == 0 && mp_raw.rows() == 4 * 300);
+
+  cfg.psis_resample = true;
+  cfg.num_psis_draws = 0;
+  expect("multi-path zero psis capacity", pathfinder_max_draws(cfg) == 0);
   const AlgorithmResult refused =
       run_pathfinder_paths(ex.executor(), host, cfg);
-  expect("multi-path is refused",
+  expect("multi-path zero psis refused",
          refused.return_code != 0 && refused.rows() == 0 &&
-             refused.message.find("multi-path Pathfinder is not available") !=
-                 std::string::npos);
+             refused.message.find("num_psis_draws") != std::string::npos);
 }
 
 // Initialization must poll for cancellation before evaluating the point,
