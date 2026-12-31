@@ -1966,6 +1966,8 @@ void test_p1a_hermitian_add_diag_symmetrize_and_print() {
     expect_true("cx_print_eval_order: real_only result after effects",
                 q3 != std::string::npos && q2 < q3);
   }
+}
+
 void test_to_vector_and_row_vector_array() {
   const std::string code = R"(
     parameters {
