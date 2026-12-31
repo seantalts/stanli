@@ -300,6 +300,7 @@ js_compiler_init <- function(engine, ctx) {
     attr(compile, "take_mir") <- function() ctx$call("__stanli_r_take_mir")
     attr(compile, "set_lookup") <- function(fn) ctx$assign("__stanli_r_lookup", fn)
   }
+  attr(compile, "engine") <- engine
   if (is.null(stanc_js_ctx$compilers)) stanc_js_ctx$compilers <- list()
   stanc_js_ctx$compilers[[engine]] <- compile
   compile
@@ -396,15 +397,45 @@ quickjs_past_limit <- function(stack_end, info = Cstack_info()) {
   !is.null(stack_end) && !is.na(used) && used > stack_end
 }
 
-# One context per engine per session: loading 3.0 MB of JavaScript takes a
-# moment and the compiler is stateless afterwards.
-js_compiler <- function(engine = NULL) {
-  if (is.null(engine)) engine <- default_js_engine()
-  cached <- stanc_js_ctx$compilers[[engine]]
-  if (!is.null(cached) && !quickjs_past_limit(attr(cached, "stack_end")))
-    return(cached)
-  js <- require_stanc_js()
+js_engine_version <- function(engine) {
+  if (!identical(engine, "V8")) return(NULL)
+  ver <- tryCatch(V8::engine_info()$version, error = function(e) NULL)
+  if (is.character(ver) && length(ver) == 1L && nzchar(ver) && !is.na(ver))
+    ver else NULL
+}
+
+js_engine_init_error <- function(engine, message) {
+  ver <- js_engine_version(engine)
+  label <- if (is.null(ver)) engine else paste0(engine, " (version ", ver, ")")
+  msg <- sub("\\.$", "", as.character(message)[1L])
+  advice <- if (identical(engine, "V8")) {
+    " Update the V8 package/system library or use QuickJSR instead."
+  } else {
+    ""
+  }
+  paste0("failed to initialize the JavaScript Stan compiler using ",
+         label, ": ", msg, ".", advice)
+}
+
+# js_of_ocaml 6.4.1 emits ES2020 optional chaining (parsed during source()) and
+# ES2022 Object.hasOwn (called at runtime, so V8 8.0-9.2 parses stanc.js without
+# error but fails later).
+js_has_object_has_own <- function(engine, ctx) {
+  expr <- 'typeof Object.hasOwn === "function"'
+  ok <- if (identical(engine, "V8")) ctx$eval(expr) else ctx$call("eval", expr)
+  isTRUE(ok) || identical(tolower(as.character(ok)), "true")
+}
+
+js_compiler_load <- function(engine, js) {
   stack_end <- NULL
+  old_stack_size <- stanc_js_ctx$stack_size[[engine]]
+  loaded <- FALSE
+  on.exit({
+    if (!loaded) {
+      if (is.null(stanc_js_ctx$stack_size)) stanc_js_ctx$stack_size <- list()
+      stanc_js_ctx$stack_size[[engine]] <- old_stack_size
+    }
+  }, add = TRUE)
   ctx <- if (identical(engine, "V8")) V8::v8() else {
     stack_size <- quickjs_stack_size()
     if (is.null(stanc_js_ctx$stack_size)) stanc_js_ctx$stack_size <- list()
@@ -416,23 +447,95 @@ js_compiler <- function(engine = NULL) {
     QuickJSR::JSContext$new(stack_size = stack_size)
   }
   ctx$source(js)
-  compile <- js_compiler_init(engine, ctx)
+  if (!js_has_object_has_own(engine, ctx)) {
+    stop("JavaScript runtime does not support Object.hasOwn (ES2022)",
+         call. = FALSE)
+  }
+  compile <- tryCatch(
+    js_compiler_init(engine, ctx),
+    error = function(e) {
+      stanc_js_ctx$compilers[[engine]] <- NULL
+      stop(e)
+    }
+  )
+  attr(compile, "engine") <- engine
   attr(compile, "mir_cache") <- mir_cache_new()
   if (!is.null(stack_end)) {
     attr(compile, "stack_end") <- stack_end
   }
   stanc_js_ctx$compilers[[engine]] <- compile
+  loaded <- TRUE
   compile
 }
 
-# `engine` is for tests; by default the first installed engine is used.
+# One context per engine per session: loading 3.0 MB of JavaScript takes a
+# moment and the compiler is stateless afterwards. When engine is NULL, walk
+# installed js_engines in preference order, remembering engines that failed
+# initialization so they are probed at most once per session.
+js_compiler <- function(engine = NULL) {
+  if (!is.null(engine)) {
+    cached <- stanc_js_ctx$compilers[[engine]]
+    if (!is.null(cached) && !quickjs_past_limit(attr(cached, "stack_end")))
+      return(cached)
+    js <- require_stanc_js()
+    return(tryCatch(
+      js_compiler_load(engine, js),
+      error = function(e)
+        stop(js_engine_init_error(engine, conditionMessage(e)), call. = FALSE)
+    ))
+  }
+  installed <- Filter(function(pkg) requireNamespace(pkg, quietly = TRUE),
+                      js_engines)
+  unusable <- stanc_js_ctx$unusable_engines
+  if (is.null(unusable)) unusable <- character()
+  candidates <- setdiff(installed, unusable)
+  if (length(candidates)) {
+    first <- candidates[[1L]]
+    cached <- stanc_js_ctx$compilers[[first]]
+    if (!is.null(cached) && !quickjs_past_limit(attr(cached, "stack_end")))
+      return(cached)
+  }
+  js <- require_stanc_js()
+  if (!length(candidates)) {
+    if (!length(installed)) default_js_engine()
+    stop("no usable JavaScript engine is available for the bundled stanc.js ",
+         "(failed earlier in this session: ",
+         paste(unusable, collapse = ", "), "). ",
+         "Update the V8 package/system library or use QuickJSR instead.",
+         call. = FALSE)
+  }
+  errors <- character()
+  for (i in seq_along(candidates)) {
+    cand <- candidates[[i]]
+    cached <- stanc_js_ctx$compilers[[cand]]
+    if (!is.null(cached) && !quickjs_past_limit(attr(cached, "stack_end")))
+      return(cached)
+    res <- tryCatch(
+      js_compiler_load(cand, js),
+      error = function(e)
+        structure(conditionMessage(e), class = "stanli_js_init_error")
+    )
+    if (!inherits(res, "stanli_js_init_error")) return(res)
+    errors <- c(errors, js_engine_init_error(cand, unclass(res)))
+    if (i < length(candidates)) {
+      stanc_js_ctx$unusable_engines <- unique(
+        c(stanc_js_ctx$unusable_engines, cand))
+    }
+  }
+  stop(paste(errors, collapse = "\n"), call. = FALSE)
+}
+
+# `engine` is for tests; by default the first installed usable engine is used.
 mir_from_js <- function(code, name = "stanli_model", include_paths = character(),
                         file = NULL, engine = NULL, model_only = FALSE) {
-  if (is.null(engine)) engine <- default_js_engine()
   # V8::v8() draws from R's random number generator to name the context.
   # Compiling a model must leave .Random.seed as it was, which
   # stanli_model(seed = NULL) checks, so both steps restore it.
   compile <- preserve_random_seed(js_compiler(engine))
+  resolved_engine <- attr(compile, "engine")
+  if (is.null(resolved_engine)) {
+    resolved_engine <- if (is.null(engine)) default_js_engine() else engine
+  }
   src_utf8 <- enc2utf8(code)
   name_utf8 <- enc2utf8(name)
   file_utf8 <- if (is.null(file)) NULL else enc2utf8(file)
@@ -457,7 +560,7 @@ mir_from_js <- function(code, name = "stanli_model", include_paths = character()
       set_lookup(lookup_fn)
       on.exit(tryCatch(set_lookup(NULL), error = function(e) NULL), add = TRUE)
       sync_lookup <- TRUE
-    } else if (identical(engine, "V8")) {
+    } else if (identical(resolved_engine, "V8")) {
       if (is.null(stanc_js_ctx$v8_lookups)) stanc_js_ctx$v8_lookups <- list()
       seq_id <- if (is.null(stanc_js_ctx$v8_lookup_seq)) 1L else
         stanc_js_ctx$v8_lookup_seq + 1L
@@ -468,7 +571,7 @@ mir_from_js <- function(code, name = "stanli_model", include_paths = character()
       sync_lookup <- TRUE
     }
   }
-  drop_compiler <- function() stanc_js_ctx$compilers[[engine]] <- NULL
+  drop_compiler <- function() stanc_js_ctx$compilers[[resolved_engine]] <- NULL
   take_mir <- attr(compile, "take_mir")
   req_fields <- list(name = name_utf8, named = !is.null(file_utf8),
                      file = if (is.null(file_utf8)) "" else file_utf8,
@@ -481,18 +584,20 @@ mir_from_js <- function(code, name = "stanli_model", include_paths = character()
     if (is.function(take_mir)) compile(as.character(request), src_utf8)
     else compile(as.character(request)),
     error = function(e)
-      fail_js_compile(conditionMessage(e), engine, drop_compiler, e)))
+      fail_js_compile(conditionMessage(e), resolved_engine, drop_compiler, e)))
   parsed <- jsonlite::fromJSON(out, simplifyVector = TRUE)
-  if (!isTRUE(parsed$ok)) fail_js_compile(parsed$error, engine, drop_compiler)
+  if (!isTRUE(parsed$ok))
+    fail_js_compile(parsed$error, resolved_engine, drop_compiler)
   mir <- if (is.function(take_mir)) {
     preserve_random_seed(tryCatch(take_mir(),
       error = function(e)
-        fail_js_compile(conditionMessage(e), engine, drop_compiler, e)))
+        fail_js_compile(conditionMessage(e), resolved_engine, drop_compiler, e)))
   } else {
     parsed$result
   }
   if (!is.character(mir) || length(mir) != 1L || is.na(mir))
-    fail_js_compile("JavaScript compiler returned no MIR", engine, drop_compiler)
+    fail_js_compile("JavaScript compiler returned no MIR", resolved_engine,
+                    drop_compiler)
   if (!is.null(cache_key))
     mir_cache_put(cache, cache_key, mir, parsed$warnings)
   warn_compiler(parsed$warnings)
