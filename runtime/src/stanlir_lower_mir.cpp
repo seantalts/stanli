@@ -10006,7 +10006,7 @@ Val Lowerer::complex_linalg(const Expr& e) {
   }
   Val out;
   out.kind = ViewKind::Vector;
-  out.set_cap_len(out_len);
+  out.set_raw_len(out_len);
   return kernel(opcode, ins, out, variant, adj_mask, std::move(idata), e.name);
 }
 
