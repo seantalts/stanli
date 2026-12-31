@@ -4,6 +4,7 @@
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/nuts.hpp>  // DrawObserver, ProgressObserver, shared with NUTS
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -28,7 +29,7 @@ struct WalnutsConfig {
   // to this many times, and the joint density may drift at most
   // max_error nats across a macro step before halving kicks in.
   int max_step_halvings = 5;
-  double max_error = 0.5;
+  double max_error = 2.0;
   // Initial macro step size; warmup's Adam optimizer adapts it.
   double init_step_size = 1.0;
   // Initialization on the unconstrained scale, same contract as
@@ -52,13 +53,26 @@ struct WalnutsConfig {
       on_stored;
 };
 
+// Per-chain WALNUTS-specific outputs alongside the 7 standard SamplerStats
+// columns: adapted diagonal inverse mass matrix, per-draw
+// {rev_fail__, max_halvings__}, and split warmup/sampling wall times.
+struct WalnutsExtraStats {
+  std::vector<double> inv_metric;
+  std::vector<std::array<double, 2>> extra_rows;
+  double warmup_seconds = 0.0;
+  double sampling_seconds = 0.0;
+};
+
 // Runs adaptive-walnuts warmup then fixed-parameter WALNUTS sampling.
 // Returns one unconstrained parameter vector per stored draw (empty when
 // `cfg.retain_draws` is false). `stats`, when non-null, receives per-draw rows
-// shaped like SamplerStats with WALNUTS's own diagnostics (see walnuts.cpp).
+// shaped like SamplerStats with WALNUTS's diagnostics (see walnuts.cpp).
+// `extra`, when non-null, receives WALNUTS-specific diagnostics, adapted
+// inverse metric, and split timing.
 std::vector<std::vector<double>> run_walnuts(
     Executor& ex, const WalnutsConfig& cfg, SamplerStats* stats = nullptr,
-    const DrawObserver& observe = {}, const ProgressObserver& progress = {});
+    const DrawObserver& observe = {}, const ProgressObserver& progress = {},
+    WalnutsExtraStats* extra = nullptr);
 
 // ---- multi-chain -----------------------------------------------------------
 
@@ -69,6 +83,7 @@ using WalnutsStoredDrawWriter = std::function<void(
 struct WalnutsChainResult {
   std::vector<std::vector<double>> draws;
   SamplerStats stats;
+  WalnutsExtraStats extra;
   double seconds = 0.0;
   bool interrupted = false;
   // Empty on success. A chain that fails records its message here and leaves

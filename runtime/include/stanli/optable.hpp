@@ -27,7 +27,6 @@ double cold_binomial_coefficient_log(double n, double k);
   X(OP_MATVEC)                        \
   X(OP_BERNOULLI_LOGIT_GLM_LPMF)      \
   X(OP_POISSON_LOG_GLM_LPMF)          \
-  X(OP_NEG_BINOMIAL_2_LOG_GLM_LPMF)   \
   X(OP_LOGIT)                         \
   X(OP_MEAN)                          \
   X(OP_SD)                            \
@@ -116,6 +115,13 @@ double cold_binomial_coefficient_log(double n, double k);
   X(OP_PROD_VEC)                      \
   X(OP_MATRIX_EXP)                    \
   X(OP_SOLVE_LYAPUNOV)                \
+  X(OP_COMPLEX_FFT)                   \
+  X(OP_COMPLEX_MDIVIDE_RIGHT)         \
+  X(OP_SOLVE_SYLVESTER)               \
+  X(OP_COMPLEX_SCHUR)                 \
+  X(OP_COMPLEX_EIGEN)                 \
+  X(OP_COMPLEX_EIGEN_SYM)             \
+  X(OP_COMPLEX_SVD)                   \
   X(OP_QUAD_FORM_SYM)                 \
   X(OP_INVERSE)                       \
   X(OP_INVERSE_SPD)                   \

@@ -24,20 +24,36 @@ test_that("sample_walnuts returns a stanli_fit with WALNUTS's columns", {
   expect_identical(dim(fit$draws), c(200L, 2L, length(model$columns)))
   expect_identical(dimnames(fit$draws)[[3L]], model$columns)
   expect_identical(model$columns, c("mu", "tau", "mu2", "z"))
-  expect_identical(dim(fit$sampler), c(200L, 2L, 2L))
-  expect_identical(dimnames(fit$sampler)[[3L]], c("lp__", "stepsize__"))
+  expected_scols <- c("lp__", "accept_stat__", "stepsize__", "treedepth__",
+                      "n_leapfrog__", "divergent__", "energy__",
+                      "rev_fail__", "max_halvings__")
+  expect_identical(dim(fit$sampler), c(200L, 2L, 9L))
+  expect_identical(dimnames(fit$sampler)[[3L]], expected_scols)
   expect_identical(dim(fit$unconstrained), c(200L, 2L, 2L))
   expect_identical(fit$chains, 2L)
   expect_identical(fit$samples, 200L)
   expect_identical(fit$warmup, 300L)
-  expect_identical(fit$max_error, 0.5)
+  expect_identical(fit$max_error, 2)
+  expect_identical(fit$metric, "diag_e")
+  expect_length(fit$inv_metric, 2L)
+  expect_true(all(vapply(fit$inv_metric, function(m) length(m) == 2L && all(is.finite(m) & m > 0), logical(1))))
   expect_null(fit$chain_seeds)
   expect_identical(fit$chain_id, 1L)
   step <- fit$sampler[, , "stepsize__"]
   expect_true(all(step > 0))
   expect_identical(apply(step, 2L, function(s) length(unique(s))), c(1L, 1L))
+  expect_true(all(fit$sampler[, , "accept_stat__"] >= 0 & fit$sampler[, , "accept_stat__"] <= 1))
+  expect_true(all(fit$sampler[, , "treedepth__"] >= 0 & fit$sampler[, , "treedepth__"] <= 10))
+  expect_true(all(fit$sampler[, , "n_leapfrog__"] >= 1))
+  expect_true(all(fit$sampler[, , "divergent__"] %in% c(0, 1)))
+  expect_true(all(is.finite(fit$sampler[, , "energy__"])))
+  expect_true(all(fit$sampler[, , "rev_fail__"] %in% c(0, 1)))
+  expect_true(all(fit$sampler[, , "max_halvings__"] >= 0 & fit$sampler[, , "max_halvings__"] <= 5))
   expect_true(all(is.finite(fit$draws)))
+  expect_length(fit$report$warmup_seconds, 2L)
   expect_length(fit$report$sampling_seconds, 2L)
+  expect_true(all(is.finite(fit$report$warmup_seconds) & fit$report$warmup_seconds >= 0))
+  expect_true(all(is.finite(fit$report$sampling_seconds) & fit$report$sampling_seconds >= 0))
 
   kept <- walnuts_fit(model, pars = c("mu", "mu2"))
   expect_identical(dimnames(kept$draws)[[3L]], c("mu", "mu2"))
@@ -136,12 +152,21 @@ test_that("sample_walnuts takes init and init_radius", {
   expect_error(walnuts_fit(model, chain_id = 0), "chain_id")
 })
 
-test_that("sample_walnuts fits refuse NUTS-only operations", {
+test_that("sample_walnuts fits support diagnose and nuts_params but refuse sample_more", {
   skip_without_runtime()
   fit <- walnuts_fit()
   expect_error(sample_more(fit), "sample_more\\(\\) needs a NUTS fit.*walnuts")
-  expect_error(stanli_diagnose(fit), "needs a NUTS fit.*walnuts")
-  expect_error(stanli:::nuts_params.stanli_fit(fit), "needs a NUTS fit.*walnuts")
+  diag <- stanli_diagnose(fit)
+  expect_s3_class(diag, "stanli_diagnose")
+  expect_match(diag, "reversibility failure")
+  # High rev_fail__ rate triggers a hint to raise max_error.
+  noisy <- fit
+  noisy$sampler[, , "rev_fail__"] <- 1
+  noisy_diag <- stanli_diagnose(noisy)
+  expect_match(noisy_diag, "Consider increasing max_error \\(currently 2\\)")
+  np <- stanli:::nuts_params.stanli_fit(fit)
+  expect_true(all(c("rev_fail__", "max_halvings__", "divergent__", "energy__") %in%
+                  unique(np$Parameter)))
 })
 
 test_that("sample_walnuts uses Pathfinder starts with the requested seed and chain id", {
@@ -225,17 +250,25 @@ test_that("sample_walnuts fits convert to draws and cmdstanr-style objects", {
   expect_identical(posterior::variables(d), fit$columns)
   expect_identical(unname(posterior::niterations(d)), 200L)
   expect_identical(unname(posterior::nchains(d)), 2L)
-  expect_identical(posterior::variables(posterior::as_draws_array(fit, include_sampler = TRUE)),
-                   c("lp__", "stepsize__", fit$columns))
+  expect_identical(
+    posterior::variables(posterior::as_draws_array(fit, include_sampler = TRUE)),
+    c("lp__", "accept_stat__", "stepsize__", "treedepth__", "n_leapfrog__",
+      "divergent__", "energy__", "rev_fail__", "max_halvings__", fit$columns)
+  )
 
   cs <- as_cstanfit(fit)
   expect_identical(posterior::variables(cs$draws()), c("lp__", fit$columns))
   expect_identical(cs$summary("mu")$variable, "mu")
   expect_identical(cs$metadata()$engine, "walnuts")
-  expect_identical(cs$metadata()$sampler_diagnostics, character(0))
-  expect_identical(dim(cs$sampler_diagnostics())[3L], 0L)
-  expect_identical(cs$metadata()$metric, NA_character_)
-  expect_error(cs$inv_metric(), "sample_walnuts\\(\\).*no Stan inverse metric")
+  expected_diags <- sort(c("accept_stat__", "treedepth__", "stepsize__",
+                           "divergent__", "n_leapfrog__", "energy__",
+                           "rev_fail__", "max_halvings__"), method = "radix")
+  expect_identical(cs$metadata()$sampler_diagnostics, expected_diags)
+  expect_identical(dim(cs$sampler_diagnostics())[3L], 8L)
+  expect_identical(cs$metadata()$metric, "diag_e")
+  im <- cs$inv_metric()
+  expect_length(im, 2L)
+  expect_identical(dim(im[[1L]]), c(2L, 2L))
 })
 
 test_that("sample_walnuts fits convert to stanfit", {

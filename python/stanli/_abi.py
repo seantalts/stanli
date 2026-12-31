@@ -108,6 +108,10 @@ class stanli_walnuts_opts(ctypes.Structure):
     """Mirrors stanli_walnuts_opts in stanli/capi.h."""
 
 
+class stanli_walnuts_outputs(ctypes.Structure):
+    """Mirrors stanli_walnuts_outputs in stanli/capi.h."""
+
+
 class stanli_pathfinder_init_opts(ctypes.Structure):
     """Mirrors stanli_pathfinder_init_opts in stanli/capi.h."""
 
@@ -324,6 +328,14 @@ stanli_walnuts_opts._fields_ = [
     ("refresh", ctypes.c_int),
 ]
 
+stanli_walnuts_outputs._fields_ = [
+    ("struct_size", ctypes.c_size_t),
+    ("inv_metric", ctypes.POINTER(ctypes.c_double)),
+    ("warmup_seconds", ctypes.POINTER(ctypes.c_double)),
+    ("sampling_seconds", ctypes.POINTER(ctypes.c_double)),
+    ("walnuts_stats", ctypes.POINTER(ctypes.c_double)),
+]
+
 stanli_pathfinder_init_opts._fields_ = [
     ("struct_size", ctypes.c_size_t),
     ("num_iterations", ctypes.c_int),
@@ -426,6 +438,7 @@ STRUCTS = {
     "stanli_model_threading_info": stanli_model_threading_info,
     "stanli_optimize_opts": stanli_optimize_opts,
     "stanli_walnuts_opts": stanli_walnuts_opts,
+    "stanli_walnuts_outputs": stanli_walnuts_outputs,
     "stanli_pathfinder_init_opts": stanli_pathfinder_init_opts,
     "stanli_fixed_param_opts": stanli_fixed_param_opts,
     "stanli_laplace_opts": stanli_laplace_opts,
@@ -703,6 +716,16 @@ PROTOTYPES = {
         ctypes.c_void_p, ctypes.POINTER(stanli_walnuts_opts),
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(stanli_run_callbacks), ctypes.c_char_p, ctypes.c_size_t,
+    ]),
+    "stanli_walnuts_outputs_init": (None, [
+        ctypes.POINTER(stanli_walnuts_outputs),
+    ]),
+    "stanli_sample_walnuts_ex": (ctypes.c_int, [
+        ctypes.c_void_p, ctypes.POINTER(stanli_walnuts_opts),
+        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(stanli_walnuts_outputs),
         ctypes.POINTER(stanli_run_callbacks), ctypes.c_char_p, ctypes.c_size_t,
     ]),
     "stanli_pathfinder_init_opts_init": (None, [

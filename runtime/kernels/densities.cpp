@@ -63,10 +63,6 @@ void register_density_kernels() {
                   nullptr, backward_reads_none};
   pois_glm.derivative_mechanism = "closed form";
   register_kernel(OP_POISSON_LOG_GLM_LPMF, pois_glm);
-  Kernel nb2_glm{neg_binomial_2_log_glm_fwd, density_bwd<4>, density_scratch<4>,
-                 nullptr, backward_reads_none};
-  nb2_glm.derivative_mechanism = "closed form";
-  register_kernel(OP_NEG_BINOMIAL_2_LOG_GLM_LPMF, nb2_glm);
   // normal_id_glm's scratch leaves out the partials of a data y or X, so it
   // has its own scratch size and backward.
   Kernel normal_glm{normal_id_glm_fwd, normal_id_glm_bwd, normal_id_glm_scratch,

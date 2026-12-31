@@ -401,11 +401,11 @@ def one(model, cs, pdb, work, cases, check_bin, cxx="clang++"):
     return (model, entry, result, lines)
 
 
-def record_local(model, stan, dj, exe, strict):
+def record_local(model, stan, dj, exe, strict, allow_rejects=False):
     """One local corpus entry, from CmdStan alone."""
     points = {}
     for point in POINTS:
-        _, ref_status = check_status.run_check(
+        proc, ref_status = check_status.run_check(
             [str(exe), str(dj), "--point", str(point)], timeout=600)
         ref = ref_status.point_lp_grad(point)
         wa = _wa_csv_pair(ref_status.point_wa(point))
@@ -414,7 +414,25 @@ def record_local(model, stan, dj, exe, strict):
                 model, point, ref, wa)}
             continue
         if not accepted(ref):
-            raise ValueError(f"CmdStan rejects {model} at point {point}")
+            if not allow_rejects:
+                raise ValueError(f"CmdStan rejects {model} at point {point}")
+            if proc.returncode != 0 or ref_status.torn:
+                raise RuntimeError(
+                    f"CmdStan driver failed for {model} at point {point}: "
+                    f"rc={proc.returncode} torn={ref_status.torn}")
+            rec = ref_status.points.get(point)
+            raw_err = rec.get("error") if isinstance(rec, dict) else None
+            err_cls = raw_err.strip() if isinstance(raw_err, str) else ""
+            if not isinstance(rec, dict) or rec.get("ok") is not False or not err_cls:
+                raise RuntimeError(
+                    f"CmdStan rejection missing explicit error class for {model} "
+                    f"at point {point}: {rec!r}")
+            msg = str(rec.get("message", "")).replace(str(REPO) + "/", "")
+            points[str(point)] = {
+                "error": err_cls,
+                "message": msg,
+            }
+            continue
         points[str(point)] = {"values": list(ref)}
         if wa:
             points[str(point)]["wa"] = {"names": wa[0], "values": wa[1]}
@@ -452,7 +470,8 @@ def record_corpus(cs, name, wanted, everything, work, jobs, cxx):
         exe, why = build_ref(cs, work, model, source, cxx)
         if exe is None:
             raise SystemExit(f"BUILD_FAIL {model}: {why}")
-        entry = record_local(model, source, data, exe, corpus.strict)
+        entry = record_local(model, source, data, exe, corpus.strict,
+                             allow_rejects=corpus.allow_rejects)
         print(f"recorded {model}", flush=True)
         return model, entry
 

@@ -824,6 +824,10 @@ jobs:
           [ -d /tmp/wheeltest ] || python3 -m venv /tmp/wheeltest
           /tmp/wheeltest/bin/pip install dist/*.whl
           /tmp/wheeltest/bin/python tests/test_python.py
+          STANLI_REQUIRE_E2E_BINDINGS=1 /tmp/wheeltest/bin/python \
+            tests/test_dyn_e2e_bindings.py \
+            --stanli-check build-rel/stanli_check \
+            --stanli-run build-rel/stanli_run
           # The BridgeStan transport: the manifest embedded in the data
           # argument, two models through the one dlopen'd runtime library.
           /tmp/wheeltest/bin/python tests/test_bridgestan_embed.py
@@ -1268,6 +1272,10 @@ jobs:
           python3 -m venv /tmp/wheeltest
           /tmp/wheeltest/bin/pip install dist/*.whl
           /tmp/wheeltest/bin/python tests/test_python.py
+          STANLI_REQUIRE_E2E_BINDINGS=1 /tmp/wheeltest/bin/python \
+            tests/test_dyn_e2e_bindings.py \
+            --stanli-check build-rel/stanli_check \
+            --stanli-run build-rel/stanli_run
           /tmp/wheeltest/bin/python tests/test_bridgestan_embed.py
           /tmp/wheeltest/bin/python tests/test_wheel_jit.py
           (
@@ -2408,6 +2416,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           wheeltest\Scripts\python tests\test_python.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:STANLI_REQUIRE_E2E_BINDINGS = "1"
+          wheeltest\Scripts\python tests\test_dyn_e2e_bindings.py --stanli-check build-rel\stanli_check.exe --stanli-run build-rel\stanli_run.exe
+          $dynRc = $LASTEXITCODE
+          Remove-Item Env:STANLI_REQUIRE_E2E_BINDINGS
+          if ($dynRc -ne 0) { exit $dynRc }
           wheeltest\Scripts\python tests\test_bridgestan_embed.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # The wheel runs generated code, not only the interpreter.

@@ -3600,13 +3600,20 @@ def test_pathfinder_single_path_and_options():
     assert np.all(np.isnan(fit_nolp["lp__"][10:]))
     assert np.all(np.isfinite(fit_nolp["lp_approx__"]))
 
-    # Multi-path Pathfinder is refused cleanly with ValueError.
-    try:
-        model.pathfinder(seed=202, num_paths=4, draws=100)
-    except ValueError as e:
-        assert "multi-path" in str(e).lower()
-    else:
-        raise AssertionError("num_paths=4 was accepted")
+    # Multi-path Pathfinder runs without save_single_paths, reproducible by seed.
+    mp1 = model.pathfinder(seed=202, num_paths=4, draws=100)
+    mp2 = model.pathfinder(seed=202, num_paths=4, draws=100)
+    assert mp1["mu"].shape[0] == 100
+    assert np.all(np.isfinite(mp1["mu"]))
+    assert np.all(np.isfinite(mp1["lp__"]))
+    assert np.array_equal(mp1["mu"], mp2["mu"])
+    assert np.array_equal(mp1["lp__"], mp2["lp__"])
+    # calculate_lp=False with num_paths > 1 skips PSIS resampling and emits
+    # num_paths * draws rows.
+    mp_nolp = model.pathfinder(seed=202, num_paths=2, draws=20,
+                               num_elbo_draws=5, calculate_lp=False)
+    assert mp_nolp["mu"].shape[0] == 2 * 20
+    assert np.all(np.isfinite(mp_nolp["lp_approx__"]))
 
 
 def test_variational_meanfield_and_fullrank():

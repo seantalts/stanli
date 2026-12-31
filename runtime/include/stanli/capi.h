@@ -1051,7 +1051,7 @@ int stanli_constrain(stanli_model* m, const double* q, double* out);
 /* WALNUTS (within-orbit adaptive step-length NUTS, arXiv:2506.18746)
  * multi-chain sampler. Call stanli_walnuts_opts_init before setting fields:
  * seed 1, chains 1, chain_id 1, warmup 1000, samples 1000, max_error 0
- * (runtime default 0.5), init_radius 2, random starts, 1 thread, refresh 0.
+ * (runtime default 2.0), init_radius 2, random starts, 1 thread, refresh 0.
  *
  * `draws`, `stats`, and `values` are chain-major and each may be null.
  * `chain_seconds`, when non-null, receives `opts->chains` per-chain wall
@@ -1073,7 +1073,7 @@ typedef struct {
   int chain_id; /* id of the first chain; chain c uses chain_id + c */
   int warmup;
   int samples;
-  double max_error;   /* <= 0 uses the runtime default (0.5) */
+  double max_error;   /* <= 0 uses the runtime default (2.0) */
   double init_radius; /* uniform(-r, r) on the unconstrained scale */
   const double* init; /* chains * n_unconstrained, or null for random starts */
   int num_threads;    /* honoured only when stanli_thread_safe(); default 1 */
@@ -1085,6 +1085,24 @@ int stanli_sample_walnuts(stanli_model* m, const stanli_walnuts_opts* opts,
                           double* chain_seconds,
                           const stanli_run_callbacks* callbacks, char* err,
                           size_t err_len);
+
+/* Optional WALNUTS outputs passed via stanli_sample_walnuts_ex(), kept in a
+ * separate sized struct so stanli_walnuts_opts and stanli_walnuts_opts_init()
+ * remain frozen at their legacy ABI size and layout. */
+typedef struct {
+  size_t struct_size;
+  double* inv_metric;       /* chains * n_unconstrained diagonal, or null */
+  double* warmup_seconds;   /* chains, or null */
+  double* sampling_seconds; /* chains, or null */
+  double* walnuts_stats; /* chains * samples * 2: rev_fail__, max_halvings__ */
+} stanli_walnuts_outputs;
+void stanli_walnuts_outputs_init(stanli_walnuts_outputs* o);
+int stanli_sample_walnuts_ex(stanli_model* m, const stanli_walnuts_opts* opts,
+                             double* draws, double* stats, double* values,
+                             double* chain_seconds,
+                             const stanli_walnuts_outputs* outputs,
+                             const stanli_run_callbacks* callbacks, char* err,
+                             size_t err_len);
 
 /* Options for single-path Pathfinder initialization of NUTS/WALNUTS chains.
  * Defaults come from stanli::PathfinderConfig (1000, 25, 5, 2.0). */
@@ -1191,14 +1209,14 @@ int stanli_laplace_sample(stanli_model* m, const stanli_laplace_opts* opts,
                           const stanli_run_callbacks* callbacks, char* err,
                           size_t err_len);
 
-/* Single-path Pathfinder with constrained rows. */
+/* Single-path and multi-path Pathfinder with constrained rows. */
 typedef struct {
   size_t struct_size;
   uint32_t seed;
   int chain_id;
-  int num_paths;      /* must be 1 */
-  int num_draws;      /* draws taken from the approximation */
-  int num_psis_draws; /* unused: multi-path only */
+  int num_paths;      /* >= 1 */
+  int num_draws;      /* draws taken from each path's approximation */
+  int num_psis_draws; /* resampled draws when num_paths > 1 and psis_resample */
   int num_elbo_draws;
   int max_lbfgs_iters;
   int history_size;
@@ -1210,7 +1228,7 @@ typedef struct {
   double tol_param;
   double init_radius;
   const double* inits; /* n_unconstrained, or null */
-  int psis_resample;   /* unused: multi-path only */
+  int psis_resample;   /* multi-path PSIS resampling toggle */
   int calculate_lp;    /* 0 leaves lp as NaN beyond the first
                         * num_elbo_draws draws, which Stan has scored */
   int refresh;

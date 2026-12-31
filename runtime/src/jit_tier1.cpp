@@ -225,6 +225,11 @@ struct VecKit {
     return me(use_fma).pow_fast(x, y, out_ok, kConstTag);
   }
   Value exp_tab_v(Value x) { return me(use_fma).exp_tab(x, kConstTag); }
+  Value exp_tab_no_tail_v(Value x) {
+    const Value tab_ptr = b.ci64(static_cast<int64_t>(
+        reinterpret_cast<uintptr_t>(mj::math_tables::kExpTab)));
+    return me(use_fma).exp_tab_no_tail(x, tab_ptr, kConstTag);
+  }
   Value exp_tab(Value x) { return exp_tab_v(x); }
   void exp_tab_parts(Value x, Value& out_s, Value& out_p) {
     const Value tab_ptr = b.ci64(static_cast<int64_t>(
@@ -925,7 +930,7 @@ Value ok_logit(Builder& b, Value x) {
 bool build_block_exp(const Target& t, mj::OwnedExecMem& m) {
   return build_unary_simple(
       t, m, bm::kBlockMathUseFma, false, 0.0, ok_exp_abs,
-      [](VecKit& v, Value x) { return v.exp_normal_v(x); },
+      [](VecKit& v, Value x) { return v.exp_tab_no_tail_v(x); },
       reinterpret_cast<const void*>(&cold_exp));
 }
 bool build_block_log(const Target& t, mj::OwnedExecMem& m) {

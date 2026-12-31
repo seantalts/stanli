@@ -29,21 +29,24 @@
 #' The result is a `stanli_fit`, so [summary.stanli_fit()],
 #' `posterior::as_draws_array()`, `rstantools::log_lik()`, [as_stanfit()], and
 #' [as_cstanfit()] work on it.
-#' The runtime reports less about a WALNUTS run than about a NUTS run:
-#' * `fit$sampler` holds `lp__`, the log density at each draw, the same
-#'   quantity as in [sample_model()], and `stepsize__`, the macro step size
-#'   that warmup adapted. WALNUTS halves that step within a trajectory, so a
-#'   transition can use smaller steps. There are no divergences, tree depths,
-#'   leapfrog counts, energies or acceptance statistics.
-#' * The adapted metric is not reported, so `fit$inv_metric` is `NULL` and
-#'   `as_cstanfit(fit)$inv_metric()` is an error.
+#' Compared with a NUTS run:
+#' * `fit$sampler` holds the 7 standard columns (`lp__`, `accept_stat__`,
+#'   `stepsize__`, `treedepth__`, `n_leapfrog__`, `divergent__`, `energy__`)
+#'   plus two WALNUTS-specific columns: `rev_fail__` (1 when a reversibility
+#'   check cut the trajectory short) and `max_halvings__` (peak step-halving
+#'   depth in `0..5` during the transition). `divergent__` marks a true
+#'   integrator failure (exhausting `max_step_halvings` with energy error above
+#'   `max_error`), separate from `rev_fail__`.
+#' * `fit$metric` is `"diag_e"` and `fit$inv_metric` holds each chain's adapted
+#'   diagonal inverse mass matrix, so `as_cstanfit(fit)$inv_metric()` works.
 #' * The maximum tree depth is 10 and a macro step can be halved at most 5
 #'   times. Neither can be changed.
 #' * There is no thinning and no saved warmup.
-#' * `report$warmup_seconds` is `NA`, and `report$sampling_seconds` is the
-#'   wall time of each chain, warmup included.
-#' * [sample_more()], [stanli_diagnose()], and `nuts_params()` need a NUTS fit
-#'   and refuse this one.
+#' * `report$warmup_seconds` and `report$sampling_seconds` report per-chain
+#'   wall times for each phase.
+#' * [stanli_diagnose()] and `nuts_params()` work on WALNUTS fits;
+#'   [stanli_diagnose()] also flags a high `rev_fail__` rate with a hint to
+#'   raise `max_error`. [sample_more()] still requires a NUTS fit.
 #'
 #' Transformed data that draws random numbers uses `seed`, as it does in
 #' [sample_model()], and the fit's `model` is the model built under it.
@@ -53,8 +56,9 @@
 #'   from R's RNG; an explicit integer leaves `.Random.seed` untouched),
 #'   warmup iterations and post-warmup draws per chain.
 #' @param max_error The largest change in the Hamiltonian allowed across one
-#'   macro step before WALNUTS halves the step. Smaller values take smaller
-#'   steps where the posterior is hard.
+#'   macro step before WALNUTS halves the step (default `2`). Smaller values
+#'   halve more aggressively and increase reversibility-check failures; low ESS
+#'   or a high `rev_fail__` rate calls for a *larger* `max_error`.
 #' @param init Optional starting point on the unconstrained scale: one vector
 #'   for every chain, or a matrix with one row per chain, as in
 #'   [sample_model()]. See [unconstrain()].
@@ -85,11 +89,13 @@
 #'   a time limit from setTimeLimit(), stops it the same way and is then
 #'   raised as that error.
 #' @return An object of class `stanli_fit` with `algorithm` and
-#'   `sampler_backend` set to `"walnuts"`, `max_error` recording the setting
-#'   and `step_size` the adapted macro step size of each chain.
+#'   `sampler_backend` set to `"walnuts"`, `metric = "diag_e"`, `inv_metric`
+#'   holding each chain's adapted diagonal inverse mass matrix, `max_error`
+#'   recording the setting, and `step_size` the adapted macro step size of each
+#'   chain.
 #' @export
 sample_walnuts <- function(model, chains = 4, seed = NULL, warmup = 1000,
-                           samples = 1000, max_error = 0.5, init = NULL,
+                           samples = 1000, max_error = 2, init = NULL,
                            init_radius = 2, chain_id = 1L, refresh = 100,
                            pathfinder_init = NULL, pars = NULL,
                            include = TRUE, parallel_chains = NULL, ...) {
@@ -131,15 +137,19 @@ sample_walnuts <- function(model, chains = 4, seed = NULL, warmup = 1000,
                starts, selection$indices)
   algorithm_interrupt(res, "sampling")
   dimnames(res$draws) <- list(NULL, NULL, selection$columns)
-  dimnames(res$sampler) <- list(NULL, NULL, c("lp__", "stepsize__"))
+  sc <- .Call("stanli_r_sampler_columns")
+  dimnames(res$sampler) <- list(NULL, NULL,
+                                c(sc, "rev_fail__", "max_halvings__"))
   fit <- new_stanli_fit(
     draws = res$draws, sampler = res$sampler, unconstrained = res$unconstrained,
     columns = selection$columns, model = model, seed = seed,
-    report = list(warmup_seconds = rep(NA_real_, chains),
-                  sampling_seconds = res$seconds),
+    report = list(warmup_seconds = res$warmup_seconds,
+                  sampling_seconds = res$sampling_seconds),
     warmup = warmup, samples = samples, thin = 1L, chains = chains,
     algorithm = "walnuts", sampler_backend = "walnuts", chain_id = chain_id,
-    max_depth = 10L, max_error = max_error,
+    max_depth = 10L, max_error = max_error, metric = "diag_e",
+    inv_metric = split_inv_metric(res$inv_metric, "diag_e", chains,
+                                  model$n_unconstrained),
     step_size = res$sampler[samples, , "stepsize__"])
   if (!is.null(selection$schema)) fit$variable_schema <- selection$schema
   fit

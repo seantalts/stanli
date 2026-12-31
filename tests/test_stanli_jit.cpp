@@ -1954,6 +1954,61 @@ void test_inline_extremum_and_pow_pb() {
 
 }  // namespace
 
+// Regression: emit_unary_chunk_fast() must not read an uninitialized p.iv bank
+// tile when a 64-lane block loop evaluates exp(iv) directly on the loop index.
+void test_exp_of_iv_block_loop() {
+  auto M = make([&](Builder& b) {
+    const ValueId scale = b.param(Type::scalar());
+    b.for_loop(b.constant_i32(1), b.constant_i32(64), {},
+               [&](ValueId iv, const std::vector<ValueId>&) {
+                 const ValueId fiv = b.cast(CastOp::ToF64, iv);
+                 const ValueId e = b.unary(UnaryOp::Exp, fiv);
+                 b.target_add(b.binary(BinaryOp::Mul, e, scale));
+                 return std::vector<ValueId>{};
+               });
+  });
+  const OpId for_oi = M->m.region(M->m.functions[M->lp].body).ops.back();
+  M->m.or_op_law(for_oi, kForBlock);
+  layout_values(M->m);
+  expect_true("exp(iv) block loop is block-planner eligible",
+              plan_block_loop(M->m, M->m.functions[M->lp],
+                              M->m.op(for_oi).first_region, nullptr));
+  M->ad.fwd_fn = M->lp;
+
+  const auto code = compile(*M, "exp(iv) block loop");
+  expect_true("exp(iv) block loop compiles: " + code->fallback(),
+              code->compiled());
+  if (!code->compiled()) return;
+  expect_true("exp(iv) block loop runs native", code->runs_native(M->lp));
+
+  auto run_lp = [&](const std::shared_ptr<const JitRunner>& jit, double* out) {
+    SiteStorage storage(M->m);
+    EvalState eval;
+    IrFrame f;
+    std::vector<double> vals((size_t)M->m.n_vals, 0.0);
+    prefill_frame(M->m, vals);
+    f.vals = vals.data();
+    f.n_vals = M->m.n_vals;
+    storage.bind(M->m, f, eval);
+    JitRunner::bind_sites(M->m, f);
+    const ValueId p = M->m.functions[M->lp].params[0];
+    vals[(size_t)M->m.val_offset[p.v]] = 1e-28;
+    const int rc = jit ? jit->run(M->m, M->lp, f) : interpret(M->m, M->lp, f);
+    *out = f.lp;
+    return rc;
+  };
+  double ilp = 0.0, jlp = 0.0;
+  const int irc = run_lp(nullptr, &ilp);
+  const int jrc = run_lp(code, &jlp);
+  expect_true("exp(iv) block loop rc == 0", irc == 0 && jrc == 0);
+  double ref = 0.0;
+  for (int i = 1; i <= 64; ++i) ref += std::exp((double)i) * 1e-28;
+  expect_true("exp(iv) block loop interp matches ref",
+              std::fabs(ilp - ref) <= 1e-12 * std::fabs(ref));
+  expect_true("exp(iv) block loop jit matches ref",
+              std::fabs(jlp - ref) <= 1e-12 * std::fabs(ref));
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"available", test_available},
@@ -1982,6 +2037,7 @@ int main() {
       {"cold_messages_and_errors", test_cold_messages_and_errors},
       {"inline_unary_pullback_edges", test_inline_unary_pullback_edges},
       {"inline_extremum_and_pow_pb", test_inline_extremum_and_pow_pb},
+      {"exp_of_iv_block_loop", test_exp_of_iv_block_loop},
   };
   for (const auto& c : cases) {
     const int before = failures;

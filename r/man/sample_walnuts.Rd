@@ -10,7 +10,7 @@ sample_walnuts(
   seed = NULL,
   warmup = 1000,
   samples = 1000,
-  max_error = 0.5,
+  max_error = 2,
   init = NULL,
   init_radius = 2,
   chain_id = 1L,
@@ -30,8 +30,9 @@ from R's RNG; an explicit integer leaves \code{.Random.seed} untouched),
 warmup iterations and post-warmup draws per chain.}
 
 \item{max_error}{The largest change in the Hamiltonian allowed across one
-macro step before WALNUTS halves the step. Smaller values take smaller
-steps where the posterior is hard.}
+macro step before WALNUTS halves the step (default \code{2}). Smaller values
+halve more aggressively and increase reversibility-check failures; low ESS
+or a high \code{rev_fail__} rate calls for a \emph{larger} \code{max_error}.}
 
 \item{init}{Optional starting point on the unconstrained scale: one vector
 for every chain, or a matrix with one row per chain, as in
@@ -61,15 +62,17 @@ resampling.}
 \code{pars}.}
 
 \item{parallel_chains}{Chains to run at once. Defaults to all of them
-(capped at 2 under \code{_R_CHECK_LIMIT_CORES_}), as in \code{\link[=sample_model]{sample_model()}}.}
+(capped at 2 under \verb{_R_CHECK_LIMIT_CORES_}), as in \code{\link[=sample_model]{sample_model()}}.}
 
 \item{...}{Not used. Options that WALNUTS lacks, such as \code{thin} or
 \code{delta}, are an error.}
 }
 \value{
 An object of class \code{stanli_fit} with \code{algorithm} and
-\code{sampler_backend} set to \code{"walnuts"}, \code{max_error} recording the setting
-and \code{step_size} the adapted macro step size of each chain.
+\code{sampler_backend} set to \code{"walnuts"}, \code{metric = "diag_e"}, \code{inv_metric}
+holding each chain's adapted diagonal inverse mass matrix, \code{max_error}
+recording the setting, and \code{step_size} the adapted macro step size of each
+chain.
 }
 \description{
 Runs WALNUTS, the within-orbit adaptive step-length No-U-Turn sampler
@@ -82,7 +85,7 @@ stays the default sampler.
 }
 \details{
 Chains run in parallel by default (\code{parallel_chains = NULL} runs up to
-\code{chains} chains concurrently, capped at 2 under \code{_R_CHECK_LIMIT_CORES_}),
+\code{chains} chains concurrently, capped at 2 under \verb{_R_CHECK_LIMIT_CORES_}),
 using the same thread pool as \code{\link[=sample_model]{sample_model()}}. Draws are bitwise identical
 across values of \code{parallel_chains} for a fixed \code{seed}. Each chain uses the
 model's \code{threads_per_chain}.
@@ -102,22 +105,25 @@ NUTS shares that stream with the sampler.
 The result is a \code{stanli_fit}, so \code{\link[=summary.stanli_fit]{summary.stanli_fit()}},
 \code{posterior::as_draws_array()}, \code{rstantools::log_lik()}, \code{\link[=as_stanfit]{as_stanfit()}}, and
 \code{\link[=as_cstanfit]{as_cstanfit()}} work on it.
-The runtime reports less about a WALNUTS run than about a NUTS run:
+Compared with a NUTS run:
 \itemize{
-\item \code{fit$sampler} holds \code{lp__}, the log density at each draw, the same
-quantity as in \code{\link[=sample_model]{sample_model()}}, and \code{stepsize__}, the macro step size
-that warmup adapted. WALNUTS halves that step within a trajectory, so a
-transition can use smaller steps. There are no divergences, tree depths,
-leapfrog counts, energies or acceptance statistics.
-\item The adapted metric is not reported, so \code{fit$inv_metric} is \code{NULL} and
-\code{as_cstanfit(fit)$inv_metric()} is an error.
+\item \code{fit$sampler} holds the 7 standard columns (\code{lp__}, \code{accept_stat__},
+\code{stepsize__}, \code{treedepth__}, \code{n_leapfrog__}, \code{divergent__}, \code{energy__})
+plus two WALNUTS-specific columns: \code{rev_fail__} (1 when a reversibility
+check cut the trajectory short) and \code{max_halvings__} (peak step-halving
+depth in \verb{0..5} during the transition). \code{divergent__} marks a true
+integrator failure (exhausting \code{max_step_halvings} with energy error above
+\code{max_error}), separate from \code{rev_fail__}.
+\item \code{fit$metric} is \code{"diag_e"} and \code{fit$inv_metric} holds each chain's adapted
+diagonal inverse mass matrix, so \code{as_cstanfit(fit)$inv_metric()} works.
 \item The maximum tree depth is 10 and a macro step can be halved at most 5
 times. Neither can be changed.
 \item There is no thinning and no saved warmup.
-\item \code{report$warmup_seconds} is \code{NA}, and \code{report$sampling_seconds} is the
-wall time of each chain, warmup included.
-\item \code{\link[=sample_more]{sample_more()}}, \code{\link[=stanli_diagnose]{stanli_diagnose()}}, and \code{nuts_params()} need a NUTS fit
-and refuse this one.
+\item \code{report$warmup_seconds} and \code{report$sampling_seconds} report per-chain
+wall times for each phase.
+\item \code{\link[=stanli_diagnose]{stanli_diagnose()}} and \code{nuts_params()} work on WALNUTS fits;
+\code{\link[=stanli_diagnose]{stanli_diagnose()}} also flags a high \code{rev_fail__} rate with a hint to
+raise \code{max_error}. \code{\link[=sample_more]{sample_more()}} still requires a NUTS fit.
 }
 
 Transformed data that draws random numbers uses \code{seed}, as it does in

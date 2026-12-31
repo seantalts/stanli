@@ -51,7 +51,7 @@ set `STANLI_RUNTIME` to that library's path before loading `stanli`.
   `tidybayes`, and adapters for `rstan`, `brms`, `rmsb`, and `cmdstanr` code
   ([adapters](#fit-adapters)).
 - **A standard library written in Stan:** distributions live in readable
-  `.stanfunctions` files (<!--gen:stdlib_files-->142<!--/gen--> files), and models can use the `@vjp`, `@grad`,
+  `.stanfunctions` files (<!--gen:stdlib_files-->143<!--/gen--> files), and models can use the `@vjp`, `@grad`,
   and `@vectorize`
   [language extensions](https://github.com/seantalts/stanli/blob/main/docs/language-extensions.md) (plus upstream `stanc3`
   declaration annotations such as `@latent`).
@@ -211,7 +211,7 @@ fit <- sample_model(m, pathfinder_init = list())     # NUTS started from Pathfin
 - `variational_model()`, `pathfinder_model()`, and `laplace_model()` return a
   one-chain `stanli_fit` (`summary()`, `posterior::as_draws_array()`, and
   `as_stanfit()` all work), with `lp__` and `lp_approx__` in `fit$sampler`.
-- **WALNUTS:** `sample_walnuts(m, chains = 4, max_error = 0.5)` runs NUTS with
+- **WALNUTS:** `sample_walnuts(m, chains = 4, max_error = 2)` runs NUTS with
   within-trajectory step-size adaptation
   ([arXiv:2506.18746](https://arxiv.org/abs/2506.18746)), built into the
   runtime.
@@ -301,7 +301,7 @@ variational_model(m, algorithm = "meanfield", seed = NULL, iter = 10000,
 pathfinder_model(m, seed = NULL, num_paths = 1, draws = 1000, ...)
 laplace_model(m, seed = NULL, draws = 1000, mode = NULL, jacobian = TRUE, ...)
 sample_walnuts(m, chains = 4, seed = NULL, warmup = 1000, samples = 1000,
-               max_error = 0.5, ...)
+               max_error = 2, ...)
 
 bridgestan_data(m)
 
