@@ -77,6 +77,7 @@ jobs:
       mac_replay: ${{ steps.scope.outputs.mac_replay }}
       san_pr: ${{ steps.scope.outputs.san_pr }}
       r_changed: ${{ steps.scope.outputs.r_changed }}
+      cran_check: ${{ steps.scope.outputs.cran_check }}
     steps:
       - uses: actions/checkout@v4
       - name: Select the validation scope
@@ -146,11 +147,18 @@ jobs:
               *) echo false ;;
             esac
           }
+          cran_checks() {
+            case "$1" in
+              tools/build_cran_tarball.py|tools/cran/*|r/*|deps/pins.env|deps/fetch.sh|cmake/StanliSources.cmake|CMakeLists.txt|runtime/kernels/ode*.cpp|.github/workflows/wheels.yml) echo true ;;
+              *) echo false ;;
+            esac
+          }
           heavy=true
           artifact_run=
           mac_replay=false
           san_pr=false
           r_changed=false
+          cran_check=false
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             git fetch --no-tags --depth=1 origin "$BASE_SHA"
             changed_files="$RUNNER_TEMP/stanli-changed-files"
@@ -167,6 +175,7 @@ jobs:
               esac
               if [ "$(replays "$path")" = true ]; then mac_replay=true; fi
               if [ "$(sanitizes "$path")" = true ]; then san_pr=true; fi
+              if [ "$(cran_checks "$path")" = true ]; then cran_check=true; fi
             done < "$changed_files"
             if [ "$heavy" = false ] && [ "$r_changed" = true ]; then
               # A failed lookup only means the PR gets the full build.
@@ -208,6 +217,7 @@ jobs:
           echo "mac_replay=$mac_replay" | tee -a "$GITHUB_OUTPUT"
           echo "san_pr=$san_pr" | tee -a "$GITHUB_OUTPUT"
           echo "r_changed=$r_changed" | tee -a "$GITHUB_OUTPUT"
+          echo "cran_check=$cran_check" | tee -a "$GITHUB_OUTPUT"
 
   # This is intentionally independent of the compiled runtime. In particular,
   # generated prose and the web index should not need a 30-minute C++ build to
@@ -4333,6 +4343,83 @@ jobs:
   # Publish the self-contained staged CRAN source tree to an orphan
   # cran-source branch after a verified v* or r-v* release. Pushing to
   # cran-source triggers no workflows because branch pushes only watch main.
+  # Verify the self-contained staged CRAN source tarball builds, installs,
+  # stays free of newly introduced CRAN-forbidden stdio symbols, and evaluates
+  # ode_rk45_tol on PRs touching CRAN/R/ODE/deps/build paths and on every main
+  # push (so packaging regressions like missing ARKODE headers fail before tag).
+  cran-check:
+    name: staged CRAN tarball build check
+    needs: changes
+    if: >-
+      !startsWith(github.ref, 'refs/tags/') &&
+      (github.event_name != 'pull_request' ||
+       needs.changes.outputs.cran_check == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore pinned Stan sources
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            deps/math
+            deps/stan
+          key: deps-${{ runner.os }}-sources3-${{ hashFiles('deps/pins.env', 'deps/fetch.sh') }}
+      - run: ./deps/fetch.sh
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          use-public-rspm: always
+      - uses: r-lib/actions/setup-r-dependencies@v2
+        with:
+          packages: any::BH, any::RcppEigen, any::RcppParallel, any::StanHeaders, any::jsonlite, any::QuickJSR
+      - name: Build and verify the staged CRAN source tarball
+        run: python3 tools/build_cran_tarball.py --out cran --check
+      - name: Install staged CRAN source tarball and check symbols and ODE
+        env:
+          MAKEFLAGS: -j3
+        run: |
+          set -- cran/stanli_*.tar.gz
+          [ "$#" -eq 1 ] && [ -f "$1" ]
+          lib="$RUNNER_TEMP/cran-lib"
+          rm -rf "$lib"
+          mkdir -p "$lib"
+          R CMD INSTALL --no-multiarch -l "$lib" "$1"
+          shlib=$(Rscript -e 'cat(system.file("lib", "libStanHeaders.a", package = "StanHeaders"))')
+          # Ensure no newly introduced CRAN-forbidden symbol beyond StanHeaders.
+          forbidden='^(stdout|stderr|__stdoutp|__stderrp|printf|vprintf|puts|putchar|__printf_chk|__vprintf_chk|sprintf|vsprintf|__sprintf_chk|__vsprintf_chk|abort|exit|_exit|_Exit|__assert_fail|__assert_fail_base|__assert_rtn|__assert|__assert_c99|rand|srand|random|srandom|srandom_r|rand_r|srand48)$'
+          so="$lib/stanli/libs/stanli.so"
+          [ -f "$so" ]
+          so_syms=$(nm -u "$so" | awk '{print $NF}' | sed 's/@.*//' | sort -u | grep -E "$forbidden" || true)
+          sh_syms=$(nm -u "$shlib" 2>/dev/null | awk '{print $NF}' | sed 's/@.*//' | sort -u | grep -E "$forbidden" || true)
+          extra=$(comm -23 <(printf '%s\n' "$so_syms") <(printf '%s\n' "$sh_syms") | sed '/^$/d')
+          if [ -n "$extra" ]; then
+            echo "CRAN-forbidden symbols not from libStanHeaders.a:" >&2
+            echo "$extra" >&2
+            exit 1
+          fi
+          R_LIBS="$lib:$R_LIBS_USER" Rscript - <<'EOF'
+          library(stanli)
+          tf <- tempfile(fileext = ".stan")
+          writeLines(c(
+            "functions { vector rhs(real t, vector y, real k) { return k * y; } }",
+            "parameters { real k; }",
+            "model {",
+            "  array[2] vector[1] ys = ode_rk45_tol(rhs, [1.0]', 0.0, {0.5, 1.0}, 1e-8, 1e-8, 10000, k);",
+            "  target += ys[1, 1] + ys[2, 1];",
+            "}"
+          ), tf)
+          m <- stanli_model(tf)
+          res <- log_prob_grad(m, c(k = 0.7))
+          want_lp <- exp(0.35) + exp(0.7)
+          want_g <- 0.5 * exp(0.35) + 1.0 * exp(0.7)
+          lp <- as.numeric(res$lp)
+          g <- as.numeric(res$grad[1])
+          stopifnot(length(lp) == 1L, length(g) == 1L)
+          stopifnot(abs(lp - want_lp) < 1e-7, abs(g - want_g) < 1e-7)
+          EOF
+
   publish-cran-source:
     name: publish staged CRAN source branch
     if: >-

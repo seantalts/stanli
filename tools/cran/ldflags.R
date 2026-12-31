@@ -1,7 +1,8 @@
 # Prints the libraries that stanli.so links: SUNDIALS from StanHeaders, then
-# RcppParallel's TBB. SUNDIALS comes from StanHeaders rather than from objects
-# compiled here so that its printing (stderr, sprintf) is not among this
-# package's symbols.
+# RcppParallel's TBB. CVODES/IDAS/KINSOL come from StanHeaders so their
+# printing (stderr, sprintf) is not among this package's symbols; the minimal
+# ARKODE ERKStep subset is staged under src/sundials/arkode_src/ with stdio
+# neutralized because StanHeaders does not ship arkode/.
 #
 # On Unix, StanHeaders installs SUNDIALS as the static lib/libStanHeaders.a.
 # On Windows it installs only libs/<arch>/StanHeaders.dll, which exports

@@ -900,5 +900,55 @@ class LdflagsTest(unittest.TestCase):
                         proc.stdout)
 
 
+
+class ArkodeStagingTest(unittest.TestCase):
+    def test_sanitize_arkode_c_rewrites_and_fails_loudly(self):
+        arkode = (
+            'sprintf(err_type,"WARNING");\n'
+            'sprintf(err_type,"ERROR");\n'
+            'vsprintf(msg, msgfmt, ap);\n'
+            '#ifndef NO_FPRINTF_OUTPUT\n'
+            'STAN_SUNDIALS_FPRINTF(stderr, "err");\n'
+            '#endif\n'
+        )
+        out = cran.sanitize_arkode_c("arkode.c", arkode)
+        self.assertIn("#define STAN_SUNDIALS_FPRINTF(...) ((void)0)", out)
+        self.assertIn("#define NO_FPRINTF_OUTPUT 1", out)
+        self.assertIn("snprintf(err_type, sizeof(err_type), \"WARNING\");", out)
+        self.assertIn("vsnprintf(msg, sizeof(msg), msgfmt, ap);", out)
+        self.assertNotIn("vsprintf(", out)
+        with self.assertRaises(cran.PackagingError):
+            cran.sanitize_arkode_c("arkode.c", "/* missing expected */")
+        with self.assertRaises(cran.PackagingError):
+            cran.sanitize_arkode_c("arkode_adapt.c", "fprintf(fp, \"x\");")
+
+        io_src = "ark_mem->errfp                   = stderr;\n" + "".join(
+            f'sprintf(name,"ARK_E{i}");\n' for i in range(30))
+        io_out = cran.sanitize_arkode_c("arkode_io.c", io_src)
+        self.assertIn("ark_mem->errfp                   = NULL;", io_out)
+        self.assertNotIn('sprintf(name,', io_out)
+        self.assertEqual(io_out.count('snprintf(name, 27, "ARK_E'), 30)
+
+    def test_unstaged_includes_catches_arkode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            (src / "include/stan").mkdir(parents=True)
+            (src / "include/stan/a.hpp").write_text("#include <arkode/arkode.h>\n")
+            found = cran.unstaged_includes(src)
+        self.assertEqual(sorted(found), ["arkode/arkode.h"])
+
+    def test_trace_fails_on_missing_header_stderr_with_zero_exit(self):
+        class FakeToolchain:
+            cc = [sys.executable, "-c",
+                  "import sys; sys.stderr.write('x.cpp:1:10: fatal error: arkode/arkode.h: No such file or directory\\n')"]
+            cxx = cc
+
+            def include_flags(self):
+                return []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(cran.PackagingError):
+                cran.trace(["x.cpp"], pathlib.Path(tmp), [], FakeToolchain(), 1)
+
 if __name__ == "__main__":
     unittest.main()

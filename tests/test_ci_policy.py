@@ -81,7 +81,7 @@ class Context(dict):
 
 def enabled(item, event, heavy="true", ref="refs/heads/main",
             mac_replay="false", san_pr="false", r_changed="false",
-            build="success"):
+            cran_check="false", build="success"):
     return expression(item.get("if", "true"), Context({
         "github.event_name": event,
         "github.ref": ref,
@@ -90,6 +90,7 @@ def enabled(item, event, heavy="true", ref="refs/heads/main",
         "needs.changes.outputs.mac_replay": mac_replay,
         "needs.changes.outputs.san_pr": san_pr,
         "needs.changes.outputs.r_changed": r_changed,
+        "needs.changes.outputs.cran_check": cran_check,
         "matrix.runtime": "linux-x86_64",
         "matrix.plat": "manylinux_2_28_x86_64",
         "steps.bs-models.outputs.cache-hit": "true",
@@ -730,6 +731,7 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                       "needs.changes.outputs.artifact_run": "",
                       "needs.changes.outputs.mac_replay": "true",
                       "needs.changes.outputs.san_pr": "true",
+                      "needs.changes.outputs.cran_check": "true",
                       "matrix.plat": "manylinux_2_28_x86_64"})
         for name, job in self.jobs.items():
             if not expression(job.get("if", "true"), pr):
@@ -1019,20 +1021,32 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
         from corpus_inventory import LOCAL_COLLECTIONS
         for collection in LOCAL_COLLECTIONS + ("educational", "regressions"):
             cases.append(([f"tests/{collection}/model.stan"], "true", "true", "false"))
+        def wants_cran(path):
+            return (path.startswith(("tools/cran/", "r/")) or
+                    path in ("tools/build_cran_tarball.py", "deps/pins.env",
+                             "deps/fetch.sh", "cmake/StanliSources.cmake",
+                             "CMakeLists.txt",
+                             ".github/workflows/wheels.yml") or
+                    (path.startswith("runtime/kernels/ode") and
+                     path.endswith(".cpp")))
         for paths, heavy, mac_replay, san_pr in cases:
             r_changed = "true" if any(p.startswith("r/") for p in paths) else "false"
+            cran_check = "true" if any(wants_cran(p) for p in paths) else "false"
             with self.subTest(paths=paths):
                 self.assertEqual(self.scope(paths, main_diff=paths),
                                  {"heavy": heavy, "artifact_run": "",
                                   "mac_replay": mac_replay,
                                   "san_pr": san_pr,
-                                  "r_changed": r_changed})
+                                  "r_changed": r_changed,
+                                  "cran_check": cran_check})
 
     def test_r_only_changes_reuse_a_matching_main_run(self):
         reuse = {"heavy": "false", "artifact_run": "101",
-                 "mac_replay": "false", "san_pr": "false", "r_changed": "true"}
+                 "mac_replay": "false", "san_pr": "false", "r_changed": "true",
+                 "cran_check": "true"}
         full = {"heavy": "true", "artifact_run": "",
-                "mac_replay": "false", "san_pr": "false", "r_changed": "true"}
+                "mac_replay": "false", "san_pr": "false", "r_changed": "true",
+                "cran_check": "true"}
         for paths in (["r/R/fit.R"], ["r/R/fit.R", "README.md", "r/tests/t.R"]):
             with self.subTest(paths=paths):
                 self.assertEqual(self.scope(paths, main_diff=paths + ["docs/x.md"]),
@@ -1776,6 +1790,7 @@ class ReleasePromotionTest(unittest.TestCase):
                         "needs.changes.outputs.artifact_run": "",
                         "needs.changes.outputs.mac_replay": "false",
                         "needs.changes.outputs.san_pr": "false",
+                        "needs.changes.outputs.cran_check": "false",
                         "needs.build.result": "skipped",
                         "needs.browser-compiler.result": "skipped",
                         "needs.release-source.result": "success",
