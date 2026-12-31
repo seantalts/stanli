@@ -927,6 +927,8 @@ Value ok_logit(Builder& b, Value x) {
   return ok_norm_pos(b, q);
 }
 
+// Runtime t.has_fma may differ from non-FMA portable C++ by <= 1 ULP
+// (e.g. x = 0.327), matching build_block_inv_logit / build_block_log1p_exp.
 bool build_block_exp(const Target& t, mj::OwnedExecMem& m) {
   return build_unary_simple(
       t, m, t.has_fma, false, 0.0, ok_exp_abs,
