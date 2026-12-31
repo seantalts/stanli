@@ -1948,6 +1948,7 @@ struct Frame {
 struct RecUdfState {
   std::set<const mir::FunDef*> rec_fns;
   std::set<const mir::FunDef*> lp_fns;
+  std::set<const mir::FunDef*> solver_fns;
   std::map<std::string, uint32_t> fn_map;
 };
 
@@ -2797,6 +2798,7 @@ class Lowerer {
   };
   struct SpecInlineBail {};
   optional<RecInlineBudget> spec_inline_;
+  int speculative_solver_rec_depth_ = 0;
   // The constrained parameters in read order (log_prob's results).
   vector<Val> param_vals_;
   // The sum of the Jacobian terms so far, in read order (CmdStan's lp__).

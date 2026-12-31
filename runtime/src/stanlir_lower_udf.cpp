@@ -119,10 +119,15 @@ static std::shared_ptr<RecUdfState> compute_recursive_udf_sccs(
       }
       if (is_rec) {
         bool any_lp = false;
-        for (size_t w : scc) any_lp = any_lp || node_lp[w];
+        bool any_solver = false;
+        for (size_t w : scc) {
+          any_lp = any_lp || node_lp[w];
+          any_solver = any_solver || node_solver[w];
+        }
         for (size_t w : scc) {
           state->rec_fns.insert(nodes[w]);
           if (any_lp) state->lp_fns.insert(nodes[w]);
+          if (any_solver) state->solver_fns.insert(nodes[w]);
         }
       }
     }
@@ -208,7 +213,7 @@ optional<Val> Lowerer::try_recursive_udf_call(const Expr& e,
   }
 
   if (whole_model_ && !any_dyn && any_known && runtime_ifs_ == 0 &&
-      runtime_loops_ == 0) {
+      runtime_loops_ == 0 && !rec_udfs_->solver_fns.count(&f)) {
     OpenSnapshot open{*this, std::make_unique<LoopSnapshot>(take_snapshot())};
     ++open_snapshots_;
     const size_t start_ops = m_.num_ops();
@@ -329,49 +334,103 @@ optional<Val> Lowerer::try_recursive_udf_call(const Expr& e,
   return make_rec_param_val(outs[0], out_types[0], f.results[0]);
 }
 
+struct SpeculativeSolverRecFallback {};
+
 Val Lowerer::user_call(const Expr& e, const mir::FunDef& f, bool void_call) {
-  if (optional<Val> rec = try_recursive_udf_call(e, f, void_call)) return *rec;
-  if (f.arg_names.size() != e.args.size())
-    refuse_cat("call of ", f.name, " with the wrong number of arguments");
-  check_inline_depth();
-  vector<Val> args;
-  vector<bool> vars;
-  std::map<string, Expr> formal_exprs;
-  for (size_t k = 0; k < e.args.size(); ++k) {
-    const Expr& a = e.args[k];
-    args.push_back(expr(a));
-    vars.push_back(!args.back().is_int && autodiff(a));
-    // A data actual: a data name, or an expression of the caller's data
-    // formals (`2 * c` where c is one), which literalize_locals rewrites
-    // into data names.
-    if (a.data_only || !autodiff(a)) {
-      Expr literal = a;
-      if (literalize_locals(&literal))
-        formal_exprs.emplace(f.arg_names[k], std::move(literal));
+  auto inline_call = [&]() -> Val {
+    if (f.arg_names.size() != e.args.size())
+      refuse_cat("call of ", f.name, " with the wrong number of arguments");
+    check_inline_depth();
+    vector<Val> args;
+    vector<bool> vars;
+    std::map<string, Expr> formal_exprs;
+    for (size_t k = 0; k < e.args.size(); ++k) {
+      const Expr& a = e.args[k];
+      args.push_back(expr(a));
+      vars.push_back(!args.back().is_int && autodiff(a));
+      // A data actual: a data name, or an expression of the caller's data
+      // formals (`2 * c` where c is one), which literalize_locals rewrites
+      // into data names.
+      if (a.data_only || !autodiff(a)) {
+        Expr literal = a;
+        if (literalize_locals(&literal))
+          formal_exprs.emplace(f.arg_names[k], std::move(literal));
+      }
+    }
+    pending_formal_exprs_ = std::move(formal_exprs);
+    const bool propto = frame().propto && mir::inherits_propto(e);
+    const bool any_var =
+        std::any_of(vars.begin(), vars.end(), [](bool v) { return v; });
+    optional<mir::FunDef> check_only;
+    if (stdlib_depth_ > 0 && propto && !any_var && !void_call && !f.grad_fn())
+      check_only = mir::density_check_only_prefix(f);
+    // A @vectorize density with propto runs its lowered SSA body through
+    // prune_additive_terms to drop additive terms that read no autodiff
+    // argument while preserving non-finite support guards and throwing /
+    // side-effect checks.
+    const bool prune_user = !check_only && propto && e.fn_propto &&
+                            stdlib_depth_ == 0 && mir::propto_user_density(f) &&
+                            vars.size() <= 32;
+    const size_t start_op = m_.region(b_.current_region()).ops.size();
+    bool used_custom = false;
+    optional<Val> out =
+        eval_function_with_vjp(f, args, vars, propto, check_only, &used_custom);
+    if (!used_custom && prune_user && !void_call && out)
+      prune_propto_scalar(start_op, args, vars, &*out);
+    if (void_call) return known_scalar(0, true);
+    if (!out) refuse_cat(f.name, " returned no value");
+    return *out;
+  };
+  if (!in_prepare_data_) {
+    if (!rec_udfs_checked_) {
+      rec_udfs_checked_ = true;
+      if (!rec_udfs_) rec_udfs_ = compute_recursive_udf_sccs(funs_);
+    }
+    if (rec_udfs_ && rec_udfs_->rec_fns.count(&f)) {
+      const bool in_rec_udf = !whole_model_ && m_.functions[fn_].callable_udf;
+      const bool is_solver_rec = rec_udfs_->solver_fns.count(&f) != 0;
+      if (!is_solver_rec || in_rec_udf) {
+        if (optional<Val> rec = try_recursive_udf_call(e, f, void_call))
+          return *rec;
+      } else if (speculative_solver_rec_depth_ > 0) {
+        // Bounded compile-time specialization for solver-containing recursive
+        // SCCs (e.g. mutual recursion terminating on known data args like
+        // primarycensored_lcdf -> primarycensored_truncation_bounds ->
+        // primarycensored_lcdf). Bail out immediately if recursion continues.
+        constexpr int kMaxSpeculativeSolverRecDepth = 3;
+        if (speculative_solver_rec_depth_ >= kMaxSpeculativeSolverRecDepth)
+          throw SpeculativeSolverRecFallback{};
+        const DepthGuard dg(speculative_solver_rec_depth_, true);
+        return inline_call();
+      } else {
+        // Top-level call to a solver-containing recursive SCC: try normal
+        // inlining first so known-data specialization stays 100% inlined and
+        // native JIT-compiled; fall back cleanly to CallUdf on deeper
+        // recursion or refusal.
+        {
+          const size_t saved_frames = frames_.size();
+          const size_t saved_scopes = scopes_.size();
+          OpenSnapshot open{*this,
+                            std::make_unique<LoopSnapshot>(take_snapshot())};
+          ++open_snapshots_;
+          try {
+            const DepthGuard dg(speculative_solver_rec_depth_, true);
+            return inline_call();
+          } catch (const SpeculativeSolverRecFallback&) {
+          } catch (const Refuse&) {
+          }
+          frames_.resize(saved_frames);
+          scopes_.resize(saved_scopes);
+          trim_scope_decls(saved_scopes);
+          pending_formal_exprs_.clear();
+          restore_snapshot(*open.at);
+        }
+        if (optional<Val> rec = try_recursive_udf_call(e, f, void_call))
+          return *rec;
+      }
     }
   }
-  pending_formal_exprs_ = std::move(formal_exprs);
-  const bool propto = frame().propto && mir::inherits_propto(e);
-  const bool any_var =
-      std::any_of(vars.begin(), vars.end(), [](bool v) { return v; });
-  optional<mir::FunDef> check_only;
-  if (stdlib_depth_ > 0 && propto && !any_var && !void_call && !f.grad_fn())
-    check_only = mir::density_check_only_prefix(f);
-  // A @vectorize density with propto runs its lowered SSA body through
-  // prune_additive_terms to drop additive terms that read no autodiff argument
-  // while preserving non-finite support guards and throwing/side-effect checks.
-  const bool prune_user = !check_only && propto && e.fn_propto &&
-                          stdlib_depth_ == 0 && mir::propto_user_density(f) &&
-                          vars.size() <= 32;
-  const size_t start_op = m_.region(b_.current_region()).ops.size();
-  bool used_custom = false;
-  optional<Val> out =
-      eval_function_with_vjp(f, args, vars, propto, check_only, &used_custom);
-  if (!used_custom && prune_user && !void_call && out)
-    prune_propto_scalar(start_op, args, vars, &*out);
-  if (void_call) return known_scalar(0, true);
-  if (!out) refuse_cat(f.name, " returned no value");
-  return *out;
+  return inline_call();
 }
 
 Val Lowerer::grad_call(const mir::FunDef& f, const string& vg_name,

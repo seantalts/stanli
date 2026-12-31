@@ -4890,10 +4890,12 @@ parameters {
   array[1] real pparams;
 }
 model {
-  target += rec_arr_ode(2, params, pparams);
+  int d = params[1] > -1e9 ? 2 : 1;
+  target += rec_arr_ode(d, params, pparams);
 }
 generated quantities {
-  real gq_val = rec_arr_ode(2, params, pparams);
+  int d = params[1] > -1e9 ? 2 : 1;
+  real gq_val = rec_arr_ode(d, params, pparams);
 }
 )";
   const std::vector<double> q3 = {0.2, -0.3, 0.4};
