@@ -412,8 +412,23 @@ class ConstructCatalogTests(unittest.TestCase):
     def test_cataloged_compile_refusal_is_expected_unsupported(self):
         from conformance.construct_runner import _result
         catalog = load_construct_catalog(DEFAULT_CONSTRUCTS, REPO)
-        case = next(case for case in catalog.cases
-                    if case.id == "udf.recursion-classification")
+        rec_case = next(case for case in catalog.cases
+                        if case.id == "udf.recursion-classification")
+        self.assertEqual(rec_case.oracle_gate, "write_array")
+        self.assertTrue(rec_case.expected_accept)
+        self.assertEqual(rec_case.points, ((-0.5,), (0.0,), (2.5,)))
+        rej_case = next(case for case in catalog.cases
+                        if case.id == "statement.reject-evaluation")
+        self.assertEqual(rej_case.expected_exception, "runtime_error")
+        case = dataclasses.replace(
+            rec_case,
+            oracle_gate="compile_refusal",
+            expected_accept=False,
+            expected_phase="construction",
+            expected_refusal=(
+                "recursive user-defined function 'recursive_value' is not "
+                "supported"),
+            points=())
         self.assertEqual(case.oracle_gate, "compile_refusal")
         self.assertFalse(case.expected_accept)
         # stanli lowers a model when its data is bound, which the worker

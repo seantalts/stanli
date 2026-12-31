@@ -224,16 +224,6 @@ class TangentCloner {
       const Function& fn = m_.functions[fn_id];
       if (!fn.callable_udf)
         return "build_tangent_ir: CallUdf target is not marked callable_udf";
-      const uint16_t eff = callee_effects(m_, fn_id);
-      if (eff & kEffTargetAdd)
-        return "build_tangent_ir: target += inside CallUdf callee is not "
-               "supported";
-      if (eff & kEffRng)
-        return "build_tangent_ir: RNG calls inside CallUdf callee are not "
-               "supported";
-      if (eff & kEffCustomVjp)
-        return "build_tangent_ir: custom VJP regions inside CallUdf callee "
-               "are not supported";
       std::vector<RegionId> stack{fn.body};
       while (!stack.empty()) {
         const RegionId r = stack.back();
@@ -254,6 +244,16 @@ class TangentCloner {
         }
       }
     }
+    const uint16_t eff = callee_effects(m_, root_fn);
+    if (eff & kEffTargetAdd)
+      return "build_tangent_ir: target += inside CallUdf callee is not "
+             "supported";
+    if (eff & kEffRng)
+      return "build_tangent_ir: RNG calls inside CallUdf callee are not "
+             "supported";
+    if (eff & kEffCustomVjp)
+      return "build_tangent_ir: custom VJP regions inside CallUdf callee "
+             "are not supported";
     return nullptr;
   }
 

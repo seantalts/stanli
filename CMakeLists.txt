@@ -2811,6 +2811,12 @@ if(Python3_Interpreter_FOUND)
   # not at the pinned commit.
   set(STANLI_STANC3_GOOD_SHARDS 16)
   math(EXPR _stanc3_good_last "${STANLI_STANC3_GOOD_SHARDS} - 1")
+  set(_stanc3_good_timeout_args "")
+  set(_stanc3_good_timeout 900)
+  if(STANLI_SANITIZE)
+    set(_stanc3_good_timeout_args --timeout 600)
+    set(_stanc3_good_timeout 1200)
+  endif()
   foreach(_shard RANGE ${_stanc3_good_last})
     if(_shard LESS 10)
       set(_shard_name "0${_shard}")
@@ -2822,6 +2828,7 @@ if(Python3_Interpreter_FOUND)
                      --build ${CMAKE_CURRENT_BINARY_DIR}
                      --shard ${_shard}/${STANLI_STANC3_GOOD_SHARDS}
                      --jobs 1 --batch
+                     ${_stanc3_good_timeout_args}
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     # Shards 07/08/09 carry the slow beta_neg_binomial_{cdf,lcdf,lccdf} models
     # (grad_F32 to 1e8 iterations), so they get higher COST to start at t=0.
@@ -2832,7 +2839,8 @@ if(Python3_Interpreter_FOUND)
       set(_stanc3_good_cost 110)
     endif()
     set_tests_properties(test_stanc3_good_${_shard_name} PROPERTIES
-                         TIMEOUT 900 COST ${_stanc3_good_cost} PROCESSORS 1)
+                         TIMEOUT ${_stanc3_good_timeout}
+                         COST ${_stanc3_good_cost} PROCESSORS 1)
   endforeach()
   add_test(NAME test_stanc3_good_harness
            COMMAND ${Python3_EXECUTABLE} tests/test_stanc3_good.py
