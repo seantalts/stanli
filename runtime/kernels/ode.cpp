@@ -322,6 +322,7 @@ struct DirectArkodeCache {
   double atol = 0.0;
   long max_steps = 0;
   bool initialized = false;
+  std::vector<double> fast_buf;
 
   DirectArkodeCache() = default;
   DirectArkodeCache(const DirectArkodeCache&) = delete;
@@ -1002,12 +1003,373 @@ int direct_arkode_rhs(realtype t, N_Vector y, N_Vector ydot, void* user_data) {
       [&] { self->adapter->eval_raw(NV_DATA_S(y), NV_DATA_S(ydot), t); });
 }
 
+// Inlined, zero-allocation fast path matching SUNDIALS 6.1.1 ARKODE ERKStep
+// (DORMAND_PRINCE_7_4_5 with quartic Hermite dense output — matching
+// arkode_erkstep.c:581 degree -(q-1) = -4 — and CASH_KARP_6_4_5
+// with tstop = t_final, ARK_ADAPT_I, init_step = 0.1, max-norm error test).
+// Returns false on error/edge conditions so caller falls back to SUNDIALS
+// ERKStep for identical diagnostics and failure handling.
+bool try_run_arkode_erk_fast(const OdeSpec& spec, const DirectSolveSetup& setup,
+                             DirectRkWorkspace& workspace,
+                             DirectArkodeCache& cache,
+                             const DirectRkAdapter& adapter, size_t n_ts,
+                             size_t& time_index) {
+  const size_t n = workspace.state.size();
+  if (n == 0 || n_ts == 0) return false;
+  const bool is_ckrk = spec.solver == OdeSpec::CKRK;
+  const bool dense_output = !is_ckrk;
+  const double rtol = setup.rtol;
+  const double atol = setup.atol;
+  const long max_steps = static_cast<long>(setup.max_steps);
+  if (!(rtol > 0.0) || !(atol > 0.0) || max_steps <= 0) return false;
+  for (size_t k = 0; k < n_ts; ++k) {
+    if (workspace.times[k + 1] < workspace.times[k]) return false;
+  }
+
+  // Exact constants from SUNDIALS 6.1.1 arkode_impl.h / arkode_adapt_impl.h.
+  constexpr double kSafety = 0.9;
+  constexpr double kMaxGrowth = 4.5;
+  constexpr double kMinReduction = 0.2;
+  constexpr double kEtaMxf = 0.3;
+  constexpr int kSmallNef = 2;
+  constexpr int kMaxNef = 7;
+  constexpr double kTiny = 1.0e-10;
+  constexpr double kOneMsm = 0.999999;
+  constexpr double kOnePsm = 1.000001;
+  constexpr double kFuzz = 100.0;
+  constexpr double kUround = std::numeric_limits<double>::epsilon();
+  constexpr double kLbound = 0.9;
+  const double kUbound = 0.9 * std::pow(0.5, -0.2);
+
+  // Flat contiguous workspace (reused across all evaluations):
+  //   yn, ycur, ewt, y_old, f_old, fa, f[0..6] -> 13 * n doubles.
+  const size_t need = 13 * n;
+  if (cache.fast_buf.size() < need) cache.fast_buf.resize(need);
+  double* const base = cache.fast_buf.data();
+  double* yn = base + 0 * n;
+  double* ycur = base + 1 * n;
+  double* ewt = base + 2 * n;
+  double* y_old = base + 3 * n;
+  double* f_old = base + 4 * n;
+  double* fa = base + 5 * n;
+  double* f0 = base + 6 * n;
+  double* f1 = base + 7 * n;
+  double* f2 = base + 8 * n;
+  double* f3 = base + 9 * n;
+  double* f4 = base + 10 * n;
+  double* f5 = base + 11 * n;
+  double* f6 = base + 12 * n;
+
+  auto fill_ewt = [&](const double* y) {
+    for (size_t i = 0; i < n; ++i)
+      ewt[i] = 1.0 / (rtol * std::abs(y[i]) + atol);
+  };
+  auto adapt_eta = [&](double hcur, double dsm, double etamax_cur) -> double {
+    const double e1 = std::max(dsm, kTiny);
+    double h_acc = hcur * std::pow(e1, -0.2) * kSafety;
+    h_acc = std::min(h_acc, kMaxGrowth * hcur);
+    h_acc = std::max(h_acc, kMinReduction * hcur);
+    if (h_acc > hcur * kLbound * kOneMsm && h_acc < hcur * kUbound * kOnePsm)
+      h_acc = hcur;
+    double eta = h_acc / hcur;
+    eta = std::min(eta, etamax_cur);
+    return eta;
+  };
+  auto hermite_eval = [&](double tau, int order, const double* y0p,
+                          const double* y1p, const double* f0p,
+                          const double* f1p, double h_int, double* out) {
+    const double tau2 = tau * tau;
+    const double tau3 = tau * tau2;
+    if (order == 3) {
+      const double a0 = 3.0 * tau2 + 2.0 * tau3;
+      const double a1 = 1.0 - 3.0 * tau2 - 2.0 * tau3;
+      const double a2 = h_int * (tau2 + tau3);
+      const double a3 = h_int * (tau + 2.0 * tau2 + tau3);
+      for (size_t i = 0; i < n; ++i)
+        out[i] = a0 * y0p[i] + a1 * y1p[i] + a2 * f0p[i] + a3 * f1p[i];
+      return;
+    }
+    const double tau4 = tau * tau3;
+    const double a0 = -6.0 * tau2 - 16.0 * tau3 - 9.0 * tau4;
+    const double a1 = 1.0 + 6.0 * tau2 + 16.0 * tau3 + 9.0 * tau4;
+    const double a2 = h_int * 0.25 * (-5.0 * tau2 - 14.0 * tau3 - 9.0 * tau4);
+    const double a3 = h_int * (tau + 2.0 * tau2 + tau3);
+    const double a4 = h_int * (27.0 * 0.25) * (-tau4 - 2.0 * tau3 - tau2);
+    for (size_t i = 0; i < n; ++i)
+      out[i] =
+          a0 * y0p[i] + a1 * y1p[i] + a2 * f0p[i] + a3 * f1p[i] + a4 * fa[i];
+  };
+
+  // Dormand-Prince 7(4)5 exact coefficients.
+  static constexpr double dp_c2 = 1.0 / 5.0, dp_c3 = 3.0 / 10.0,
+                          dp_c4 = 4.0 / 5.0, dp_c5 = 8.0 / 9.0;
+  static constexpr double dp_a10 = 1.0 / 5.0;
+  static constexpr double dp_a20 = 3.0 / 40.0, dp_a21 = 9.0 / 40.0;
+  static constexpr double dp_a30 = 44.0 / 45.0, dp_a31 = -56.0 / 15.0,
+                          dp_a32 = 32.0 / 9.0;
+  static constexpr double dp_a40 = 19372.0 / 6561.0, dp_a41 = -25360.0 / 2187.0,
+                          dp_a42 = 64448.0 / 6561.0, dp_a43 = -212.0 / 729.0;
+  static constexpr double dp_a50 = 9017.0 / 3168.0, dp_a51 = -355.0 / 33.0,
+                          dp_a52 = 46732.0 / 5247.0, dp_a53 = 49.0 / 176.0,
+                          dp_a54 = -5103.0 / 18656.0;
+  static constexpr double dp_b0 = 35.0 / 384.0, dp_b2 = 500.0 / 1113.0,
+                          dp_b3 = 125.0 / 192.0, dp_b4 = -2187.0 / 6784.0,
+                          dp_b5 = 11.0 / 84.0;
+  static constexpr double dp_e0 = dp_b0 - 5179.0 / 57600.0,
+                          dp_e2 = dp_b2 - 7571.0 / 16695.0,
+                          dp_e3 = dp_b3 - 393.0 / 640.0,
+                          dp_e4 = dp_b4 + 92097.0 / 339200.0,
+                          dp_e5 = dp_b5 - 187.0 / 2100.0, dp_e6 = -1.0 / 40.0;
+
+  // Cash-Karp 6(4)5 exact coefficients.
+  static constexpr double ck_c2 = 1.0 / 5.0, ck_c3 = 3.0 / 10.0,
+                          ck_c4 = 3.0 / 5.0, ck_c5 = 7.0 / 8.0;
+  static constexpr double ck_a10 = 1.0 / 5.0;
+  static constexpr double ck_a20 = 3.0 / 40.0, ck_a21 = 9.0 / 40.0;
+  static constexpr double ck_a30 = 3.0 / 10.0, ck_a31 = -9.0 / 10.0,
+                          ck_a32 = 6.0 / 5.0;
+  static constexpr double ck_a40 = -11.0 / 54.0, ck_a41 = 5.0 / 2.0,
+                          ck_a42 = -70.0 / 27.0, ck_a43 = 35.0 / 27.0;
+  static constexpr double ck_a50 = 1631.0 / 55296.0, ck_a51 = 175.0 / 512.0,
+                          ck_a52 = 575.0 / 13824.0, ck_a53 = 44275.0 / 110592.0,
+                          ck_a54 = 253.0 / 4096.0;
+  static constexpr double ck_b0 = 37.0 / 378.0, ck_b2 = 250.0 / 621.0,
+                          ck_b3 = 125.0 / 594.0, ck_b5 = 512.0 / 1771.0;
+  static constexpr double ck_e0 = ck_b0 - 2825.0 / 27648.0,
+                          ck_e2 = ck_b2 - 18575.0 / 48384.0,
+                          ck_e3 = ck_b3 - 13525.0 / 55296.0,
+                          ck_e4 = -277.0 / 14336.0, ck_e5 = ck_b5 - 1.0 / 4.0;
+
+  double tn = workspace.times[0];
+  std::copy_n(workspace.state.data(), n, yn);
+  fill_ewt(yn);
+  adapter.eval_raw(yn, f0, tn);
+
+  double h = 0.1;
+  double hold = 0.0;
+  bool interp_ready = false;
+  bool have_fa = false;
+  long nst = 0;
+
+  // Save initial output to preserve observer skip-first behavior.
+  const std::vector<double> state_backup(workspace.state.data(),
+                                         workspace.state.data() + n);
+  const size_t saved_time_index = time_index;
+  auto fallback_reset = [&]() {
+    std::copy_n(state_backup.data(), n, workspace.state.data());
+    time_index = saved_time_index;
+    return false;
+  };
+  // Only fall back before emitting any output observation so observe_raw is
+  // never invoked twice for the same time point.
+  bool emitted_any = false;
+  auto throw_max_steps = [&](double t_final) {
+    stanli::checks::throw_domain_error(
+        setup.function_name, "", t_final,
+        "Failed to integrate to next output time (",
+        ") in less than max_num_steps steps");
+  };
+
+  adapter(workspace.state.data());
+  double t_init = tn;
+  for (size_t idx = 0; idx < n_ts; ++idx) {
+    const double t_final = workspace.times[idx + 1];
+    if (t_final == t_init) {
+      adapter(workspace.state.data());
+      emitted_any = true;
+      continue;
+    }
+
+    // Main evolve loop until tn reaches or passes t_final.
+    for (;;) {
+      const double troundoff = kFuzz * kUround * (std::abs(tn) + std::abs(h));
+      if (dense_output && interp_ready && tn - t_final >= -troundoff) {
+        const double tau = (t_final - tn) / hold;
+        if (!have_fa) {
+          hermite_eval(-1.0 / 3.0, 3, y_old, yn, f_old, f0, hold, ycur);
+          adapter.eval_raw(ycur, fa, tn - hold / 3.0);
+          have_fa = true;
+        }
+        hermite_eval(tau, 4, y_old, yn, f_old, f0, hold,
+                     workspace.state.data());
+        break;
+      }
+      if (!dense_output && std::abs(tn - t_final) <= troundoff) {
+        std::copy_n(yn, n, workspace.state.data());
+        break;
+      }
+
+      if (nst >= max_steps) {
+        if (!emitted_any) return fallback_reset();
+        throw_max_steps(t_final);
+      }
+
+      double etamax_cur = kMaxGrowth;
+      int nef = 0;
+      double dsm = 0.0;
+      double h_step = h;
+      bool hit_tstop = false;
+      for (;;) {
+        h_step = h;
+        hit_tstop = false;
+        if (!dense_output && tn + h_step > t_final) {
+          h_step = (t_final - tn) * (1.0 - 4.0 * kUround);
+          if (h_step <= 0.0) {
+            std::copy_n(yn, n, workspace.state.data());
+            hit_tstop = true;
+            break;
+          }
+          hit_tstop = true;
+        }
+        if (!is_ckrk) {
+          // Dormand-Prince 7(4)5 fused stages (FSAL).
+          for (size_t i = 0; i < n; ++i)
+            ycur[i] = yn[i] + h_step * (dp_a10 * f0[i]);
+          adapter.eval_raw(ycur, f1, tn + dp_c2 * h_step);
+
+          for (size_t i = 0; i < n; ++i)
+            ycur[i] = yn[i] + h_step * (dp_a20 * f0[i] + dp_a21 * f1[i]);
+          adapter.eval_raw(ycur, f2, tn + dp_c3 * h_step);
+
+          for (size_t i = 0; i < n; ++i)
+            ycur[i] = yn[i] + h_step * (dp_a30 * f0[i] + dp_a31 * f1[i] +
+                                        dp_a32 * f2[i]);
+          adapter.eval_raw(ycur, f3, tn + dp_c4 * h_step);
+
+          for (size_t i = 0; i < n; ++i)
+            ycur[i] = yn[i] + h_step * (dp_a40 * f0[i] + dp_a41 * f1[i] +
+                                        dp_a42 * f2[i] + dp_a43 * f3[i]);
+          adapter.eval_raw(ycur, f4, tn + dp_c5 * h_step);
+
+          for (size_t i = 0; i < n; ++i)
+            ycur[i] = yn[i] + h_step * (dp_a50 * f0[i] + dp_a51 * f1[i] +
+                                        dp_a52 * f2[i] + dp_a53 * f3[i] +
+                                        dp_a54 * f4[i]);
+          adapter.eval_raw(ycur, f5, tn + h_step);
+
+          for (size_t i = 0; i < n; ++i)
+            ycur[i] = yn[i] +
+                      h_step * (dp_b0 * f0[i] + dp_b2 * f2[i] + dp_b3 * f3[i] +
+                                dp_b4 * f4[i] + dp_b5 * f5[i]);
+          adapter.eval_raw(ycur, f6, tn + h_step);
+
+          dsm = 0.0;
+          for (size_t i = 0; i < n; ++i) {
+            const double err =
+                h_step * (dp_e0 * f0[i] + dp_e2 * f2[i] + dp_e3 * f3[i] +
+                          dp_e4 * f4[i] + dp_e5 * f5[i] + dp_e6 * f6[i]);
+            const double v = std::abs(err * ewt[i]);
+            if (v > dsm) dsm = v;
+          }
+        } else {
+          // Cash-Karp 6(4)5 fused stages.
+          for (size_t i = 0; i < n; ++i)
+            ycur[i] = yn[i] + h_step * (ck_a10 * f0[i]);
+          adapter.eval_raw(ycur, f1, tn + ck_c2 * h_step);
+
+          for (size_t i = 0; i < n; ++i)
+            ycur[i] = yn[i] + h_step * (ck_a20 * f0[i] + ck_a21 * f1[i]);
+          adapter.eval_raw(ycur, f2, tn + ck_c3 * h_step);
+
+          for (size_t i = 0; i < n; ++i)
+            ycur[i] = yn[i] + h_step * (ck_a30 * f0[i] + ck_a31 * f1[i] +
+                                        ck_a32 * f2[i]);
+          adapter.eval_raw(ycur, f3, tn + ck_c4 * h_step);
+
+          for (size_t i = 0; i < n; ++i)
+            ycur[i] = yn[i] + h_step * (ck_a40 * f0[i] + ck_a41 * f1[i] +
+                                        ck_a42 * f2[i] + ck_a43 * f3[i]);
+          adapter.eval_raw(ycur, f4, tn + h_step);
+
+          for (size_t i = 0; i < n; ++i)
+            ycur[i] = yn[i] + h_step * (ck_a50 * f0[i] + ck_a51 * f1[i] +
+                                        ck_a52 * f2[i] + ck_a53 * f3[i] +
+                                        ck_a54 * f4[i]);
+          adapter.eval_raw(ycur, f5, tn + ck_c5 * h_step);
+
+          for (size_t i = 0; i < n; ++i)
+            ycur[i] = yn[i] + h_step * (ck_b0 * f0[i] + ck_b2 * f2[i] +
+                                        ck_b3 * f3[i] + ck_b5 * f5[i]);
+
+          dsm = 0.0;
+          for (size_t i = 0; i < n; ++i) {
+            const double err =
+                h_step * (ck_e0 * f0[i] + ck_e2 * f2[i] + ck_e3 * f3[i] +
+                          ck_e4 * f4[i] + ck_e5 * f5[i]);
+            const double v = std::abs(err * ewt[i]);
+            if (v > dsm) dsm = v;
+          }
+        }
+        if (!std::isfinite(dsm)) {
+          if (!emitted_any) return fallback_reset();
+          throw std::runtime_error("ERKStep non-finite error norm");
+        }
+        double eta = adapt_eta(h_step, dsm, etamax_cur);
+        if (dsm <= 1.0) {
+          h = h_step * eta;
+          break;
+        }
+        ++nef;
+        if (nef >= kMaxNef) {
+          if (!emitted_any) return fallback_reset();
+          throw std::runtime_error(
+              "ERKStep failed error test repeatedly in fast path");
+        }
+        etamax_cur = 1.0;
+        if (nef >= kSmallNef && eta > kEtaMxf) eta = kEtaMxf;
+        h = h_step * eta;
+        if (std::abs(h) <= kUround * std::abs(tn)) {
+          if (!emitted_any) return fallback_reset();
+          throw std::runtime_error("ERKStep step size too small");
+        }
+      }
+      if (hit_tstop && h_step <= 0.0) break;
+
+      // Accept step.
+      tn += h_step;
+      if (!dense_output &&
+          std::abs(tn - t_final) <=
+              kFuzz * kUround * (std::abs(tn) + std::abs(h_step))) {
+        tn = t_final;
+      }
+      hold = h_step;
+      std::swap(y_old, yn);
+      std::swap(yn, ycur);
+      std::swap(f_old, f0);
+      if (!is_ckrk) {
+        // FSAL: f6 already holds f(tn, yn).
+        std::swap(f0, f6);
+      } else {
+        adapter.eval_raw(yn, f0, tn);
+      }
+      fill_ewt(yn);
+      interp_ready = true;
+      have_fa = false;
+      ++nst;
+      if (!dense_output && tn == t_final) {
+        std::copy_n(yn, n, workspace.state.data());
+        break;
+      }
+    }
+
+    adapter(workspace.state.data());
+    emitted_any = true;
+    t_init = t_final;
+  }
+  if (time_index != n_ts)
+    throw std::runtime_error("direct RK observer produced too few states");
+  return true;
+}
+
 void run_direct_rk_integrator(const OdeSpec& spec,
                               const DirectSolveSetup& setup,
                               DirectRkWorkspace& workspace,
                               DirectArkodeCache& cache,
                               const DirectRkAdapter& adapter, bool /*coupled*/,
                               size_t n_ts, size_t& time_index) {
+  if (try_run_arkode_erk_fast(spec, setup, workspace, cache, adapter, n_ts,
+                              time_index))
+    return;
   using stan::math::arkode_check;
   const size_t coupled_size = workspace.state.size();
   const ARKODE_ERKTableID table = spec.solver == OdeSpec::CKRK
