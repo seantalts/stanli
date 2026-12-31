@@ -1029,6 +1029,54 @@ void suite_block_dyn(EvidenceReporter& rep) {
                      "dyn_store not marked kForBlock");
   }
   rep.end_case();
+
+  // Constant-bound kForChunkReduce over a 1D kDyn buffer: JIT must keep
+  // 64-lane chunk reduction (not drop to B=0 scalar) so non-exact sums stay
+  // bit-identical with the interpreter.
+  {
+    rep.begin_case("dyn_const_trip_chunk_reduce");
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId n = b.cast(CastOp::ToI32, b.param(Type::scalar()));
+    const ValueId a = b.param(Type::scalar());
+    const ValueId c = b.param(Type::scalar());
+    const ValueId buf0 = b.dyn_alloc({n}, Elem::F64, DynInitKind::Zero);
+    const ValueId buf = b.for_loop(
+        b.constant_i32(0), b.binary(BinaryOp::ISub, n, b.constant_i32(1)),
+        {buf0}, [&](ValueId i, const std::vector<ValueId>& acc) {
+          const ValueId fi = b.cast(CastOp::ToF64, i);
+          const ValueId v = b.unary(
+              UnaryOp::Sin,
+              b.binary(BinaryOp::Add, b.binary(BinaryOp::Mul, a, fi), c));
+          return std::vector<ValueId>{b.dyn_store(acc[0], {i}, v)};
+        })[0];
+    b.for_loop(b.constant_i32(0), b.constant_i32(129), {},
+               [&](ValueId i, const std::vector<ValueId>&) {
+                 const ValueId x = b.dyn_load(buf, {i});
+                 const ValueId term = b.binary(
+                     BinaryOp::Div,
+                     b.unary(UnaryOp::Exp, b.binary(BinaryOp::Mul, x, a)),
+                     b.binary(BinaryOp::Add, b.constant(1.3),
+                              b.unary(UnaryOp::Square, x)));
+                 b.target_add(term);
+                 return std::vector<ValueId>{};
+               });
+    const int marked = pass_detail_mark_block_loops(m, fn);
+    rep.record_check(marked >= 1,
+                     "dyn_const_trip_chunk_reduce marked kForBlock");
+    for (OpId oi : m.region(m.functions[fn].body).ops) {
+      if (m.op(oi).kind == OpKind::For && (m.op(oi).law & kForBlock) != 0)
+        m.or_op_law(oi, kForChunkReduce);
+    }
+    AdOptions jopt;
+    jopt.joint = true;
+    const AdResult ad = prepare_ad(rep, m, fn, jopt);
+    check_grad_exact(rep, m, ad, fn,
+                     {{130.0, 0.37, 0.19}, {150.0, -0.23, 0.71}},
+                     "dyn_const_trip_chunk_reduce");
+    rep.end_case();
+  }
 }
 
 }  // namespace

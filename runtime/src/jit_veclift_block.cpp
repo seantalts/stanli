@@ -2845,6 +2845,7 @@ struct BlockGen {
     // plain loop for the case that they fail, and one that fails them runs
     // only the plain loop.
     bool static_ok = false;
+    bool static_checks_ok = false;
     if (cp.const_bounds) {
       const auto clo = e.fn_consts_.vals.find(e.in(op, 0).v);
       const auto chi = e.fn_consts_.vals.find(e.in(op, 1).v);
@@ -2856,29 +2857,32 @@ struct BlockGen {
         if (strip < kMinBlockTrips || strip < B) B = 0;
         if (B > 0 && std::fabs(clo->second) < 1e15 &&
             std::fabs(chi->second) < 1e15) {
-          static_ok = p.dyn_bases.empty() && strip >= kMinTileTrips &&
-                      strip >= kMinBlockTrips && slo >= INT32_MIN &&
-                      slo <= INT32_MAX && strip <= (int64_t)INT32_MAX - slo + 1;
-          if (static_ok)
+          static_checks_ok = strip >= kMinTileTrips &&
+                             strip >= kMinBlockTrips && slo >= INT32_MIN &&
+                             slo <= INT32_MAX &&
+                             strip <= (int64_t)INT32_MAX - slo + 1;
+          if (static_checks_ok)
             for (const auto& cc : plan.contig_checks) {
+              if (cc.is_dyn) continue;
               const int64_t size = e.m_.types[cc.base].size();
               const int64_t first =
                   cc.wrapped ? (int64_t)(int32_t)((uint32_t)(int32_t)slo +
                                                   (uint32_t)cc.off)
                              : slo + cc.off;
-              static_ok = static_ok && strip <= size && first >= 0 &&
-                          first <= size - strip;
+              static_checks_ok = static_checks_ok && strip <= size &&
+                                 first >= 0 && first <= size - strip;
             }
+          static_ok = static_checks_ok && p.dyn_bases.empty();
           if (static_ok) {
             iv_lo_ = slo;
             iv_hi_ = slo + strip - 1;
-          } else {
+          } else if (!static_checks_ok) {
             B = 0;
           }
         }
       }
     }
-    if (static_trip && strip >= 64 && !static_ok && p.has_if_mask &&
+    if (static_trip && strip >= 64 && !static_checks_ok && p.has_if_mask &&
         (op.law & kForChunkReduce) != 0) {
       // Preserve 64-lane chunk-reduce semantics via the interpreter when
       // compile-time contig_checks fail on a >=64-trip loop (e.g., guarded

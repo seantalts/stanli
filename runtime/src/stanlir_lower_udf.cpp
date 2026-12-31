@@ -208,7 +208,9 @@ optional<Val> Lowerer::try_recursive_udf_call(const Expr& e,
       throw SpecInlineBail{};
     DepthGuard depth_guard(spec_inline_->depth);
     optional<Val> out = function_body(f, raw_args, vars, propto);
-    if (out && out->is_dyn()) throw SpecInlineBail{};
+    if ((out && out->is_dyn()) ||
+        m_.num_ops() - spec_inline_->start_ops > spec_inline_->max_ops)
+      throw SpecInlineBail{};
     if (void_call) return known_scalar(0, true);
     if (!out) refuse_cat(f.name, " returned no value");
     return *out;
@@ -216,18 +218,21 @@ optional<Val> Lowerer::try_recursive_udf_call(const Expr& e,
 
   if (whole_model_ && !any_dyn && any_known && runtime_ifs_ == 0 &&
       runtime_loops_ == 0) {
-    const LoopSnapshot snap = take_snapshot();
+    OpenSnapshot open{*this, std::make_unique<LoopSnapshot>(take_snapshot())};
+    ++open_snapshots_;
     const size_t start_ops = m_.num_ops();
     spec_inline_ = RecInlineBudget{1, 32, start_ops, 512, 1, 512};
     try {
       optional<Val> out = function_body(f, raw_args, vars, propto);
-      if (out && out->is_dyn()) throw SpecInlineBail{};
+      if ((out && out->is_dyn()) ||
+          m_.num_ops() - start_ops > spec_inline_->max_ops)
+        throw SpecInlineBail{};
       spec_inline_.reset();
       if (void_call) return known_scalar(0, true);
       if (!out) refuse_cat(f.name, " returned no value");
       return *out;
     } catch (const SpecInlineBail&) {
-      restore_snapshot(snap);
+      restore_snapshot(*open.at);
       spec_inline_.reset();
     } catch (...) {
       spec_inline_.reset();
