@@ -37,14 +37,13 @@ real neg_binomial_2_log_lpmf(int y, real eta, real phi) {
   real d = eta - log_phi;
   real neg_d = -d;
   real neg_abs_d = d < 0.0 ? d : neg_d;
-  real l1pe = log1p(exp(neg_abs_d));
+  // Single exp() for both the normal path (exp(neg_abs_d)) and the d < -37
+  // underflow tail (exp(eta), where log1p(exp(d)) < 1e-16).
+  real e_val = exp(d < -37.0 ? eta : neg_abs_d);
+  real l1pe = log1p(d < -37.0 ? zero : e_val);
   real log_mu_term = (d < 0.0 ? d : 0.0) - l1pe;
   real log_phi_term = (d < 0.0 ? 0.0 : neg_d) - l1pe;
-  // For d < -37, exp(d) underflows before multiplying by phi; preserve
-  // phi * log(1 + exp(eta) / phi) ~= exp(eta) with clamped eta_safe so the
-  // untaken branch never overflows.
-  real eta_safe = d < -37.0 ? eta : zero;
-  real phi_term = d < -37.0 ? -exp(eta_safe) : phi * log_phi_term;
+  real phi_term = d < -37.0 ? -e_val : phi * log_phi_term;
   real y_term = y * log_mu_term;
   return ((y == zero ? zero : phi_c) + (y == 0.0 ? 0.0 : y_term) + phi_term) -
          (y == zero ? zero : y_c);
