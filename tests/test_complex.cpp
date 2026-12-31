@@ -503,13 +503,18 @@ void test_fail_closed_refusals() {
         model { target += -0.5 * collide(z) - 0.5 * collide(1.0, 2.0); }
       )");
 
-  expect_compile_refused("refuse_print_complex_container",
-                         R"(
+  {
+    const std::string code = R"(
         data { complex_vector[2] v; }
         parameters { real a; }
         model { print(v); target += -0.5 * a * a; }
-      )",
-                         R"({"v": [[1, 2], [3, 4]]})");
+      )";
+    CompiledModel cm = compile_stan_model("print_complex_container", code,
+                                          R"({"v": [[1, 2], [3, 4]]})");
+    EvalResult res = eval_both_engines("print_complex_container", cm, {0.5});
+    expect_near("print_complex_container: lp", res.lp, -0.125, 1e-12);
+    expect_near("print_complex_container: grad", res.grad[0], -0.5, 1e-12);
+  }
 
   expect_compile_refused("refuse_split_complex_dim_overflow",
                          R"(
@@ -1727,6 +1732,196 @@ void test_user_udf_solve_lyapunov() {
   expect_near("udf_solve_lyapunov: grad[1]", res.grad[1], 1.0, 1e-12);
 }
 
+void test_p1a_hermitian_add_diag_symmetrize_and_print() {
+  // 1. Hermitian dot_self on complex_vector / complex_row_vector
+  //    (z = [i] -> +1, not -1; real-coord pullback = (2*Re, 2*Im)).
+  {
+    const std::string code = R"(
+      parameters {
+        complex_vector[2] v;
+        complex_row_vector[1] r;
+      }
+      model {
+        complex dv = dot_self(v);
+        complex dr = dot_self(r);
+        target += get_real(dv) + 3.0 * get_imag(dv) +
+                  2.0 * get_real(dr) - get_imag(dr);
+      }
+    )";
+    CompiledModel cm = compile_stan_model("cx_dot_self", code, "{}");
+    EvalResult res =
+        eval_both_engines("cx_dot_self", cm, {0.0, 1.0, 2.0, -3.0, 0.0, 1.0});
+    expect_near("cx_dot_self: lp", res.lp, 16.0, 1e-12);
+    expect_near("cx_dot_self: v[1].re", res.grad[0], 0.0, 1e-12);
+    expect_near("cx_dot_self: v[1].im", res.grad[1], 2.0, 1e-12);
+    expect_near("cx_dot_self: v[2].re", res.grad[2], 4.0, 1e-12);
+    expect_near("cx_dot_self: v[2].im", res.grad[3], -6.0, 1e-12);
+    expect_near("cx_dot_self: r[1].re", res.grad[4], 0.0, 1e-12);
+    expect_near("cx_dot_self: r[1].im", res.grad[5], 4.0, 1e-12);
+  }
+
+  // 2. columns_dot_self and rows_dot_self on complex_matrix (Hermitian norms).
+  {
+    const std::string code = R"(
+      parameters { complex_matrix[2, 2] M; }
+      model {
+        complex_row_vector[2] cs = columns_dot_self(M);
+        complex_vector[2] rs = rows_dot_self(M);
+        target += get_real(cs[1]) + 2.0 * get_real(cs[2]) +
+                  3.0 * get_real(rs[1]) + 4.0 * get_real(rs[2]) +
+                  get_imag(cs[1]) + get_imag(rs[2]);
+      }
+    )";
+    CompiledModel cm = compile_stan_model("cx_col_row_dot_self", code, "{}");
+    const std::vector<double> q = {1, 2, 3, 4, 5, 6, 7, 8};
+    EvalResult res = eval_both_engines("cx_col_row_dot_self", cm, q);
+    const double lp_want =
+        4 * (1 + 4) + 5 * (9 + 16) + 5 * (25 + 36) + 6 * (49 + 64);
+    expect_near("cx_col_row_dot_self: lp", res.lp, lp_want, 1e-11);
+    const double w[4] = {4, 5, 5, 6};
+    for (int k = 0; k < 4; ++k) {
+      expect_near("cx_col_row_dot_self: gRe", res.grad[2 * k],
+                  2.0 * w[k] * q[2 * k], 1e-11);
+      expect_near("cx_col_row_dot_self: gIm", res.grad[2 * k + 1],
+                  2.0 * w[k] * q[2 * k + 1], 1e-11);
+    }
+  }
+
+  // 3. add_diag with complex/real promotions and self-aliasing snapshot.
+  {
+    const std::string code = R"(
+      parameters {
+        complex_matrix[2, 2] C;
+        matrix[2, 2] R;
+        complex_vector[2] cv;
+        real s;
+      }
+      model {
+        complex_matrix[2, 2] A = add_diag(C, cv);
+        A = add_diag(A, A[1:2, 1]);
+        complex_matrix[2, 2] B = add_diag(R, cv);
+        complex_matrix[2, 2] D = add_diag(C, s);
+        target += get_real(A[1,1]) + get_imag(A[2,2]) +
+                  get_real(B[1,1]) + get_imag(B[2,2]) +
+                  get_real(D[1,1]) + get_imag(D[2,2]);
+      }
+    )";
+    CompiledModel cm = compile_stan_model("cx_add_diag", code, "{}");
+    const std::vector<double> q = {
+        1,   2,    3,   4,   5, 6, 7, 8,  // C
+        0.5, -0.5, 1.5, 2.5,              // R
+        10,  20,   30,  40,               // cv
+        3.0                               // s
+    };
+    EvalResult res = eval_both_engines("cx_add_diag", cm, q);
+    expect_near("cx_add_diag: lp", res.lp, 22 + 52 + 10.5 + 40 + 4 + 8, 1e-12);
+    expect_near("cx_add_diag: dC11.re", res.grad[0], 3.0, 1e-12);
+    expect_near("cx_add_diag: dC21.im", res.grad[3], 1.0, 1e-12);
+    expect_near("cx_add_diag: dC22.im", res.grad[7], 2.0, 1e-12);
+    expect_near("cx_add_diag: ds", res.grad[16], 1.0, 1e-12);
+  }
+
+  // 4. symmetrize_from_lower_tri (Hermitian off-diag, diagonal preserved).
+  {
+    const std::string code = R"(
+      parameters { complex_matrix[2, 2] C; }
+      model {
+        complex_matrix[2, 2] S = symmetrize_from_lower_tri(C);
+        target += get_real(S[1, 1]) + 2.0 * get_imag(S[1, 1]) +
+                  3.0 * get_real(S[1, 2]) + 5.0 * get_imag(S[1, 2]) +
+                  7.0 * get_real(S[2, 1]) + 11.0 * get_imag(S[2, 1]);
+      }
+    )";
+    CompiledModel cm = compile_stan_model("cx_sym_lower", code, "{}");
+    EvalResult res =
+        eval_both_engines("cx_sym_lower", cm, {1, 2, 3, 4, 5, 6, 7, 8});
+    expect_near("cx_sym_lower: lp", res.lp,
+                1 + 2 * 2 + 3 * 3 + 5 * (-4) + 7 * 3 + 11 * 4, 1e-12);
+    expect_near("cx_sym_lower: dC11.re", res.grad[0], 1.0, 1e-12);
+    expect_near("cx_sym_lower: dC11.im", res.grad[1], 2.0, 1e-12);
+    expect_near("cx_sym_lower: dC21.re", res.grad[2], 10.0, 1e-12);
+    expect_near("cx_sym_lower: dC21.im", res.grad[3], 6.0, 1e-12);
+    expect_near("cx_sym_lower: dC12.re", res.grad[4], 0.0, 1e-12);
+    expect_near("cx_sym_lower: dC12.im", res.grad[5], 0.0, 1e-12);
+  }
+
+  // 5. print() of complex containers and complex values inside tuple arrays.
+  {
+    const std::string code = R"(
+      data {
+        complex_vector[2] cv;
+        complex_matrix[2, 2] cm;
+        array[2] tuple(complex_vector[2], int) ta;
+      }
+      parameters { real a; }
+      model {
+        print("cv=", cv, " cm=", cm, " ta=", ta);
+        target += -0.5 * a * a;
+      }
+    )";
+    const std::string data =
+        R"({"cv": [[1,2],[3,4]], "cm": [[[1,0],[2,1]],[[3,2],[4,3]]], )"
+        R"("ta": [{"1": [[5,6],[7,8]], "2": 9}, {"1": [[1,1],[2,2]], "2": 3}]})";
+    CompiledModel cm = compile_stan_model("cx_print_all", code, data);
+    std::string printed;
+    set_message_sink(
+        [&](const char* text, std::size_t len) { printed.append(text, len); });
+    EvalResult res = eval_both_engines("cx_print_all", cm, {0.2});
+    set_message_sink(nullptr);
+    expect_near("cx_print_all: lp", res.lp, -0.02, 1e-12);
+    expect_true("cx_print_all: contains cv",
+                printed.find("cv=[(1,2),(3,4)]") != std::string::npos);
+    expect_true(
+        "cx_print_all: contains cm",
+        printed.find("cm=[[(1,0),(2,1)],[(3,2),(4,3)]]") != std::string::npos);
+    expect_true("cx_print_all: contains ta",
+                printed.find("ta=[([(5,6),(7,8)],9),([(1,1),(2,2)],3)]") !=
+                    std::string::npos);
+  }
+
+  // 6. Nested tuple real->complex promotion, indexed assignment, and
+  // overlapping destinations.
+  {
+    const std::string code = R"(
+      parameters {
+        real a;
+        vector[2] x;
+      }
+      model {
+        tuple(complex_vector[2], tuple(complex, real)) t;
+        (t.1, (t.2.1, t.2.2)) = (x, (a, 2.0 * a));
+        tuple(complex, complex) p = (to_complex(a, x[1]), to_complex(x[2], -a));
+        (p.1, p.2) = (p.2, p.1);
+        array[2] tuple(complex, real) arr;
+        arr[1] = (to_complex(x[1], 1.0), a);
+        arr[2] = (to_complex(x[2], 2.0), 3.0 * a);
+        (arr[1].1, arr[1].2) = (x[2], 3.0 * arr[1].2);
+        (arr[2].1, arr[2].2) = (arr[1].1, arr[1].2);
+        target += get_real(t.1[1]) + get_imag(t.1[2]) +
+                  get_real(t.2.1) + get_imag(t.2.1) + t.2.2 +
+                  get_real(p.1) + 2.0 * get_imag(p.2) +
+                  get_real(arr[1].1) + get_imag(arr[2].1) +
+                  arr[1].2 + 4.0 * arr[2].2;
+      }
+    )";
+    CompiledModel cm =
+        compile_stan_model("cx_tuple_nested_promote", code, "{}");
+    EvalResult res =
+        eval_both_engines("cx_tuple_nested_promote", cm, {1.5, 2.0, 3.0});
+    // t: 2.0 + 0 + 1.5 + 0 + 3.0 = 6.5
+    // p after swap: p.1=(3,-1.5), p.2=(1.5,2) -> 3 + 2*2 = 7.0
+    // arr: arr[1]=((3,0),4.5), arr[2]=((3,0),4.5)
+    //   -> 3 + 0 + 4.5 + 4*4.5 = 25.5
+    expect_near("cx_tuple_nested_promote: lp", res.lp, 6.5 + 7.0 + 25.5, 1e-12);
+    expect_near("cx_tuple_nested_promote: da", res.grad[0], 3.0 + 0.0 + 15.0,
+                1e-12);
+    expect_near("cx_tuple_nested_promote: dx[1]", res.grad[1], 1.0 + 2.0,
+                1e-12);
+    expect_near("cx_tuple_nested_promote: dx[2]", res.grad[2], 1.0 + 1.0,
+                1e-12);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1747,5 +1942,6 @@ int main() {
   test_empty_containers_and_div_validation();
   test_fail_closed_refusals();
   test_user_udf_solve_lyapunov();
+  test_p1a_hermitian_add_diag_symmetrize_and_print();
   return finish("test_complex");
 }

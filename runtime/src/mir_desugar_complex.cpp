@@ -90,6 +90,9 @@ SizedType to_real_sized(SizedType t) {
   else if (!t.base.empty())
     t.base = to_real_base(t.base);
   t.unsized = to_real_view(t.unsized);
+  if (t.base.empty() && t.unsized.depth == 0 &&
+      t.unsized.leaf == UnsizedLeaf::Real)
+    t.base = "SReal";
   return t;
 }
 
@@ -912,6 +915,81 @@ class Desugarer {
             });
     }
 
+    if (e.fn_lib == Expr::Lib::StanLib && fn == "dot_self" &&
+        e.args.size() == 1) {
+      Pair z = desugar_complex_expr(e.args[0], out);
+      if (is_scalar_real(to_real_view(e.args[0].unsized)))
+        return complex_bilinear("Times__", z, z, kReal, false, out);
+      // Stan Math dot_self(complex container) is Hermitian squaredNorm():
+      // sum(|z_i|^2), NOT sum(z_i^2). Real-coord pullback is (2*Re, 2*Im).
+      Pair p = bind_pair(z, out);
+      Expr re = mk_bin("Plus__", mk_unary("dot_self", p.re, kReal),
+                       mk_unary("dot_self", p.im, kReal), kReal);
+      return {std::move(re), mk_real(0.0)};
+    }
+
+    if (e.fn_lib == Expr::Lib::StanLib &&
+        (fn == "columns_dot_self" || fn == "rows_dot_self") &&
+        e.args.size() == 1) {
+      const bool by_col = (fn == "columns_dot_self");
+      Pair p = bind_pair(desugar_complex_expr(e.args[0], out), out);
+      Expr re = bind_temp(mk_bin("Plus__", mk_unary(fn.c_str(), p.re, rv),
+                                 mk_unary(fn.c_str(), p.im, rv), rv),
+                          out);
+      Expr im =
+          mk_call(by_col ? "rep_row_vector" : "rep_vector",
+                  {mk_real(0.0), mk_unary(by_col ? "cols" : "rows", re, kInt)},
+                  rv, Expr::Lib::StanLib);
+      return {std::move(re), std::move(im)};
+    }
+
+    if (e.fn_lib == Expr::Lib::StanLib && fn == "add_diag" &&
+        e.args.size() == 2) {
+      const bool m_cx = is_complex_expr(e.args[0]);
+      const bool a_cx = is_complex_expr(e.args[1]);
+      if (m_cx) {
+        Pair mp = bind_pair(desugar_complex_expr(e.args[0], out), out);
+        if (a_cx) {
+          Pair ap = bind_pair(desugar_complex_expr(e.args[1], out), out);
+          return {mk_bin("add_diag", mp.re, ap.re, rv),
+                  mk_bin("add_diag", mp.im, ap.im, rv)};
+        }
+        Expr a = bind_temp(desugar_real_expr(e.args[1], out), out);
+        return {mk_bin("add_diag", mp.re, a, rv), std::move(mp.im)};
+      }
+      Expr m = bind_temp(desugar_real_expr(e.args[0], out), out);
+      Pair ap = bind_pair(desugar_complex_expr(e.args[1], out), out);
+      Expr im0 = mk_call(
+          "rep_matrix",
+          {mk_real(0.0), mk_unary("rows", m, kInt), mk_unary("cols", m, kInt)},
+          rv, Expr::Lib::StanLib);
+      return {mk_bin("add_diag", m, ap.re, rv),
+              mk_bin("add_diag", im0, ap.im, rv)};
+    }
+
+    if (e.fn_lib == Expr::Lib::StanLib && fn == "symmetrize_from_lower_tri" &&
+        e.args.size() == 1) {
+      Pair p = bind_pair(desugar_complex_expr(e.args[0], out), out);
+      Expr re_out =
+          bind_temp(mk_unary("symmetrize_from_lower_tri", p.re, rv), out);
+      Expr im_out = force_bind(p.im, out);
+      const std::string cv = fresh("sc"), rv_id = fresh("sr");
+      Expr n = mk_unary("rows", re_out, kInt);
+      Expr c_var = mk_var(cv, kInt, true);
+      Expr r_var = mk_var(rv_id, kInt, true);
+      // Match Eigen::selfadjointView<Lower>(): upper(c,r) = conj(lower(r,c)),
+      // diagonal(r,r) copied as-is.
+      Expr neg_low = mk_unary(
+          "PMinus__",
+          elem_at(p.im, {mk_idx_single(r_var), mk_idx_single(c_var)}), kReal);
+      Stmt inner = mk_for(
+          rv_id, mk_bin("Plus__", c_var, mk_int(1), kInt), n,
+          {mk_assign(im_out.name, {mk_idx_single(c_var), mk_idx_single(r_var)},
+                     std::move(neg_low))});
+      out.push_back(mk_for(cv, mk_int(1), n, {std::move(inner)}));
+      return {std::move(re_out), std::move(im_out)};
+    }
+
     if (e.fn_lib == Expr::Lib::StanLib && fn == "solve_lyapunov" &&
         e.args.size() == 2) {
       if (is_complex_expr(e.args[0]) || is_complex_expr(e.args[1]))
@@ -1340,25 +1418,64 @@ class Desugarer {
             out.push_back(std::move(r));
             return;
           }
-          if (!s.print_layout.empty())
-            throw CompileError(
-                "printing complex values inside tuple arrays is not supported "
-                "yet");
-          std::vector<Expr> formatted;
-          for (const Expr& a : s.fn_args) {
-            if (!is_complex_expr(a)) {
-              formatted.push_back(desugar_real_expr(a, out));
-              continue;
+          // Expand every complex argument (scalar, container, or inside a
+          // tuple/tuple-array) into a (re, im) PrintItem::Tuple so message.hpp
+          // renders exact (re,im) leaves across all shapes and nesting depths.
+          std::vector<Expr> new_args;
+          std::size_t next = 0;
+          auto rewrite_item = [&](auto& self, const PrintItem& item,
+                                  int encl_depth) -> PrintItem {
+            if (item.kind == PrintItem::Kind::Tuple) {
+              PrintItem res;
+              res.kind = PrintItem::Kind::Tuple;
+              res.depth = item.depth;
+              res.components.reserve(item.components.size());
+              for (const PrintItem& comp : item.components)
+                res.components.push_back(
+                    self(self, comp, encl_depth + (int)item.depth));
+              return res;
             }
-            if (!is_scalar_real(to_real_view(a.unsized)))
+            if (next >= s.fn_args.size())
+              throw CompileError("print layout takes too many arguments");
+            const Expr& a = s.fn_args[next++];
+            if (!is_complex_expr(a)) {
+              new_args.push_back(desugar_real_expr(a, out));
+              return PrintItem{PrintItem::Kind::Argument, 0, {}};
+            }
+            const UnsizedView rv = to_real_view(a.unsized);
+            const int total_depth =
+                (int)rv.depth + (rv.leaf == UnsizedLeaf::Matrix ? 2
+                                 : (rv.leaf == UnsizedLeaf::Vector ||
+                                    rv.leaf == UnsizedLeaf::RowVector)
+                                     ? 1
+                                     : 0);
+            if (total_depth < encl_depth)
               throw CompileError(
-                  "printing complex containers is not supported yet");
+                  "complex print depth smaller than enclosing tuple depth");
             Pair p = desugar_complex_expr(a, out);
-            formatted.insert(formatted.end(),
-                             {mk_str("("), std::move(p.re), mk_str(","),
-                              std::move(p.im), mk_str(")")});
+            new_args.push_back(std::move(p.re));
+            new_args.push_back(std::move(p.im));
+            PrintItem tup;
+            tup.kind = PrintItem::Kind::Tuple;
+            tup.depth = (uint8_t)(total_depth - encl_depth);
+            tup.components = {PrintItem{PrintItem::Kind::Argument, 0, {}},
+                              PrintItem{PrintItem::Kind::Argument, 0, {}}};
+            return tup;
+          };
+          std::vector<PrintItem> new_layout;
+          if (s.print_layout.empty()) {
+            new_layout.reserve(s.fn_args.size());
+            for (std::size_t i = 0; i < s.fn_args.size(); ++i)
+              new_layout.push_back(
+                  rewrite_item(rewrite_item,
+                               PrintItem{PrintItem::Kind::Argument, 0, {}}, 0));
+          } else {
+            new_layout.reserve(s.print_layout.size());
+            for (const PrintItem& item : s.print_layout)
+              new_layout.push_back(rewrite_item(rewrite_item, item, 0));
           }
-          r.fn_args = std::move(formatted);
+          r.fn_args = std::move(new_args);
+          r.print_layout = std::move(new_layout);
           out.push_back(std::move(r));
           return;
         }
