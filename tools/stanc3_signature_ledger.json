@@ -34,6 +34,7 @@
     "e": "stanlir_lower_mir",
     "fma": "stanlir_lower_mir",
     "gaussian_dlm_obs_lpdf": "stanlir_lower_mir",
+    "generate_laplace_options": "stanlir_lower_mir",
     "get_imag": "mir_desugar_complex",
     "get_real": "mir_desugar_complex",
     "gp_dot_prod_cov": "runtime_stdlib",
