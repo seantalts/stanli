@@ -1156,6 +1156,7 @@ int main() {
       ReduceSumSpec::Window sw;
       sw.input = 1;
       sw.offset = 0;
+      sw.at = clen;
       sw.len = 1;
       sw.active = true;
       child.windows.push_back(sw);

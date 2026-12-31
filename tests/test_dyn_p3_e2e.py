@@ -345,13 +345,16 @@ transformed data {
 parameters { vector[1] phi; real a; }
 model {
   int m = G;
-  if (a < -100.0) m = G;
+  if (a < -100.0) m = G + 1;
   array[m] vector[2] theta;
   for (g in 1:m) {
     theta[g] = [a + g, -0.5 * a]';
   }
-  vector[m] res = map_rect(shard_fn, phi, theta, xr, xi);
-  target += sum(square(res)) + normal_lpdf(phi | 0, 2) + normal_lpdf(a | 0, 2);
+  if (m == G) {
+    vector[m] res = map_rect(shard_fn, phi, theta, xr, xi);
+    target += sum(square(res));
+  }
+  target += normal_lpdf(phi | 0, 2) + normal_lpdf(a | 0, 2);
 }
 """
     mr_ref = """
