@@ -466,7 +466,8 @@ SEXP stanli_bridge_load(SEXP path) {
     return load_failed(msg);
   }
   BIND_REQUIRED(n_field_layouts)
-  BIND_REQUIRED(field_layouts) {
+  BIND_REQUIRED(field_layouts)
+  STANLI_ENTRY_POINTS(BIND_REQUIRED, BIND_OPTIONAL) {
     const char* bad = layout_mismatch();
     if (bad != NULL) {
       char msg[768];
@@ -477,7 +478,7 @@ SEXP stanli_bridge_load(SEXP path) {
       return load_failed(msg);
     }
   }
-  STANLI_ENTRY_POINTS(BIND_REQUIRED, BIND_OPTIONAL) {
+  {
     const char* p = CHAR(STRING_ELT(path, 0));
     g_lib_path = malloc(strlen(p) + 1);
     if (g_lib_path != NULL) memcpy(g_lib_path, p, strlen(p) + 1);

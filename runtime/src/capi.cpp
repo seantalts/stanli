@@ -2510,6 +2510,19 @@ int stanli_sample_walnuts_ex(stanli_model* m, const stanli_walnuts_opts* opts,
                        "stanli_walnuts_outputs", err, err_len) ||
       !read_callbacks(callbacks, &cb, err, err_len))
     return -1;
+  if (outputs != nullptr) {
+    const size_t osz = outputs->struct_size;
+    if (osz < offsetof(stanli_walnuts_outputs, inv_metric) + sizeof(double*))
+      out_opts.inv_metric = nullptr;
+    if (osz <
+        offsetof(stanli_walnuts_outputs, warmup_seconds) + sizeof(double*))
+      out_opts.warmup_seconds = nullptr;
+    if (osz <
+        offsetof(stanli_walnuts_outputs, sampling_seconds) + sizeof(double*))
+      out_opts.sampling_seconds = nullptr;
+    if (osz < offsetof(stanli_walnuts_outputs, walnuts_stats) + sizeof(double*))
+      out_opts.walnuts_stats = nullptr;
+  }
   return guarded_interruptible(err, err_len, -1, cb.interrupted, [&] {
     require_model(m);
     Rules r;

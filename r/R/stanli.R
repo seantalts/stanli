@@ -1443,24 +1443,29 @@ stanli_diagnose <- function(fit) {
                fit$columns, std_sampler, as.integer(fit$max_depth))
   if (alg == "walnuts" && "rev_fail__" %in% snames) {
     rf <- as.vector(sampler[, , "rev_fail__"])
-    n_tot <- length(rf)
-    n_rf <- sum(is.finite(rf) & rf != 0)
-    rf_rate <- if (n_tot > 0L) n_rf / n_tot else 0
-    rf_line <- if (n_rf > 0L && rf_rate > 0.05) {
-      cur_err <- if (!is.null(fit$max_error)) {
-        paste0(" (currently ", fit$max_error, ")")
-      } else {
-        ""
-      }
-      sprintf(
-        paste0("%d of %d iterations (%.1f%%) ended with a reversibility ",
-               "failure. Consider increasing max_error%s to reduce step ",
-               "halving and reversibility rejections.\n"),
-        n_rf, n_tot, 100 * rf_rate, cur_err)
+    n_valid <- sum(is.finite(rf))
+    rf_line <- if (n_valid == 0L) {
+      paste0("Reversibility failure diagnostics are unavailable for this fit ",
+             "(re-run with a newer runtime).\n")
     } else {
-      sprintf(
-        "%d of %d iterations (%.1f%%) ended with a reversibility failure.\n",
-        n_rf, n_tot, 100 * rf_rate)
+      n_rf <- sum(is.finite(rf) & rf != 0)
+      rf_rate <- n_rf / n_valid
+      if (n_rf > 0L && rf_rate > 0.05) {
+        cur_err <- if (!is.null(fit$max_error)) {
+          paste0(" (currently ", fit$max_error, ")")
+        } else {
+          ""
+        }
+        sprintf(
+          paste0("%d of %d iterations (%.1f%%) ended with a reversibility ",
+                 "failure. Consider increasing max_error%s to reduce step ",
+                 "halving and reversibility rejections.\n"),
+          n_rf, n_valid, 100 * rf_rate, cur_err)
+      } else {
+        sprintf(
+          "%d of %d iterations (%.1f%%) ended with a reversibility failure.\n",
+          n_rf, n_valid, 100 * rf_rate)
+      }
     }
     txt <- paste0(txt, rf_line)
   }
