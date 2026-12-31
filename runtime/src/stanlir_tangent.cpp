@@ -251,9 +251,14 @@ class TangentCloner {
         const Region body = m_.region(op, 0);
         const size_t n_car = op.n_in > 2 ? static_cast<size_t>(op.n_in - 2) : 0;
         for (size_t k = 0; k < n_car; ++k) {
-          if (is_act(m_.in(op, 2 + static_cast<int>(k))) &&
-              1 + k < body.args.size())
-            any_changed |= mark_act(act, body.args[1 + k]);
+          if (is_act(m_.in(op, 2 + static_cast<int>(k)))) {
+            if (1 + k < body.args.size())
+              any_changed |= mark_act(act, body.args[1 + k]);
+            // A 0-iteration For loop passes its initial carry straight to
+            // op.out.
+            if (k < op.n_out)
+              any_changed |= mark_act(act, m_.out(op, static_cast<int>(k)));
+          }
         }
         // Iterate nested For body to a fixed point so multi-step carry swaps
         // (e.g. (a, b) -> (b, theta)) propagate to all outputs.
@@ -283,8 +288,12 @@ class TangentCloner {
         const Region after = m_.region(op, 1);
         const size_t n_car = op.n_in;
         for (size_t k = 0; k < n_car; ++k) {
-          if (is_act(m_.in(op, static_cast<int>(k))) && k < before.args.size())
-            any_changed |= mark_act(act, before.args[k]);
+          if (is_act(m_.in(op, static_cast<int>(k)))) {
+            if (k < before.args.size())
+              any_changed |= mark_act(act, before.args[k]);
+            if (k < op.n_out)
+              any_changed |= mark_act(act, m_.out(op, static_cast<int>(k)));
+          }
         }
         // Iterate nested While before/after regions to a fixed point.
         for (;;) {
@@ -420,7 +429,7 @@ class TangentCloner {
         const Type out_t = m_.type(src_out[0]);
         const ValueId nt = broadcast_to_result(
             emit_binary_tangent(static_cast<BinaryOp>(op.sub), op.law, in_p[0],
-                                in_p[1], outs[0], da, db),
+                                in_p[1], outs[0], out_t, da, db),
             out_t, outs[0]);
         set_t(src_out[0], nt);
         return;
@@ -433,11 +442,12 @@ class TangentCloner {
         const ValueId dc = lookup_t(src_in[2]);
         if (!da.valid() && !db.valid() && !dc.valid()) return;
         const auto top = static_cast<TernaryOp>(op.sub);
+        const Type out_t = m_.type(src_out[0]);
         if (top == TernaryOp::Fma) {
           ValueId t = mul_t(in_p[1], da);
           t = add_opt(t, mul_t(in_p[0], db));
           t = add_opt(t, dc);
-          set_t(src_out[0], t);
+          set_t(src_out[0], broadcast_to_result(t, out_t, outs[0]));
           return;
         }
         if (top == TernaryOp::LogMix) {
@@ -453,7 +463,7 @@ class TangentCloner {
                                  b_.binary(BinaryOp::Sub, b_.constant(1.0), p),
                                  eb),
                        dc));
-          set_t(src_out[0], t);
+          set_t(src_out[0], broadcast_to_result(t, out_t, outs[0]));
           return;
         }
         fail("build_tangent_ir: unsupported TernaryOp");
@@ -1253,7 +1263,7 @@ class TangentCloner {
   }
 
   ValueId emit_binary_tangent(BinaryOp op, uint8_t law, ValueId a, ValueId bb,
-                              ValueId y, ValueId da, ValueId db) {
+                              ValueId y, Type out_t, ValueId da, ValueId db) {
     switch (op) {
       case BinaryOp::Add:
         return add_opt(da, db);
@@ -1317,12 +1327,14 @@ class TangentCloner {
         const ValueId not_a_nan = b_.unary(UnaryOp::Not, a_nan);
         const ValueId a_wins = b_.binary(
             BinaryOp::Or, b_nan, b_.binary(BinaryOp::And, not_a_nan, beats));
-        const ValueId ta = da.valid() ? da : b_.constant(0.0);
-        const ValueId tb = db.valid() ? db : b_.constant(0.0);
+        const ValueId ta =
+            broadcast_to_result(da.valid() ? da : b_.constant(0.0), out_t, y);
+        const ValueId tb =
+            broadcast_to_result(db.valid() ? db : b_.constant(0.0), out_t, y);
         const ValueId chosen = b_.select(a_wins, ta, tb);
-        return b_.select(both_nan,
-                         b_.constant(std::numeric_limits<double>::quiet_NaN()),
-                         chosen);
+        const ValueId nan_v = broadcast_to_result(
+            b_.constant(std::numeric_limits<double>::quiet_NaN()), out_t, y);
+        return b_.select(both_nan, nan_v, chosen);
       }
       case BinaryOp::Atan2: {
         const ValueId denom =
