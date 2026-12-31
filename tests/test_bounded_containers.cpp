@@ -2515,6 +2515,27 @@ void test_option2_acceptance() {
                  check_close("r2_gp_subnormal_ls dsigma", e.grad[3], 9.0,
                              1e-12);
                });
+    // Active parameter rho=1e-160 must not contaminate drho via -0.5/rho^2 div
+    // pullback.
+    check_eval(
+        "r3_gp_active_subnormal_ls", R"(
+      data { int k; }
+      parameters { vector[3] x; real sigma; real rho; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        target += sum(gp_exp_quad_cov(to_array_1d(x[1:kk]), sigma, rho));
+      }
+    )",
+        R"({"k": 3})", {0.0, 1.0, 2.0, 1.5, 1e-160, 0.0}, [](const Eval& e) {
+          check_close("r3_gp_active_subnormal_ls lp", e.lp, 3.0 * 2.25, 1e-12);
+          check_close("r3_gp_active_subnormal_ls dx0", e.grad[0], 0.0, 1e-12);
+          check_close("r3_gp_active_subnormal_ls dx1", e.grad[1], 0.0, 1e-12);
+          check_close("r3_gp_active_subnormal_ls dx2", e.grad[2], 0.0, 1e-12);
+          check_close("r3_gp_active_subnormal_ls dsigma", e.grad[3], 9.0,
+                      1e-12);
+          check_close("r3_gp_active_subnormal_ls drho", e.grad[4], 0.0, 1e-12);
+        });
     // Empty ordered_logistic (array[0] int, vector[0], cutpoints) returns 0
     // for both lpmf and lupmf while still validating cutpoints.
     for (const char* fn : {"ordered_logistic_lpmf", "ordered_logistic_lupmf"}) {

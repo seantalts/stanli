@@ -12391,7 +12391,13 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
     });
     const ValueId a2 = b_.binary(BinaryOp::Mul, alpha, alpha);
     const ValueId rho2 = b_.binary(BinaryOp::Mul, rho, rho);
-    const ValueId rho2_zero = b_.cmp(CmpOp::Eq, rho2, b_.constant(0.0));
+    // Guard BEFORE dividing -0.5 / rho^2 so subnormal rho (e.g. 1e-160) never
+    // overflows inv_2r2 to -Inf and contaminates either x or active rho
+    // adjoints with 0.0 * -Inf = NaN.
+    const ValueId rho2_underflow =
+        b_.unary(UnaryOp::Not,
+                 b_.cmp(CmpOp::Gt, rho2,
+                        b_.constant(0.5 / std::numeric_limits<double>::max())));
     Val out = dyn_alloc_val(ViewKind::Matrix, ViewKind::Flat, {n, n}, false,
                             DynInitKind::Zero);
     out.v = bounded_mat_2d_loop(
@@ -12400,33 +12406,23 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
               b_, b_.cmp(CmpOp::Eq, i, j),
               [&]() { return b_.dyn_store(acc, {i, j}, a2); },
               [&]() {
-                // When rho^2 underflows to 0.0 (e.g. rho=1e-200) or -0.5/rho^2
-                // overflows to -Inf (e.g. subnormal rho=1e-160), branch before
-                // multiplying by d^2 so AD never forms 0.0 * -Inf = NaN on x.
                 const ValueId kv = if_one(
-                    b_, rho2_zero, [&]() { return b_.constant(0.0); },
+                    b_, rho2_underflow, [&]() { return b_.constant(0.0); },
                     [&]() {
                       const ValueId inv_2r2 =
                           b_.binary(BinaryOp::Div, b_.constant(-0.5), rho2);
-                      const ValueId inv_bad = b_.unary(
-                          UnaryOp::Not,
-                          b_.cmp(CmpOp::Gt, inv_2r2, b_.constant(-INFINITY)));
+                      const ValueId d =
+                          b_.binary(BinaryOp::Sub, b_.dyn_load(x.v, {i}),
+                                    b_.dyn_load(x.v, {j}));
+                      const ValueId arg =
+                          b_.binary(BinaryOp::Mul, inv_2r2,
+                                    b_.binary(BinaryOp::Mul, d, d));
                       return if_one(
-                          b_, inv_bad, [&]() { return b_.constant(0.0); },
+                          b_, b_.cmp(CmpOp::Lt, arg, b_.constant(-746.0)),
+                          [&]() { return b_.constant(0.0); },
                           [&]() {
-                            const ValueId d =
-                                b_.binary(BinaryOp::Sub, b_.dyn_load(x.v, {i}),
-                                          b_.dyn_load(x.v, {j}));
-                            const ValueId arg =
-                                b_.binary(BinaryOp::Mul, inv_2r2,
-                                          b_.binary(BinaryOp::Mul, d, d));
-                            return if_one(
-                                b_, b_.cmp(CmpOp::Lt, arg, b_.constant(-746.0)),
-                                [&]() { return b_.constant(0.0); },
-                                [&]() {
-                                  return b_.binary(BinaryOp::Mul, a2,
-                                                   b_.unary(UnaryOp::Exp, arg));
-                                });
+                            return b_.binary(BinaryOp::Mul, a2,
+                                             b_.unary(UnaryOp::Exp, arg));
                           });
                     });
                 return b_.dyn_store(acc, {i, j}, kv);
