@@ -1536,6 +1536,8 @@ class Corpus:
     # recorded them.
     unpinned: bool = False
     recorded_on: str = None
+    # True when the corpus intentionally includes points CmdStan rejects.
+    allow_rejects: bool = False
 
 
 def own_data(stan, suffix=".json"):
@@ -1614,6 +1616,23 @@ def replay_models(_work):
     return found
 
 
+def dyn_e2e_models(_work):
+    found = {}
+    dyn_dir = FIXTURES / "dyn_e2e"
+    for stan in sorted(dyn_dir.glob("*.stan")):
+        data = stan.with_suffix(".json")
+        if not data.is_file():
+            raise SystemExit(f"missing matching data JSON for {stan}")
+        found[stan.stem] = (stan, data, ())
+    reg_dir = REPO / "tests" / "regressions"
+    for stem in ("issue1001_slice_offset", "issue1010_keep_multi_index"):
+        stan = reg_dir / f"{stem}.stan"
+        data = reg_dir / f"{stem}.json"
+        if stan.is_file() and data.is_file():
+            found[stem] = (stan, data, ())
+    return found
+
+
 def collection_models(collection):
     def models(_work):
         return {name: (case.source, case.data, ())
@@ -1644,6 +1663,9 @@ CORPORA = {
     "cmdstan_replay": Corpus(FIXTURES / "cmdstan_replay" / "references.json.gz",
                              replay_models, scale_floor=1e-3, strict=False,
                              unpinned=True, recorded_on="Darwin arm64"),
+    "dyn_e2e": Corpus(FIXTURES / "dyn_e2e_references.json.gz",
+                      dyn_e2e_models, scale_floor=1.0, strict=False,
+                      allow_rejects=True),
     "oncobayes2": Corpus(REFS_PATH, collection_models("oncobayes2"),
                          strict=False),
 }

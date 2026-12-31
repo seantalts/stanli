@@ -401,7 +401,7 @@ def one(model, cs, pdb, work, cases, check_bin, cxx="clang++"):
     return (model, entry, result, lines)
 
 
-def record_local(model, stan, dj, exe, strict):
+def record_local(model, stan, dj, exe, strict, allow_rejects=False):
     """One local corpus entry, from CmdStan alone."""
     points = {}
     for point in POINTS:
@@ -414,7 +414,15 @@ def record_local(model, stan, dj, exe, strict):
                 model, point, ref, wa)}
             continue
         if not accepted(ref):
-            raise ValueError(f"CmdStan rejects {model} at point {point}")
+            if not allow_rejects:
+                raise ValueError(f"CmdStan rejects {model} at point {point}")
+            rec = ref_status.points.get(point) or {}
+            msg = str(rec.get("message", "")).replace(str(REPO) + "/", "")
+            points[str(point)] = {
+                "error": str(rec.get("error", "")),
+                "message": msg,
+            }
+            continue
         points[str(point)] = {"values": list(ref)}
         if wa:
             points[str(point)]["wa"] = {"names": wa[0], "values": wa[1]}
@@ -452,7 +460,8 @@ def record_corpus(cs, name, wanted, everything, work, jobs, cxx):
         exe, why = build_ref(cs, work, model, source, cxx)
         if exe is None:
             raise SystemExit(f"BUILD_FAIL {model}: {why}")
-        entry = record_local(model, source, data, exe, corpus.strict)
+        entry = record_local(model, source, data, exe, corpus.strict,
+                             allow_rejects=corpus.allow_rejects)
         print(f"recorded {model}", flush=True)
         return model, entry
 

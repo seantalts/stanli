@@ -3,19 +3,18 @@
 
 Modes:
   --record   Compile the real `.stan` fixtures in tests/fixtures/dyn_e2e/
-             against the local pinned CmdStan checkout (deps/cmdstan) using
-             tools/ref_driver.cpp and write tests/fixtures/dyn_cmdstan_refs.json.
+             against the local pinned CmdStan checkout (deps/cmdstan) via
+             tools/verify_sample.py --corpus dyn_e2e and write schema-2
+             tests/fixtures/dyn_e2e_references.json.gz.
   --replay   (Default; no CmdStan required) Compile and run every fixture
-             through stanli_check (--points 0,1,2,3,4 --wa-values --status-json)
+             through stanli_check (--points 0,1,2 --wa-values --status-json)
              and compare lp, every gradient entry, write_array column names &
              values, and runtime rejection categories against the pinned
-             CmdStan reference JSON.
+             CmdStan schema-2 reference archive.
 """
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
-import hashlib
 import json
 import math
 import pathlib
@@ -28,21 +27,17 @@ REPO = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "tools"))
 
 import check_status  # noqa: E402
-import cmdstan_ref  # noqa: E402
-import toolchain  # noqa: E402
+from corpus_inventory import source_digest  # noqa: E402
+import verify_refs  # noqa: E402
 
 FIXTURES_DIR = REPO / "tests" / "fixtures" / "dyn_e2e"
 REGRESSIONS_DIR = REPO / "tests" / "regressions"
 EXTRA_REGRESSION_MODELS = ("issue1001_slice_offset", "issue1010_keep_multi_index")
-REFS_PATH = REPO / "tests" / "fixtures" / "dyn_cmdstan_refs.json"
-DEFAULT_POINTS = (0, 1, 2, 3, 4)
+REFS_PATH = verify_refs.CORPORA["dyn_e2e"].refs
+DEFAULT_POINTS = verify_refs.POINTS
 ISSUE1010_SWEEP_M = (0.5, 1.5, 2.5, 3.5, 4.5)
 REL_TOL = 1e-8
 ABS_TOL = 1e-9
-
-
-def _sha256_file(path: pathlib.Path) -> str:
-    return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
 
 
 def _discover_fixtures(fixtures_dir: pathlib.Path) -> list[tuple[str, pathlib.Path, pathlib.Path]]:
@@ -95,10 +90,19 @@ def _compare_num(want_s: str, got_s: str, rel_tol: float, abs_tol: float) -> str
     return None
 
 
+def _wa_names_list(wa: dict | None) -> list[str]:
+    if not wa:
+        return []
+    names = wa.get("names")
+    if isinstance(names, str):
+        return names.split(",") if names else []
+    return list(names or [])
+
+
 def compare_point(ref_pt: dict, got_pt: dict, rel_tol: float = REL_TOL,
                   abs_tol: float = ABS_TOL) -> list[str]:
     errs: list[str] = []
-    ref_ok = bool(ref_pt.get("ok"))
+    ref_ok = "values" in ref_pt
     got_ok = bool(got_pt.get("ok"))
     if ref_ok != got_ok:
         errs.append(
@@ -124,7 +128,7 @@ def compare_point(ref_pt: dict, got_pt: dict, rel_tol: float = REL_TOL,
             )
         return errs
 
-    ref_lpg = ref_pt.get("lp_grad") or []
+    ref_lpg = ref_pt.get("values") or []
     got_lpg = got_pt.get("lp_grad") or []
     if len(ref_lpg) != len(got_lpg):
         errs.append(f"lp_grad len mismatch: cmdstan={len(ref_lpg)} stanli={len(got_lpg)}")
@@ -140,13 +144,15 @@ def compare_point(ref_pt: dict, got_pt: dict, rel_tol: float = REL_TOL,
     ref_wa = ref_pt.get("wa")
     got_wa = got_pt.get("wa")
     if ref_wa is not None:
+        ref_names = _wa_names_list(ref_wa)
+        got_names = _wa_names_list(got_wa)
         if got_wa is None:
             meta = got_pt.get("write_array") or {}
             errs.append(f"write_array missing: {meta.get('message', 'no output')}")
-        elif ref_wa.get("names") != got_wa.get("names"):
+        elif ref_names != got_names:
             errs.append(
-                f"write_array names differ: cmdstan={ref_wa.get('names')[:8]} "
-                f"stanli={got_wa.get('names')[:8]}"
+                f"write_array names differ: cmdstan={ref_names[:8]} "
+                f"stanli={got_names[:8]}"
             )
         else:
             rvals = ref_wa.get("values") or []
@@ -154,7 +160,7 @@ def compare_point(ref_pt: dict, got_pt: dict, rel_tol: float = REL_TOL,
             if len(rvals) != len(gvals):
                 errs.append(f"write_array len mismatch: cmdstan={len(rvals)} stanli={len(gvals)}")
             else:
-                for col, w, g in zip(ref_wa["names"], rvals, gvals):
+                for col, w, g in zip(ref_names, rvals, gvals):
                     d = _compare_num(w, g, rel_tol, abs_tol)
                     if d:
                         errs.append(f"wa[{col}]: {d}")
@@ -164,138 +170,34 @@ def compare_point(ref_pt: dict, got_pt: dict, rel_tol: float = REL_TOL,
 
 
 def record_refs(fixtures_dir: pathlib.Path, out_path: pathlib.Path,
-                cmdstan: pathlib.Path, points: tuple[int, ...], jobs: int) -> int:
-    stanc = cmdstan / "bin" / "stanc"
-    if not stanc.is_file():
-        raise SystemExit(f"CmdStan stanc not found at {stanc}")
-    toolchain.require_pinned_toolchain(cmdstan, stanc_path=stanc)
-    driver = REPO / "tools" / "ref_driver.cpp"
-    whole = cmdstan_ref.compile_cmd(cmdstan, "M", "D", "E", opt="-O1", sundials=True)
-    compile_flags = whole[:whole.index("-include")]
-    link_tail = whole[whole.index("D") + 1:whole.index("-o")]
-
-    fixtures = _discover_fixtures(fixtures_dir)
-    pt_arg = ",".join(map(str, points))
-    t0 = time.monotonic()
-
-    with tempfile.TemporaryDirectory(prefix="dyn_cmdstan_rec_") as tmp:
-        work = pathlib.Path(tmp)
-
-        def rec_one(item: tuple[str, pathlib.Path, pathlib.Path]) -> tuple[str, dict]:
-            name, stan, data = item
-            mdir = work / name
-            mdir.mkdir(parents=True, exist_ok=True)
-            hpp = mdir / f"{name}.hpp"
-            st = subprocess.run([str(stanc), str(stan), f"--o={hpp}"],
-                                capture_output=True, text=True)
-            if st.returncode != 0:
-                return name, {
-                    "stan_sha256": _sha256_file(stan),
-                    "data_sha256": _sha256_file(data),
-                    "outcome": "stanc_fail",
-                    "error": st.stderr.strip()[-400:],
-                    "points": {},
-                }
-            exe = mdir / "ref"
-            comp = subprocess.run(
-                cmdstan_ref.compile_cmd(cmdstan, hpp, driver, exe, opt="-O1", sundials=True),
-                capture_output=True, text=True,
-            )
-            if comp.returncode != 0:
-                return name, {
-                    "stan_sha256": _sha256_file(stan),
-                    "data_sha256": _sha256_file(data),
-                    "outcome": "build_fail",
-                    "error": comp.stderr.strip()[-500:],
-                    "points": {},
-                }
-            status_path = mdir / "status.jsonl"
-            run = subprocess.run(
-                [str(exe), str(data), "--points", pt_arg, "--status-json", str(status_path)],
-                capture_output=True, text=True, timeout=60,
-            )
-            pts = _parse_jsonl_points(status_path)
-            repo_prefix = str(REPO) + "/"
-            for pt in pts.values():
-                for key in ("message",):
-                    if isinstance(pt.get(key), str):
-                        pt[key] = pt[key].replace(repo_prefix, "")
-                wa = pt.get("write_array")
-                if isinstance(wa, dict) and isinstance(wa.get("message"), str):
-                    wa["message"] = wa["message"].replace(repo_prefix, "")
-            return name, {
-                "stan_sha256": _sha256_file(stan),
-                "data_sha256": _sha256_file(data),
-                "outcome": ("ok" if (run.returncode == 0 and set(pts.keys()) == set(points))
-                            else f"run_fail_rc_{run.returncode}_pts_{len(pts)}_{len(points)}"),
-                "points": {str(k): v for k, v in sorted(pts.items())},
-            }
-
-        with ThreadPoolExecutor(max_workers=max(1, jobs)) as ex:
-            results = list(ex.map(rec_one, fixtures))
-
-    models = {}
-    bad = 0
-    for name, entry in results:
-        models[name] = entry
-        n_ok = sum(1 for p in entry["points"].values() if p.get("ok"))
-        n_rej = sum(1 for p in entry["points"].values() if not p.get("ok"))
-        tag = entry["outcome"]
-        print(f"  RECORD {name:30s} {tag:12s} ok={n_ok} rej={n_rej}")
-        if tag != "ok":
-            print(f"    detail: {entry.get('error', '')[:200]}")
-            bad += 1
-
-    pins = toolchain.pins()
-    payload = {
-        "schema": 1,
-        "points": list(points),
-        "ref_driver_sha256": cmdstan_ref.driver_digest(driver)[:16],
-        "recorded": {
-            "cmdstan": pins["CMDSTAN_SHA"],
-            "stan": pins["STAN_SHA"],
-            "math": pins["MATH_SHA"],
-            "stanc3": pins["STANC3_UPSTREAM_SHA"],
-        },
-        "models": models,
-    }
-    out_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    print(f"wrote {out_path} ({len(models)} models, {bad} build/stanc errors, {time.monotonic() - t0:.1f}s)")
-    return 1 if bad else 0
+                cmdstan: pathlib.Path, jobs: int) -> int:
+    if fixtures_dir.resolve() != FIXTURES_DIR.resolve() or out_path.resolve() != REFS_PATH.resolve():
+        raise SystemExit(
+            "use tools/verify_sample.py --corpus dyn_e2e for schema-2 dyn_e2e recordings"
+        )
+    cmd = [
+        sys.executable,
+        str(REPO / "tools" / "verify_sample.py"),
+        str(cmdstan),
+        "--corpus",
+        "dyn_e2e",
+        "--jobs",
+        str(max(1, jobs)),
+    ]
+    return subprocess.run(cmd, check=False).returncode
 
 
 def replay_refs(fixtures_dir: pathlib.Path, refs_path: pathlib.Path,
                 check_bin: pathlib.Path, only: str, timeout_s: float) -> int:
     if not refs_path.is_file():
-        raise SystemExit(f"reference JSON not found: {refs_path}")
+        raise SystemExit(f"reference archive not found: {refs_path}")
     if not check_bin.is_file():
         raise SystemExit(f"stanli_check not found: {check_bin}")
-    refs = json.loads(refs_path.read_text(encoding="utf-8"))
-    recorded = refs.get("recorded")
-    if not isinstance(recorded, dict):
-        raise SystemExit(
-            f"{refs_path}: missing 'recorded' provenance block; re-run --record"
-        )
-    pins = toolchain.pins()
-    pin_map = (
-        ("cmdstan", "CMDSTAN_SHA"),
-        ("stan", "STAN_SHA"),
-        ("math", "MATH_SHA"),
-        ("stanc3", "STANC3_UPSTREAM_SHA"),
-    )
-    for key, pin_key in pin_map:
-        got_pin = recorded.get(key)
-        if not isinstance(got_pin, str) or not got_pin:
-            raise SystemExit(
-                f"{refs_path}: missing recorded {key!r} pin; re-run --record"
-            )
-        if got_pin != pins[pin_key]:
-            raise SystemExit(
-                f"{refs_path}: recorded against {key} {got_pin[:12]}, "
-                f"deps/pins.env pins {pins[pin_key][:12]}; re-run --record"
-            )
-    models_ref = refs["models"]
-    points = refs.get("points", list(DEFAULT_POINTS))
+    models_ref, recorded = verify_refs.load_refs(refs_path)
+    drift = verify_refs.pin_drift(recorded, ("cmdstan", "stan", "math"))
+    if drift:
+        raise SystemExit(f"{refs_path}: {drift}")
+    points = DEFAULT_POINTS
     pt_arg = ",".join(map(str, points))
     fixtures = _discover_fixtures(fixtures_dir)
 
@@ -312,15 +214,11 @@ def replay_refs(fixtures_dir: pathlib.Path, refs_path: pathlib.Path,
             total += 1
             ref = models_ref.get(name)
             if ref is None:
-                print(f"  FAIL {name:30s} missing from refs JSON")
+                print(f"  FAIL {name:30s} missing from refs archive")
                 failed += 1
                 continue
-            if ref["stan_sha256"] != _sha256_file(stan) or ref["data_sha256"] != _sha256_file(data):
+            if ref.get("source_sha256") != source_digest(stan) or ref.get("data_sha256") != source_digest(data):
                 print(f"  FAIL {name:30s} fixture changed; re-run --record")
-                failed += 1
-                continue
-            if ref["outcome"] != "ok":
-                print(f"  FAIL {name:30s} CmdStan reference outcome={ref['outcome']}")
                 failed += 1
                 continue
             ref_keys = {int(k) for k in ref["points"].keys()}
@@ -483,7 +381,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--timeout", type=float, default=30.0)
     args = ap.parse_args(argv)
     if args.record:
-        return record_refs(args.fixtures_dir, args.refs, args.cmdstan, DEFAULT_POINTS, args.jobs)
+        return record_refs(args.fixtures_dir, args.refs, args.cmdstan, args.jobs)
     return replay_refs(args.fixtures_dir, args.refs, args.stanli_check, args.only, args.timeout)
 
 
