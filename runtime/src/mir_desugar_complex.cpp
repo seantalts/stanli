@@ -758,12 +758,9 @@ class Desugarer {
     return res;
   }
 
-  Pair emit_cx_sylvester(const Expr& a_expr, const Expr& b_expr,
-                         const Expr& c_expr, UnsizedView rv,
-                         std::vector<Stmt>& out) {
-    Pair a = bind_pair(desugar_complex_expr(a_expr, out), out);
-    Pair b = bind_pair(desugar_complex_expr(b_expr, out), out);
-    Pair c = bind_pair(desugar_complex_expr(c_expr, out), out);
+  Pair emit_cx_sylvester_pairs(Pair a, Pair b, Pair c, UnsizedView rv,
+                               std::vector<Stmt>& out,
+                               const char* err_prefix = "solve_sylvester") {
     const bool data = a.re.data_only && a.im.data_only && b.re.data_only &&
                       b.im.data_only && c.re.data_only && c.im.data_only;
     Expr ar = bind_temp(mk_unary("rows", a.re, kInt), out);
@@ -777,9 +774,9 @@ class Desugarer {
                                  mk_bin("NEquals__", br, bc, kInt)),
                         mk_logic(Expr::EOr, mk_bin("NEquals__", cr, ar, kInt),
                                  mk_bin("NEquals__", cc, br, kInt)));
-    out.push_back(mk_if(
-        std::move(bad),
-        {mk_fatal_error("solve_sylvester: incompatible matrix dimensions")}));
+    const std::string err_msg =
+        std::string(err_prefix) + ": incompatible matrix dimensions";
+    out.push_back(mk_if(std::move(bad), {mk_fatal_error(err_msg.c_str())}));
     Expr len = bind_temp(mk_bin("Times__", cr, cc, kInt), out);
     Pair res = declare_pair("sy", sized_type_for(rv, {cr, cc}), rv, data, out);
     std::vector<Stmt> b_empty, b_solve;
@@ -794,6 +791,16 @@ class Desugarer {
     out.push_back(mk_if(mk_bin("Equals__", len, mk_int(0), kInt),
                         std::move(b_empty), std::move(b_solve)));
     return res;
+  }
+
+  Pair emit_cx_sylvester(const Expr& a_expr, const Expr& b_expr,
+                         const Expr& c_expr, UnsizedView rv,
+                         std::vector<Stmt>& out) {
+    Pair a = bind_pair(desugar_complex_expr(a_expr, out), out);
+    Pair b = bind_pair(desugar_complex_expr(b_expr, out), out);
+    Pair c = bind_pair(desugar_complex_expr(c_expr, out), out);
+    return emit_cx_sylvester_pairs(std::move(a), std::move(b), std::move(c), rv,
+                                   out);
   }
 
   Pair emit_cx_decomp_single(int kind, int mode, const Expr& m_expr,
@@ -1257,9 +1264,19 @@ class Desugarer {
 
     if (e.fn_lib == Expr::Lib::StanLib && fn == "solve_lyapunov" &&
         e.args.size() == 2) {
-      if (is_complex_expr(e.args[0]) || is_complex_expr(e.args[1]))
-        throw CompileError(
-            "solve_lyapunov: complex matrix arguments are not supported yet");
+      if (is_complex_expr(e.args[0]) || is_complex_expr(e.args[1])) {
+        // Stan Math defines complex solve_lyapunov(A, C) as A X + X A^H = C,
+        // i.e. solve_sylvester(A, A^H, C). Evaluate a and c once left-to-right.
+        Pair a = bind_pair(desugar_complex_expr(e.args[0], out), out);
+        Pair c = bind_pair(desugar_complex_expr(e.args[1], out), out);
+        UnsizedView mv = to_real_view(rv);
+        Pair b = bind_pair(
+            {mk_unary("Transpose__", a.re, mv),
+             mk_unary("PMinus__", mk_unary("Transpose__", a.im, mv), mv)},
+            out);
+        return emit_cx_sylvester_pairs(std::move(a), std::move(b), std::move(c),
+                                       rv, out, "solve_lyapunov");
+      }
       Expr a = desugar_real_expr(e.args[0], out);
       Expr c = desugar_real_expr(e.args[1], out);
       Expr x = bind_temp(mk_call("solve_lyapunov", {std::move(a), std::move(c)},
