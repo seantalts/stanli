@@ -1853,9 +1853,12 @@ struct Verifier {
             return fail("DynStore value must be scalar matching base elem",
                         fn_id, r, oi);
           const Type& ot = m.type(m.out(op, 0));
-          if (!ot.is_dyn() || ot.rank != bt.rank || ot.elem != bt.elem)
-            return fail("DynStore output must match base dynamic rank and elem",
-                        fn_id, r, oi);
+          if (!ot.is_dyn() || ot.rank != bt.rank || ot.elem != bt.elem ||
+              ot.has(kMatrixLeaf) != bt.has(kMatrixLeaf))
+            return fail(
+                "DynStore output must match base dynamic rank, elem, and "
+                "layout",
+                fn_id, r, oi);
           break;
         }
         case OpKind::DynGather: {
@@ -1883,9 +1886,10 @@ struct Verifier {
           const Type& it = m.type(m.in(op, 1));
           const Type& vt = m.type(m.in(op, 2));
           if (!bt.is_dyn() || !ot.is_dyn() || bt.rank != ot.rank ||
-              bt.elem != ot.elem)
-            return fail("DynScatter base/out must be matching dynamic types",
-                        fn_id, r, oi);
+              bt.elem != ot.elem || bt.has(kMatrixLeaf) != ot.has(kMatrixLeaf))
+            return fail(
+                "DynScatter base/out must be matching dynamic types and layout",
+                fn_id, r, oi);
           if (it.rank < 1 || it.elem != Elem::I32)
             return fail("DynScatter index operand must be I32 vector", fn_id, r,
                         oi);
