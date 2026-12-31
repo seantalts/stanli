@@ -108,12 +108,6 @@ void validate_argument(const std::string& name,
     throw std::runtime_error(*why);
 }
 
-bool is_complex_leaf(stanli::mir::UnsizedLeaf leaf) {
-  using Leaf = stanli::mir::UnsizedLeaf;
-  return leaf == Leaf::Complex || leaf == Leaf::ComplexVector ||
-         leaf == Leaf::ComplexRowVector || leaf == Leaf::ComplexMatrix;
-}
-
 struct FunctionCandidate {
   const stanli::mir::FunDef* def = nullptr;
   std::string original_key;
@@ -663,7 +657,7 @@ stanli_function* stanli_function_new_from_mir(const char* mir_text,
       orig_keys.push_back(stanli::mir::function_key(f));
       std::vector<std::pair<std::string, std::string>> pairs;
       for (size_t k = 0; k < f.arg_names.size() && k < f.arg_views.size(); ++k)
-        if (is_complex_leaf(f.arg_views[k].leaf))
+        if (stanli::mir::is_complex_leaf(f.arg_views[k].leaf))
           pairs.emplace_back(f.arg_names[k] + ".real",
                              f.arg_names[k] + ".imag");
       complex_pairs.push_back(std::move(pairs));

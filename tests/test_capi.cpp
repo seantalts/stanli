@@ -9481,10 +9481,10 @@ int main() {
   expect_interpreter_policy("tests/fixtures/wanames.mir");
   expect_interpreter_policy("tests/fixtures/wa_literal_write.mir");
   expect_write_array_refused("tests/fixtures/interp_fallback_region.mir",
-                             "csr_extract_w: the number of nonzero entries");
+                             "v is given containers of different sizes");
   expect_callback_refused("tests/fixtures/interp_fallback_ode.mir",
                           "the ODE right-hand side rhs",
-                          "csr_extract_w: the number of nonzero entries");
+                          "v is given containers of different sizes");
   test_rejecting_write_array_loads();
   expect_unconstrain_inits_round_trip();
   expect_init_shapes_follow_cmdstan();

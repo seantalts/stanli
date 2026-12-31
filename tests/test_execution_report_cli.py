@@ -37,7 +37,7 @@ def main(tool, host):
         section = json.loads(refused.stdout)["write_array"]
         assert section["status"] == "refused", section
         assert section["value_engine"] == "unavailable", section
-        assert "csr_extract_w" in section["refusal"], section
+        assert "v is given containers of different sizes" in section["refusal"], section
         assert section["program"] is None, section
 
     # write_array is always compiled, so no host probes it. A draw that

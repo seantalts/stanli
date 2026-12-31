@@ -1533,8 +1533,8 @@ class TangentCloner {
         // Scale by s = max(|a|, |b|) so a^2 + b^2 never overflows or
         // underflows; multiply by bs/d (in [-1, 1]) before dividing by s so
         // subnormal magnitudes like 4e-309 do not overflow prematurely.
-        const ValueId s = b_.binary(BinaryOp::Fmax, b_.unary(UnaryOp::Abs, a),
-                                    b_.unary(UnaryOp::Abs, bb));
+        const ValueId s = b_.binary(BinaryOp::Fmax, b_.unary(UnaryOp::Fabs, a),
+                                    b_.unary(UnaryOp::Fabs, bb));
         const ValueId safe_s = b_.select(b_.cmp(CmpOp::Eq, s, b_.constant(0.0)),
                                          b_.constant(1.0), s);
         const ValueId as = b_.binary(BinaryOp::Div, a, safe_s);
@@ -1554,8 +1554,8 @@ class TangentCloner {
             b_.constant(std::numeric_limits<double>::infinity());
         const ValueId nan_v =
             b_.constant(std::numeric_limits<double>::quiet_NaN());
-        const ValueId aa = b_.unary(UnaryOp::Abs, a);
-        const ValueId ab = b_.unary(UnaryOp::Abs, bb);
+        const ValueId aa = b_.unary(UnaryOp::Fabs, a);
+        const ValueId ab = b_.unary(UnaryOp::Fabs, bb);
         const ValueId s = b_.binary(BinaryOp::Fmax, aa, ab);
         const ValueId a_inf = b_.cmp(CmpOp::Eq, aa, inf_v);
         const ValueId b_inf = b_.cmp(CmpOp::Eq, ab, inf_v);

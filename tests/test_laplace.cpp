@@ -2265,13 +2265,15 @@ void test_p2b_tangent_ir() {
         if (!tr.ok) return;
 
         // Build reverse-mode AD over the tangent function (RoF).
-        auto p_rof = make_program(m, tr.fn_idx, /*do_ad=*/true, false);
+        auto p_rof = make_program(std::make_shared<Module>(*m), tr.fn_idx,
+                                  /*do_ad=*/true, false);
         p_rof->kind = ProgramKind::Callback;
         p_rof->ins = {LiveIn{"x", (int64_t)x.size(), true, true},
                       LiveIn{"dx", (int64_t)dx.size(), false, false}};
         p_rof->outs = {LiveOut{"dout", 1}};
 
-        auto p_fwd = make_program(m, tr.fn_idx, /*do_ad=*/false, false);
+        auto p_fwd = make_program(std::make_shared<Module>(*m), tr.fn_idx,
+                                  /*do_ad=*/false, false);
         p_fwd->kind = ProgramKind::Callback;
         p_fwd->ins = {LiveIn{"x", (int64_t)x.size(), true, true},
                       LiveIn{"dx", (int64_t)dx.size(), false, false}};
@@ -2286,8 +2288,8 @@ void test_p2b_tangent_ir() {
           hi.insert(hi.end(), dx.begin(), dx.end());
           lo.insert(lo.end(), dx.begin(), dx.end());
           double yhi = 0.0, ylo = 0.0;
-          rfwd.callback_forward(hi.data(), &yhi);
-          rfwd.callback_forward(lo.data(), &ylo);
+          rfwd.forward_values(hi.data(), &yhi);
+          rfwd.forward_values(lo.data(), &ylo);
           fd_grad[i] = (yhi - ylo) / (2.0 * eps);
         }
 
@@ -2296,7 +2298,7 @@ void test_p2b_tangent_ir() {
           std::vector<double> ins = x;
           ins.insert(ins.end(), dx.begin(), dx.end());
           const double seed = 1.0;
-          std::vector<double> grad(x.size(), 0.0);
+          std::vector<double> grad(ins.size(), 0.0);
           double dout = 0.0;
           rrof.callback_forward(ins.data(), &dout);
           rrof.callback_backward(&seed, grad.data());
@@ -2362,7 +2364,7 @@ void test_p2b_tangent_ir() {
           StanLirRunner rt(pt, false);
           const double ins[8] = {2.0, 0.3, 0.3, 2.5, 0.1, 0.7, -0.4, 0.2};
           double dout[4] = {};
-          rt.callback_forward(ins, dout);
+          rt.forward_values(ins, dout);
           expect_true("quad_form_sym tangent is symmetric",
                       std::fabs(dout[1] - dout[2]) < 1e-13);
         }
@@ -2402,7 +2404,8 @@ void test_p2b_tangent_ir() {
           expect_true("chol+quad_form 2nd tangent (OP_TRANSPOSE) ok: " + r2.why,
                       r2.ok);
           if (r2.ok) {
-            auto p1 = make_program(m, r1.fn_idx, false, false);
+            auto p1 = make_program(std::make_shared<Module>(*m), r1.fn_idx,
+                                   false, false);
             p1->kind = ProgramKind::Callback;
             p1->ins = {LiveIn{"x", 1, true, true},
                        LiveIn{"dx", 1, false, false}};
@@ -2412,11 +2415,12 @@ void test_p2b_tangent_ir() {
             double dhi = 0.0, dlo = 0.0;
             const double in_hi[2] = {x0s + eps, 1.0};
             const double in_lo[2] = {x0s - eps, 1.0};
-            run1.callback_forward(in_hi, &dhi);
-            run1.callback_forward(in_lo, &dlo);
+            run1.forward_values(in_hi, &dhi);
+            run1.forward_values(in_lo, &dlo);
             const double fd2 = (dhi - dlo) / (2.0 * eps);
 
-            auto p2 = make_program(m, r2.fn_idx, false, false);
+            auto p2 = make_program(std::make_shared<Module>(*m), r2.fn_idx,
+                                   false, false);
             p2->kind = ProgramKind::Callback;
             p2->ins = {LiveIn{"x", 1, true, true},
                        LiveIn{"dx1", 1, false, false},
@@ -2426,7 +2430,7 @@ void test_p2b_tangent_ir() {
               StanLirRunner run2(p2, allow_native);
               const double ins[3] = {x0s, 1.0, 1.0};
               double ddy = 0.0;
-              run2.callback_forward(ins, &ddy);
+              run2.forward_values(ins, &ddy);
               expect_true(std::string("chol+quad_form 2nd tangent (native=") +
                               (allow_native ? "1" : "0") +
                               ") got=" + std::to_string(ddy) +
@@ -2465,7 +2469,7 @@ void test_p2b_tangent_ir() {
         std::vector<double> ins = x;
         ins.insert(ins.end(), dx.begin(), dx.end());
         double got = std::numeric_limits<double>::quiet_NaN();
-        rt.callback_forward(ins.data(), &got);
+        rt.forward_values(ins.data(), &got);
         expect_true(label + " got=" + std::to_string(got) +
                         " want=" + std::to_string(want),
                     std::isfinite(got) &&
@@ -2582,7 +2586,7 @@ void test_p2b_tangent_ir() {
             // d2/dt2 lse(x + t*v) = Var_p(v) = E[v^2] - E[v]^2.
             const double ins[9] = {0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 1.0, 2.0, 3.0};
             double ddy = 0.0;
-            run2.callback_forward(ins, &ddy);
+            run2.forward_values(ins, &ddy);
             const double want = 2.0 / 3.0;
             expect_true(
                 "ReduceOp::LogSumExp 2nd tangent got=" + std::to_string(ddy),
@@ -2619,7 +2623,7 @@ void test_p2b_tangent_ir() {
           // At p = 0, a = 1, b = 0, dx = [1, 0, 0]: d2/dp2 = -(e - 1)^2.
           {
             const double ins[6] = {0.0, 1.0, 0.0, 1.0, 0.0, 0.0};
-            double dout = 0.0, grad[3] = {};
+            double dout = 0.0, grad[6] = {};
             rrof.callback_forward(ins, &dout);
             rrof.callback_backward(&seed, grad);
             const double e_m1 = std::exp(1.0) - 1.0;
@@ -2632,7 +2636,7 @@ void test_p2b_tangent_ir() {
           // At p = 0.3, a = 1000, b = 1, dx = [1, 0, 0]: finite RoF grad.
           {
             const double ins[6] = {0.3, 1000.0, 1.0, 1.0, 0.0, 0.0};
-            double dout = 0.0, grad[3] = {};
+            double dout = 0.0, grad[6] = {};
             rrof.callback_forward(ins, &dout);
             rrof.callback_backward(&seed, grad);
             expect_true("LogMix(0.3,1000,1) RoF finite d2/dp2 got=" +

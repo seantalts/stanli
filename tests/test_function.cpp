@@ -872,10 +872,11 @@ int main() {
             "standalone complex tuple return");
 
       // Public pre-desugaring signature lookup: f(complex) works while
-      // f(real,real) must fail when only f(complex) is defined.
+      // f(real,real) must fail when only f(complex) and f(real) are defined.
       const char* cx_sig_src =
           "functions {\n"
           "  complex cx_id(complex z) { return z; }\n"
+          "  real cx_id(real x) { return x; }\n"
           "}\n";
       Function cx_by_sig(cx_sig_src, "cx_id(complex)");
       const std::vector<DataMap::Entry> sig_out = cx_by_sig.results(targs);

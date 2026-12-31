@@ -1,7 +1,9 @@
 functions {
   vector rhs(real t, vector y, real k) {
-    real w = csr_extract_w([[k]])[1];
-    return -w * y;
+    vector[0] v;
+    if (k > 1) v = rep_vector(1.0, 2);
+    else v = rep_vector(2.0, 3);
+    return -sum(v) * y;
   }
 }
 transformed data {

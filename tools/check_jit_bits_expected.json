@@ -1,7 +1,7 @@
 {
   "rejected": {
     "fixtures/block_negative_extent": "block: nrows is -1, but must be nonnegative!",
-    "fixtures/interp_fallback_ode": "log_prob cannot be compiled: the ODE right-hand side rhs cannot be lowered to StanLIR (csr_extract_w: the number of nonzero entries depends on the values, so the matrix must be data)",
+    "fixtures/interp_fallback_ode": "log_prob cannot be compiled: the ODE right-hand side rhs cannot be lowered to StanLIR (v is given containers of different sizes)",
     "fixtures/structured_ragged_matvec_mismatch": "log_prob cannot be compiled: multiply: Columns of m1 (3) and Rows of m2 (1) must match in size",
     "fixtures/view_island_flat_array": "log_prob cannot be compiled: conditional arms of different logical views",
     "fixtures/view_matrix_ternary_mismatch": "log_prob cannot be compiled: conditional arms of different logical views",
