@@ -599,8 +599,12 @@ int main() {
     check(descend(recursive).r == std::vector<double>({4.5}),
           "cached table supports nested user-function calls");
     recursive.set_int("remaining", 70);
-    throws_with([&] { (void)descend(recursive); }, "recursion too deep",
-                "cached table preserves recursion guard");
+    check(descend(recursive).r == std::vector<double>({71.5}),
+          "cached table runs deep recursion iteratively via CallUdf");
+    recursive.set_int("remaining", 100001);
+    throws_with([&] { (void)descend(recursive); },
+                "recursive UDF depth limit exceeded",
+                "cached table preserves recursion depth guard");
     recursive.set_int("remaining", 2);
     check(descend(recursive).r == std::vector<double>({3.5}),
           "cached table recovers after an interpreter failure");

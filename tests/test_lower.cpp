@@ -10159,20 +10159,24 @@ int main() {
       prog.log_prob.push_back(
           target_pe(user_fn_call("recursive_value", {param_var("theta")})));
 
-      bool refused_cleanly = false;
+      bool compiled_ok = false;
       std::string got_msg;
       try {
-        (void)compile_model(pw::write_portable(prog), DataMap());
+        auto cm = compile_model(pw::write_portable(prog), DataMap());
+        stanli::Executor ex(std::move(cm.program));
+        ex.params_data()[0] = 3.0;
+        double grad = 0.0;
+        const double lp = ex.gradient(&grad);
+        compiled_ok = (lp == 0.0 && grad == 0.0);
+        if (!compiled_ok)
+          got_msg =
+              "lp=" + std::to_string(lp) + " grad=" + std::to_string(grad);
       } catch (const std::exception& e) {
         got_msg = e.what();
-        refused_cleanly =
-            got_msg.find(
-                "recursive user-defined function 'recursive_value' is not "
-                "supported") != std::string::npos;
       }
-      check(refused_cleanly,
-            "direct recursion emits clean explicit refusal (got: " + got_msg +
-                ")");
+      check(compiled_ok,
+            "direct recursion compiles and evaluates via CallUdf (got: " +
+                got_msg + ")");
     }
 
     // 2. Mutual recursion (mut_a -> mut_b -> mut_a) on a runtime parameter.
@@ -10209,20 +10213,24 @@ int main() {
       prog.log_prob.push_back(
           target_pe(user_fn_call("mut_a", {param_var("theta")})));
 
-      bool refused_cleanly = false;
+      bool compiled_ok = false;
       std::string got_msg;
       try {
-        (void)compile_model(pw::write_portable(prog), DataMap());
+        auto cm = compile_model(pw::write_portable(prog), DataMap());
+        stanli::Executor ex(std::move(cm.program));
+        ex.params_data()[0] = 3.0;
+        double grad = 0.0;
+        const double lp = ex.gradient(&grad);
+        compiled_ok = (lp == 0.0 && grad == 0.0);
+        if (!compiled_ok)
+          got_msg =
+              "lp=" + std::to_string(lp) + " grad=" + std::to_string(grad);
       } catch (const std::exception& e) {
         got_msg = e.what();
-        // mut_a -> mut_b -> mut_a: mut_a's second frame is outermost.
-        refused_cleanly = got_msg.find(
-                              "recursive user-defined function 'mut_a' is not "
-                              "supported") != std::string::npos;
       }
-      check(refused_cleanly,
-            "mutual recursion emits clean explicit refusal (got: " + got_msg +
-                ")");
+      check(compiled_ok,
+            "mutual recursion compiles and evaluates via CallUdf (got: " +
+                got_msg + ")");
     }
 
     // A one-argument real function whose body is `return <body>;`.
@@ -10246,17 +10254,12 @@ int main() {
       }
       return std::string("(compiled)");
     };
-    auto names = [](const std::string& msg, const std::string& fn) {
-      return msg.find("recursive user-defined function '" + fn +
-                      "' is not supported") != std::string::npos;
-    };
     auto x_minus_1 = [&] {
       return pw::call("Minus__", kReal, {param_var("x"), pw::lit_real(1.0)});
     };
 
-    // 2b. f(x) = helper(x) + f(x - 1): the call that reaches the depth
-    // limit may be helper's, which is not recursive. The message still
-    // names f.
+    // 2b. f(x) = helper(x) + f(x - 1): compiles via CallUdf for f while helper
+    // stays inlined.
     {
       mir::Program prog = base_program("theta");
       prog.fun_defs.push_back(real_fn("helper", param_var("x")));
@@ -10267,14 +10270,14 @@ int main() {
       prog.log_prob.push_back(
           target_pe(user_fn_call("f", {param_var("theta")})));
       const std::string msg = refusal(std::move(prog));
-      check(names(msg, "f") && !names(msg, "helper"),
-            "recursion through a helper names the recursive function (got: " +
-                msg + ")");
+      check(
+          msg == "(compiled)",
+          "recursion through a helper compiles via CallUdf (got: " + msg + ")");
     }
 
     // 2c. ov(real) calls the other overload ov(int, real), which calls the
     // unbounded rec. The two overloads share a name but are different
-    // functions, so only rec is recursive.
+    // functions, so only rec is lowered via CallUdf and the model compiles.
     {
       mir::Program prog = base_program("theta");
       prog.fun_defs.push_back(
@@ -10292,7 +10295,7 @@ int main() {
       prog.log_prob.push_back(
           target_pe(user_fn_call("ov", {param_var("theta")})));
       const std::string msg = refusal(std::move(prog));
-      check(names(msg, "rec") && !names(msg, "ov"),
+      check(msg == "(compiled)",
             "a call between overloads is not recursion (got: " + msg + ")");
     }
 
