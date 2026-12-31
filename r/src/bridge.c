@@ -174,6 +174,8 @@ static int g_mode = RUNTIME_NONE;
   REQUIRED(sample)                              \
   REQUIRED(walnuts_opts_init)                   \
   REQUIRED(sample_walnuts)                      \
+  OPTIONAL(walnuts_outputs_init)                \
+  OPTIONAL(sample_walnuts_ex)                   \
   REQUIRED(pathfinder_init_opts_init)           \
   REQUIRED(pathfinder_init_opts_check)          \
   REQUIRED(pathfinder_inits)                    \
@@ -277,10 +279,6 @@ static const stanli_field_layout k_layouts[] = {
   LAYOUT(stanli_walnuts_opts, init),
   LAYOUT(stanli_walnuts_opts, num_threads),
   LAYOUT(stanli_walnuts_opts, refresh),
-  LAYOUT(stanli_walnuts_opts, inv_metric),
-  LAYOUT(stanli_walnuts_opts, warmup_seconds),
-  LAYOUT(stanli_walnuts_opts, sampling_seconds),
-  LAYOUT(stanli_walnuts_opts, walnuts_stats),
   LAYOUT(stanli_optimize_opts, struct_size),
   LAYOUT(stanli_optimize_opts, seed),
   LAYOUT(stanli_optimize_opts, chain_id),
@@ -357,6 +355,13 @@ static const stanli_field_layout k_layouts[] = {
   LAYOUT(stanli_model_opts, parallel_write_array),
   LAYOUT(stanli_model_opts, parallel_blas),
 };
+static const stanli_field_layout k_walnuts_out_layouts[] = {
+  LAYOUT(stanli_walnuts_outputs, struct_size),
+  LAYOUT(stanli_walnuts_outputs, inv_metric),
+  LAYOUT(stanli_walnuts_outputs, warmup_seconds),
+  LAYOUT(stanli_walnuts_outputs, sampling_seconds),
+  LAYOUT(stanli_walnuts_outputs, walnuts_stats),
+};
 #undef LAYOUT
 
 static const char* layout_mismatch(void) {
@@ -375,6 +380,24 @@ static const char* layout_mismatch(void) {
               runtime[j].type_size == ours->type_size;
     }
     if (!found) return type;
+  }
+  if (p_sample_walnuts_ex != NULL) {
+    for (size_t i = 0;
+         i < sizeof k_walnuts_out_layouts / sizeof k_walnuts_out_layouts[0];
+         ++i) {
+      const stanli_field_layout* ours = &k_walnuts_out_layouts[i];
+      const char* type = ours->type;
+      int found = 0;
+      for (int64_t j = 0; j < n && !found; ++j) {
+        if (strcmp(runtime[j].type, type) != 0 ||
+            strcmp(runtime[j].field, ours->field) != 0)
+          continue;
+        found = runtime[j].offset == ours->offset &&
+                runtime[j].size == ours->size &&
+                runtime[j].type_size == ours->type_size;
+      }
+      if (!found) return type;
+    }
   }
   return NULL;
 }
@@ -2578,11 +2601,6 @@ SEXP stanli_r_walnuts(SEXP m, SEXP optlist, SEXP inits, SEXP keep_cols) {
   wo.init = has_inits ? REAL(inits) : NULL;
   wo.num_threads = num_threads;
   wo.refresh = refresh;
-  wo.inv_metric = metric_len > 0 ? REAL(inv_metric) : NULL;
-  wo.warmup_seconds = REAL(warmup_seconds);
-  wo.sampling_seconds = REAL(sampling_seconds);
-  wo.walnuts_stats = extra_len > 0 ? extra_buf : NULL;
-
   int interrupted = 0;
   int max_depth = 0;
   stanli_run_callbacks cb;
@@ -2596,8 +2614,20 @@ SEXP stanli_r_walnuts(SEXP m, SEXP optlist, SEXP inits, SEXP keep_cols) {
 
   char err[4096];
   err[0] = '\0';
-  const int rc = p_sample_walnuts(mm, &wo, raw_buf, stats_buf, vals_buf,
-                                  REAL(seconds), &cb, err, sizeof err);
+  int rc;
+  if (p_sample_walnuts_ex != NULL && p_walnuts_outputs_init != NULL) {
+    stanli_walnuts_outputs wout;
+    p_walnuts_outputs_init(&wout);
+    wout.inv_metric = metric_len > 0 ? REAL(inv_metric) : NULL;
+    wout.warmup_seconds = REAL(warmup_seconds);
+    wout.sampling_seconds = REAL(sampling_seconds);
+    wout.walnuts_stats = extra_len > 0 ? extra_buf : NULL;
+    rc = p_sample_walnuts_ex(mm, &wo, raw_buf, stats_buf, vals_buf,
+                             REAL(seconds), &wout, &cb, err, sizeof err);
+  } else {
+    rc = p_sample_walnuts(mm, &wo, raw_buf, stats_buf, vals_buf, REAL(seconds),
+                          &cb, err, sizeof err);
+  }
   flush_messages();
   if (rc != 0) {
     UNPROTECT(5);

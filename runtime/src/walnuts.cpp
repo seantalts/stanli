@@ -326,6 +326,7 @@ std::vector<std::vector<double>> run_walnuts(Executor& ex,
           .build();
   walnutpie::AdaptiveWalnuts<ExecLogpGrad, std::mt19937_64, CollectHandler>
       adaptive(rng, handler, logp_grad, init_cfg, warmup_cfg, sampling_cfg);
+  handler.rethrow_fatal();
   auto run_steps = [&](const int& count, auto&& step) {
     for (int i = 0; i < count; ++i) {
       if (check_stop()) return false;
@@ -350,6 +351,7 @@ std::vector<std::vector<double>> run_walnuts(Executor& ex,
   // floor, and fires on_warmup_complete; the draws it produces are the
   // Markov chain.
   auto sampler = adaptive.sampler();
+  handler.rethrow_fatal();
   if (extra) {
     const Eigen::VectorXd& inv_m = sampler.inverse_mass_matrix_diagonal();
     extra->inv_metric.assign(inv_m.data(), inv_m.data() + inv_m.size());

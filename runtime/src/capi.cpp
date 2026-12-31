@@ -2492,16 +2492,24 @@ void stanli_walnuts_opts_init(stanli_walnuts_opts* o) {
   o->refresh = 0;
 }
 
-int stanli_sample_walnuts(stanli_model* m, const stanli_walnuts_opts* opts,
-                          double* draws, double* stats, double* values,
-                          double* chain_seconds,
-                          const stanli_run_callbacks* callbacks, char* err,
-                          size_t err_len) {
+void stanli_walnuts_outputs_init(stanli_walnuts_outputs* o) {
+  reset_sized(o);
+}
+
+int stanli_sample_walnuts_ex(stanli_model* m, const stanli_walnuts_opts* opts,
+                             double* draws, double* stats, double* values,
+                             double* chain_seconds,
+                             const stanli_walnuts_outputs* outputs,
+                             const stanli_run_callbacks* callbacks, char* err,
+                             size_t err_len) {
   if (opts == nullptr) return -null_options(err, err_len);
   stanli_walnuts_opts o;
+  stanli_walnuts_outputs out_opts;
   stanli_run_callbacks cb;
   if (!read_sized_opts(opts, &o, stanli_walnuts_opts_init,
                        "stanli_walnuts_opts", err, err_len) ||
+      !read_sized_opts(outputs, &out_opts, stanli_walnuts_outputs_init,
+                       "stanli_walnuts_outputs", err, err_len) ||
       !read_callbacks(callbacks, &cb, err, err_len))
     return -1;
   return guarded_interruptible(err, err_len, -1, cb.interrupted, [&] {
@@ -2599,22 +2607,24 @@ int stanli_sample_walnuts(stanli_model* m, const stanli_walnuts_opts* opts,
     for (int c = 0; c < n_chains; ++c) {
       const auto& chain_res = res[(size_t)c];
       if (chain_seconds != nullptr) chain_seconds[c] = chain_res.seconds;
-      if (o.warmup_seconds != nullptr)
-        o.warmup_seconds[c] = chain_res.extra.warmup_seconds;
-      if (o.sampling_seconds != nullptr)
-        o.sampling_seconds[c] = chain_res.extra.sampling_seconds;
-      if (o.inv_metric != nullptr &&
+      if (out_opts.warmup_seconds != nullptr)
+        out_opts.warmup_seconds[c] = chain_res.extra.warmup_seconds;
+      if (out_opts.sampling_seconds != nullptr)
+        out_opts.sampling_seconds[c] = chain_res.extra.sampling_seconds;
+      if (out_opts.inv_metric != nullptr &&
           static_cast<int64_t>(chain_res.extra.inv_metric.size()) == n) {
-        copy_doubles(o.inv_metric + (int64_t)c * n,
+        copy_doubles(out_opts.inv_metric + (int64_t)c * n,
                      chain_res.extra.inv_metric.data(), n);
       }
-      if (o.walnuts_stats != nullptr) {
+      if (out_opts.walnuts_stats != nullptr) {
         const int64_t rows = std::min<int64_t>(
             n_stored, static_cast<int64_t>(chain_res.extra.extra_rows.size()));
         for (int64_t r_i = 0; r_i < rows; ++r_i) {
           const int64_t at = ((int64_t)c * n_stored + r_i) * 2;
-          o.walnuts_stats[at] = chain_res.extra.extra_rows[(size_t)r_i][0];
-          o.walnuts_stats[at + 1] = chain_res.extra.extra_rows[(size_t)r_i][1];
+          out_opts.walnuts_stats[at] =
+              chain_res.extra.extra_rows[(size_t)r_i][0];
+          out_opts.walnuts_stats[at + 1] =
+              chain_res.extra.extra_rows[(size_t)r_i][1];
         }
       }
       if (cb.interrupted != nullptr && chain_res.interrupted)
@@ -2629,6 +2639,15 @@ int stanli_sample_walnuts(stanli_model* m, const stanli_walnuts_opts* opts,
     if (failed) put_err(err, err_len, first_error.c_str());
     return failed;
   });
+}
+
+int stanli_sample_walnuts(stanli_model* m, const stanli_walnuts_opts* opts,
+                          double* draws, double* stats, double* values,
+                          double* chain_seconds,
+                          const stanli_run_callbacks* callbacks, char* err,
+                          size_t err_len) {
+  return stanli_sample_walnuts_ex(m, opts, draws, stats, values, chain_seconds,
+                                  nullptr, callbacks, err, err_len);
 }
 
 void stanli_pathfinder_init_opts_init(stanli_pathfinder_init_opts* o) {
@@ -3731,8 +3750,8 @@ const stanli_field_layout kFieldLayouts[] = {
               samples),
     STANLI_F5(stanli_walnuts_opts, max_error, init_radius, init, num_threads,
               refresh),
-    STANLI_F4(stanli_walnuts_opts, inv_metric, warmup_seconds, sampling_seconds,
-              walnuts_stats),
+    STANLI_F5(stanli_walnuts_outputs, struct_size, inv_metric, warmup_seconds,
+              sampling_seconds, walnuts_stats),
     STANLI_F8(stanli_fixed_param_opts, struct_size, seed, chains, chain_id,
               samples, thin, init_radius, inits),
     STANLI_F1(stanli_fixed_param_opts, refresh),

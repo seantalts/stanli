@@ -956,6 +956,51 @@ void test_walnuts_exception_and_diagnose_regressions() {
     if (caught) std::printf("PASS WALNUTS P1-1 FatalError rethrown\n");
   }
 
+  // 3b. P2: constructor-time FatalError (AdaptiveWalnuts and WalnutsSampler
+  // initial logp_grad_ evaluations) must be rethrown, not swallowed as
+  // interruption when warmup == 0 and samples == 0.
+  {
+    int total_calls = 0;
+    {
+      auto probe = make_analytic_executor(1, [&](const double* q, int64_t, double* g) {
+        ++total_calls;
+        if (g) g[0] = -q[0];
+        return -0.5 * q[0] * q[0];
+      });
+      stanli::WalnutsConfig cfg;
+      cfg.seed = 5;
+      cfg.warmup = 0;
+      cfg.samples = 0;
+      (void)stanli::run_walnuts(probe, cfg);
+    }
+    check("WALNUTS ctor fatal probe >= 2", total_calls >= 2);
+    for (int offset : {1, 0}) {
+      int calls = 0;
+      const int trigger = total_calls - offset;
+      auto ex = make_analytic_executor(1, [&](const double* q, int64_t, double* g) {
+        if (++calls == trigger) throw stanli::FatalError("ctor-fatal");
+        if (g) g[0] = -q[0];
+        return -0.5 * q[0] * q[0];
+      });
+      stanli::WalnutsConfig cfg;
+      cfg.seed = 5;
+      cfg.warmup = 0;
+      cfg.samples = 0;
+      bool interrupted = false;
+      cfg.interrupted = &interrupted;
+      bool caught = false;
+      try {
+        (void)stanli::run_walnuts(ex, cfg);
+      } catch (const stanli::FatalError& e) {
+        caught = std::string(e.what()) == "ctor-fatal";
+      }
+      const char* tag = offset == 1 ? "adaptive ctor fatal" : "sampler ctor fatal";
+      check(std::string("WALNUTS P2 ") + tag + " rethrown", caught);
+      check(std::string("WALNUTS P2 ") + tag + " not interrupted", !interrupted);
+    }
+    std::printf("PASS WALNUTS P2 constructor-time FatalError rethrown\n");
+  }
+
   // 4a. WALNUTS now emits finite diagnostic rows compatible with
   // diagnose_draws & diagnostic_report.
   {

@@ -2759,7 +2759,7 @@ void expect_walnuts_parallel_chains() {
                 stanli_sample_walnuts(model, &bad, nullptr, nullptr, nullptr,
                                       nullptr, nullptr, err, sizeof err) < 0);
   }
-  // Appended optional output buffers + older struct_size compatibility.
+  // Legacy ABI canary + nonzero trailing padding + stanli_sample_walnuts_ex().
   {
     const int64_t n_u = stanli_n_unconstrained(model);
     std::vector<double> inv_m((size_t)(2 * n_u), -1.0);
@@ -2767,20 +2767,53 @@ void expect_walnuts_parallel_chains() {
     std::vector<double> wstats((size_t)(2 * 10 * 2), -1.0);
     std::vector<double> dr((size_t)(2 * 10 * n_u));
     std::vector<double> st((size_t)(2 * 10 * STANLI_N_SAMPLER_COLS));
+
+    // Confirm stanli_walnuts_opts_init() never writes past legacy struct size.
+    constexpr size_t kLegacySize = sizeof(void*) == 8 ? 64 : 56;
+    expect_true("walnuts_opts frozen at legacy size",
+                sizeof(stanli_walnuts_opts) == kLegacySize);
+    alignas(stanli_walnuts_opts) unsigned char raw_opts[kLegacySize + 16];
+    std::memset(raw_opts, 0xA5, sizeof raw_opts);
+    stanli_walnuts_opts_init(reinterpret_cast<stanli_walnuts_opts*>(raw_opts));
+    bool canary_ok = true;
+    for (size_t i = kLegacySize; i < sizeof raw_opts; ++i)
+      canary_ok = canary_ok && (raw_opts[i] == 0xA5);
+    expect_true("walnuts_opts_init preserves canary past legacy size",
+                canary_ok);
+
+    // Nonzero bytes in trailing padding after `refresh` must be ignored.
+    auto* pad_wo = reinterpret_cast<stanli_walnuts_opts*>(raw_opts);
+    pad_wo->seed = 31;
+    pad_wo->chains = 1;
+    pad_wo->warmup = 10;
+    pad_wo->samples = 5;
+    const size_t pad_off = offsetof(stanli_walnuts_opts, refresh) + sizeof(int);
+    if (pad_off < kLegacySize)
+      std::memset(raw_opts + pad_off, 0xFF, kLegacySize - pad_off);
+    err[0] = '\0';
+    expect_true("walnuts ignores nonzero legacy trailing padding",
+                stanli_sample_walnuts(model, pad_wo, dr.data(), st.data(),
+                                      nullptr, nullptr, nullptr, err,
+                                      sizeof err) == 0);
+
+    // Extended outputs via stanli_sample_walnuts_ex().
     stanli_walnuts_opts wo;
     stanli_walnuts_opts_init(&wo);
     wo.seed = 31;
     wo.chains = 2;
     wo.warmup = 30;
     wo.samples = 10;
-    wo.inv_metric = inv_m.data();
-    wo.warmup_seconds = wsec.data();
-    wo.sampling_seconds = ssec.data();
-    wo.walnuts_stats = wstats.data();
+    stanli_walnuts_outputs wout;
+    stanli_walnuts_outputs_init(&wout);
+    wout.inv_metric = inv_m.data();
+    wout.warmup_seconds = wsec.data();
+    wout.sampling_seconds = ssec.data();
+    wout.walnuts_stats = wstats.data();
     err[0] = '\0';
-    expect_true("walnuts extended outputs rc == 0",
-                stanli_sample_walnuts(model, &wo, dr.data(), st.data(), nullptr,
-                                      nullptr, nullptr, err, sizeof err) == 0);
+    expect_true("walnuts_ex extended outputs rc == 0",
+                stanli_sample_walnuts_ex(model, &wo, dr.data(), st.data(),
+                                         nullptr, nullptr, &wout, nullptr, err,
+                                         sizeof err) == 0);
     bool ok_ext = true;
     for (double v : inv_m) ok_ext = ok_ext && std::isfinite(v) && v > 0.0;
     for (int c = 0; c < 2; ++c)
@@ -2790,21 +2823,17 @@ void expect_walnuts_parallel_chains() {
     for (size_t i = 0; i < (size_t)(2 * 10); ++i)
       ok_ext = ok_ext && (wstats[2 * i] == 0.0 || wstats[2 * i] == 1.0) &&
                wstats[2 * i + 1] >= 0.0 && wstats[2 * i + 1] <= 5.0;
-    expect_true("walnuts extended outputs populated", ok_ext);
+    expect_true("walnuts_ex extended outputs populated", ok_ext);
 
-    // Truncated struct_size matching the pre-extension layout (ends after
-    // `refresh`) must still succeed without reading appended fields.
-    stanli_walnuts_opts old_wo;
-    stanli_walnuts_opts_init(&old_wo);
-    old_wo.seed = 31;
-    old_wo.chains = 1;
-    old_wo.warmup = 10;
-    old_wo.samples = 5;
-    old_wo.struct_size = offsetof(stanli_walnuts_opts, inv_metric);
-    expect_true(
-        "walnuts legacy struct_size succeeds",
-        stanli_sample_walnuts(model, &old_wo, dr.data(), st.data(), nullptr,
-                              nullptr, nullptr, err, sizeof err) == 0);
+    // Truncated outputs struct_size (only inv_metric) must succeed safely.
+    stanli_walnuts_outputs short_out;
+    stanli_walnuts_outputs_init(&short_out);
+    short_out.inv_metric = inv_m.data();
+    short_out.struct_size = offsetof(stanli_walnuts_outputs, warmup_seconds);
+    expect_true("walnuts_ex truncated outputs struct_size succeeds",
+                stanli_sample_walnuts_ex(model, &wo, dr.data(), st.data(),
+                                         nullptr, nullptr, &short_out, nullptr,
+                                         err, sizeof err) == 0);
   }
   stanli_model_free(model);
 

@@ -106,6 +106,8 @@ EXPORTS
   stanli_constrain
   stanli_walnuts_opts_init
   stanli_sample_walnuts
+  stanli_walnuts_outputs_init
+  stanli_sample_walnuts_ex
   stanli_pathfinder_init_opts_init
   stanli_pathfinder_init_opts_check
   stanli_pathfinder_inits

@@ -1078,12 +1078,6 @@ typedef struct {
   const double* init; /* chains * n_unconstrained, or null for random starts */
   int num_threads;    /* honoured only when stanli_thread_safe(); default 1 */
   int refresh;        /* progress interval; 0 disables progress callbacks */
-  /* Appended optional output buffers; older callers with smaller struct_size
-   * leave these null. */
-  double* inv_metric;       /* chains * n_unconstrained diagonal, or null */
-  double* warmup_seconds;   /* chains, or null */
-  double* sampling_seconds; /* chains, or null */
-  double* walnuts_stats; /* chains * samples * 2: rev_fail__, max_halvings__ */
 } stanli_walnuts_opts;
 void stanli_walnuts_opts_init(stanli_walnuts_opts* o);
 int stanli_sample_walnuts(stanli_model* m, const stanli_walnuts_opts* opts,
@@ -1091,6 +1085,24 @@ int stanli_sample_walnuts(stanli_model* m, const stanli_walnuts_opts* opts,
                           double* chain_seconds,
                           const stanli_run_callbacks* callbacks, char* err,
                           size_t err_len);
+
+/* Optional WALNUTS outputs passed via stanli_sample_walnuts_ex(), kept in a
+ * separate sized struct so stanli_walnuts_opts and stanli_walnuts_opts_init()
+ * remain frozen at their legacy ABI size and layout. */
+typedef struct {
+  size_t struct_size;
+  double* inv_metric;       /* chains * n_unconstrained diagonal, or null */
+  double* warmup_seconds;   /* chains, or null */
+  double* sampling_seconds; /* chains, or null */
+  double* walnuts_stats; /* chains * samples * 2: rev_fail__, max_halvings__ */
+} stanli_walnuts_outputs;
+void stanli_walnuts_outputs_init(stanli_walnuts_outputs* o);
+int stanli_sample_walnuts_ex(stanli_model* m, const stanli_walnuts_opts* opts,
+                             double* draws, double* stats, double* values,
+                             double* chain_seconds,
+                             const stanli_walnuts_outputs* outputs,
+                             const stanli_run_callbacks* callbacks, char* err,
+                             size_t err_len);
 
 /* Options for single-path Pathfinder initialization of NUTS/WALNUTS chains.
  * Defaults come from stanli::PathfinderConfig (1000, 25, 5, 2.0). */
