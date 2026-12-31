@@ -791,7 +791,8 @@ void test_r2_regressions() {
     for (uint32_t i = 0; i < static_cast<uint32_t>(m.num_ops()); ++i) {
       const Op& op = m.op(OpId{i});
       if (op.kind == OpKind::CallUdf && op.aux == ufn &&
-          op.sub != static_cast<uint16_t>(CallUdfMode::ReadTarget))
+          (op.sub == static_cast<uint16_t>(CallUdfMode::Forward) ||
+           op.sub == static_cast<uint16_t>(CallUdfMode::Backward)))
         m.set_op_aux(OpId{i}, uad.fwd_fn);
     }
     const AdResult mad = build_reverse_ad(m, mfn, opt);
@@ -863,6 +864,85 @@ void test_r2_regressions() {
   std::printf("PASS test_r2_regressions\n");
 }
 
+void test_r3_read_target_grad() {
+  // 1. Standalone: target += x; t = ReadTarget(); target += t  =>  val=2*x,
+  // dx=2.0
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar(Elem::F64), true, true);
+    b.target_add(x);
+    const ValueId t_val = b.new_value(Type::scalar(Elem::F64));
+    b.emit(OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::ReadTarget), {},
+           {t_val}, 0, 0, kEffect);
+    b.target_add(t_val);
+    b.set_results({t_val});
+    const AdResult ad = build_reverse_ad(m, fn, AdOptions{false, false});
+    layout_values(m);
+    VerifyError verr;
+    check(verify_module(m, IrStage::Core, &verr),
+          ("ReadTarget standalone verify failed: " + verr.message).c_str());
+    InterpRunner runner(m, ad, fn);
+    const double p[1] = {3.25};
+    double g[1] = {};
+    const double lp = runner.gradient(p, 1.0, g);
+    check_near(lp, 6.5, 1e-12, "ReadTarget standalone lp == 2*x");
+    check_near(g[0], 2.0, 1e-12, "ReadTarget standalone grad dx == 2.0");
+  }
+
+  // 2. Through recursive _lp UDF:
+  //    caller: target += x; s = f_lp(x); target += s;
+  //    f_lp:   target += x; return ReadTarget();
+  //    => val = 4*x, dx = 4.0!
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t ufn = b.begin_function(FunctionRole::LogProb);
+    m.functions[ufn].callable_udf = true;
+    const ValueId ux = b.param(Type::scalar(Elem::F64), true, true);
+    b.target_add(ux);
+    const ValueId ut = b.new_value(Type::scalar(Elem::F64));
+    b.emit(OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::ReadTarget), {},
+           {ut}, 0, 0, kEffect);
+    b.set_results({ut});
+
+    const uint32_t mfn = b.begin_function(FunctionRole::LogProb);
+    const ValueId mx = b.param(Type::scalar(Elem::F64), true, true);
+    b.target_add(mx);
+    const ValueId s = emit_call_udf(b, ufn, {mx}, {Type::scalar()}, kCallUdfLp);
+    b.target_add(s);
+    b.set_results({s});
+
+    AdOptions opt;
+    opt.joint = false;
+    opt.run_cleanup = false;
+    const AdResult uad = build_reverse_ad(m, ufn, opt);
+    m.functions[uad.fwd_fn].callable_udf = true;
+    m.functions[uad.fwd_fn].udf_bwd_fn = uad.bwd_fn;
+    for (uint32_t i = 0; i < static_cast<uint32_t>(m.num_ops()); ++i) {
+      const Op& op = m.op(OpId{i});
+      if (op.kind == OpKind::CallUdf &&
+          (op.sub == static_cast<uint16_t>(CallUdfMode::Forward) ||
+           op.sub == static_cast<uint16_t>(CallUdfMode::Backward)) &&
+          op.aux == ufn)
+        m.set_op_aux(OpId{i}, uad.fwd_fn);
+    }
+    const AdResult mad = build_reverse_ad(m, mfn, opt);
+    layout_values(m);
+    VerifyError verr;
+    check(verify_module(m, IrStage::Core, &verr),
+          ("ReadTarget recursive grad verify failed: " + verr.message).c_str());
+    InterpRunner runner(m, mad, mfn);
+    const double p[1] = {2.5};
+    double g[1] = {};
+    const double lp = runner.gradient(p, 1.0, g);
+    check_near(lp, 10.0, 1e-12, "ReadTarget recursive lp == 4*x");
+    check_near(g[0], 4.0, 1e-12, "ReadTarget recursive grad dx == 4.0");
+  }
+  std::printf("PASS test_r3_read_target_grad\n");
+}
+
 int main() {
   test_verifier_negative();
   test_direct_depths_and_jit();
@@ -871,6 +951,7 @@ int main() {
   test_multi_sweep_dynamic_lp_adj();
   test_r1_regressions();
   test_r2_regressions();
+  test_r3_read_target_grad();
   if (g_fail != 0) {
     std::fprintf(stderr, "FAILED: %d checks\n", g_fail);
     return 1;
