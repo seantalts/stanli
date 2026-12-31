@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+"""End-to-end MIR/Interp/JIT/FD/CSV regressions for P3-A, P3-B, and P3-C."""
+from __future__ import annotations
+
+import argparse
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+
+def run_stan(
+    stanli_check: pathlib.Path,
+    name: str,
+    code: str,
+    data: str,
+    *,
+    jit: bool = False,
+    pts: str = "0",
+    wa_values: bool = False,
+    expect_err: str | None = None,
+) -> tuple[list[str], str]:
+    with tempfile.TemporaryDirectory(prefix=f"p3e2e_{name}_") as td:
+        sp = pathlib.Path(td) / f"{name}.stan"
+        dp = pathlib.Path(td) / f"{name}.json"
+        sp.write_text(code)
+        dp.write_text(data)
+        env = dict(os.environ, STANLI_VERIFY_IR="1")
+        if jit:
+            env["STANLI_JIT"] = "1"
+        else:
+            env.pop("STANLI_JIT", None)
+        cmd = [str(stanli_check), str(sp), str(dp), "--points", pts]
+        if wa_values:
+            cmd.append("--wa-values")
+        r = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        combined = r.stdout + "\n" + r.stderr
+        if expect_err is not None:
+            if r.returncode == 0 and "EVAL_FAIL" not in combined:
+                raise AssertionError(
+                    f"{name}: expected failure containing {expect_err!r}, "
+                    f"got rc=0 without EVAL_FAIL:\n{combined}"
+                )
+            if expect_err not in combined:
+                raise AssertionError(
+                    f"{name}: expected {expect_err!r} in output:\n{combined}"
+                )
+            return [], combined
+        if r.returncode != 0:
+            raise AssertionError(
+                f"{name} (jit={int(jit)}) failed rc={r.returncode}:\n{combined}"
+            )
+        oks = [line for line in r.stdout.splitlines() if line.startswith("OK ")]
+        return oks, r.stdout
+
+
+def check_parity(
+    stanli_check: pathlib.Path,
+    name: str,
+    code: str,
+    data: str,
+    *,
+    pts: str = "0,1",
+    wa_values: bool = False,
+) -> tuple[list[str], str]:
+    ok_i, out_i = run_stan(
+        stanli_check, name, code, data, jit=False, pts=pts, wa_values=wa_values
+    )
+    ok_j, out_j = run_stan(
+        stanli_check, name, code, data, jit=True, pts=pts, wa_values=wa_values
+    )
+    if ok_i != ok_j:
+        raise AssertionError(
+            f"{name}: interp != JIT\n  interp: {ok_i}\n  jit:    {ok_j}"
+        )
+    print(f"PASS {name} ({len(ok_i)} pts, interp==jit)")
+    return ok_i, out_i
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument(
+        "--stanli-check",
+        type=pathlib.Path,
+        default=pathlib.Path("build-rel/stanli_check"),
+    )
+    args = ap.parse_args()
+    sc = args.stanli_check.resolve()
+
+    # 1. P3-A: multinomial_logit_lpmf count-before-logit precedence.
+    run_stan(
+        sc,
+        "ml_count_before_logit",
+        """
+data { int nk; array[nk] int y; }
+model {
+  vector[nk] beta = rep_vector(0.0, nk);
+  beta[1] = not_a_number();
+  target += multinomial_logit_lpmf(y | beta);
+}
+""",
+        '{"nk": 2, "y": [0, -1]}',
+        expect_err="nonnegative",
+    )
+    print("PASS ml_count_before_logit")
+
+    # 2. P3-A: multinomial_logit lpmf vs lupmf (propto drops constant, same grad).
+    ml_code = """
+data { int nk; array[nk] int y; }
+parameters { vector[nk] beta; }
+model { target += FUNC(y | beta); }
+"""
+    ok_lpmf, _ = check_parity(
+        sc,
+        "ml_lpmf",
+        ml_code.replace("FUNC", "multinomial_logit_lpmf"),
+        '{"nk": 3, "y": [2, 0, 5]}',
+    )
+    ok_lupmf, _ = check_parity(
+        sc,
+        "ml_lupmf",
+        ml_code.replace("FUNC", "multinomial_logit_lupmf"),
+        '{"nk": 3, "y": [2, 0, 5]}',
+    )
+    for a, b in zip(ok_lpmf, ok_lupmf):
+        ta, tb = a.split(), b.split()
+        assert ta[2:] == tb[2:], f"propto grad mismatch: {ta} vs {tb}"
+        assert ta[1] != tb[1], f"expected propto lp delta: {ta[1]} vs {tb[1]}"
+    print("PASS ml_propto_contrast")
+
+    # 3. P3-A: rank-3/4 elementwise, convert, self-aliasing & compound writes, nk=0.
+    r34_code = """
+data { int<lower=0> nk; }
+parameters { real a; real b; }
+model {
+  array[nk, 2, 2] real a3;
+  array[nk, 2, 1, 2] real a4;
+  matrix[nk, nk] M;
+  row_vector[nk] rv;
+  for (i in 1:nk) {
+    rv[i] = 0.25 * i * b;
+    for (j in 1:2) {
+      for (k in 1:2) {
+        a3[i, j, k] = i + j + k + a;
+        a4[i, j, 1, k] = i * 2.0 + j + k + b;
+      }
+    }
+  }
+  M = rep_matrix(a, nk, nk);
+  if (nk >= 2) {
+    M[1, 1:nk] += rv;
+    M[1:nk, 1:nk] = M[1:nk, 1:nk];
+    M[1:nk, 1:nk] += M[1:nk, 1:nk];
+    M[1:nk, 1:nk] -= 0.5 * M[1:nk, 1:nk];
+  }
+  real s = 0.0;
+  for (i in 1:nk)
+    for (j in 1:2)
+      for (k in 1:2)
+        s += exp(a3[i, j, k]) + sin(a4[i, j, 1, k]);
+  target += sum(M) + s + normal_lpdf(a | 0, 1) + normal_lpdf(b | 0, 1);
+}
+"""
+    for nk in (0, 3):
+        check_parity(sc, f"r34_nk{nk}", r34_code, f'{{"nk": {nk}}}')
+
+    # 4. P3-B: nonsymmetric rectangular array[nk] matrix[2,3] narrowed to static
+    #    array[2] matrix[2,3] + exact CmdStan column-major GQ CSV order.
+    rect_code = """
+data { int<lower=0> nk; }
+parameters { real a; real b; }
+model {
+  array[nk] matrix[2, 3] ms;
+  for (i in 1:nk) {
+    ms[i] = [[i * 10.0 + 1.0 + a, i * 10.0 + 2.0 + b, i * 10.0 + 3.0],
+             [i * 10.0 + 4.0,     i * 10.0 + 5.0 + a, i * 10.0 + 6.0 + 2*b]];
+  }
+  real acc = 0.0;
+  if (nk == 2) {
+    array[2] matrix[2, 3] st = ms;
+    acc += st[1, 1, 2] + 3.0 * st[1, 2, 1] + 5.0 * st[2, 1, 3]
+           + 7.0 * st[2, 2, 3];
+  }
+  target += acc + normal_lpdf(a | 0, 1) + normal_lpdf(b | 0, 1);
+}
+generated quantities {
+  array[nk] matrix[2, 3] gq_ms;
+  for (i in 1:nk)
+    gq_ms[i] = [[i * 10.0 + 1.0, i * 10.0 + 2.0, i * 10.0 + 3.0],
+                [i * 10.0 + 4.0, i * 10.0 + 5.0, i * 10.0 + 6.0]];
+}
+"""
+    for nk in (0, 2):
+        ok_r, out_r = check_parity(
+            sc,
+            f"nested_rect_{nk}",
+            rect_code,
+            f'{{"nk": {nk}}}',
+            pts="0,1,2",
+            wa_values=(nk == 2),
+        )
+        if nk == 2:
+            wa_line = [
+                l for l in out_r.splitlines() if l.startswith("WAVALS ")
+            ][0]
+            vals = [float(x) for x in wa_line.split()[3:]]
+            want = [11, 21, 14, 24, 12, 22, 15, 25, 13, 23, 16, 26]
+            assert vals == want, f"GQ CSV order mismatch: {vals} != {want}"
+            print("PASS nested_rect_2 GQ CSV order exact")
+
+    # 5. P3-B: nested vector[2] leaf, range slice, cholesky on peeled matrix.
+    nested_ops_code = """
+data { int<lower=0> nk; }
+parameters { real a; real b; }
+model {
+  array[nk] vector[2] xs;
+  array[nk] matrix[2, 2] ms;
+  matrix[2, 2] spd = [[4.0 + a * a, 0.2 * b], [0.2 * b, 3.0 + b * b]];
+  for (i in 1:nk) {
+    xs[i] = [a * i, b + i]';
+    ms[i] = i * spd;
+  }
+  real acc = 0.0;
+  if (nk >= 2) {
+    array[2] vector[2] sub = xs[1:2];
+    acc += dot_product(sub[1], sub[2]);
+    matrix[2, 2] L = cholesky_decompose(ms[2]);
+    acc += L[1, 1] + L[2, 2];
+  }
+  target += acc + normal_lpdf(a | 0, 1) + normal_lpdf(b | 0, 1);
+}
+"""
+    for nk in (0, 3):
+        check_parity(sc, f"nested_ops_nk{nk}", nested_ops_code, f'{{"nk": {nk}}}')
+
+    # 6. P3-B: runtime bounds error on nested matrix array + rank-5 fail-closed.
+    run_stan(
+        sc,
+        "nested_oob",
+        """
+data { int<lower=0> nk; }
+parameters { real a; }
+model {
+  array[nk] matrix[2, 3] ms;
+  for (i in 1:nk) ms[i] = rep_matrix(a, 2, 3);
+  target += ms[nk + 1, 1, 1];
+}
+""",
+        '{"nk": 2}',
+        expect_err="out of range",
+    )
+    print("PASS nested_oob")
+
+    run_stan(
+        sc,
+        "nested_rank5_refused",
+        """
+data { int<lower=0> nk; }
+parameters { real a; }
+model {
+  int m = 1;
+  for (t in 1:nk) {
+    if (a > -1e9) m = t;
+    array[m, 2, 2] matrix[2, 2] bad;
+    bad[1, 1, 1, 1, 1] = a;
+    target += bad[1, 1, 1, 1, 1];
+  }
+}
+""",
+        '{"nk": 2}',
+        expect_err="rank > 4",
+    )
+    print("PASS nested_rank5_refused")
+
+    # 7. P3-C: dynamic reduce_sum (nested dynamic slice + dynamic shared arg).
+    rs_code = """
+functions {
+  real psum_vec(array[] vector xs, int start, int end, vector mu, real sigma) {
+    real acc = 0.0;
+    for (i in 1:(end - start + 1))
+      acc += normal_lpdf(xs[i] | mu, sigma);
+    return acc;
+  }
+}
+data { int<lower=0> nk; }
+parameters { real a; real<lower=0> sigma; }
+model {
+  array[nk] vector[2] xs;
+  vector[2] mu = [a, -0.5 * a]';
+  for (i in 1:nk) xs[i] = [0.5 * i + a, -0.25 * i]';
+  target += reduce_sum(psum_vec, xs, 1, mu, sigma);
+  target += normal_lpdf(a | 0, 2) + exponential_lpdf(sigma | 1);
+}
+"""
+    for nk in (0, 4):
+        check_parity(sc, f"dyn_reduce_sum_nk{nk}", rs_code, f'{{"nk": {nk}}}')
+
+    # 8. P3-C: dynamic map_rect (dynamic G=0 and G=3).
+    mr_code = """
+functions {
+  vector shard_fn(vector phi, vector theta, data array[] real xr, data array[] int xi) {
+    return [sum(theta) * phi[1] + xr[1] + xi[1]]';
+  }
+}
+data { int<lower=0> G; }
+transformed data {
+  array[G, 1] real xr;
+  array[G, 1] int xi;
+  for (g in 1:G) {
+    xr[g, 1] = 0.25 * g;
+    xi[g, 1] = g;
+  }
+}
+parameters { vector[1] phi; real a; }
+model {
+  array[G] vector[2] theta;
+  for (g in 1:G) {
+    theta[g] = [a + g, -0.5 * a]';
+  }
+  vector[G] res = map_rect(shard_fn, phi, theta, xr, xi);
+  target += sum(square(res)) + normal_lpdf(phi | 0, 2) + normal_lpdf(a | 0, 2);
+}
+"""
+    for g in (0, 3):
+        check_parity(sc, f"dyn_map_rect_g{g}", mr_code, f'{{"G": {g}}}')
+
+    print("ALL P3-A/B/C E2E TESTS PASSED!")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
