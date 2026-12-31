@@ -1936,6 +1936,104 @@ void test_p2b_tangent_ir() {
           std::fabs(dout - 4.0) < 1e-12);
     }
   }
+
+  // 11. Inactive recursive CallUdf (e.g. void helper() { if (0) helper(); })
+  //     clones through tangent IR on both interp and JIT; active CallUdf and
+  //     effectful callees fail closed.
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t helper_fn = b.begin_function(FunctionRole::Callback);
+    m->functions[helper_fn].callable_udf = true;
+    const ValueId cond = b.cmp(CmpOp::Ne, b.constant_i32(0), b.constant_i32(0));
+    b.if_else(
+        cond,
+        [&]() -> std::vector<ValueId> {
+          b.emit(OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::Forward),
+                 {}, {}, helper_fn);
+          return {};
+        },
+        [&]() -> std::vector<ValueId> { return {}; });
+    b.set_results({});
+
+    const uint32_t fn = b.begin_function(FunctionRole::Callback);
+    const ValueId x = b.param(Type::scalar(), true, true);
+    b.emit(OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::Forward), {}, {},
+           helper_fn);
+    b.set_results({b.binary(BinaryOp::Mul, x, x)});
+    TangentOptions to;
+    to.active_params = {0};
+    const TangentResult r = build_tangent_ir(*m, fn, to);
+    expect_true("inactive recursive CallUdf JVP ok: " + r.why, r.ok);
+    if (r.ok) {
+      // Mirror stanlir_lower_mir.cpp: callable_udf callees need a companion
+      // reverse-mode function before make_program(..., gradient=true) lowers
+      // the caller to Core IR.
+      AdOptions uopt;
+      uopt.joint = false;
+      uopt.run_cleanup = false;
+      const AdResult uad = build_reverse_ad(*m, helper_fn, uopt);
+      m->functions[uad.fwd_fn].callable_udf = true;
+      m->functions[uad.fwd_fn].udf_bwd_fn = uad.bwd_fn;
+      for (uint32_t oi = 0; oi < static_cast<uint32_t>(m->num_ops()); ++oi) {
+        const Op& op = m->op(OpId{oi});
+        if (op.kind == OpKind::CallUdf && op.aux == helper_fn)
+          m->set_op_aux(OpId{oi}, uad.fwd_fn);
+      }
+      m->functions[helper_fn].callable_udf = false;
+      for (bool allow_native : {false, true}) {
+        auto p = make_program(m, r.fn_idx, true, false);
+        p->kind = ProgramKind::Callback;
+        p->ins = {LiveIn{"x", 1, true, true}, LiveIn{"dx", 1, false, false}};
+        p->outs = {LiveOut{"dout", 1}};
+        StanLirRunner runner(p, allow_native);
+        const double ins[2] = {3.0, 1.0};
+        double dout = -1.0;
+        runner.callback_forward(ins, &dout);
+        expect_true(std::string("inactive CallUdf JVP (native=") +
+                        (allow_native ? "1" : "0") +
+                        ") d/dx==6 got=" + std::to_string(dout),
+                    std::fabs(dout - 6.0) < 1e-12);
+      }
+    }
+  }
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t helper_fn = b.begin_function(FunctionRole::Callback);
+    m.functions[helper_fn].callable_udf = true;
+    const ValueId hp = b.param(Type::scalar(), true, true);
+    b.set_results({b.binary(BinaryOp::Mul, hp, hp)});
+
+    const uint32_t fn = b.begin_function(FunctionRole::Callback);
+    const ValueId x = b.param(Type::scalar(), true, true);
+    const ValueId y =
+        b.emit1(OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::Forward),
+                {x}, Type::scalar(), helper_fn);
+    b.set_results({y});
+    TangentOptions to;
+    to.active_params = {0};
+    const TangentResult r = build_tangent_ir(m, fn, to);
+    expect_true("active CallUdf refused in tangent IR", !r.ok);
+  }
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t helper_fn = b.begin_function(FunctionRole::Callback);
+    m.functions[helper_fn].callable_udf = true;
+    b.emit(OpKind::TargetAdd, 0, {b.constant(1.0)}, {});
+    b.set_results({});
+
+    const uint32_t fn = b.begin_function(FunctionRole::Callback);
+    const ValueId x = b.param(Type::scalar(), true, true);
+    b.emit(OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::Forward), {}, {},
+           helper_fn);
+    b.set_results({x});
+    TangentOptions to;
+    to.active_params = {0};
+    const TangentResult r = build_tangent_ir(m, fn, to);
+    expect_true("inactive CallUdf with target += refused in tangent IR", !r.ok);
+  }
 }
 
 }  // namespace

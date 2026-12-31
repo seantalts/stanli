@@ -108,11 +108,9 @@ fi
 eval "$(opam env --switch="$switch" --set-switch)"
 opam pin add -n dune "$DUNE_VERSION" --confirm-level="$opam_confirm"
 (cd "$src_dir" && opam install . --deps-only --confirm-level="$opam_confirm")
-# stanc3 master builds against grace, which its stanc.opam does not list
-# (its scripts/install_build_deps.sh installs it). v2.40.0 does not use it.
-if [[ "$out" != */stanc-pinned ]]; then
-  opam install grace.0.4.1 --confirm-level="$opam_confirm"
-fi
+# Both stanc and stanc-pinned build from stanc3 master, which depends on grace
+# even though its stanc.opam does not list it (matching scripts/install_build_deps.sh).
+opam install grace.0.4.1 --confirm-level="$opam_confirm"
 # Fill the %%NAME%%/%%VERSION%% placeholders from git, as the release
 # pipeline would; without this every source build answers --version
 # identically and conformance reports cannot tell two pins apart.

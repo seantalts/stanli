@@ -527,6 +527,34 @@ class LedgerTest(unittest.TestCase):
             "points", {"1": "mismatch", "2": "mismatch"}, entry))
         self.assertIn("improved", g.ledger_verdict("verified", {}, entry))
 
+    def test_non_darwin_arm64_points_scope(self):
+        from unittest import mock
+        entry = {
+            "points": {"2": "mismatch"},
+            "non_darwin_arm64_points": {"1": "mismatch"},
+            "cause": "basis drift outside macOS arm64",
+        }
+        with mock.patch.object(g.platform, "system", return_value="Darwin"), \
+             mock.patch.object(g.platform, "machine", return_value="arm64"):
+            self.assertFalse(g._is_non_darwin_arm64())
+            self.assertIsNone(
+                g.ledger_verdict("points", {"2": "mismatch"}, entry))
+            self.assertIsNotNone(
+                g.ledger_verdict("points", {"1": "mismatch", "2": "mismatch"},
+                                 entry))
+        for sys_name, mach in (("Linux", "aarch64"), ("Linux", "x86_64"),
+                               ("Windows", "AMD64"), ("Darwin", "x86_64")):
+            with mock.patch.object(g.platform, "system", return_value=sys_name), \
+                 mock.patch.object(g.platform, "machine", return_value=mach):
+                self.assertTrue(g._is_non_darwin_arm64(), (sys_name, mach))
+                self.assertIsNone(
+                    g.ledger_verdict("points",
+                                     {"1": "mismatch", "2": "mismatch"}, entry),
+                    (sys_name, mach))
+                self.assertIsNotNone(
+                    g.ledger_verdict("points", {"2": "mismatch"}, entry),
+                    (sys_name, mach))
+
     def test_untriaged_cause_fails(self):
         entry = {"status": "timeout", "cause": "UNTRIAGED: stanli hangs"}
         self.assertIn("named cause", g.ledger_verdict("timeout", {}, entry))

@@ -426,18 +426,20 @@ def classify(ref, run, unstable=(), status=None, cmdstan_nan_grad=None,
     return "verified", {}, []
 
 
-def _is_x86_64():
-    return platform.machine().lower() in ("x86_64", "amd64")
+def _is_non_darwin_arm64():
+    return not (platform.system() == "Darwin"
+                and platform.machine().lower() in ("arm64", "aarch64"))
 
 
 def ledger_verdict(status, points, entry, details=None):
     """None when the computed result matches the ledger, else a message."""
     base_points = entry.get("points") if entry else None
-    extra_x86 = (entry.get("x86_64_points")
-                 if entry and _is_x86_64() else None)
-    if entry and (base_points is not None or extra_x86 is not None):
+    extra_non_darwin_arm64 = (entry.get("non_darwin_arm64_points")
+                              if entry and _is_non_darwin_arm64() else None)
+    if entry and (base_points is not None
+                  or extra_non_darwin_arm64 is not None):
         merged = dict(base_points or {})
-        merged.update(extra_x86 or {})
+        merged.update(extra_non_darwin_arm64 or {})
         want = ("points", merged)
     else:
         want = ((entry["status"], {}) if entry and "status" in entry
@@ -665,15 +667,16 @@ def inventory_problems(models, refs, ledger, overrides, no_data_allowlist=None):
     for path, entry in ledger.items():
         has_status = "status" in entry
         has_points = "points" in entry
-        has_x86_points = "x86_64_points" in entry
-        if "cause" not in entry or (has_status and (has_points or has_x86_points)) or not (
-                has_status or has_points or has_x86_points):
+        has_non_darwin_arm64 = "non_darwin_arm64_points" in entry
+        if "cause" not in entry or (
+                has_status and (has_points or has_non_darwin_arm64)) or not (
+                has_status or has_points or has_non_darwin_arm64):
             problems.append(f"ledger entry {path} needs a cause and status or "
-                            "points/x86_64_points")
+                            "points/non_darwin_arm64_points")
         elif has_status and entry["status"] not in DIVERGES[1:]:
             problems.append(f"ledger entry {path}: unknown status")
         else:
-            for field in ("points", "x86_64_points"):
+            for field in ("points", "non_darwin_arm64_points"):
                 if field in entry and not set(entry[field].values()) <= set(
                         POINT_VERDICTS[2:]):
                     problems.append(f"ledger entry {path}: unknown point verdict")
