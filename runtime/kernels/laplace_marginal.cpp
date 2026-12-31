@@ -629,14 +629,30 @@ class BuiltinLikelihood final : public LikelihoodPrimal,
         const int64_t yi = y_[j];
         const double yj = static_cast<double>(yi);
         nb_const_ -= std::lgamma(yj + 1.0);
-        if (yi <= 1024 && phi_ >= 1e3 * std::max(1.0, yj)) {
-          // Exact Pochhammer sums avoid cancellation of
-          // lgamma(y+phi)-lgamma(phi) and digamma(y+phi)-digamma(phi)-y/phi
-          // when phi >> y.
-          for (int64_t k = 0; k < yi; ++k) {
-            const double kd = static_cast<double>(k);
-            nb_const_ += std::log1p(kd / phi_);
-            nb_digamma_shifted_ -= kd / (phi_ * (phi_ + kd));
+        if (phi_ >= 1e4 * std::max(1.0, yj)) {
+          // Exact Pochhammer sum for small y; 4-term Faulhaber expansion for
+          // large y with phi >= 1e4 * y (truncation error <= (y/phi)^5 <=
+          // 1e-20).
+          if (yi <= 64) {
+            for (int64_t k = 0; k < yi; ++k) {
+              const double kd = static_cast<double>(k);
+              nb_const_ += std::log1p(kd / phi_);
+              nb_digamma_shifted_ -= kd / (phi_ * (phi_ + kd));
+            }
+          } else {
+            const double n = yj - 1.0;
+            const double n1 = yj;
+            const double s1 = 0.5 * n * n1;
+            const double s2 = s1 * (2.0 * n + 1.0) / 3.0;
+            const double s3 = s1 * s1;
+            const double s4 = s2 * (3.0 * n * n + 3.0 * n - 1.0) / 5.0;
+            const double t = 1.0 / phi_;
+            const double t2 = t * t;
+            const double t3 = t2 * t;
+            const double t4 = t2 * t2;
+            nb_const_ +=
+                s1 * t - 0.5 * s2 * t2 + (1.0 / 3.0) * s3 * t3 - 0.25 * s4 * t4;
+            nb_digamma_shifted_ -= t * (s1 * t - s2 * t2 + s3 * t3 - s4 * t4);
           }
         } else {
           nb_const_ += (std::lgamma(yj + phi_) - lg_phi) - yj * log_phi_;
