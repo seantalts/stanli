@@ -9,21 +9,43 @@ real neg_binomial_2_log_lpmf(int y, real eta, real phi) {
   real zero = 0.0;
   real one = 1.0;
   real y_safe = y == zero ? one : y;
-  // Separate lgamma(y_safe + phi) - lgamma(phi) from -lgamma(y_safe + 1) so
-  // propto drops the y-only factorial constant even when phi is active.
-  real phi_c = lgamma(y_safe + phi) - lgamma(phi);
+  real log_phi = log(phi);
+  // Keep phi_hi loop-invariant (depends only on scalar phi) so
+  // memo_distinct_loop_ops hoists lgamma(y_safe + phi_hi) and LICM hoists
+  // lgamma(phi_hi) out of vectorized loops while guarding DBL_MAX overflow.
+  // For phi > 1e4 * y_safe (including y == 1 at any phi up to DBL_MAX), select
+  // the 4-term Faulhaber/Stirling expansion of sum_{k=0}^{y-1} log(phi + k)
+  // to avoid lgamma(y + phi) - lgamma(phi) cancellation (< 0.5 ULP).
+  real phi_hi = phi > 1e304 ? one : phi;
+  real phi_lg_diff = lgamma(y_safe + phi_hi) - lgamma(phi_hi);
+  real ip = phi > 1e4 * y_safe ? (one / phi) : zero;
+  real ym1 = y_safe - one;
+  real s1 = 0.5 * y_safe * ym1;
+  real s2 = s1 * (2.0 * y_safe - one) / 3.0;
+  real s3 = s1 * s1;
+  real s4 = s2 * (3.0 * y_safe * y_safe - 3.0 * y_safe - one) / 5.0;
+  real phi_asymp = y_safe * log_phi +
+                   ip * (s1 + ip * (-0.5 * s2 + ip * (s3 / 3.0 - 0.25 * s4 * ip)));
+  real phi_c = phi > 1e4 * y_safe ? phi_asymp : phi_lg_diff;
+  // Separate -lgamma(y_safe + 1) so propto drops the y-only factorial constant
+  // even when phi is active.
   real y_c = lgamma(y_safe + one);
   // Combined cancellation-free form: avoids +y*eta - y*eta cancellation in
-  // both value and d/deta when eta >= log(phi).
-  real log_phi = log(phi);
+  // both value and d/deta when eta >= log(phi). Note: for large positive d,
+  // this intentionally yields a finite d/deta rather than Stan Math's
+  // Inf/Inf = NaN pullback (e.g. y = 1, eta = 1000, phi = 2).
   real d = eta - log_phi;
   real neg_d = -d;
   real neg_abs_d = d < 0.0 ? d : neg_d;
   real l1pe = log1p(exp(neg_abs_d));
   real log_mu_term = (d < 0.0 ? d : 0.0) - l1pe;
   real log_phi_term = (d < 0.0 ? 0.0 : neg_d) - l1pe;
+  // For d < -37, exp(d) underflows before multiplying by phi; preserve
+  // phi * log(1 + exp(eta) / phi) ~= exp(eta) with clamped eta_safe so the
+  // untaken branch never overflows.
+  real eta_safe = d < -37.0 ? eta : zero;
+  real phi_term = d < -37.0 ? -exp(eta_safe) : phi * log_phi_term;
   real y_term = y * log_mu_term;
-  return ((y == zero ? zero : phi_c) + (y == 0.0 ? 0.0 : y_term) +
-          phi * log_phi_term) -
+  return ((y == zero ? zero : phi_c) + (y == 0.0 ? 0.0 : y_term) + phi_term) -
          (y == zero ? zero : y_c);
 }

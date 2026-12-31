@@ -119,10 +119,10 @@ real neg_binomial_2_log_glm_lpmf(int y, matrix x, real alpha, vector beta,
                  cols(x));
   check_finite_vector("neg_binomial_2_log_glm_lpmf", "Weight vector", beta);
   check_finite("neg_binomial_2_log_glm_lpmf", "Intercept", alpha);
-  if (K == 0) return 0.0;
   nbg_check_nonneg_int("neg_binomial_2_log_glm_lpmf", "Failures variables", y);
   check_positive_finite("neg_binomial_2_log_glm_lpmf", "Precision parameter",
                         phi);
+  if (K == 0) return 0.0;
   vector[K] theta = x * beta + alpha;
   return neg_binomial_2_log_lupmf(y | theta, phi);
 }
@@ -137,10 +137,10 @@ real neg_binomial_2_log_glm_lpmf(int y, matrix x, real alpha, vector beta,
                  "Vector of precision parameters", rows(phi), K);
   check_finite_vector("neg_binomial_2_log_glm_lpmf", "Weight vector", beta);
   check_finite("neg_binomial_2_log_glm_lpmf", "Intercept", alpha);
-  if (K == 0) return 0.0;
   nbg_check_nonneg_int("neg_binomial_2_log_glm_lpmf", "Failures variables", y);
   check_positive_finite_vector("neg_binomial_2_log_glm_lpmf",
                                "Precision parameter", phi);
+  if (K == 0) return 0.0;
   vector[K] theta = x * beta + alpha;
   return neg_binomial_2_log_lupmf(y | theta, phi);
 }
@@ -154,10 +154,10 @@ real neg_binomial_2_log_glm_lpmf(int y, matrix x, vector alpha, vector beta,
   nbg_check_size("neg_binomial_2_log_glm_lpmf", "Vector of intercepts",
                  rows(alpha), K);
   check_finite_vector("neg_binomial_2_log_glm_lpmf", "Weight vector", beta);
-  if (K == 0) return 0.0;
   nbg_check_nonneg_int("neg_binomial_2_log_glm_lpmf", "Failures variables", y);
   check_positive_finite("neg_binomial_2_log_glm_lpmf", "Precision parameter",
                         phi);
+  if (K == 0) return 0.0;
   vector[K] theta = x * beta + alpha;
   return neg_binomial_2_log_lupmf(y | theta, phi);
 }
@@ -173,10 +173,10 @@ real neg_binomial_2_log_glm_lpmf(int y, matrix x, vector alpha, vector beta,
   nbg_check_size("neg_binomial_2_log_glm_lpmf", "Vector of intercepts",
                  rows(alpha), K);
   check_finite_vector("neg_binomial_2_log_glm_lpmf", "Weight vector", beta);
-  if (K == 0) return 0.0;
   nbg_check_nonneg_int("neg_binomial_2_log_glm_lpmf", "Failures variables", y);
   check_positive_finite_vector("neg_binomial_2_log_glm_lpmf",
                                "Precision parameter", phi);
+  if (K == 0) return 0.0;
   vector[K] theta = x * beta + alpha;
   return neg_binomial_2_log_lupmf(y | theta, phi);
 }

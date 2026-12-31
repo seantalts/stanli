@@ -1734,6 +1734,56 @@ void test_lpmf_edges() {
         });
     check(same_call(nbl0, nbl0_ref, 3),
           "neg_binomial_2_log(3 | 0, 1): " + show(nbl0));
+    // neg_binomial_2_log extreme large-phi and underflow-tail regressions
+    // (Faulhaber log-gamma ratio for phi > 1e4 * y, exp(eta) tail for d < -37).
+    {
+      const Call nb_tail =
+          run_lpmf_kernel(OP_NEG_BINOMIAL_2_LOG_LPMF, {0}, {{-100.0}, {1e300}},
+                          DensityMode{3, false, false});
+      const double want_t = -std::exp(-100.0);
+      check(nb_tail.error.empty() &&
+                std::fabs(nb_tail.lp - want_t) <= 1e-12 * std::fabs(want_t) &&
+                std::fabs(nb_tail.grad[0][0] - want_t) <=
+                    1e-12 * std::fabs(want_t),
+            "neg_binomial_2_log(0 | -100, 1e300): " + show(nb_tail));
+
+      const Call nb_p10_y1 =
+          run_lpmf_kernel(OP_NEG_BINOMIAL_2_LOG_LPMF, {1}, {{0.0}, {1e10}},
+                          DensityMode{3, false, false});
+      const double want_p10 =
+          std::log(1e10) - std::log1p(1e10) - 1e10 * std::log1p(1e-10);
+      check(nb_p10_y1.error.empty() &&
+                std::fabs(nb_p10_y1.lp - want_p10) <= 1e-12 &&
+                std::isfinite(nb_p10_y1.grad[1][0]),
+            "neg_binomial_2_log(1 | 0, 1e10): " + show(nb_p10_y1));
+
+      const Call nb_p300_y1 =
+          run_lpmf_kernel(OP_NEG_BINOMIAL_2_LOG_LPMF, {1}, {{0.0}, {1e300}},
+                          DensityMode{3, false, false});
+      check(nb_p300_y1.error.empty() &&
+                std::fabs(nb_p300_y1.lp - (-1.0)) <= 1e-12 &&
+                std::isfinite(nb_p300_y1.grad[1][0]),
+            "neg_binomial_2_log(1 | 0, 1e300): " + show(nb_p300_y1));
+
+      const Call nb_p300_y2 =
+          run_lpmf_kernel(OP_NEG_BINOMIAL_2_LOG_LPMF, {2}, {{0.0}, {1e300}},
+                          DensityMode{3, false, false});
+      const double want_p300_y2 = -1.0 - std::lgamma(3.0);
+      check(nb_p300_y2.error.empty() &&
+                std::fabs(nb_p300_y2.lp - want_p300_y2) <= 1e-12 &&
+                std::fabs(nb_p300_y2.grad[0][0] - 1.0) <= 1e-12,
+            "neg_binomial_2_log(2 | 0, 1e300): " + show(nb_p300_y2));
+
+      const Call nb_p1e8_y10 =
+          run_lpmf_kernel(OP_NEG_BINOMIAL_2_LOG_LPMF, {10}, {{0.0}, {1e8}},
+                          DensityMode{3, false, false});
+      double want_y10 = -10.0 * std::log1p(1e-8) - 1e8 * std::log1p(1e-8) -
+                        std::lgamma(11.0);
+      for (int k = 0; k < 10; ++k) want_y10 += std::log1p(k / 1e8);
+      check(nb_p1e8_y10.error.empty() &&
+                std::fabs(nb_p1e8_y10.lp - want_y10) <= 1e-12 * 16.0,
+            "neg_binomial_2_log(10 | 0, 1e8): " + show(nb_p1e8_y10));
+    }
     // binomial(0 | 0, 0.5) == 0, grad == 0; beta_binomial out of support ->
     // -inf.
     const Call bin0 =

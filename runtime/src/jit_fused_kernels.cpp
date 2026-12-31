@@ -37,7 +37,7 @@ namespace {
 #ifdef STANLI_JIT_FUSED_BACKEND
 
 // Matches block_math::madd's FMA choice so bit-exact kernels (short_lse,
-// NormalId, NegBinomial2Log, poisson_log_block) stay bit-identical to the C++
+// NormalId, poisson_log_block) stay bit-identical to the C++
 // reference.
 #if defined(__aarch64__) || defined(_M_ARM64) || defined(__FMA__)
 constexpr bool kBlockMathHasFma = true;
