@@ -6956,40 +6956,49 @@ void test_audit_regressions_source() {
   }
 
   // Compensated retained-loop scalar adjoints with near-DBL_MAX cancellation
-  // (a = -0x1.8p971, b = DBL_MAX, c = -(a + b)): sequential two_sum_error_safe
-  // must preserve the finite residual (~-9.9792015476736e291 per trip) rather
-  // than losing it to overflow in (s - a).
+  // (a = -0x1.8p971, b = DBL_MAX, c = -fl(a + b)): in reverse order (p3 -> p2
+  // -> p1), a + b is finite (0x1.ffffffffffffep1023) while (s - a) overflows;
+  // sequential two_sum_error_safe must preserve the exact residual -0x1p970
+  // (~-9.9792015476736e291) rather than losing it to overflow.
   {
     const int T = 260;
     const double a_val = -0x1.8p971;
     const double b_val = std::numeric_limits<double>::max();
     const double c_val = -(a_val + b_val);
     const std::string code = R"(
-      data { int T; real a_v; real b_v; real c_v; }
+      data { int T; vector[T] av; vector[T] bv; vector[T] cv; }
       parameters { real x; }
       model {
         for (t in 1:T) {
-          real p1 = a_v * x;
-          real p2 = b_v * x;
-          real p3 = c_v * x;
-          target += p1 + p2 + p3;
+          target += cv[t] * x;
+          target += bv[t] * x;
+          target += av[t] * x;
         }
       }
     )";
-    char buf[256];
-    std::snprintf(buf, sizeof(buf),
-                  "{\"T\": %d, \"a_v\": %.17g, \"b_v\": %.17g, \"c_v\": %.17g}",
-                  T, a_val, b_val, c_val);
-    // Exact residual of (a_val + b_val + c_val) per trip:
-    // a_val + b_val rounds to DBL_MAX, so c_val = -DBL_MAX and exact sum is
-    // a_val per trip.
-    const double want_grad = static_cast<double>(T) * a_val;
+    char a_str[64], b_str[64], c_str[64];
+    std::snprintf(a_str, sizeof(a_str), "%.17g", a_val);
+    std::snprintf(b_str, sizeof(b_str), "%.17g", b_val);
+    std::snprintf(c_str, sizeof(c_str), "%.17g", c_val);
+    auto make_vec = [&](const char* last) {
+      std::string out = "[";
+      for (int i = 0; i < T; ++i) {
+        if (i) out += ",";
+        out += (i == T - 1) ? last : "0.0";
+      }
+      out += "]";
+      return out;
+    };
+    const std::string data =
+        "{\"T\": " + std::to_string(T) + ", \"av\": " + make_vec(a_str) +
+        ", \"bv\": " + make_vec(b_str) + ", \"cv\": " + make_vec(c_str) + "}";
+    const double want_grad = a_val + (b_val + c_val);  // -0x1p970
     for (int native = 0; native <= 1; ++native) {
       if (native && !jit_available()) break;
       const std::string tag = native ? "comp_scalar_near_max (native)"
                                      : "comp_scalar_near_max (interp)";
       const SourceRun r =
-          run_source("comp_scalar_near_max", code, buf, {0.0}, native != 0);
+          run_source("comp_scalar_near_max", code, data, {0.0}, native != 0);
       expect_true(tag + " runs: " + r.error, r.error.empty());
       expect_eq(tag + " engine", r.native, native != 0);
       expect_true(tag + " retains loop", r.loops >= 1);

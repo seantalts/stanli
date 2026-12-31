@@ -745,12 +745,48 @@ void test_dlm_tangent_and_hvp() {
         const OracleResult ref_p = run_oracle(dp, false);
         const OracleResult ref_m = run_oracle(dm, false);
         const int v_off = 3 * 3 + 9 + 9;
-        for (int i = 0; i < v_off; ++i) {
-          const double hv = (gp[i] - gm[i]) / (2.0 * eps);
-          const double ref_hv = (ref_p.grad[i] - ref_m.grad[i]) / (2.0 * eps);
-          check_close("dlm_mat_n3_active_2nd[" + std::to_string(i) + "]", hv,
-                      ref_hv, 1e-5);
-        }
+        const int w_off = v_off + 9;
+        const int m0_off = w_off + 9;
+        const int c0_off = m0_off + 3;
+        auto check_hv_range = [&](int lo, int hi) {
+          for (int i = lo; i < hi; ++i) {
+            const double hv = (gp[i] - gm[i]) / (2.0 * eps);
+            const double ref_hv = (ref_p.grad[i] - ref_m.grad[i]) / (2.0 * eps);
+            check_close("dlm_mat_n3_active_2nd[" + std::to_string(i) + "]", hv,
+                        ref_hv, 1e-5);
+          }
+        };
+        auto check_hv_sym = [&](int base, const char* name) {
+          for (int col = 0; col < 3; ++col) {
+            for (int row = col; row < 3; ++row) {
+              const size_t rc = static_cast<size_t>(base + col * 3 + row);
+              if (row == col) {
+                const double hv = (gp[rc] - gm[rc]) / (2.0 * eps);
+                const double ref_hv =
+                    (ref_p.grad[rc] - ref_m.grad[rc]) / (2.0 * eps);
+                check_close(std::string("dlm_mat_n3_active_2nd ") + name +
+                                "_diag[" + std::to_string(row) + "]",
+                            hv, ref_hv, 1e-5);
+              } else {
+                const size_t cr = static_cast<size_t>(base + row * 3 + col);
+                const double hv =
+                    ((gp[rc] + gp[cr]) - (gm[rc] + gm[cr])) / (2.0 * eps);
+                const double ref_hv = ((ref_p.grad[rc] + ref_p.grad[cr]) -
+                                       (ref_m.grad[rc] + ref_m.grad[cr])) /
+                                      (2.0 * eps);
+                check_close(std::string("dlm_mat_n3_active_2nd ") + name +
+                                "_sym(" + std::to_string(row) + "," +
+                                std::to_string(col) + ")",
+                            hv, ref_hv, 1e-5);
+              }
+            }
+          }
+        };
+        check_hv_range(0, v_off);
+        check_hv_sym(v_off, "V");
+        check_hv_sym(w_off, "W");
+        check_hv_range(m0_off, c0_off);
+        check_hv_sym(c0_off, "C0");
       }
     }
   }
