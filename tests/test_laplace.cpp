@@ -1331,6 +1331,52 @@ void test_p2a_laplace_marginal_core() {
     }
     expect_true("laplace_marginal rejects explicit empty theta_0", threw);
   }
+  // Factor cache must not recompute the Hessian at an unchanged theta.
+  {
+    struct CountingLik final : LikelihoodPrimal {
+      SimpleLik inner;
+      int hess_calls = 0;
+      std::vector<Eigen::VectorXd> hess_thetas;
+      CountingLik(Eigen::VectorXd yy, Eigen::VectorXd mm)
+          : inner(std::move(yy), std::move(mm)) {}
+      double value_and_grad(const Eigen::VectorXd& th,
+                            Eigen::VectorXd& g) override {
+        return inner.value_and_grad(th, g);
+      }
+      void neg_hessian_diag(const Eigen::VectorXd& th,
+                            Eigen::VectorXd& W) override {
+        ++hess_calls;
+        hess_thetas.push_back(th);
+        inner.neg_hessian_diag(th, W);
+      }
+      void neg_hessian_blocks(const Eigen::VectorXd& th, int bs,
+                              Eigen::SparseMatrix<double>& W) override {
+        ++hess_calls;
+        hess_thetas.push_back(th);
+        inner.neg_hessian_blocks(th, bs, W);
+      }
+    };
+    auto check_no_dup_hess = [&](const std::string& label, int solver,
+                                 int max_ls, double tol) {
+      CountingLik clik((Eigen::VectorXd(2) << 2.0, 5.0).finished(),
+                       (Eigen::VectorXd(2) << -0.3, 0.2).finished());
+      Options opts;
+      opts.solver = solver;
+      opts.tolerance = tol;
+      opts.max_steps_line_search = max_ls;
+      const ModeEstimate est = find_mode(K, clik, opts);
+      int dup_count = 0;
+      for (size_t i = 1; i < clik.hess_thetas.size(); ++i) {
+        if (clik.hess_thetas[i] == clik.hess_thetas[i - 1]) ++dup_count;
+      }
+      expect_true(label + " converged with no duplicate consecutive Hessian",
+                  est.converged && clik.hess_calls > 0 && dup_count == 0);
+    };
+    check_no_dup_hess("laplace_marginal solver1 ls=0", 1, 0, 1e-12);
+    check_no_dup_hess("laplace_marginal solver2 ls=1000", 2, 1000, 1e-12);
+    check_no_dup_hess("laplace_marginal solver2 tight fixed point", 2, 1000,
+                      1e-14);
+  }
   // K.rows() < hessian_block_size must throw.
   {
     Options bad;

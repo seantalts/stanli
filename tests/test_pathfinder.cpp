@@ -198,6 +198,40 @@ int main() {
       expect("khat at exact theta==0 grid point stays finite",
              std::isfinite(kh));
     }
+    // Small tail sizes M = 5..9 (S = 25, 30, 35, 40, 45).
+    for (size_t M = 5; M <= 9; ++M) {
+      const size_t S = 5 * M;
+      std::vector<double> strictly_inc(S, 0.0);
+      for (size_t i = 0; i < M; ++i)
+        strictly_inc[S - M + i] = 0.25 * static_cast<double>(i + 1);
+      expect("khat small tail strictly increasing stays finite (M=" +
+                 std::to_string(M) + ")",
+             std::isfinite(pareto_khat(strictly_inc)));
+
+      // Positive tied tail minimum (x[0] > 0, x[1] == x[0]): still fits.
+      std::vector<double> tied_pos(S, 0.0);
+      for (size_t i = 0; i < M; ++i)
+        tied_pos[S - M + i] = (i < 2) ? 0.5 : 0.5 + 0.3 * (double)(i - 1);
+      expect("khat small tail positive tie stays finite (M=" +
+                 std::to_string(M) + ")",
+             std::isfinite(pareto_khat(tied_pos)));
+
+      // Constant tail strictly above cutoff -> 0.0 (no bogus GPD fit).
+      std::vector<double> const_tail(S, 0.0);
+      for (size_t i = 0; i < M; ++i) const_tail[S - M + i] = 1.0;
+      expect("khat small constant tail above cutoff returns 0 (M=" +
+                 std::to_string(M) + ")",
+             pareto_khat(const_tail) == 0.0);
+
+      // Zero quartile (at least floor(M/4 + 0.5) tail entries tied at cutoff).
+      std::vector<double> zero_qt(S, 0.0);
+      const size_t q1_count = static_cast<size_t>(std::floor(M / 4.0 + 0.5));
+      for (size_t i = q1_count; i < M; ++i)
+        zero_qt[S - M + i] = 0.5 * static_cast<double>(i + 1 - q1_count);
+      expect("khat small tail zero quartile returns 0 (M=" + std::to_string(M) +
+                 ")",
+             pareto_khat(zero_qt) == 0.0);
+    }
   }
 
   if (failures) {

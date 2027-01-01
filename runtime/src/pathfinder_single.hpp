@@ -30,6 +30,7 @@
 #include <cstdio>
 #include <functional>
 #include <limits>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -57,18 +58,115 @@ struct PathfinderHooks {
       on_draw;
 };
 
+enum class ParetoFitStatus {
+  Ok,              // Fitted k and sigma cleanly.
+  TooFewSamples,   // n == 0, tail_len < 5, or tail_len >= n.
+  NonFiniteInput,  // NaN in input or non-finite max_lr.
+  NonFiniteTail,   // Non-finite cutoff or excess.
+  ConstantTail,    // tail_max - tail_min <= 10 * DBL_MIN.
+  DegenerateTail,  // Non-positive first quartile / sum, or degenerate fit.
+};
+
+struct ParetoFit {
+  ParetoFitStatus status = ParetoFitStatus::TooFewSamples;
+  double k = std::numeric_limits<double>::quiet_NaN();
+  double sigma = std::numeric_limits<double>::quiet_NaN();
+  double max_lr = std::numeric_limits<double>::quiet_NaN();
+  double exp_cutoff = std::numeric_limits<double>::quiet_NaN();
+  double eps_diff = std::numeric_limits<double>::quiet_NaN();
+  std::vector<size_t> tail_idx;  // top (tail_len + 1) indices, ascending llr
+};
+
 // Shared Zhang-Stephens empirical-Bayes generalized Pareto tail fit for PSIS.
 // Handles small tail sizes (N = 5..9) where floor(N/4 + 0.5) - 1 == 0 without
-// requiring x_q1 > x[0]; returns false when the tail is degenerate.
-inline bool fit_generalized_pareto_tail(const std::vector<double>& x,
-                                        double sum_x, double* k_out,
-                                        double* sigma_out) {
-  const size_t M_tail = x.size();
-  if (M_tail < 5 || !(sum_x > 0.0) || !(x.back() > 0.0)) return false;
-  const double N = static_cast<double>(M_tail);
+// requiring x_q1 > x[0], while rejecting constant or zero-quartile tails
+// consistently across pareto_khat() and compute_psis_weights().
+// When llr_out is non-null, it is populated with log_ratios[i] - max_lr
+// whenever the input passes NaN/finite validation.
+inline ParetoFit fit_pareto_tail(const std::vector<double>& log_ratios,
+                                 std::vector<double>* llr_out = nullptr) {
+  ParetoFit fit;
+  if (llr_out) llr_out->clear();
+  const size_t n = log_ratios.size();
+  if (n == 0) return fit;
+
+  double max_lr = -std::numeric_limits<double>::infinity();
+  for (double v : log_ratios) {
+    if (std::isnan(v)) {
+      fit.status = ParetoFitStatus::NonFiniteInput;
+      return fit;
+    }
+    if (v > max_lr) max_lr = v;
+  }
+  if (!std::isfinite(max_lr)) {
+    fit.status = ParetoFitStatus::NonFiniteInput;
+    return fit;
+  }
+  fit.max_lr = max_lr;
+
+  if (llr_out) {
+    llr_out->resize(n);
+    for (size_t i = 0; i < n; ++i) (*llr_out)[i] = log_ratios[i] - max_lr;
+  }
+
+  const double S = static_cast<double>(n);
+  size_t tail_len = static_cast<size_t>(std::min(0.2 * S, 3.0 * std::sqrt(S)));
+  if (tail_len >= n) tail_len = 0;
+  if (tail_len < 5) return fit;
+
+  const auto llr_at = [&](size_t i) {
+    return llr_out ? (*llr_out)[i] : (log_ratios[i] - max_lr);
+  };
+  const size_t top_size = tail_len + 1;
+  std::vector<size_t> idx(n);
+  std::iota(idx.begin(), idx.end(), 0);
+  std::partial_sort(idx.begin(), idx.begin() + static_cast<ptrdiff_t>(top_size),
+                    idx.end(), [&](size_t a, size_t b) {
+                      const double la = llr_at(a);
+                      const double lb = llr_at(b);
+                      return la > lb || (la == lb && a < b);
+                    });
+  // Sort the top (tail_len + 1) indices ascending by llr to match psis.hpp.
+  idx.resize(top_size);
+  std::reverse(idx.begin(), idx.end());
+
+  const double cutoff = llr_at(idx[0]);
+  const double tail_min = llr_at(idx[1]);
+  const double tail_max = llr_at(idx[tail_len]);
+  fit.eps_diff = tail_max - tail_min;
+  fit.tail_idx = std::move(idx);
+  if (fit.eps_diff <= std::numeric_limits<double>::min() * 10.0) {
+    fit.status = ParetoFitStatus::ConstantTail;
+    return fit;
+  }
+  if (!std::isfinite(cutoff)) {
+    fit.status = ParetoFitStatus::NonFiniteTail;
+    return fit;
+  }
+
+  // Match stan::services::pathfinder::psis_weights / psis_smooth_tail:
+  // fit generalized Pareto to weight excesses exp(l_i - m) - exp(cutoff - m).
+  const double exp_cutoff = std::exp(cutoff);
+  fit.exp_cutoff = exp_cutoff;
+  std::vector<double> x(tail_len);
+  double sum_x = 0.0;
+  for (size_t i = 0; i < tail_len; ++i) {
+    x[i] = std::exp(llr_at(fit.tail_idx[i + 1])) - exp_cutoff;
+    if (!std::isfinite(x[i])) {
+      fit.status = ParetoFitStatus::NonFiniteTail;
+      return fit;
+    }
+    sum_x += x[i];
+  }
+
+  const double N = static_cast<double>(tail_len);
   const size_t q1_idx = static_cast<size_t>(std::floor(N / 4.0 + 0.5)) - 1;
   const double x_1st_qt = x[q1_idx];
-  if (!(x_1st_qt > 0.0)) return false;
+  if (!(sum_x > 0.0) || !(x.back() > 0.0) || !(x_1st_qt > 0.0)) {
+    fit.status = ParetoFitStatus::DegenerateTail;
+    return fit;
+  }
+
   const double mean_x = sum_x / N;
   const double flat_profile = N * (-std::log(mean_x) - 1.0);
   const size_t grid = 30 + static_cast<size_t>(std::floor(std::sqrt(N)));
@@ -94,26 +192,37 @@ inline bool fit_generalized_pareto_tail(const std::vector<double>& x,
         !(kj != 0.0) ? flat_profile : N * (std::log(-tj / kj) - kj - 1.0);
   }
   const double top = *std::max_element(l_theta.begin(), l_theta.end());
-  if (!std::isfinite(top)) return false;
+  if (!std::isfinite(top)) {
+    fit.status = ParetoFitStatus::DegenerateTail;
+    return fit;
+  }
   double norm = 0.0, theta_hat = 0.0;
   for (size_t j = 0; j < grid; ++j) norm += std::exp(l_theta[j] - top);
-  if (!(norm > 0.0) || !std::isfinite(norm)) return false;
+  if (!(norm > 0.0) || !std::isfinite(norm)) {
+    fit.status = ParetoFitStatus::DegenerateTail;
+    return fit;
+  }
   for (size_t j = 0; j < grid; ++j)
     theta_hat += theta[j] * std::exp(l_theta[j] - top) / norm;
   if (!std::isfinite(theta_hat) || theta_hat * x.back() >= 1.0 ||
-      theta_hat == 0.0)
-    return false;
+      theta_hat == 0.0) {
+    fit.status = ParetoFitStatus::DegenerateTail;
+    return fit;
+  }
   double sum_log = 0.0;
   for (double v : x) sum_log += std::log1p(-theta_hat * v);
   const double k_raw = sum_log / N;
   const double sigma = -k_raw / theta_hat;
-  if (!std::isfinite(sigma)) return false;
+  if (!std::isfinite(sigma)) {
+    fit.status = ParetoFitStatus::DegenerateTail;
+    return fit;
+  }
   const double prior_weight = 10.0;
-  if (k_out)
-    *k_out = k_raw * N / (N + prior_weight) +
-             prior_weight * 0.5 / (N + prior_weight);
-  if (sigma_out) *sigma_out = sigma;
-  return true;
+  fit.k =
+      k_raw * N / (N + prior_weight) + prior_weight * 0.5 / (N + prior_weight);
+  fit.sigma = sigma;
+  fit.status = ParetoFitStatus::Ok;
+  return fit;
 }
 
 namespace pathfinder_impl {

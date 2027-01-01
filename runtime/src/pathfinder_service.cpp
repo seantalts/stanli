@@ -41,91 +41,58 @@ bool compute_psis_weights(const std::vector<double>& log_ratios,
                           stan::callbacks::logger& logger,
                           std::vector<double>& weights_out, double& khat_out) {
   khat_out = std::numeric_limits<double>::quiet_NaN();
-  const size_t n = log_ratios.size();
   weights_out.clear();
-  if (n == 0) return false;
-  double max_lr = -std::numeric_limits<double>::infinity();
-  for (double v : log_ratios) {
-    if (std::isnan(v)) return false;
-    if (v > max_lr) max_lr = v;
-  }
-  if (!std::isfinite(max_lr)) return false;
+  std::vector<double> llr;
+  const detail::ParetoFit fit = detail::fit_pareto_tail(log_ratios, &llr);
+  if (log_ratios.empty() ||
+      fit.status == detail::ParetoFitStatus::NonFiniteInput)
+    return false;
 
-  std::vector<double> llr(n);
-  for (size_t i = 0; i < n; ++i) llr[i] = log_ratios[i] - max_lr;
-
-  const double S = static_cast<double>(n);
-  size_t tail_len = static_cast<size_t>(std::min(0.2 * S, 3.0 * std::sqrt(S)));
-  if (tail_len >= n) tail_len = 0;
-
-  if (tail_len >= 5) {
-    const size_t top_size = tail_len + 1;
-    std::vector<size_t> idx(n);
-    std::iota(idx.begin(), idx.end(), 0);
-    std::partial_sort(idx.begin(), idx.begin() + (ptrdiff_t)top_size, idx.end(),
-                      [&](size_t a, size_t b) {
-                        return llr[a] > llr[b] || (llr[a] == llr[b] && a < b);
-                      });
-    // Sort the top (tail_len + 1) indices ascending by llr to match psis.hpp.
-    idx.resize(top_size);
-    std::reverse(idx.begin(), idx.end());
-    const double cutoff = llr[idx[0]];
-    const double tail_min = llr[idx[1]];
-    const double tail_max = llr[idx[tail_len]];
-    const double eps_diff = tail_max - tail_min;
-    if (eps_diff <= std::numeric_limits<double>::min() * 10.0) {
+  switch (fit.status) {
+    case detail::ParetoFitStatus::Ok: {
+      khat_out = fit.k;
+      const size_t tail_len = fit.tail_idx.size() - 1;
+      const double N = static_cast<double>(tail_len);
+      for (size_t i = 0; i < tail_len; ++i) {
+        const double p = (static_cast<double>(i) + 0.5) / N;
+        const double q =
+            (fit.k == 0.0)
+                ? (-fit.sigma * std::log1p(-p))
+                : (fit.sigma * std::expm1(-fit.k * std::log1p(-p)) / fit.k);
+        llr[fit.tail_idx[i + 1]] = std::log(q + fit.exp_cutoff);
+      }
+      if (fit.k > 0.7) {
+        std::stringstream s;
+        s << "Pareto k value (" << std::setprecision(2) << fit.k
+          << ") is greater than 0.7. Importance resampling was not able to "
+          << "improve the approximation, which may indicate that the "
+          << "approximation itself is poor.";
+        logger.warn(s.str());
+      }
+      break;
+    }
+    case detail::ParetoFitStatus::ConstantTail:
       logger.warn(
           std::string("In PSIS Weight Calculation: Difference between the "
                       "tails is ") +
-          std::to_string(eps_diff) +
+          std::to_string(fit.eps_diff) +
           " which is too small for estimating the generalized Pareto values. "
           "Returning non-Pareto smoothed weights.");
-    } else if (std::isfinite(cutoff)) {
-      const double exp_cutoff = std::exp(cutoff);
-      std::vector<double> x(tail_len);
-      double sum_x = 0.0;
-      bool x_ok = true;
-      for (size_t i = 0; i < tail_len; ++i) {
-        x[i] = std::exp(llr[idx[i + 1]]) - exp_cutoff;
-        if (!std::isfinite(x[i])) {
-          x_ok = false;
-          break;
-        }
-        sum_x += x[i];
-      }
-      double k = std::numeric_limits<double>::quiet_NaN();
-      double sigma = std::numeric_limits<double>::quiet_NaN();
-      if (x_ok) {
-        (void)detail::fit_generalized_pareto_tail(x, sum_x, &k, &sigma);
-      }
-      if (std::isfinite(k) && std::isfinite(sigma)) {
-        khat_out = k;
-        const double N = static_cast<double>(tail_len);
-        for (size_t i = 0; i < tail_len; ++i) {
-          const double p = (static_cast<double>(i) + 0.5) / N;
-          const double q = (k == 0.0)
-                               ? (-sigma * std::log1p(-p))
-                               : (sigma * std::expm1(-k * std::log1p(-p)) / k);
-          llr[idx[i + 1]] = std::log(q + exp_cutoff);
-        }
-        if (k > 0.7) {
-          std::stringstream s;
-          s << "Pareto k value (" << std::setprecision(2) << k
-            << ") is greater than 0.7. Importance resampling was not able to "
-            << "improve the approximation, which may indicate that the "
-            << "approximation itself is poor.";
-          logger.warn(s.str());
-        }
-      } else {
-        logger.warn(
-            "In PSIS Weight Calculation: At least a quarter of the importance "
-            "ratios in the tail are equal to the smallest one, which is too "
-            "many for estimating the generalized Pareto values. Returning "
-            "non-Pareto smoothed weights.");
-      }
-    }
+      break;
+    case detail::ParetoFitStatus::DegenerateTail:
+      logger.warn(
+          "In PSIS Weight Calculation: At least a quarter of the importance "
+          "ratios in the tail are equal to the smallest one, which is too "
+          "many for estimating the generalized Pareto values. Returning "
+          "non-Pareto smoothed weights.");
+      break;
+    case detail::ParetoFitStatus::TooFewSamples:
+    case detail::ParetoFitStatus::NonFiniteTail:
+    case detail::ParetoFitStatus::NonFiniteInput:
+      break;
   }
 
+  const size_t n = log_ratios.size();
   weights_out.resize(n);
   double wsum = 0.0;
   for (size_t i = 0; i < n; ++i) {

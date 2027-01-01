@@ -146,33 +146,19 @@ PathfinderResult run_pathfinder(Executor& ex, const PathfinderConfig& cfg,
 }
 
 double pareto_khat(std::vector<double> log_ratios) {
-  const double S = (double)log_ratios.size();
-  const size_t M = (size_t)std::min(0.2 * S, 3.0 * std::sqrt(S));
-  if (M < 5) return kNaN;
-  for (double v : log_ratios)
-    if (std::isnan(v)) return kNaN;
-  std::sort(log_ratios.begin(), log_ratios.end());
-  const double max_lr = log_ratios.back();
-  if (!std::isfinite(max_lr)) return kNaN;
-  const size_t start = log_ratios.size() - M;
-  const double cutoff = log_ratios[start - 1];
-  if (!std::isfinite(cutoff)) return kNaN;
-  // Match stan::services::pathfinder::psis_weights / psis_smooth_tail:
-  // shift by max log ratio and fit generalized Pareto to weight excesses
-  // exp(l_i - m) - exp(cutoff - m), not log-weight excesses.
-  const double exp_cutoff = std::exp(cutoff - max_lr);
-  std::vector<double> x(M);
-  double sum_x = 0.0;
-  for (size_t i = 0; i < M; ++i) {
-    x[i] = std::exp(log_ratios[start + i] - max_lr) - exp_cutoff;
-    if (!std::isfinite(x[i])) return kNaN;
-    sum_x += x[i];
+  const detail::ParetoFit fit = detail::fit_pareto_tail(log_ratios);
+  switch (fit.status) {
+    case detail::ParetoFitStatus::Ok:
+      return fit.k;
+    case detail::ParetoFitStatus::ConstantTail:
+    case detail::ParetoFitStatus::DegenerateTail:
+      return 0.0;
+    case detail::ParetoFitStatus::TooFewSamples:
+    case detail::ParetoFitStatus::NonFiniteInput:
+    case detail::ParetoFitStatus::NonFiniteTail:
+      return kNaN;
   }
-
-  double khat = 0.0;
-  if (!detail::fit_generalized_pareto_tail(x, sum_x, &khat, nullptr))
-    return 0.0;
-  return khat;
+  return kNaN;
 }
 
 int64_t finite_draw_mean(const std::vector<std::vector<double>>& draws,
