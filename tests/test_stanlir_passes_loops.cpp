@@ -6334,6 +6334,21 @@ void test_plan_vectorizable_loops_readonly() {
     expect_true(tag + " pool", a.pool == b.pool);
     expect_true(tag + " data_pool", a.data_pool == b.data_pool);
     expect_true(tag + " messages", a.messages == b.messages);
+    expect_true(tag + " message_specs size",
+                a.message_specs.size() == b.message_specs.size());
+    if (a.message_specs.size() == b.message_specs.size())
+      for (size_t i = 0; i < a.message_specs.size(); ++i) {
+        const auto& ma = a.message_specs[i];
+        const auto& mb = b.message_specs[i];
+        if (ma.chunks != mb.chunks || ma.error != mb.error ||
+            ma.shapes.size() != mb.shapes.size() ||
+            ma.items.size() != mb.items.size())
+          expect_true(tag + " message_spec[" + std::to_string(i) + "]", false);
+      }
+    expect_true(tag + " idata", a.idata == b.idata);
+    expect_true(tag + " storage_of", a.storage_of == b.storage_of);
+    expect_true(tag + " val_offset", a.val_offset == b.val_offset);
+    expect_true(tag + " n_vals", a.n_vals == b.n_vals);
     expect_true(tag + " regions size", a.regions.size() == b.regions.size());
     if (a.regions.size() == b.regions.size())
       for (size_t i = 0; i < a.regions.size(); ++i)
@@ -6347,10 +6362,19 @@ void test_plan_vectorizable_loops_readonly() {
         const auto& sb = b.sites[i];
         if (sa.opcode != sb.opcode || sa.variant != sb.variant ||
             sa.unit_seed != sb.unit_seed || sa.n_in != sb.n_in ||
-            sa.idata != sb.idata || sa.stateful != sb.stateful ||
+            sa.forward != sb.forward || sa.backward != sb.backward ||
+            sa.primal_reads != sb.primal_reads ||
+            sa.adj_overwrite != sb.adj_overwrite ||
+            sa.scratch_len != sb.scratch_len || sa.idata != sb.idata ||
+            sa.udata.get() != sb.udata.get() || sa.stateful != sb.stateful ||
             sa.may_throw != sb.may_throw ||
-            sa.adjoint_mask != sb.adjoint_mask || sa.in_len != sb.in_len ||
-            sa.out_len != sb.out_len)
+            sa.primal_read_mask != sb.primal_read_mask ||
+            sa.adjoint_mask != sb.adjoint_mask ||
+            sa.make_state != sb.make_state || sa.in_len != sb.in_len ||
+            sa.out_len != sb.out_len ||
+            sa.rematerializable != sb.rematerializable ||
+            sa.state_stack != sb.state_stack ||
+            sa.noexcept_call != sb.noexcept_call)
           expect_true(tag + " site[" + std::to_string(i) + "]", false);
       }
     expect_true(tag + " functions size",
@@ -6361,8 +6385,14 @@ void test_plan_vectorizable_loops_readonly() {
         const auto& fb = b.functions[i];
         if (fa.body != fb.body || fa.params != fb.params ||
             fa.results != fb.results || fa.role != fb.role ||
+            fa.multi_sweep != fb.multi_sweep ||
             fa.callable_udf != fb.callable_udf ||
-            fa.param_active != fb.param_active)
+            fa.udf_bwd_fn != fb.udf_bwd_fn ||
+            fa.param_active != fb.param_active ||
+            fa.n_adj_cells != fb.n_adj_cells ||
+            fa.val_to_adj_cell != fb.val_to_adj_cell ||
+            fa.adj_cell_offset != fb.adj_cell_offset || fa.n_adj != fb.n_adj ||
+            fa.n_adj_entry != fb.n_adj_entry || fa.comp_cell != fb.comp_cell)
           expect_true(tag + " func[" + std::to_string(i) + "]", false);
       }
   };
@@ -6541,13 +6571,14 @@ void test_plan_vectorizable_loops_readonly() {
     udf_prog.m = std::move(m);
     udf_prog.fn = fn;
     pass_const_fold_and_licm(udf_prog.m, udf_prog.fn, PassOptions{});
-    check_plan_matches("slice_udf_and_label", udf_prog, true,
-                       [](const Prog&, const pass_detail::LoopPlan& plan,
-                          const std::vector<OpId>& loops) {
-                         expect_count("slice_udf 1 loop", (int)loops.size(), 1);
-                         expect_true("slice_udf block state set",
-                                     plan.block_state(loops[0]) != 0);
-                       });
+    check_plan_matches(
+        "slice_udf_and_label", udf_prog, true,
+        [](const Prog&, const pass_detail::LoopPlan& plan,
+           const std::vector<OpId>& loops) {
+          expect_count("slice_udf 1 loop", (int)loops.size(), 1);
+          expect_true("slice_udf kept for blocks",
+                      !plan.takes(loops[0]) && plan.block_state(loops[0]) == 2);
+        });
   }
 }
 

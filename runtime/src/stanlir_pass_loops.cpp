@@ -1482,7 +1482,9 @@ bool extract_loop_slice(const Module& m, uint32_t fn_idx,
       new_aux = copy_message(old_op.aux);
     } else if (old_op.kind == OpKind::CheckIndex && old_op.sub != 0 &&
                (size_t)(old_op.sub - 1) < m.messages.size()) {
-      new_sub = (uint16_t)(copy_message((uint32_t)(old_op.sub - 1)) + 1);
+      const uint32_t mapped_mid = copy_message((uint32_t)(old_op.sub - 1));
+      if (mapped_mid >= UINT16_MAX) return false;
+      new_sub = (uint16_t)(mapped_mid + 1);
     } else if (old_op.kind == OpKind::CallUdf &&
                old_op.aux < m.functions.size()) {
       auto it = fn_map.find(old_op.aux);
