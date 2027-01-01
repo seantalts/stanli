@@ -226,6 +226,11 @@ struct DirectRkWorkspace {
   std::vector<double> state;
   std::vector<double> times;
   std::vector<double> dopri5_buf;
+  std::vector<double> jac_seed;
+  std::vector<double> jac_grad;
+  std::vector<size_t> nz_offsets;
+  std::vector<uint16_t> nz_cols;
+  std::vector<double> nz_vals;
   DirectRkTolerances tol;
   std::optional<DirectRkCkrkControlled> ckrk;
   size_t ckrk_size = 0;
@@ -250,6 +255,11 @@ struct DirectCvodesUserData {
   size_t theta_source = 0;
   const double* theta = nullptr;
   const double* x_r = nullptr;
+  bool use_jac_cache = false;
+  bool jac_cache_valid = false;
+  bool jac_has_theta = false;
+  double jac_t = 0.0;
+  std::vector<double> jac_y;
   CallbackError cb_err;
 };
 
@@ -436,7 +446,7 @@ class DirectRkDerivative {
     if (!workspace_.callback) workspace_.callback.reset(spec.prog);
   }
 
-  template <bool ThetaAutodiff>
+  template <bool ThetaAutodiff, bool NeedF = true>
   void evaluate(double t, const double* y, const double* theta,
                 const double* x_r) {
     const ir::CallbackLayout& L = program_.callback;
@@ -449,10 +459,42 @@ class DirectRkDerivative {
         workspace_.J_theta.assign(n_y * theta_source_, 0.0);
     }
     if (!exact_) {
-      workspace_.callback.pack(t, y, nullptr, theta, x_r);
       double* jy = workspace_.J_y.data();
       double* jth = workspace_.J_theta.data();
       const size_t stride = theta_source_;
+      if constexpr (!NeedF) {
+        if (L.dyn_args.empty() && fast_cb_.has_vjp()) {
+          const double* inputs[4] = {&t, y, nullptr, nullptr};
+          size_t n_in = 2;
+          if (n_th) inputs[n_in++] = theta;
+          if (L.n_xr) inputs[n_in++] = x_r;
+          const size_t grad_len = 1 + n_y + n_th + static_cast<size_t>(L.n_xr);
+          if (workspace_.jac_seed.size() != n_y)
+            workspace_.jac_seed.assign(n_y, 0.0);
+          if (workspace_.jac_grad.size() != grad_len)
+            workspace_.jac_grad.resize(grad_len);
+          bool all_ok = true;
+          for (size_t r = 0; r < n_y; ++r) {
+            workspace_.jac_seed[r] = 1.0;
+            const bool ok = CallbackRunner::call_vjp_flat(
+                fast_cb_, inputs, workspace_.jac_seed.data(),
+                workspace_.jac_grad.data(), /*reuse_fwd=*/r > 0);
+            workspace_.jac_seed[r] = 0.0;
+            if (!ok) {
+              all_ok = false;
+              break;
+            }
+            const double* g = workspace_.jac_grad.data();
+            for (size_t c = 0; c < n_y; ++c) jy[r * n_y + c] = 0.0 + g[1 + c];
+            if constexpr (ThetaAutodiff) {
+              for (size_t c = 0; c < n_th; ++c)
+                jth[r * stride + c] = 0.0 + g[1 + n_y + c];
+            }
+          }
+          if (all_ok) return;
+        }
+      }
+      workspace_.callback.pack(t, y, nullptr, theta, x_r);
       workspace_.callback.jacobian_rows(
           workspace_.f.data(), [&](size_t r, const double* g) {
             for (size_t c = 0; c < n_y; ++c) jy[r * n_y + c] = 0.0 + g[1 + c];
@@ -499,6 +541,55 @@ inline double sens_rhs_dot(const double* jy_row, const double* s_in, size_t n,
   for (size_t input = 0; input < n; ++input)
     deriv += s_in[input] * jy_row[input];
   return deriv;
+}
+
+inline void build_jy_nz(const double* jy, size_t n,
+                        std::vector<size_t>& offsets,
+                        std::vector<uint16_t>& cols,
+                        std::vector<double>& vals) {
+  offsets.resize(n + 1);
+  cols.clear();
+  vals.clear();
+  for (size_t r = 0; r < n; ++r) {
+    offsets[r] = cols.size();
+    const double* row = jy + r * n;
+    for (size_t c = 0; c < n; ++c) {
+      const double v = row[c];
+      if (v != 0.0) {
+        cols.push_back(static_cast<uint16_t>(c));
+        vals.push_back(v);
+      }
+    }
+  }
+  offsets[n] = cols.size();
+}
+
+inline bool all_finite(const double* v, size_t n) {
+  double sum = 0.0;
+  for (size_t i = 0; i < n; ++i) sum += v[i];
+  return std::isfinite(sum);
+}
+
+inline double sens_rhs_dot_sparse(const double* s_in, const uint16_t* nz_cols,
+                                  const double* nz_vals, size_t nz_count,
+                                  double base) {
+  double deriv = base;
+  for (size_t k = 0; k < nz_count; ++k) deriv += s_in[nz_cols[k]] * nz_vals[k];
+  return 0.0 + deriv;
+}
+
+inline bool ode_bits_equal(double a, double b) noexcept {
+  uint64_t ua = 0, ub = 0;
+  std::memcpy(&ua, &a, sizeof(double));
+  std::memcpy(&ub, &b, sizeof(double));
+  return ua == ub;
+}
+
+inline bool ode_doubles_bits_equal(const double* a, const double* b,
+                                   size_t n) noexcept {
+  for (size_t i = 0; i < n; ++i)
+    if (!ode_bits_equal(a[i], b[i])) return false;
+  return true;
 }
 
 // The state layout and arithmetic grouping are the pinned Stan Math coupled
@@ -553,22 +644,38 @@ class DirectRkSystem {
     const double* f = nullptr;
     const double* jy = nullptr;
     const double* jth = nullptr;
-    if (exact_ && fast_cb_.has_jac() && states <= 4 &&
-        (!ThetaAutodiff || theta_source <= 6)) {
-      if constexpr (ThetaAutodiff) {
-        if (static_cast<size_t>(layout_.n_theta) < theta_source)
-          std::fill_n(jth_s, states * theta_source, 0.0);
-      }
+    if (exact_ && fast_cb_.has_jac() && states <= 16 &&
+        (!ThetaAutodiff || theta_source <= 32)) {
       const double* inputs[4];
       double* cols[4];
       int64_t stride[4];
+      double* f_dst = f_s;
+      double* jy_dst = jy_s;
+      double* jth_dst = jth_s;
+      if (states > 4 || (ThetaAutodiff && theta_source > 6)) {
+        if (workspace_.f.size() != states) workspace_.f.resize(states);
+        if (workspace_.J_y.size() != states * states)
+          workspace_.J_y.resize(states * states);
+        f_dst = workspace_.f.data();
+        jy_dst = workspace_.J_y.data();
+        if constexpr (ThetaAutodiff) {
+          if (workspace_.J_theta.size() != states * theta_source)
+            workspace_.J_theta.assign(states * theta_source, 0.0);
+          else if (static_cast<size_t>(layout_.n_theta) < theta_source)
+            std::fill_n(workspace_.J_theta.data(), states * theta_source, 0.0);
+          jth_dst = workspace_.J_theta.data();
+        }
+      } else if constexpr (ThetaAutodiff) {
+        if (static_cast<size_t>(layout_.n_theta) < theta_source)
+          std::fill_n(jth_s, states * theta_source, 0.0);
+      }
       const ir::JacobianIo io = make_jac_io<ThetaAutodiff>(
-          layout_, t, z, theta_, x_r_, states, theta_source, f_s, jy_s, jth_s,
-          inputs, cols, stride);
+          layout_, t, z, theta_, x_r_, states, theta_source, f_dst, jy_dst,
+          jth_dst, inputs, cols, stride);
       CallbackRunner::call_jac_flat(fast_cb_, io, workspace_.callback);
-      f = f_s;
-      jy = jy_s;
-      jth = jth_s;
+      f = f_dst;
+      jy = jy_dst;
+      jth = jth_dst;
     } else {
       derivative_.template evaluate<ThetaAutodiff>(t, z, theta_, x_r_);
       f = workspace_.f.data();
@@ -611,8 +718,53 @@ class DirectRkSystem {
       default:
         break;
     }
+    for (size_t i = 0; i < states; ++i) dz[i] = f[i];
+    if (states <= 65536) {
+      build_jy_nz(jy, states, workspace_.nz_offsets, workspace_.nz_cols,
+                  workspace_.nz_vals);
+      const bool dense_fallback =
+          workspace_.nz_cols.size() * 2 >= states * states;
+      if (!dense_fallback) {
+        const size_t* offs = workspace_.nz_offsets.data();
+        const uint16_t* cols = workspace_.nz_cols.data();
+        const double* vals = workspace_.nz_vals.data();
+        if constexpr (YAutodiff) {
+          for (size_t lane = 0; lane < states; ++lane) {
+            const size_t off = states + states * lane;
+            const double* s_in = z + off;
+            double* s_out = dz + off;
+            if (all_finite(s_in, states)) {
+              for (size_t out = 0; out < states; ++out)
+                s_out[out] = sens_rhs_dot_sparse(
+                    s_in, cols + offs[out], vals + offs[out],
+                    offs[out + 1] - offs[out], 0.0);
+            } else {
+              for (size_t out = 0; out < states; ++out)
+                s_out[out] = sens_rhs_dot(jy + out * states, s_in, states, 0.0);
+            }
+          }
+        }
+        if constexpr (ThetaAutodiff) {
+          for (size_t lane = 0; lane < theta_source; ++lane) {
+            const size_t off = states + states * (y_lanes + lane);
+            const double* s_in = z + off;
+            double* s_out = dz + off;
+            if (all_finite(s_in, states)) {
+              for (size_t out = 0; out < states; ++out)
+                s_out[out] = sens_rhs_dot_sparse(
+                    s_in, cols + offs[out], vals + offs[out],
+                    offs[out + 1] - offs[out], jth[out * theta_source + lane]);
+            } else {
+              for (size_t out = 0; out < states; ++out)
+                s_out[out] = sens_rhs_dot(jy + out * states, s_in, states,
+                                          jth[out * theta_source + lane]);
+            }
+          }
+        }
+        return;
+      }
+    }
     for (size_t output = 0; output < states; ++output) {
-      dz[output] = f[output];
       const double* jy_row = jy + output * states;
       if constexpr (YAutodiff) {
         for (size_t lane = 0; lane < states; ++lane) {
@@ -1644,14 +1796,41 @@ struct DirectCvodesCallbacks {
     });
   }
 
+  static void ensure_jac(DirectCvodesUserData* self, double t, const double* y,
+                         bool need_theta) {
+    const size_t n = self->states;
+    const bool hit = self->use_jac_cache && self->jac_cache_valid &&
+                     (!need_theta || self->jac_has_theta) &&
+                     ode_bits_equal(t, self->jac_t) &&
+                     ode_doubles_bits_equal(y, self->jac_y.data(), n);
+    if (hit) return;
+    DirectRkDerivative derivative(*self->spec, self->theta_source,
+                                  *self->workspace, self->fast_cb);
+    const bool compute_theta =
+        need_theta || (self->use_jac_cache && ThetaAutodiff);
+    if (compute_theta)
+      derivative.template evaluate<ThetaAutodiff, false>(t, y, self->theta,
+                                                         self->x_r);
+    else
+      derivative.template evaluate<false, false>(t, y, self->theta, self->x_r);
+    if (self->use_jac_cache) {
+      self->jac_t = t;
+      if (self->jac_y.size() != n) self->jac_y.resize(n);
+      std::memcpy(self->jac_y.data(), y, n * sizeof(double));
+      self->jac_has_theta = compute_theta && ThetaAutodiff;
+      self->jac_cache_valid = true;
+    }
+    if (n <= 65536) {
+      build_jy_nz(self->workspace->J_y.data(), n, self->workspace->nz_offsets,
+                  self->workspace->nz_cols, self->workspace->nz_vals);
+    }
+  }
+
   static int cv_jacobian_states(realtype t, N_Vector y, N_Vector, SUNMatrix J,
                                 void* user_data, N_Vector, N_Vector, N_Vector) {
     auto* self = static_cast<DirectCvodesUserData*>(user_data);
     return self->cb_err.guard([&] {
-      DirectRkDerivative derivative(*self->spec, self->theta_source,
-                                    *self->workspace, self->fast_cb);
-      derivative.template evaluate<false>(t, NV_DATA_S(y), self->theta,
-                                          self->x_r);
+      ensure_jac(self, t, NV_DATA_S(y), false);
       const size_t n = self->states;
       const double* jy = self->workspace->J_y.data();
       for (size_t col = 0; col < n; ++col)
@@ -1664,19 +1843,32 @@ struct DirectCvodesCallbacks {
                          N_Vector* ySdot, void* user_data, N_Vector, N_Vector) {
     auto* self = static_cast<DirectCvodesUserData*>(user_data);
     return self->cb_err.guard([&] {
-      DirectRkDerivative derivative(*self->spec, self->theta_source,
-                                    *self->workspace, self->fast_cb);
-      derivative.template evaluate<ThetaAutodiff>(t, NV_DATA_S(y), self->theta,
-                                                  self->x_r);
+      ensure_jac(self, t, NV_DATA_S(y), ThetaAutodiff);
       const size_t n = self->states;
       const size_t y_lanes = YAutodiff ? n : 0;
       const double* jy = self->workspace->J_y.data();
+      const bool use_sparse = n > 4 && n <= 65536 &&
+                              self->workspace->nz_offsets.size() == n + 1 &&
+                              self->workspace->nz_cols.size() * 2 < n * n;
+      const size_t* offs =
+          use_sparse ? self->workspace->nz_offsets.data() : nullptr;
+      const uint16_t* cols =
+          use_sparse ? self->workspace->nz_cols.data() : nullptr;
+      const double* vals =
+          use_sparse ? self->workspace->nz_vals.data() : nullptr;
       if constexpr (YAutodiff) {
         for (size_t lane = 0; lane < n; ++lane) {
           const double* s_in = NV_DATA_S(yS[lane]);
           double* s_out = NV_DATA_S(ySdot[lane]);
-          for (size_t output = 0; output < n; ++output)
-            s_out[output] = sens_rhs_dot(jy + output * n, s_in, n, 0.0);
+          if (use_sparse && all_finite(s_in, n)) {
+            for (size_t output = 0; output < n; ++output)
+              s_out[output] = sens_rhs_dot_sparse(
+                  s_in, cols + offs[output], vals + offs[output],
+                  offs[output + 1] - offs[output], 0.0);
+          } else {
+            for (size_t output = 0; output < n; ++output)
+              s_out[output] = sens_rhs_dot(jy + output * n, s_in, n, 0.0);
+          }
         }
       }
       if constexpr (ThetaAutodiff) {
@@ -1684,10 +1876,18 @@ struct DirectCvodesCallbacks {
         for (size_t lane = 0; lane < self->theta_source; ++lane) {
           const double* s_in = NV_DATA_S(yS[y_lanes + lane]);
           double* s_out = NV_DATA_S(ySdot[y_lanes + lane]);
-          for (size_t output = 0; output < n; ++output)
-            s_out[output] =
-                sens_rhs_dot(jy + output * n, s_in, n,
-                             jth[output * self->theta_source + lane]);
+          if (use_sparse && all_finite(s_in, n)) {
+            for (size_t output = 0; output < n; ++output)
+              s_out[output] = sens_rhs_dot_sparse(
+                  s_in, cols + offs[output], vals + offs[output],
+                  offs[output + 1] - offs[output],
+                  jth[output * self->theta_source + lane]);
+          } else {
+            for (size_t output = 0; output < n; ++output)
+              s_out[output] =
+                  sens_rhs_dot(jy + output * n, s_in, n,
+                               jth[output * self->theta_source + lane]);
+          }
         }
       }
     });
@@ -1740,9 +1940,9 @@ void solve_direct_cvodes(KernelCtx& ctx, const OdeSpec& spec, double t0,
     use_fixed_length_ops(cache.nv_state);
     cache.A = SUNDenseMatrix(n_states, n_states, cache.sundials_context);
     require_alloc(cache.A, "SUNDenseMatrix");
-    cache.LS = SUNLinSol_Dense(cache.nv_state, cache.A, cache.sundials_context);
+    cache.LS = make_fast_dense_linsol(cache.nv_state, cache.A,
+                                      cache.sundials_context, n_states);
     require_alloc(cache.LS, "SUNLinSol_Dense");
-    use_fixed_dense_linsol(cache.LS, n_states);
     if (n_sens > 0) {
       cache.nv_state_sens = N_VCloneEmptyVectorArray(n_sens, cache.nv_state);
       require_alloc(cache.nv_state_sens, "N_VCloneEmptyVectorArray");
@@ -1773,6 +1973,10 @@ void solve_direct_cvodes(KernelCtx& ctx, const OdeSpec& spec, double t0,
   cache.user_data.theta_source = theta_source;
   cache.user_data.theta = ctx.in[1].data;
   cache.user_data.x_r = spec.x_r.data();
+  cache.user_data.use_jac_cache =
+      spec.prog->callback.dyn_args.empty() && !spec.prog->has_effect;
+  cache.user_data.jac_cache_valid = false;
+  cache.user_data.jac_has_theta = false;
   cache.user_data.cb_err.clear();
 
   try {

@@ -1009,52 +1009,55 @@ void GaussKronrod::recurse(Node f, double a, double b, unsigned max_levels,
     members.resize(depth + 2);
     abs_tol.resize(depth + 2);
   }
+  if (frames.size() <= depth) frames.resize(depth + 1);
+  DepthScratch& fr = frames[depth];
   const std::vector<size_t>& comps = members[depth];
-  std::vector<double> r1, el, l1;
-  interval(f, a, b, n, comps, r1, el, l1);
+  interval(f, a, b, n, comps, fr.r1, fr.el, fr.l1);
   const double scale = (b - a) / 2;
-  std::vector<size_t> split;
-  std::vector<double> split_tol;
+  fr.split.clear();
+  fr.split_tol.clear();
   for (size_t m = 0; m < comps.size(); ++m) {
     const size_t c = comps[m];
-    const double estimate = scale * r1[m];
+    const double estimate = scale * fr.r1[m];
     const double abs_tol1 = std::abs(estimate * tol);
     double at = abs_tol[depth][m];
     if (at == 0) at = abs_tol1;
-    if (max_levels && abs_tol1 < el[m] && at < el[m]) {
-      split.push_back(c);
-      split_tol.push_back(at / 2);
+    if (max_levels && abs_tol1 < fr.el[m] && at < fr.el[m]) {
+      fr.split.push_back(c);
+      fr.split_tol.push_back(at / 2);
     } else {
       res.q[c] = estimate;
-      res.err[c] = el[m];
-      res.l1[c] = l1[m] * scale;
+      res.err[c] = fr.el[m];
+      res.l1[c] = fr.l1[m] * scale;
     }
   }
-  if (split.empty()) return;
+  if (fr.split.empty()) return;
   // Left half, then right half; each half's results are summed, as the
   // scalar rule's estimate, error and L1 are.
-  const std::vector<size_t> comps_split = std::move(split);
-  const std::vector<double> tol_split = std::move(split_tol);
+  const size_t n_split = fr.split.size();
   const double mid = (a + b) / 2;
-  std::vector<double> q(comps_split.size()), er(comps_split.size()),
-      ll(comps_split.size());
+  fr.q.resize(n_split);
+  fr.er.resize(n_split);
+  fr.ll.resize(n_split);
   for (int half = 0; half < 2; ++half) {
-    members[depth + 1] = comps_split;
-    abs_tol[depth + 1] = tol_split;
+    // Re-index frames[depth] inside loop in case recursive call grew `frames`.
+    members[depth + 1] = frames[depth].split;
+    abs_tol[depth + 1] = frames[depth].split_tol;
     if (half == 0)
       recurse(f, a, mid, max_levels - 1, tol, n, depth + 1, res);
     else
       recurse(f, mid, b, max_levels - 1, tol, n, depth + 1, res);
-    for (size_t m = 0; m < comps_split.size(); ++m) {
-      const size_t c = comps_split[m];
+    DepthScratch& cur = frames[depth];
+    for (size_t m = 0; m < n_split; ++m) {
+      const size_t c = cur.split[m];
       if (half == 0) {
-        q[m] = res.q[c];
-        er[m] = res.err[c];
-        ll[m] = res.l1[c];
+        cur.q[m] = res.q[c];
+        cur.er[m] = res.err[c];
+        cur.ll[m] = res.l1[c];
       } else {
-        res.q[c] = q[m] + res.q[c];
-        res.err[c] = er[m] + res.err[c];
-        res.l1[c] = ll[m] + res.l1[c];
+        res.q[c] = cur.q[m] + res.q[c];
+        res.err[c] = cur.er[m] + res.err[c];
+        res.l1[c] = cur.ll[m] + res.l1[c];
       }
     }
   }

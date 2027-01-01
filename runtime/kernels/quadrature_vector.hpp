@@ -288,9 +288,14 @@ void exp_sinh_range(Tables& tab, Scratch& s, Node f, double a, double b,
 // bisects where the scalar rule would; an interval is evaluated when some
 // component bisects into it.
 struct GaussKronrod {
+  struct DepthScratch {
+    std::vector<double> r1, el, l1, split_tol, q, er, ll;
+    std::vector<size_t> split;
+  };
   std::vector<double> nodes;  // 21 rows of n
   std::vector<std::vector<size_t>> members;
   std::vector<std::vector<double>> abs_tol;
+  std::vector<DepthScratch> frames;
 
   // gauss_kronrod<double, 21>::integrate(f, a, b, max_depth, tol, ...) for
   // a <= b; f(x, out).

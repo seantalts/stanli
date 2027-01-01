@@ -397,6 +397,12 @@ void quadrature_eval(KernelCtx& ctx, const QuadratureSpec& spec) {
     // partial where f is 0 counts as 0, as in Stan Math.
     const bool jacobian = spec.direct_adj_enabled && spec.direct_adj;
     const ir::CallbackLayout& L = spec.prog->callback;
+    const size_t n_in = static_cast<size_t>(1 + L.n_y + L.n_theta + L.n_xr);
+    if (!jacobian) {
+      cb.in.resize(n_in);
+      ws.seed.assign(1, 1.0);
+      ws.sweep.resize(n_in);
+    }
     auto node = [&](double x, double xc, double* out) {
       double* d = out + 1;
       if (jacobian) {
@@ -411,8 +417,6 @@ void quadrature_eval(KernelCtx& ctx, const QuadratureSpec& spec) {
         else
           cb.jacobian(io);
       } else {
-        const size_t n_in = static_cast<size_t>(1 + L.n_y + L.n_theta + L.n_xr);
-        cb.in.resize(n_in);
         cb.in[0] = x;
         cb.in[1] = xc;
         std::copy(theta, theta + L.n_theta, cb.in.begin() + 2);
@@ -425,8 +429,6 @@ void quadrature_eval(KernelCtx& ctx, const QuadratureSpec& spec) {
           cb.dyn_theta_grad = nullptr;
         }
         cb.forward(cb.in.data(), out);
-        ws.seed.assign(1, 1.0);
-        ws.sweep.resize(n_in);
         cb.backward(ws.seed.data(), ws.sweep.data());
         std::copy(ws.sweep.begin() + 2, ws.sweep.begin() + 2 + L.n_theta, d);
         if (has_dyn) {

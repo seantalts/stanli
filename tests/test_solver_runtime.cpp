@@ -934,6 +934,101 @@ model {
   }
 }
 
+void test_ode_bdf_sparse_16_state_and_adjoint_10_state() {
+  // 16-state sparse chain via ode_bdf_tol exercises make_fast_dense_linsol
+  // (n=16) and flat sparse sensitivity RHS (nz_cols/nz_vals).
+  {
+    const CompiledModel cm = compile_source("ode_bdf_sparse_16", R"(
+functions {
+  vector chain16(real t, vector y, real k1, real k2) {
+    vector[16] dydt;
+    real drive = k1 * (1.0 + 0.1 * cos(t));
+    dydt[1] = -drive * y[1];
+    for (i in 2:16) {
+      real rate = (i % 2 == 0) ? k2 : k1;
+      dydt[i] = rate * (y[i - 1] - 0.5 * y[i]);
+    }
+    return dydt;
+  }
+}
+parameters {
+  real<lower=0.05, upper=2.0> k1;
+  real<lower=0.05, upper=2.0> k2;
+  real<lower=0.1, upper=5.0> y0_1;
+}
+model {
+  vector[16] y0 = rep_vector(0.0, 16);
+  y0[1] = y0_1;
+  array[3] real ts = {0.5, 1.0, 1.5};
+  array[3] vector[16] sol =
+      ode_bdf_tol(chain16, y0, 0.0, ts, 1e-10, 1e-10, 10000, k1, k2);
+  target += sum(sol[3]) + 0.5 * sol[2, 4] - 0.2 * square(k1 - 0.4)
+            - 0.2 * square(k2 - 0.6) - 0.1 * square(y0_1 - 1.5);
+})");
+    const ir::StanLirProgram& prog = *cm.program.program;
+    const std::vector<double> p{std::log(0.4), std::log(0.6), std::log(1.5)};
+    const Eval interp = eval_interp(prog, p);
+    const std::vector<double> fd = central_fd(prog, p, 1e-6);
+    for (size_t i = 0; i < p.size(); ++i)
+      check_close("ode_bdf_sparse_16 fd[" + std::to_string(i) + "]",
+                  interp.grad[i], fd[i], 1e-4);
+    if (ir::jit_available()) {
+      const Eval jit = eval_jit(prog, p, "ode_bdf_sparse_16");
+      expect_true("ode_bdf_sparse_16 jit==interp lp", jit.lp == interp.lp);
+      for (size_t i = 0; i < p.size(); ++i)
+        expect_true(
+            "ode_bdf_sparse_16 jit==interp grad[" + std::to_string(i) + "]",
+            jit.grad[i] == interp.grad[i]);
+    }
+  }
+  // 10-state (> 8) adjoint ODE with cos/sin forcing exercises lifted
+  // kMaxCachedJacStates=32, make_fast_dense_linsol (n=10), and row-major
+  // adjoint/quadrature RHS products.
+  {
+    const CompiledModel cm = compile_source("ode_adj_10_state", R"(
+functions {
+  vector chain10(real t, vector y, real k1, real k2) {
+    vector[10] dydt;
+    real f = k1 * (1.0 + 0.15 * sin(t) + 0.1 * cos(2.0 * t));
+    dydt[1] = -f * y[1];
+    for (i in 2:10) {
+      dydt[i] = k2 * y[i - 1] - 0.3 * k1 * y[i];
+    }
+    return dydt;
+  }
+}
+parameters {
+  real<lower=0.05, upper=2.0> k1;
+  real<lower=0.05, upper=2.0> k2;
+  real<lower=0.1, upper=5.0> y0_1;
+}
+model {
+  vector[10] y0 = rep_vector(0.0, 10);
+  y0[1] = y0_1;
+  array[3] real ts = {0.4, 0.8, 1.2};
+  array[3] vector[10] sol = ode_adjoint_tol_ctl(
+      chain10, y0, 0.0, ts, 1e-10, rep_vector(1e-10, 10), 1e-10,
+      rep_vector(1e-10, 10), 1e-10, 1e-10, 10000, 100, 1, 2, 2, k1, k2);
+  target += sum(sol[3]) + 0.25 * sol[1, 3];
+})");
+    const ir::StanLirProgram& prog = *cm.program.program;
+    const std::vector<double> p{std::log(0.45), std::log(0.55), std::log(1.3)};
+    const Eval interp = eval_interp(prog, p);
+    const std::vector<double> fd = central_fd(prog, p, 1e-6);
+    for (size_t i = 0; i < p.size(); ++i)
+      check_close("ode_adj_10_state fd[" + std::to_string(i) + "]",
+                  interp.grad[i], fd[i], 1e-4);
+    if (ir::jit_available()) {
+      const Eval jit = eval_jit(prog, p, "ode_adj_10_state");
+      expect_true("ode_adj_10_state jit==interp lp", jit.lp == interp.lp);
+      for (size_t i = 0; i < p.size(); ++i)
+        expect_true(
+            "ode_adj_10_state jit==interp grad[" + std::to_string(i) + "]",
+            jit.grad[i] == interp.grad[i]);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -947,5 +1042,6 @@ int main() {
   test_kinsol_repeated_solves_bitwise_fresh();
   test_dae_direct_jac_and_parity();
   test_direct_callback_expansion_and_runtime_data_cache();
+  test_ode_bdf_sparse_16_state_and_adjoint_10_state();
   return finish("test_solver_runtime");
 }

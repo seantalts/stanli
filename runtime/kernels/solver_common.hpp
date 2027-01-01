@@ -14,9 +14,11 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace stanli {
 
@@ -238,6 +240,230 @@ inline void use_fixed_dense_linsol(SUNLinearSolver ls, sunindextype n) {
     ls->ops->setup = &solver_detail::fixed_dense_setup_2;
     ls->ops->solve = &solver_detail::fixed_dense_solve_2;
   }
+}
+
+namespace solver_detail {
+
+// Contiguous column-major LU triangular solve matching SUNDlsMat_denseGETRS
+// with __restrict pointers and hoisted pivot/multiplier registers.
+inline int fast_dense_solve_contig(SUNLinearSolverContent_Dense inner,
+                                   SUNMatrix A, N_Vector x, N_Vector b) {
+  const size_t n = static_cast<size_t>(SM_ROWS_D(A));
+  const double* __restrict d = SM_DATA_D(A);
+  const sunindextype* __restrict p = inner->pivots;
+  const double* __restrict bv = NV_DATA_S(b);
+  double* __restrict xv = NV_DATA_S(x);
+  if (!d || !p || !bv || !xv) {
+    inner->last_flag = SUNLS_MEM_FAIL;
+    return SUNLS_MEM_FAIL;
+  }
+  if (xv != bv) std::memcpy(xv, bv, n * sizeof(double));
+  for (size_t k = 0; k < n; ++k) {
+    const size_t pk = static_cast<size_t>(p[k]);
+    if (pk != k) std::swap(xv[k], xv[pk]);
+  }
+  for (size_t k = 0; k + 1 < n; ++k) {
+    const double bk = xv[k];
+    if (bk != 0.0) {
+      const double* __restrict col_k = d + k * n;
+      for (size_t i = k + 1; i < n; ++i) xv[i] -= col_k[i] * bk;
+    }
+  }
+  for (size_t k = n - 1; k > 0; --k) {
+    const double* __restrict col_k = d + k * n;
+    const double bk = xv[k] / col_k[k];
+    xv[k] = bk;
+    if (bk != 0.0) {
+      for (size_t i = 0; i < k; ++i) xv[i] -= col_k[i] * bk;
+    }
+  }
+  xv[0] /= d[0];
+  inner->last_flag = SUNLS_SUCCESS;
+  return SUNLS_SUCCESS;
+}
+
+// ABI-clean wrapper around SUNLinSol_Dense for 3 <= n <= 64. On setup, keeps
+// SUNDIALS' exact LU factorization (GETRF) and precomputes reciprocal pivots
+// plus compact nonzero column lists for L and U so repeated sensitivity solves
+// avoid serial fdiv stalls and zero-entry multiply-adds.
+struct FastDenseContent {
+  SUNLinearSolver inner = nullptr;
+  size_t n = 0;
+  bool fast_ok = false;
+  std::vector<double> inv_diag;
+  std::vector<size_t> l_off;
+  std::vector<uint8_t> l_row;
+  std::vector<double> l_val;
+  std::vector<size_t> u_off;
+  std::vector<uint8_t> u_row;
+  std::vector<double> u_val;
+  std::vector<uint8_t> perm_from;
+  std::vector<uint8_t> perm_to;
+};
+
+inline SUNLinearSolver_Type fast_dense_gettype(SUNLinearSolver S) {
+  return SUNLinSolGetType(static_cast<FastDenseContent*>(S->content)->inner);
+}
+inline SUNLinearSolver_ID fast_dense_getid(SUNLinearSolver S) {
+  return SUNLinSolGetID(static_cast<FastDenseContent*>(S->content)->inner);
+}
+inline int fast_dense_initialize(SUNLinearSolver S) {
+  return SUNLinSolInitialize(static_cast<FastDenseContent*>(S->content)->inner);
+}
+inline sunindextype fast_dense_lastflag(SUNLinearSolver S) {
+  return SUNLinSolLastFlag(static_cast<FastDenseContent*>(S->content)->inner);
+}
+inline int fast_dense_space(SUNLinearSolver S, long int* lr, long int* li) {
+  return SUNLinSolSpace(static_cast<FastDenseContent*>(S->content)->inner, lr,
+                        li);
+}
+inline int fast_dense_setup(SUNLinearSolver S, SUNMatrix A) {
+  if (!S || !A) return SUNLS_MEM_NULL;
+  auto* fc = static_cast<FastDenseContent*>(S->content);
+  fc->fast_ok = false;
+  const int rc = SUNLinSolSetup(fc->inner, A);
+  if (rc != SUNLS_SUCCESS) return rc;
+  const auto* ic =
+      static_cast<SUNLinearSolverContent_Dense>(fc->inner->content);
+  const size_t n = fc->n;
+  const double* d = SM_DATA_D(A);
+  const sunindextype* p = ic->pivots;
+  if (!d || !p || static_cast<size_t>(SM_ROWS_D(A)) != n ||
+      static_cast<size_t>(SM_COLUMNS_D(A)) != n)
+    return rc;
+  fc->inv_diag.resize(n);
+  for (size_t k = 0; k < n; ++k) {
+    const double inv = 1.0 / d[k * n + k];
+    if (!std::isfinite(inv) || !std::isfinite(d[k * n + k])) return rc;
+    fc->inv_diag[k] = inv;
+  }
+  fc->perm_from.clear();
+  fc->perm_to.clear();
+  for (size_t k = 0; k < n; ++k) {
+    const size_t pk = static_cast<size_t>(p[k]);
+    if (pk != k) {
+      fc->perm_from.push_back(static_cast<uint8_t>(k));
+      fc->perm_to.push_back(static_cast<uint8_t>(pk));
+    }
+  }
+  fc->l_off.resize(n);
+  fc->l_row.clear();
+  fc->l_val.clear();
+  for (size_t k = 0; k + 1 < n; ++k) {
+    fc->l_off[k] = fc->l_row.size();
+    const double* col_k = d + k * n;
+    for (size_t i = k + 1; i < n; ++i) {
+      const double v = col_k[i];
+      if (!std::isfinite(v)) return rc;
+      if (v != 0.0) {
+        fc->l_row.push_back(static_cast<uint8_t>(i));
+        fc->l_val.push_back(v);
+      }
+    }
+  }
+  fc->l_off[n - 1] = fc->l_row.size();
+  fc->u_off.resize(n);
+  fc->u_row.clear();
+  fc->u_val.clear();
+  for (size_t k = 0; k < n; ++k) {
+    fc->u_off[k] = fc->u_row.size();
+    const double* col_k = d + k * n;
+    for (size_t i = 0; i < k; ++i) {
+      const double v = col_k[i];
+      if (!std::isfinite(v)) return rc;
+      if (v != 0.0) {
+        fc->u_row.push_back(static_cast<uint8_t>(i));
+        fc->u_val.push_back(v);
+      }
+    }
+  }
+  fc->fast_ok = true;
+  return rc;
+}
+inline int fast_dense_solve(SUNLinearSolver S, SUNMatrix A, N_Vector x,
+                            N_Vector b, realtype) {
+  if (!A || !S || !x || !b) return SUNLS_MEM_NULL;
+  auto* fc = static_cast<FastDenseContent*>(S->content);
+  auto* ic = static_cast<SUNLinearSolverContent_Dense>(fc->inner->content);
+  if (!fc->fast_ok) return fast_dense_solve_contig(ic, A, x, b);
+  const size_t n = fc->n;
+  const double* __restrict bv = NV_DATA_S(b);
+  double* __restrict xv = NV_DATA_S(x);
+  if (!bv || !xv) {
+    ic->last_flag = SUNLS_MEM_FAIL;
+    return SUNLS_MEM_FAIL;
+  }
+  double buf[64];
+  double* __restrict w = (n <= 64) ? buf : xv;
+  if (w != bv) std::memcpy(w, bv, n * sizeof(double));
+  const size_t n_perm = fc->perm_from.size();
+  const uint8_t* __restrict pf = fc->perm_from.data();
+  const uint8_t* __restrict pt = fc->perm_to.data();
+  for (size_t i = 0; i < n_perm; ++i) std::swap(w[pf[i]], w[pt[i]]);
+  const size_t* __restrict l_off = fc->l_off.data();
+  const uint8_t* __restrict l_row = fc->l_row.data();
+  const double* __restrict l_val = fc->l_val.data();
+  for (size_t k = 0; k + 1 < n; ++k) {
+    const double bk = w[k];
+    if (bk == 0.0) continue;
+    const size_t lo = l_off[k], hi = l_off[k + 1];
+    for (size_t e = lo; e < hi; ++e) w[l_row[e]] -= l_val[e] * bk;
+  }
+  const double* __restrict inv_d = fc->inv_diag.data();
+  const size_t* __restrict u_off = fc->u_off.data();
+  const uint8_t* __restrict u_row = fc->u_row.data();
+  const double* __restrict u_val = fc->u_val.data();
+  for (size_t k = n - 1; k > 0; --k) {
+    const double bk = w[k] * inv_d[k];
+    w[k] = bk;
+    if (bk == 0.0) continue;
+    const size_t lo = u_off[k];
+    const size_t hi = (k + 1 < n) ? u_off[k + 1] : fc->u_row.size();
+    for (size_t e = lo; e < hi; ++e) w[u_row[e]] -= u_val[e] * bk;
+  }
+  w[0] *= inv_d[0];
+  if (w != xv) std::memcpy(xv, w, n * sizeof(double));
+  ic->last_flag = SUNLS_SUCCESS;
+  return SUNLS_SUCCESS;
+}
+inline int fast_dense_free(SUNLinearSolver S) {
+  if (!S) return SUNLS_SUCCESS;
+  auto* fc = static_cast<FastDenseContent*>(S->content);
+  if (fc) {
+    if (fc->inner) SUNLinSolFree(fc->inner);
+    delete fc;
+    S->content = nullptr;
+  }
+  SUNLinSolFreeEmpty(S);
+  return SUNLS_SUCCESS;
+}
+
+}  // namespace solver_detail
+
+inline SUNLinearSolver make_fast_dense_linsol(N_Vector y, SUNMatrix A,
+                                              SUNContext ctx, sunindextype n) {
+  SUNLinearSolver inner = SUNLinSol_Dense(y, A, ctx);
+  if (!inner) return nullptr;
+  if (n <= 2) {
+    use_fixed_dense_linsol(inner, n);
+    return inner;
+  }
+  if (n > 64) return inner;
+  SUNLinearSolver wrapper = SUNLinSolNewEmpty(ctx);
+  if (!wrapper) return inner;
+  auto* fc = new solver_detail::FastDenseContent();
+  fc->inner = inner;
+  fc->n = static_cast<size_t>(n);
+  wrapper->content = fc;
+  wrapper->ops->gettype = &solver_detail::fast_dense_gettype;
+  wrapper->ops->getid = &solver_detail::fast_dense_getid;
+  wrapper->ops->initialize = &solver_detail::fast_dense_initialize;
+  wrapper->ops->setup = &solver_detail::fast_dense_setup;
+  wrapper->ops->solve = &solver_detail::fast_dense_solve;
+  wrapper->ops->lastflag = &solver_detail::fast_dense_lastflag;
+  wrapper->ops->space = &solver_detail::fast_dense_space;
+  wrapper->ops->free = &solver_detail::fast_dense_free;
+  return wrapper;
 }
 
 }  // namespace stanli

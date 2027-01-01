@@ -197,7 +197,7 @@ class DirectAdjoint {
     try {
       start(controls);
       double t_init = t0;
-      y_.assign((size_t)(N * S), 0.0);
+      y_.resize((size_t)(N * S));
       for (int64_t n = 0; n < N; ++n) {
         const double t_final = ts[n];
         if (t_final != t_init) {
@@ -437,12 +437,10 @@ class DirectAdjoint {
     nv_atol_backward_ = vec(atol_backward_);
     a_forward_ = require_alloc(SUNDenseMatrix(S_, S_, context_));
     a_backward_ = require_alloc(SUNDenseMatrix(S_, S_, context_));
-    ls_forward_ =
-        require_alloc(SUNLinSol_Dense(nv_forward_, a_forward_, context_));
-    use_fixed_dense_linsol(ls_forward_, S_);
-    ls_backward_ =
-        require_alloc(SUNLinSol_Dense(nv_backward_, a_backward_, context_));
-    use_fixed_dense_linsol(ls_backward_, S_);
+    ls_forward_ = require_alloc(
+        make_fast_dense_linsol(nv_forward_, a_forward_, context_, S_));
+    ls_backward_ = require_alloc(
+        make_fast_dense_linsol(nv_backward_, a_backward_, context_, S_));
     mem_ = CVodeCreate(c.solver_forward, context_);
     if (!mem_)
       throw std::runtime_error("CVodeCreate failed to allocate memory");
@@ -545,7 +543,7 @@ class DirectAdjoint {
       std::memcpy(dst, src, static_cast<size_t>(n) * sizeof(double));
     }
   }
-  static constexpr int64_t kMaxCachedJacStates = 8;
+  static constexpr int64_t kMaxCachedJacStates = 32;
   void fill_inputs(const double* t, const double* y,
                    const double* inputs[4]) const {
     const ir::CallbackLayout& L = spec_->prog->callback;
@@ -578,6 +576,36 @@ class DirectAdjoint {
     double* cols[4] = {nullptr, jac_Jy_.data(), nullptr, nullptr};
     const int64_t stride[4] = {0, S_, L.n_theta, 0};
     if (L.n_theta) cols[2] = jac_Jth_.data();
+    if (L.dyn_args.empty() && !fast_cb_.has_jac() && fast_cb_.has_vjp()) {
+      const size_t grad_len = static_cast<size_t>(1 + S_ + L.n_theta + L.n_xr);
+      if (cb_.seed.size() != static_cast<size_t>(S_))
+        cb_.seed.assign(static_cast<size_t>(S_), 0.0);
+      if (cb_.grad.size() != grad_len) cb_.grad.resize(grad_len);
+      bool all_ok = true;
+      for (int64_t r = 0; r < S_; ++r) {
+        cb_.seed[static_cast<size_t>(r)] = 1.0;
+        const bool ok = CallbackRunner::call_vjp_flat(
+            fast_cb_, inputs, cb_.seed.data(), cb_.grad.data(),
+            /*reuse_fwd=*/r > 0);
+        cb_.seed[static_cast<size_t>(r)] = 0.0;
+        if (!ok) {
+          all_ok = false;
+          break;
+        }
+        for (int64_t c = 0; c < S_; ++c)
+          jac_Jy_[static_cast<size_t>(r * S_ + c)] =
+              0.0 + cb_.grad[static_cast<size_t>(1 + c)];
+        for (int64_t c = 0; c < L.n_theta; ++c)
+          jac_Jth_[static_cast<size_t>(r * L.n_theta + c)] =
+              0.0 + cb_.grad[static_cast<size_t>(1 + S_ + c)];
+      }
+      if (all_ok) {
+        jac_t_ = t;
+        doubles_copy(jac_y_.data(), y, S_);
+        jac_cache_valid_ = true;
+        return;
+      }
+    }
     const ir::JacobianIo io{inputs, jac_f_.data(), cols, stride};
     CallbackRunner::call_jac_flat(fast_cb_, io, cb_);
     jac_t_ = t;
@@ -689,11 +717,13 @@ class DirectAdjoint {
           out[0] = 0.0 + (s0 * jy[0] + s1 * jy[2]);
           out[1] = 0.0 + (s0 * jy[1] + s1 * jy[3]);
         } else {
-          for (int64_t c = 0; c < S; ++c) {
-            double acc = 0.0;
-            for (int64_t r = 0; r < S; ++r) acc += (-yb[r]) * jy[r * S + c];
-            out[c] = 0.0 + acc;
+          std::fill_n(out, S, 0.0);
+          for (int64_t r = 0; r < S; ++r) {
+            const double sr = -yb[r];
+            const double* row = jy + r * S;
+            for (int64_t c = 0; c < S; ++c) out[c] += sr * row[c];
           }
+          for (int64_t c = 0; c < S; ++c) out[c] = 0.0 + out[c];
         }
         return;
       }
@@ -713,12 +743,13 @@ class DirectAdjoint {
           a.ensure_jac(t, NV_DATA_S(y));
           const double* yb = NV_DATA_S(yB);
           const double* jth = a.jac_Jth_.data();
-          for (int64_t s = 0; s < n_theta; ++s) {
-            double acc = 0.0;
-            for (int64_t r = 0; r < a.S_; ++r)
-              acc += (-yb[r]) * jth[r * n_theta + s];
-            out[s] = 0.0 + acc;
+          std::fill_n(out, n_theta, 0.0);
+          for (int64_t r = 0; r < a.S_; ++r) {
+            const double sr = -yb[r];
+            const double* row = jth + r * n_theta;
+            for (int64_t s = 0; s < n_theta; ++s) out[s] += sr * row[s];
           }
+          for (int64_t s = 0; s < n_theta; ++s) out[s] = 0.0 + out[s];
         }
         std::fill(out + n_theta, out + a.P_, 0.0);
         return;
