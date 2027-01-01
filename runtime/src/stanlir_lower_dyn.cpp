@@ -1069,7 +1069,10 @@ optional<Val> Lowerer::try_dyn_indexed(const Val& base, const vector<Expr>& idx,
         if (ie.kind == Expr::Indexed && ie.args.size() == 2 &&
             (ie.args[1].kind == Expr::IndexBetween ||
              ie.args[1].kind == Expr::IndexUpfrom) &&
-            ie.args[0].kind == Expr::Var) {
+            ie.args[0].kind == Expr::Var &&
+            (!is_pure_static_known_int(ie.args[1].args[0], 0) ||
+             (ie.args[1].kind == Expr::IndexBetween &&
+              !is_pure_static_known_int(ie.args[1].args[1], 0)))) {
           const Binding* bb = lookup(ie.args[0].name);
           if (bb && !bb->val.is_dyn() && bb->val.is_int &&
               bb->val.kind == ViewKind::Array && bb->val.array_depth() == 1 &&
@@ -1848,13 +1851,25 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e, CallArgScope& arg_scope) {
        (e.args[0].args.size() == 3 &&
         e.args[0].args[2].kind == Expr::IndexAll)) &&
       e.args[0].args[1].kind == Expr::IndexMulti &&
+      e.args[0].args[1].args.size() == 1 &&
       e.args[0].args[0].kind == Expr::Var && e.args[1].kind == Expr::Var) {
+    // Only take the dynamic fused path when the row-index expression itself
+    // is dynamic (leaving purely static M[obs] * vec on the static path).
+    const Expr& ri_ie = e.args[0].args[1].args[0];
+    const bool row_idx_dyn =
+        may_contain_dyn(ri_ie, false) ||
+        (ri_ie.kind == Expr::Indexed && ri_ie.args.size() == 2 &&
+         (ri_ie.args[1].kind == Expr::IndexBetween ||
+          ri_ie.args[1].kind == Expr::IndexUpfrom) &&
+         (!is_pure_static_known_int(ri_ie.args[1].args[0], 0) ||
+          (ri_ie.args[1].kind == Expr::IndexBetween &&
+           !is_pure_static_known_int(ri_ie.args[1].args[1], 0))));
     // Fused M[row_idx] * vec when M is a static matrix and vec is a small
     // static vector: avoids DynMaterialize(M), DynMaterialize(vec), the
     // temporary M[row_idx] buffer, and per-element TapePushF64 in the inner
     // dot loop.
-    const Binding* mb = lookup(e.args[0].args[0].name);
-    const Binding* vb = lookup(e.args[1].name);
+    const Binding* mb = row_idx_dyn ? lookup(e.args[0].args[0].name) : nullptr;
+    const Binding* vb = row_idx_dyn ? lookup(e.args[1].name) : nullptr;
     if (mb && vb && !mb->val.is_dyn() && mb->val.kind == ViewKind::Matrix &&
         !mb->val.is_int && !vb->val.is_dyn() &&
         vb->val.kind == ViewKind::Vector && !vb->val.is_int &&
