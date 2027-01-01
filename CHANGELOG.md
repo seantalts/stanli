@@ -1,5 +1,95 @@
 # Changelog
 
+## 0.49.0
+
+`0.49.0` expands within-chain parallelism for nested `log_lik`, `reduce_sum`,
+and `map_rect` loops, ships native JIT `CallUdf`, general dynamic 2D/matrix
+`DynView` optimization, net-growth loop unswitching, and faster dense ODE/DAE,
+Laplace, GP, HMM, and GLM kernels, fixes upper-tail `neg_binomial_2_lccdf`,
+Windows JIT stack-bank overflow, and Cholesky UBSan edge cases, reaches
+100.0% applicable Stan conformance (`20,662` verified, `0` gaps), and refreshes
+the M3 Ultra corpus benchmarks across **441 models** (`435/435` timed models
+faster than pinned CmdStan v2.40.0 — **`4.73×` median / `5.63×` geomean**
+gradient speedup).
+
+### Within-Chain Parallelism
+
+- **Parallel nested `log_lik` & scatter loops (#1056, #1061):**
+  - Added tier-1 flat `OP_PAR_FOR` outlining and unified `SumSlotPlan`
+    (`ScalarSum`, `ScatterOverwrite`, `ScatterSum`) with strict `+0.0`
+    reduction soundness and `RowWindow` chunk slicing (`~3.8×` on 4 threads
+    for multistate CJS likelihood loops).
+- **Parallel `reduce_sum` over ODE & solver panels (#1061, #1064):**
+  - Enabled out-of-the-box parallel `reduce_sum` execution across ODE and
+    solver panel callbacks (`3.33×` on 4 threads on PopPK models).
+- **Linear-time `map_rect` dynamic concatenation (#1061, #1065):**
+  - Replaced quadratic buffer rebuilding with $O(S)$ dynamic output
+    concatenation and added pre-`i32_add` overflow guards plus dynamic-return
+    handling for ragged `map_rect` shards.
+
+### Compiler & JIT Performance
+
+- **Native JIT `CallUdf` (#1063):**
+  - Compiled user-defined functions directly to native JIT code (`16×` faster
+    recursive free-knot B-splines) and enforced native JIT callback parity
+    checks.
+- **Dynamic 2D/matrix & `DynView` optimization (#1062, #1064):**
+  - Generalized dynamic 2D/matrix and `col`/`row` `DynView` lowering with
+    dynamic 1D loop fusion (`20.6×` on ARM64 / `14.7×` on x86-64, beating
+    CmdStan by `2.26×`).
+- **Net-growth loop unswitching (#1063, #1065):**
+  - Added cost-gated loop unswitching (requiring minimum savings for non-peel
+    unswitching and preserving unswitching when folding an `If` lifts a
+    `CheckIndex`).
+- **ODE, DAE & linear-algebra kernels (#1064, #1065):**
+  - Extended `fixed_nvector` to `N=16` with `V2d` ops and matched SUNDIALS
+    fused `linearcomb_va` / `linearsum_va` semantics (`1.19×` adjoint ODEs).
+  - Added fast dense SUNDIALS linear solver and `OP_MATVEC` direct Jacobian
+    support (`~2×` stiff SEIR BDF, `1.55×` DAE+algebra), unified solver
+    work/`InvPhi` helpers, and allowed matvec in direct callbacks.
+  - Widened `scale_matrix_exp_multiply` Padé caching up to `n=64/128`, unified
+    single-LDLT `log_determinant_spd`, and added cached 2D FFT (`1.16×`).
+- **Laplace, GP, HMM, GLM & elementwise kernels (#1063, #1064, #1065):**
+  - Added $O(n^2)$ diagonal/block Laplace factorization (`1.80×`
+    `laplace_gp_poisson`) with `77×` smaller generic-GP callback IR and
+    vectorized ARD GP backward passes (`1.3×`).
+  - Added native C++ `binomial_logit_glm` fusion, faster `poisson_binomial`
+    (`5.38×`), `hmm_marginal` outlier-column scaling (`1.3×` on
+    `hmm_drive_*`), and vectorized `block_lbeta` (`-19%` to `-39%`).
+
+### Correctness, Safety & Portability
+
+- **Numerical & memory-safety fixes (#1064, #1065):**
+  - Fixed `neg_binomial_2_lccdf` upper-tail cancellation (`5 → 0 ULP` in
+    `nb2_log_reverse`), capped per-function JIT stack banks at `128 KiB`
+    (fixing Windows `STATUS_STACK_OVERFLOW` on `flocker_nmixture_pois_binom`),
+    fixed `chol_bwd_blocked_core` empty-panel UBSan, hardened split-exponent
+    `InvPhi` tail stability, and hardened `stanc_process` POSIX pipe FD
+    handling (`O_CLOEXEC`/`pipe2`, RAII guards, `move_above_stdio`, spawn
+    mutex).
+- **Conformance, sanitizers & benchmark workloads (#1058, #1059, #1061, #1064, #1065, #1066):**
+  - Refreshed the conformance baseline to **100.0% applicable Stan
+    conformance** (`20,662` verified signatures, `0` `generator_gap` entries).
+  - Enabled portable-compiler sanitizer suites, split `stanc3-good` ASan
+    verification across two shards for reliable CI headroom, tightened
+    `stanc3_good` and `ulp_ledger.json` bounds (`testing_truth_over`: `36 → 18`
+    across Darwin arm64 and Linux x86-64), and populated JSON data for 39
+    inline fixtures.
+  - Added 21 new real-world and course benchmark workloads (`457` verified
+    models, `441` benchmarkable), with refreshed M3 Ultra results against
+    pinned CmdStan v2.40.0 (`435/435` timed models faster, `4.73×` median /
+    `5.63×` geomean default; `4.88×` default / `4.38×` vectorized on the
+    415-model overlap).
+
+### Docs & Ecosystem
+
+- **Courses & tutorials (`README.md`):** Added a **Courses & tutorials using
+  stanli** section highlighting public courses and workshops using stanli.
+- **Structural cleanup & docs (#1060, #1061, #1062, #1063, #1065):**
+  - Unified frontend/complex, inference/C-API, lowering-contract, and
+    read-only `LoopPlan` layers, hardened `ab_bench_corpus` resume/hashing,
+    and updated `docs/within-chain-parallelism.md`.
+
 ## 0.48.1
 
 `0.48.1` fixes the staged CRAN source package build (missing SUNDIALS ARKODE
