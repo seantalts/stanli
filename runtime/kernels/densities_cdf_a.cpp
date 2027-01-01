@@ -1737,41 +1737,27 @@ STANLI_VM_KERNEL(von_mises_lccdf, VmKind::Lccdf)
 
 // Shared reverse fallback for neg_binomial_2_{lcdf,lccdf}, reusing
 // inc_beta_log_partials instead of duplicating the inc_beta gradient stack.
+// Scaled probability parameterization shared across lcdf, lccdf fast path, and
+// reverse fallback so overflow/underflow safety and rounding match identically.
 struct Nb2Param {
-  double p = 0.0, dd = 1.0, scale = 0.0, phi_s = 0.0, mu_s = 0.0, sum_s = 0.0;
-  double beta_dbl = 0.0;
+  double p = 0.0, scale = 0.0, phi_s = 0.0, mu_s = 0.0, sum_s = 0.0;
 };
 
-template <bool Complement>
 inline Nb2Param nb2_param(double mu, double phi) noexcept {
   Nb2Param q;
-  if constexpr (Complement) {
-    q.beta_dbl = phi / mu;
-    const double inv_bp1 = 1.0 / (q.beta_dbl + 1.0);
-    q.p = q.beta_dbl * inv_bp1;
-    q.dd = inv_bp1 * inv_bp1;
-  } else {
-    q.scale = std::max(phi, mu);
-    q.phi_s = phi / q.scale;
-    q.mu_s = mu / q.scale;
-    q.sum_s = q.phi_s + q.mu_s;
-    q.p = q.phi_s / q.sum_s;
-  }
+  q.scale = std::max(phi, mu);
+  q.phi_s = phi / q.scale;
+  q.mu_s = mu / q.scale;
+  q.sum_s = q.phi_s + q.mu_s;
+  q.p = q.phi_s / q.sum_s;
   return q;
 }
 
-template <bool Complement>
-inline void nb2_accum_mu_phi(double g, double mu, const Nb2Param& q,
-                             double& mu_slot, double& phi_slot) noexcept {
-  if constexpr (Complement) {
-    const double g_over_mu = g / mu;
-    phi_slot += g_over_mu;
-    mu_slot -= g_over_mu * q.beta_dbl;
-  } else {
-    const double factor = (g / q.scale) / (q.sum_s * q.sum_s);
-    phi_slot += factor * q.mu_s;
-    mu_slot -= factor * q.phi_s;
-  }
+inline void nb2_accum_mu_phi(double g, const Nb2Param& q, double& mu_slot,
+                             double& phi_slot) noexcept {
+  const double factor = (g / q.scale) / (q.sum_s * q.sum_s);
+  phi_slot += factor * q.mu_s;
+  mu_slot -= factor * q.phi_s;
 }
 
 template <bool Complement>
@@ -1796,24 +1782,28 @@ TcdfAdj<2> nb2_log_reverse(const KernelCtx& ctx, double seed,
       if (n_dbl == std::numeric_limits<int>::max()) break;
     }
     const double mu = tcdf_val(ctx, 0, i), phi = tcdf_val(ctx, 1, i);
-    const Nb2Param q = nb2_param<Complement>(mu, phi);
+    const Nb2Param q = nb2_param(mu, phi);
     const double I = stan::math::inc_beta(phi, n_dbl + 1.0, q.p);
     const double P = Complement ? 1.0 - I : I;
     double dp = 0.0, da = 0.0, db = 0.0;
     inc_beta_log_partials(phi, n_dbl + 1.0, q.p, Complement, I, P, true, true,
                           false, dp, da, db);
     tcdf_at(partial_alpha, lp, i) += da;
-    tcdf_at(partial_pair, size_pair, i) += q.dd * dp;
+    tcdf_at(partial_pair, size_pair, i) += dp;
   }
   double* mu_adj = adj.data[0];
   double* phi_adj = adj.data[1];
-  for (int64_t i = 0; i < lp; ++i) phi_adj[i] += seed * partial_alpha[i];
+  if (lp != size_pair) {
+    for (int64_t i = 0; i < lp; ++i) phi_adj[i] += seed * partial_alpha[i];
+  }
   for (int64_t i = size_pair - 1; i >= 0; --i) {
     const double mu = tcdf_val(ctx, 0, i), phi = tcdf_val(ctx, 1, i);
-    const Nb2Param q = nb2_param<Complement>(mu, phi);
-    nb2_accum_mu_phi<Complement>(seed * partial_pair[i], mu, q,
-                                 tcdf_at(mu_adj, adj.len[0], i),
-                                 tcdf_at(phi_adj, adj.len[1], i));
+    const Nb2Param q = nb2_param(mu, phi);
+    double mu_p = 0.0;
+    double phi_p = (lp == size_pair) ? partial_alpha[i] : 0.0;
+    nb2_accum_mu_phi(partial_pair[i], q, mu_p, phi_p);
+    tcdf_at(mu_adj, adj.len[0], i) += seed * mu_p;
+    tcdf_at(phi_adj, adj.len[1], i) += seed * phi_p;
   }
   return adj;
 }
@@ -1854,7 +1844,7 @@ bool try_nb2_fast_fwd(KernelCtx& ctx) {
     const double sum_s = phi_s + mu_s;
     const double q_p = phi_s / sum_s;
     const double q_c = mu_s / sum_s;
-    const Nb2Param q = nb2_param<Complement>(mu, phi);
+    const Nb2Param q = nb2_param(mu, phi);
     bool use_comp = false;
     bool row_ok = false;
     double row_lp = 0.0;
@@ -1954,7 +1944,7 @@ bool try_nb2_fast_fwd(KernelCtx& ctx) {
           ps += factor * mu_s;
         }
       } else {
-        nb2_accum_mu_phi<false>(q.dd * d_y, mu, q, tcdf_at(mu_adj, lm, i), ps);
+        nb2_accum_mu_phi(d_y, q, tcdf_at(mu_adj, lm, i), ps);
       }
     };
     if (!row_ok) {
