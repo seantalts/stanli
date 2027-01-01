@@ -945,9 +945,10 @@ bool gp_cov_ard_bwd(KernelCtx& ctx, GpCovMode mode, bool has_jitter,
             const int64_t i = i0 + t;
             const double k_ij = out_j[i];
             const double adj_sym = adj[i * N + j] + adj_j[i];
-            if (sigma_active && !std::isnormal(k_ij) && adj_sym != 0.0)
-              return false;
             const double w = k_ij * adj_sym;
+            if (sigma_active && adj_sym != 0.0 &&
+                (!std::isnormal(k_ij) || !std::isnormal(w)))
+              return false;
             chunk_cov += w;
             if (rho_active) {
               if constexpr (Fam == kGpExpQuad) {

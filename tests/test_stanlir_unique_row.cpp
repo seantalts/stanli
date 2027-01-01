@@ -137,7 +137,7 @@ struct Compiled {
   int64_t matvec_rows = -1;  // the shortest OP_MATVEC output
   // The terms that pass_unique_rows collapsed and the products that it
   // deduplicated.
-  int collapsed = 0, deduplicated = 0;
+  int collapsed = 0, deduplicated = 0, fused_gather = 0;
 };
 
 Compiled compile(const std::string& mir, const std::string& data,
@@ -149,10 +149,12 @@ Compiled compile(const std::string& mir, const std::string& data,
   o.unique_row_stats = &stats;
   CompiledModel cm = compile_model(mir, DataMap::from_json(data), 1, o);
   Compiled c;
-  for (const ir::KernelSite& s : cm.program.program->module->sites)
+  for (const ir::KernelSite& s : cm.program.program->module->sites) {
     if (s.opcode == OP_MATVEC &&
         (c.matvec_rows < 0 || s.out_len < c.matvec_rows))
       c.matvec_rows = s.out_len;
+    if (s.opcode == OP_FUSED_GLM_GATHER) ++c.fused_gather;
+  }
   c.collapsed = stats.terms_collapsed;
   c.deduplicated = stats.products_deduplicated;
   c.ex.emplace(std::move(cm.program));
@@ -934,23 +936,27 @@ void test_gather_intercept_collapse() {
   expect_true("gather intercept U > N/4: not collapsed", big.collapsed == 0);
 
   // Positive-tail cancellation regression: y == trials == 12 at eta == 26
-  // (exercises both NEON and scalar tail paths of BinomialLogit).
+  // with N = 129 (>= 128 fusion threshold) and 3 distinct (X, grp) rows so
+  // both NEON 2-lane and scalar remainder execute inside OP_FUSED_GLM_GATHER.
   {
-    const int Nt = 10;
+    const int Nt = 129;
     std::string Xt = "[";
-    std::vector<int> yt(Nt, 12), trt(Nt, 12), grpt(Nt, 1);
+    std::vector<int> yt(Nt, 12), trt(Nt, 12), grpt(Nt);
     for (int n = 0; n < Nt; ++n) {
       Xt += (n ? "," : "") + std::string("[1,0,0]");
+      grpt[n] = (n % 3) + 1;
     }
     Xt += "]";
     const std::string dt =
-        "{\"N\":" + std::to_string(Nt) + ",\"K\":3,\"G\":2,\"X\":" + Xt +
+        "{\"N\":" + std::to_string(Nt) + ",\"K\":3,\"G\":3,\"X\":" + Xt +
         ",\"grp\":" + json_ints(grpt) + ",\"trials\":" + json_ints(trt) +
         ",\"y\":" + json_ints(yt) + "}";
     Compiled toff = compile(mir, dt, false, JitEnv::Interp);
     Compiled ton = compile(mir, dt, true, JitEnv::Interp);
+    expect_true("binomial_logit eta=26 emits fused gather",
+                ton.collapsed == 1 && ton.fused_gather >= 1);
     // eta = 26.0 via alpha = 26.0 (all others 0).
-    const std::vector<double> qt = {26.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    const std::vector<double> qt = {26.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
     const Eval wt = eval(*toff.ex, qt), gt = eval(*ton.ex, qt);
     const double want_dalpha = static_cast<double>(Nt) * 12.0 *
                                std::exp(-26.0) / (1.0 + std::exp(-26.0));

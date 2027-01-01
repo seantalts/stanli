@@ -3542,6 +3542,32 @@ int main(int argc, char** argv) {
         expect_true("ard exp_quad sigma underflow fallback == 2.0",
                     std::fabs(sadj - 2.0) < 1e-12);
       }
+      // Case A2: product w = k_ij * adj_sym underflows to 0 while k_ij is
+      // normal (sigma=1e-150, rho=[1], x=[0,0], adj=1e-100 => 2e-250).
+      {
+        const double sigma = 1e-150, rho = 1.0;
+        const double x[2] = {0.0, 0.0};
+        double out[4] = {};
+        double adj[4] = {0.0, 1e-100, 0.0, 0.0};
+        double sadj = 0.0;
+        int dims[2] = {2, 1};
+        KernelCtx ctx;
+        ctx.n_in = 3;
+        ctx.idata = dims;
+        ctx.n_idata = 2;
+        ctx.eval_state = &es;
+        ctx.variant = GpCovMode{kGpExpQuad, true}.byte();
+        ctx.in[0] = {const_cast<double*>(x), 2};
+        ctx.in[1] = {const_cast<double*>(&sigma), 1};
+        ctx.in[2] = {const_cast<double*>(&rho), 1};
+        ctx.out = {out, 4};
+        ctx.out_adj_vec = {adj, 4};
+        ctx.in_adj[1] = {&sadj, 1};
+        gp_k.forward(ctx);
+        gp_k.backward(ctx);
+        expect_true("ard exp_quad product-w underflow fallback == 2e-250",
+                    std::fabs(sadj - 2e-250) <= 1e-262);
+      }
       // Case B: sigma-only matern32 with non-finite scaled location must
       // match replay (NaN), not analytic 2.
       for (const double xv : {std::numeric_limits<double>::infinity(), 1e308}) {
