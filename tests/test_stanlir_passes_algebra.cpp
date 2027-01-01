@@ -5601,6 +5601,49 @@ void test_fold_dyn_views_chained_and_effects() {
                   o.threw && o.error.find("not a finite exact integer") !=
                                  std::string::npos);
     }
+
+    // 6) Descriptor-level flat F64 offset boundary matrix:
+    //    - 2^53 - 1 (exact integer -> range OOB, NOT non-exact)
+    //    - exact 2^53 (rejected as non-exact since strict < 2^53)
+    //    - -0.0 (exact 0 -> succeeds and reads element 0)
+    //    - fractional 1.5, +Inf, NaN (rejected as non-exact)
+    const auto test_f64_offset = [&](const std::string& label, double off_val,
+                                     bool expect_ok,
+                                     const std::string& expect_err) {
+      Prog p = build([&](Builder& b) {
+        const ValueId th = b.param(Type::vec(4));
+        const ValueId off = b.constant(off_val);
+        const ValueId v = b.dyn_view(th, off, i32(b, 1), Elem::F64);
+        b.target_add(b.dyn_load(v, {i32(b, 0)}));
+      });
+      assert_function_valid(p.m, FuncId{p.fn}, IrStage::High,
+                            ("f64 offset " + label).c_str());
+      for (bool native : {false, true}) {
+        bool ran = false;
+        auto c = compile(p, native, &ran);
+        if (native && jit_available())
+          expect_true("f64 offset " + label + " jit ran", ran);
+        const Outcome o = evaluate(*c, {1.25, 2.5, 3.75, 5.0});
+        const std::string tag =
+            "f64 offset " + label + (native ? " jit" : " interp");
+        if (expect_ok) {
+          expect_true(tag + " succeeds (" + o.error + ")", !o.threw);
+          expect_match(tag + " lp", o.lp, 1.25, 1e-12);
+          expect_match(tag + " g[0]", o.grad.at(0), 1.0, 1e-12);
+        } else {
+          expect_true(tag + " throws " + expect_err + " (got: " + o.error + ")",
+                      o.threw && o.error.find(expect_err) != std::string::npos);
+        }
+      }
+    };
+    test_f64_offset("2^53-1", 9007199254740991.0, false,
+                    "DynView range out of bounds");
+    test_f64_offset("2^53", 9007199254740992.0, false,
+                    "not a finite exact integer");
+    test_f64_offset("-0.0", -0.0, true, "");
+    test_f64_offset("1.5", 1.5, false, "not a finite exact integer");
+    test_f64_offset("+Inf", kInf, false, "not a finite exact integer");
+    test_f64_offset("NaN", kNaN, false, "not a finite exact integer");
   }
 }
 

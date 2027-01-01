@@ -681,6 +681,11 @@ bool Lowerer::may_contain_dyn(const Expr& a, bool include_1d_slices,
     if (a.kind == Expr::FunApp && a.fn_lib == Expr::Lib::UserDefined &&
         !mir::language_scalar(a))
       return true;
+    // map_rect invokes a user callback that may return a dynamically sized
+    // vector even when the shard inputs themselves are statically sized.
+    if (a.kind == Expr::FunApp && a.fn_lib == Expr::Lib::StanLib &&
+        a.name == "map_rect")
+      return true;
     for (const Expr& sub : a.args)
       if (may_contain_dyn(sub, include_1d_slices, depth + 1)) return true;
   }

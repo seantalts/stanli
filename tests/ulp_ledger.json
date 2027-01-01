@@ -717,7 +717,7 @@
      }
     },
     "wa lambda.2": {
-     "bound": 17,
+     "bound": 10,
      "method": "direct",
      "platform": "Darwin arm64",
      "points": {
@@ -786,7 +786,7 @@
      }
     },
     "wa lambda.3": {
-     "bound": 17,
+     "bound": 10,
      "method": "direct",
      "platform": "Darwin arm64",
      "points": {
@@ -963,7 +963,7 @@
      }
     },
     "wa lambda.4": {
-     "bound": 17,
+     "bound": 10,
      "method": "direct",
      "platform": "Darwin arm64",
      "points": {
@@ -2704,7 +2704,7 @@
      }
     },
     "grad[2]": {
-     "bound": 22,
+     "bound": 10,
      "method": "fd",
      "platform": "Darwin arm64",
      "points": {
@@ -8445,7 +8445,7 @@
    },
    "examplemodels_mr_ss": {
     "grad[1]": {
-     "bound": 233,
+     "bound": 10,
      "method": "fd",
      "platform": "Darwin arm64",
      "points": {
@@ -8522,7 +8522,7 @@
      }
     },
     "grad[3]": {
-     "bound": 25,
+     "bound": 10,
      "method": "fd",
      "platform": "Darwin arm64",
      "points": {
@@ -8547,7 +8547,7 @@
      }
     },
     "grad[5]": {
-     "bound": 37,
+     "bound": 10,
      "method": "fd",
      "platform": "Darwin arm64",
      "points": {
@@ -10574,7 +10574,7 @@
    },
    "gpcm_latent_reg_irt": {
     "grad[14]": {
-     "bound": 16,
+     "bound": 11,
      "method": "fd",
      "platform": "Darwin arm64",
      "points": {
@@ -10599,7 +10599,7 @@
      }
     },
     "grad[15]": {
-     "bound": 16,
+     "bound": 10,
      "method": "fd",
      "platform": "Darwin arm64",
      "points": {
@@ -10624,7 +10624,7 @@
      }
     },
     "grad[17]": {
-     "bound": 16,
+     "bound": 10,
      "method": "fd",
      "platform": "Darwin arm64",
      "points": {
@@ -10649,7 +10649,7 @@
      }
     },
     "grad[19]": {
-     "bound": 16,
+     "bound": 10,
      "method": "fd",
      "platform": "Darwin arm64",
      "points": {
@@ -10674,7 +10674,7 @@
      }
     },
     "grad[25]": {
-     "bound": 16,
+     "bound": 13,
      "method": "fd",
      "platform": "Darwin arm64",
      "points": {
@@ -11865,7 +11865,7 @@
    },
    "hbayesdm_gng_m4": {
     "wa Wgo.6.112": {
-     "bound": 19,
+     "bound": 10,
      "method": "direct",
      "platform": "Darwin arm64",
      "points": {
@@ -11909,7 +11909,7 @@
      }
     },
     "wa Wgo.6.201": {
-     "bound": 19,
+     "bound": 10,
      "method": "direct",
      "platform": "Darwin arm64",
      "points": {
@@ -12182,7 +12182,7 @@
      }
     },
     "grad[3]": {
-     "bound": 13,
+     "bound": 10,
      "method": "fd",
      "platform": "Darwin arm64",
      "points": {
@@ -12974,7 +12974,7 @@
    },
    "normal_mixture_k": {
     "grad[10]": {
-     "bound": 15,
+     "bound": 11,
      "method": "fd",
      "platform": "Darwin arm64",
      "points": {
@@ -12999,7 +12999,7 @@
      }
     },
     "grad[4]": {
-     "bound": 15,
+     "bound": 10,
      "method": "fd",
      "platform": "Darwin arm64",
      "points": {
@@ -13463,7 +13463,7 @@
      }
     },
     "grad[3]": {
-     "bound": 29,
+     "bound": 10,
      "method": "fd",
      "platform": "Darwin arm64",
      "points": {
@@ -13515,7 +13515,7 @@
    },
    "radon_variable_intercept_centered": {
     "grad[387]": {
-     "bound": 11,
+     "bound": 10,
      "method": "fd",
      "platform": "Darwin arm64",
      "points": {
@@ -13540,7 +13540,7 @@
      }
     },
     "grad[390]": {
-     "bound": 11,
+     "bound": 10,
      "method": "fd",
      "platform": "Darwin arm64",
      "points": {
@@ -13721,7 +13721,7 @@
    },
    "radon_variable_intercept_slope_noncentered": {
     "grad[1]": {
-     "bound": 12,
+     "bound": 10,
      "method": "fd",
      "platform": "Darwin arm64",
      "points": {

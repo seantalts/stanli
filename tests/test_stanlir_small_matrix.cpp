@@ -18,7 +18,7 @@
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_small_matrix.hpp>
 #include <stan/math.hpp>
-#ifdef STANLI_EMBED_STANC
+#if defined(STANLI_EMBED_STANC) || defined(STANLI_HAS_TEST_STANC)
 #include <stanli/compile.hpp>
 #include <stanli/data.hpp>
 #include <stanli/stanc_result.hpp>
@@ -1010,7 +1010,7 @@ void test_dot_scalarization() {
   }
 }
 
-#ifdef STANLI_EMBED_STANC
+#if defined(STANLI_EMBED_STANC) || defined(STANLI_HAS_TEST_STANC)
 struct ModelRun {
   double lp = 0;
   Vec grad;
@@ -1250,7 +1250,7 @@ int main() {
       {"budget_and_chains", test_budget_and_chains},
       {"diag_multiply_budget", test_diag_multiply_budget},
       {"dot_scalarization", test_dot_scalarization},
-#ifdef STANLI_EMBED_STANC
+#if defined(STANLI_EMBED_STANC) || defined(STANLI_HAS_TEST_STANC)
       {"model_chain", test_model_chain},
       {"quad_form_diag_infinity", test_quad_form_diag_infinity},
       {"tri_low_underflow", test_tri_low_underflow},

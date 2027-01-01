@@ -27,7 +27,7 @@
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_verify.hpp>
-#ifdef STANLI_EMBED_STANC
+#if defined(STANLI_EMBED_STANC) || defined(STANLI_HAS_TEST_STANC)
 #include <stanli/compile.hpp>
 #include <stanli/data.hpp>
 #include <stanli/stanc_result.hpp>
@@ -853,7 +853,7 @@ void test_pass_declines() {
   expect_true("non-finite data X is not rewritten", P->rewritten == 0);
 }
 
-#ifdef STANLI_EMBED_STANC
+#if defined(STANLI_EMBED_STANC) || defined(STANLI_HAS_TEST_STANC)
 // 5. A Stan model with a one-hot design matrix, through the embedded stanc3
 // and compile_model's whole pipeline. main() turns the IR verifier on, so
 // the pipeline checks the High IR right after the pass compresses X
@@ -991,7 +991,7 @@ int main() {
     test_rebound_data(one_hot(64, 20), 0, native);
     test_rebound_data(general(64, 20), 6, native);
   }
-#ifdef STANLI_EMBED_STANC
+#if defined(STANLI_EMBED_STANC) || defined(STANLI_HAS_TEST_STANC)
   test_compiled_model();
 #endif
   return finish("test_sparse_indicator_mv");

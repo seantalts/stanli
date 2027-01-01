@@ -108,6 +108,39 @@ inline constexpr TargetCostModel default_cost_model() {
   return TargetCostModel{};
 }
 
+// Shared work-model weights used by program_work_ns / ops_work_ns and
+// estimate_work: 0.3 ns per IR op, 0.8 ns per kernel element.
+inline constexpr double kWorkNsPerInstruction = 0.3;
+inline constexpr double kWorkNsPerElement = 0.8;
+
+// Conservative per-call equivalent element floor for solver and expensive
+// special-function kernels whose runtime is dominated by internal iterations
+// rather than operand/output length.
+inline constexpr double solver_kernel_work_elements(uint16_t opcode) noexcept {
+  switch (opcode) {
+    case OP_ODE:
+    case OP_ODE_ADJOINT:
+    case OP_DAE:
+    case OP_LAPLACE_MARGINAL:
+    case OP_LAPLACE_LATENT_SOLVE:
+    case OP_LAPLACE_LATENT_RNG:
+      return 125000.0;  // ~100 us conservative floor
+    case OP_ALGEBRA_SOLVER:
+      return 62500.0;  // ~50 us conservative floor
+    case OP_QUADRATURE:
+      return 50000.0;  // ~40 us conservative floor
+    case OP_WIENER_LPDF:
+    case OP_WIENER_PACKED_LPDF:
+      return 3125.0;  // ~2.5 us (matches parfor_loop.cpp)
+    default:
+      return 0.0;
+  }
+}
+
+inline constexpr double solver_kernel_work_ns(uint16_t opcode) noexcept {
+  return solver_kernel_work_elements(opcode) * kWorkNsPerElement;
+}
+
 // Rough emitted machine-code size estimate (bytes) for one StanLIR op,
 // derived from its OpKind, stanlir_ops.hpp block traits, and KernelSite
 // contract. Used by unroll, reroll, and unswitch budgets.

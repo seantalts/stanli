@@ -10,6 +10,7 @@
 #include <stanli/optable.hpp>
 #include <stanli/poison_scratch.hpp>
 #include <stanli/stanli_jit.h>
+#include <stanli/stanlir_cost_model.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -403,31 +404,6 @@ uint64_t sat_add(uint64_t a, uint64_t b) {
 uint64_t sat_mul(uint64_t a, uint64_t b) {
   if (a == 0 || b == 0) return 0;
   return a > kWorkCap / b ? kWorkCap : a * b;
-}
-
-// Conservative per-call equivalent element floor for solver and expensive
-// special-function kernels whose runtime is dominated by internal iterations
-// rather than operand/output length (program_work_ns scales kernel_elements by
-// 0.8 ns/elem).
-double solver_kernel_work_elements(uint16_t opcode) {
-  switch (opcode) {
-    case OP_ODE:
-    case OP_ODE_ADJOINT:
-    case OP_DAE:
-    case OP_LAPLACE_MARGINAL:
-    case OP_LAPLACE_LATENT_SOLVE:
-    case OP_LAPLACE_LATENT_RNG:
-      return 125000.0;  // ~100 us conservative floor
-    case OP_ALGEBRA_SOLVER:
-      return 62500.0;  // ~50 us conservative floor
-    case OP_QUADRATURE:
-      return 50000.0;  // ~40 us conservative floor
-    case OP_WIENER_LPDF:
-    case OP_WIENER_PACKED_LPDF:
-      return 3125.0;  // ~2.5 us (matches parfor_loop.cpp)
-    default:
-      return 0.0;
-  }
 }
 
 struct WorkWalker {

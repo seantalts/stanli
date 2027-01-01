@@ -5,9 +5,11 @@
 // sampler does, in the background.
 #include <stanli/ablate_pass.hpp>
 #include <stanli/compile.hpp>
+#include <stanli/reduce_sum.hpp>
+#include <stanli/rejection.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_model_runner.hpp>
-#include <stanli/rejection.hpp>
+#include <stanli/threading.hpp>
 
 #include <stan/math.hpp>
 #include "benchmark_timer.hpp"
@@ -50,12 +52,35 @@ static std::string slurp(const char* p) {
 int benchmark_main(int argc, char** argv) {
   stanli::ParallelWriteArray parallel_wa = stanli::ParallelWriteArray::Auto;
   uint32_t ablate_mask = 0;
+  int threads = 1;
+  bool outline_parfor = false;
   std::vector<char*> kept;
   std::vector<long> checkpoints;
   for (int i = 0; i < argc; ++i) {
     const std::string arg = argv[i];
-    if (i >= 1 &&
-        (arg == "--ablate-pass" || arg.rfind("--ablate-pass=", 0) == 0)) {
+    if (i >= 1 && (arg == "--threads" || arg.rfind("--threads=", 0) == 0)) {
+      std::string spec;
+      if (arg == "--threads") {
+        if (i + 1 >= argc) {
+          std::fprintf(stderr, "bench_grad: --threads requires a value\n");
+          return 2;
+        }
+        spec = argv[++i];
+      } else {
+        spec = arg.substr(sizeof("--threads=") - 1);
+      }
+      char* end = nullptr;
+      const long val = std::strtol(spec.c_str(), &end, 10);
+      if (spec.empty() || !end || *end != '\0' || val < 1 || val > 1024) {
+        std::fprintf(stderr,
+                     "bench_grad: --threads must be an integer in [1, 1024]\n");
+        return 2;
+      }
+      threads = static_cast<int>(val);
+    } else if (i >= 1 && arg == "--outline-parfor") {
+      outline_parfor = true;
+    } else if (i >= 1 && (arg == "--ablate-pass" ||
+                          arg.rfind("--ablate-pass=", 0) == 0)) {
       std::string spec;
       if (arg == "--ablate-pass") {
         if (i + 1 >= argc) {
@@ -109,6 +134,7 @@ int benchmark_main(int argc, char** argv) {
     std::fprintf(stderr,
                  "usage: bench_grad model.mir data.json N|--prep|--timed "
                  "[--parallel-wa=auto|off|force] "
+                 "[--threads N] [--outline-parfor] "
                  "[--ablate-pass NAME[,NAME...]|list] "
                  "[--gradients N,N,... (with --prep)] [--warmup-ms N "
                  "--measure-ms N --points N | "
@@ -155,6 +181,11 @@ int benchmark_main(int argc, char** argv) {
   int64_t mir_bytes = 0;
   int64_t read_mir_ns = 0;
   int64_t compile_ns = 0;
+  if (threads > 1 && !stanli::thread_safe_build()) {
+    std::fprintf(stderr,
+                 "bench_grad: --threads > 1 requires a thread-safe runtime\n");
+    return 2;
+  }
   stanli::CompiledModel cm;
   {
     pt = prep_now();
@@ -165,15 +196,26 @@ int benchmark_main(int argc, char** argv) {
     stanli::CompileOptions compile_options;
     compile_options.parallel_write_array = parallel_wa;
     compile_options.ablate_passes = ablate_mask;
-    // bench_grad measures single-threaded (threads_per_chain=1) execution,
-    // which skips OP_PAR_FOR outlining.
-    compile_options.outline_parfor = false;
+    compile_options.reduce_sum_threads = threads;
+    // Default single-threaded bench_grad skips OP_PAR_FOR outlining unless
+    // explicitly opted in via --outline-parfor.
+    compile_options.outline_parfor = outline_parfor;
     cm = stanli::compile_model(mir_text, data, 1, compile_options);
     compile_ns = prep_ns(pt);
   }
   data = stanli::DataMap();
+  const bool wants_team =
+      (threads > 1 || outline_parfor) &&
+      (!cm.reduce_sum_chunks.empty() ||
+       (threads > 1 && (!cm.row_chunks.empty() || !cm.parfor_chunks.empty())));
+  // Declared before ex so ex dies before its borrowed team.
+  std::unique_ptr<stanli::ReduceExecutionContext> reduce_team;
   pt = prep_now();
   stanli::Executor ex(std::move(cm.program));
+  if (wants_team) {
+    reduce_team = std::make_unique<stanli::ReduceExecutionContext>(threads);
+    ex.set_reduce_context(reduce_team.get());
+  }
   const int64_t executor_ns = prep_ns(pt);
   const auto report_driver = [&](int64_t total_ns, int64_t warm_ns,
                                  int warm_evals) {

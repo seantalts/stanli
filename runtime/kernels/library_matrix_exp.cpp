@@ -30,7 +30,8 @@ using libdbl::MatD;
 using MapM = Eigen::Map<MatD>;
 using CMapM = Eigen::Map<const MatD>;
 
-constexpr int64_t kExpMulPadeMax = 32;
+constexpr int64_t kExpMulPadeMax = 64;
+constexpr int64_t kExpMulUncachedPadeMax = 128;
 
 int64_t exp_mul_scratch(const KernelShape& shape) {
   if (shape.n_idata < 4 || shape.idata == nullptr) return 0;
@@ -173,11 +174,12 @@ void matrix_exp_multiply_fwd(KernelCtx& ctx) {
                   std::numeric_limits<double>::quiet_NaN());
       return;
     }
-    if (n <= kExpMulPadeMax && exp_norm_safe(A)) {
+    if (n <= kExpMulUncachedPadeMax && exp_norm_safe(A)) {
       ScratchMark scratch(ctx_scratch(ctx));
       ScratchArena* arena = scratch.arena();
       const CMapM B(ctx.in[1].data, n, cols);
-      const bool save_exp = ctx.scratch != nullptr && !values_only(ctx);
+      const bool save_exp =
+          ctx.scratch != nullptr && n <= kExpMulPadeMax && !values_only(ctx);
       double* exp_buf = save_exp
                             ? (ctx.scratch + 1)
                             : arena->alloc<double>(static_cast<size_t>(n * n));
@@ -218,7 +220,7 @@ void scale_matrix_exp_multiply_fwd(KernelCtx& ctx) {
                   std::numeric_limits<double>::quiet_NaN());
       return;
     }
-    if (std::isfinite(t) && n <= kExpMulPadeMax) {
+    if (std::isfinite(t) && n <= kExpMulUncachedPadeMax) {
       ScratchMark scratch(ctx_scratch(ctx));
       ScratchArena* arena = scratch.arena();
       const size_t n2 = static_cast<size_t>(n * n);
@@ -226,7 +228,8 @@ void scale_matrix_exp_multiply_fwd(KernelCtx& ctx) {
       tA.noalias() = t * A;
       const CMapM tA_c(tA.data(), n, n);
       if (exp_norm_safe(tA_c)) {
-        const bool save_exp = ctx.scratch != nullptr && !values_only(ctx);
+        const bool save_exp =
+            ctx.scratch != nullptr && n <= kExpMulPadeMax && !values_only(ctx);
         double* exp_buf =
             save_exp ? (ctx.scratch + 1) : arena->alloc<double>(n2);
         MapM exptA(exp_buf, n, n);

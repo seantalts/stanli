@@ -284,8 +284,10 @@ void chol_bwd_blocked_core(const double* L_data, const double* G_data,
                                D_adj.data(), n);
     dense_blas::portable::trsm(false, true, false, false, nb, nb, 1.0, L_jj, n,
                                D_adj.data(), n);
-    if (j > 0 && mb > 0) sub_gemm(R_adj, nb, mb, C_adj.data(), true, B.data());
-    R_adj.noalias() -= D_adj.template selfadjointView<Lower>() * R;
+    if (j > 0) {
+      if (mb > 0) sub_gemm(R_adj, nb, mb, C_adj.data(), true, B.data());
+      R_adj.noalias() -= D_adj.template selfadjointView<Lower>() * R;
+    }
     D_adj.diagonal() *= 0.5;
   }
   MapM(dst_adj, n, n).triangularView<Lower>() += L_adj;

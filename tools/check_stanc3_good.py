@@ -218,7 +218,7 @@ def compare_values(want, got, field, labels=None,
             rel, _ = pair_dev(ft, fb)
             if rel > MAX_REL:
                 out.append(f"{field}[{label}] stanli={b} "
-                           f"truth={truth_overrides[label]} rel={rel:.3g}")
+                           f"truth={truth_overrides[label]} rel={rel:.17g}")
             continue
         if (cmdstan_nan_zero_indices and i >= 1 and
                 i in cmdstan_nan_zero_indices and
@@ -232,7 +232,7 @@ def compare_values(want, got, field, labels=None,
         rel, _ = pair_dev(fa, fb)
         if rel > MAX_REL:
             out.append(f"{field}[{label}] stanli={b} CmdStan={a} "
-                       f"rel={rel:.3g}")
+                       f"rel={rel:.17g}")
     if truth_overrides:
         for label in sorted(set(truth_overrides) - seen_truth):
             out.append(f"{field} missing truth override column {label!r}")
@@ -808,6 +808,7 @@ def classify(ref, run, unstable=(), status=None, cmdstan_nan_grad=None,
 
 
 _LP_GRAD_RE = re.compile(r"^lp_grad\[(\d+)\]")
+_REL_ERR_RE = re.compile(r"\brel=([^\s,]+)")
 
 
 def _mismatch_allowed(msg, pattern):
@@ -851,6 +852,17 @@ def ledger_verdict(status, points, entry, details=None):
             if unexpected:
                 return ("REGRESSED: unexpected mismatch outside "
                         f"allowed_mismatches: {unexpected[0]}")
+        max_rel = entry.get("allowed_max_rel") if entry else None
+        if max_rel is not None and details:
+            for d in details:
+                mo = _REL_ERR_RE.search(d)
+                if mo is None:
+                    return ("REGRESSED: mismatch lacks numeric rel= for "
+                            f"allowed_max_rel={max_rel}: {d}")
+                val = float(mo.group(1))
+                if not (math.isfinite(val) and val <= float(max_rel)):
+                    return (f"REGRESSED: mismatch rel={mo.group(1)} exceeds "
+                            f"allowed_max_rel={max_rel}: {d}")
         return None
     describe = (lambda w: "agrees" if w is None
                 else f"points {w[1]}" if w[0] == "points" else w[0])
@@ -1060,6 +1072,13 @@ def validate_ledger(ledger, known_models, statuses, point_verdicts,
                     f"ledger entry {path}: allowed_mismatches must not use "
                     "broad 'lp_grad[' (use 'lp_grad[1:]' to keep lp_grad[0] "
                     "strictly checked)")
+        if "allowed_max_rel" in entry:
+            mr = entry["allowed_max_rel"]
+            if (isinstance(mr, bool) or not isinstance(mr, (int, float))
+                    or not (math.isfinite(mr) and mr >= 0)):
+                problems.append(
+                    f"ledger entry {path}: allowed_max_rel must be a finite "
+                    "non-negative number")
     return problems
 
 

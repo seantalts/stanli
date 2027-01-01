@@ -21,7 +21,7 @@
 #include <stanli/stanlir_runner.hpp>
 
 #include <stan/math/prim.hpp>
-#ifdef STANLI_EMBED_STANC
+#if defined(STANLI_EMBED_STANC) || defined(STANLI_HAS_TEST_STANC)
 #include <stanli/compile.hpp>
 #include <stanli/data.hpp>
 #include <stanli/stanc_result.hpp>
@@ -3670,7 +3670,7 @@ void test_runtime_range_dot() {
 // A whole v of up to kShortLogSumExp elements takes the short form that
 // stanlir.hpp states, on both engines with the bits of reduce_row_value and
 // reduce_row_pullback.
-#ifdef STANLI_EMBED_STANC
+#if defined(STANLI_EMBED_STANC) || defined(STANLI_HAS_TEST_STANC)
 // One gradient of a Stan model that the embedded stanc3 and the full
 // pipeline compile, at the unconstrained point q: on the interpreter, or
 // with the program on generated code. The JIT policy is read when a
@@ -7550,7 +7550,7 @@ void test_m3_shipped_pipeline_parity() {
   }
 }
 
-#ifdef STANLI_EMBED_STANC
+#if defined(STANLI_EMBED_STANC) || defined(STANLI_HAS_TEST_STANC)
 void test_audit_regressions_source() {
   // P1.1: void _lp UDF argument gradient propagates to parameters.
   {
@@ -8337,7 +8337,7 @@ int main() {
       {"ode_callback_erfc", test_ode_callback_erfc},
       {"checked_log1p_log1m", test_checked_log1p_log1m},
       {"runtime_range_dot", test_runtime_range_dot},
-#ifdef STANLI_EMBED_STANC
+#if defined(STANLI_EMBED_STANC) || defined(STANLI_HAS_TEST_STANC)
       {"runtime_range_dot_source", test_runtime_range_dot_source},
       {"svd_single_factors_source", test_svd_single_factors_source},
       {"tuple_return_udf_source", test_tuple_return_udf_source},

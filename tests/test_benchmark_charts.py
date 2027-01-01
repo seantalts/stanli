@@ -254,7 +254,14 @@ class CheckedInLabelTests(unittest.TestCase):
             rows = list(csv.DictReader(stream, delimiter="\t"))
         categories = charts.load_categories()
         charts.speedups(rows, categories)
-        self.assertEqual(sorted(categories), sorted(r["model"] for r in rows))
+        self.assertLessEqual({r["model"] for r in rows}, set(categories))
+        pdb = REPO / "deps" / "posteriordb"
+        if pdb.exists():
+            sys.path.insert(0, str(REPO / "tools"))
+            from corpus_inventory import corpus_cases  # noqa: PLC0415
+            inventory = set(corpus_cases(pdb, "all"))
+            self.assertEqual(sorted(categories), sorted(inventory))
+            self.assertEqual(set(categories.values()) - set(charts.CATEGORIES), set())
 
 
 if __name__ == "__main__":

@@ -28,7 +28,7 @@
 #include <stanli/stanlir_tangent.hpp>
 #include <stanli/stanlir_verify.hpp>
 #include <stanli/threading.hpp>
-#ifdef STANLI_EMBED_STANC
+#if defined(STANLI_EMBED_STANC) || defined(STANLI_HAS_TEST_STANC)
 #include <stanli/stanc_result.hpp>
 #endif
 
@@ -5074,8 +5074,8 @@ void check_issue_1056_sum_slots() {
     return false;
   };
 
-  // --- 1. Matthijs's 4 CJS multistate cases E2E (embedded stanc) ---
-#ifdef STANLI_EMBED_STANC
+  // --- 1. Matthijs's 4 CJS multistate cases E2E (embedded/portable stanc) ---
+#if defined(STANLI_EMBED_STANC) || defined(STANLI_HAS_TEST_STANC)
   {
     auto make_cjs_stan = [](const char* kind) -> std::string {
       std::string sig, init, add, ret, call;

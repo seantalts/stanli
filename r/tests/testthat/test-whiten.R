@@ -1,11 +1,14 @@
 skip_without_whiten <- function() {
   skip_without_runtime()
   skip_if_not_installed("Matrix")
-  ptr <- stanli_model(code = "parameters { real x; } model { x ~ normal(0, 1); }")
-  if (inherits(try(stanli:::parameter_annotations(ptr), silent = TRUE), "try-error")) {
+  # Verify the loaded package exports the whitening annotation hook rather than
+  # swallowing arbitrary runtime errors with a broad try().
+  has_hook <- isTRUE("stanli_r_parameter_annotations" %in% names(getNamespaceInfo("stanli", "nativeRoutines")$dll) ||
+                     exists("parameter_annotations", envir = asNamespace("stanli"), inherits = FALSE))
+  if (!has_hook) {
     if (identical(Sys.getenv("STANLI_REQUIRE_RUNTIME"), "1"))
-      stop("STANLI_REQUIRE_RUNTIME=1 but parameter_annotations() failed")
-    skip("runtime has no Laplace whitening")
+      stop("STANLI_REQUIRE_RUNTIME=1 but parameter_annotations() is missing")
+    skip("loaded stanli package predates parameter_annotations()")
   }
 }
 

@@ -47,6 +47,7 @@
 #include <stanli/structured_check.hpp>
 #include <stanli/unconstrain.hpp>
 #include <stanli/stanlir_fuse_glm.hpp>
+#include <stanli/stanlir_cost_model.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_small_matrix.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
@@ -989,50 +990,27 @@ bool has_unsupported_check_op(const Module& m) {
   return false;
 }
 
-// The legacy graph lowering's estimate of the time that ops take: 0.3 ns
-// per instruction and 0.8 ns per element that a kernel reads or writes.
-constexpr double kNsPerInstruction = 0.3;
-constexpr double kNsPerElement = 0.8;
-// Conservative per-call cost for solver kernels matching WorkWalker::op's
-// element floors (kNsPerElement = 0.8 ns/elem) so serial reduce_sum notices
-// reflect real inner solve work.
-double solver_kernel_work_ns(uint16_t opcode) {
-  switch (opcode) {
-    case OP_ODE:
-    case OP_ODE_ADJOINT:
-    case OP_DAE:
-    case OP_LAPLACE_MARGINAL:
-    case OP_LAPLACE_LATENT_RNG:
-    case OP_LAPLACE_LATENT_SOLVE:
-      return 125000.0 * kNsPerElement;  // 100 us
-    case OP_ALGEBRA_SOLVER:
-      return 62500.0 * kNsPerElement;  // 50 us
-    case OP_QUADRATURE:
-      return 50000.0 * kNsPerElement;  // 40 us
-    default:
-      return 0.0;
-  }
-}
 // Of the ops [begin, end) of `m`, each counted once.
 double ops_work_ns(const Module& m, size_t begin, size_t end) {
   double ns = 0;
   for (size_t k = begin; k < end; ++k) {
     const Op op = m.op(OpId{(uint32_t)k});
     if (op.kind == OpKind::Const || op.kind == OpKind::Yield) continue;
-    ns += kNsPerInstruction;
+    ns += kWorkNsPerInstruction;
     if (op.kind != OpKind::CallKernel || op.aux >= m.sites.size()) continue;
     const KernelSite& site = m.sites[op.aux];
     double elements = (double)site.out_len;
     for (uint8_t j = 0; j < site.n_in && j < site.in_len.size(); ++j)
       elements += (double)site.in_len[j];
-    ns += kNsPerElement * elements + solver_kernel_work_ns(site.opcode);
+    ns += kWorkNsPerElement * elements + solver_kernel_work_ns(site.opcode);
   }
   return ns;
 }
 // Of one run of a program's plain function, loops counted per trip.
 double program_work_ns(const StanLirProgram& p) {
   const WorkEstimate w = estimate_work(*p.module, &p.plain_fn, 1);
-  return kNsPerInstruction * (double)w.ops + kNsPerElement * w.kernel_elements;
+  return kWorkNsPerInstruction * (double)w.ops +
+         kWorkNsPerElement * w.kernel_elements;
 }
 
 // A reduce_sum chunk: f(args...) as a program whose one output is the
@@ -1168,6 +1146,14 @@ Val empty_unsized_val(const mir::UnsizedView& unsized, bool is_int,
 
 template <typename LowererT>
 void unroll_for_scoped(LowererT& L, const Stmt& s, long first, long last) {
+  const int64_t trips = last >= first ? (int64_t)last - first + 1 : 0;
+  ScopeRestore<int64_t> save_prod(L.unroll_trip_product_);
+  if (trips > 0) {
+    if (L.unroll_trip_product_ <= (1 << 20) / trips)
+      L.unroll_trip_product_ *= trips;
+    else
+      L.unroll_trip_product_ = 1 << 20;
+  }
   L.push_scope();
   L.bind(kBreak, known_scalar(0, true), false);
   L.bind(kContinue, known_scalar(0, true), false);
@@ -1970,6 +1956,11 @@ class Lowerer {
   // Whole models: every for loop with known bounds stays rolled except
   // those in unroll_loops_, which a refusal inside their rolled form named.
   bool roll_first_ = false;
+  // Solver callbacks skip run_model_pipeline (and its inner-loop unroller), so
+  // keep large/nested loops rolled under roll_first_ while still unrolling
+  // small constant-bound loops straight-line.
+  bool unroll_small_loops_ = false;
+  int64_t unroll_trip_product_ = 1;
   // The innermost rolled loop with known trips keeps a density call whose
   // integer outcome only the trip knows (runtime_outcome_density).
   bool rolled_outcomes_ = false;
@@ -4044,15 +4035,27 @@ void Lowerer::for_stmt(const Stmt& s) {
   const bool must_unroll =
       roll_first_ && unroll_loops_ && unroll_loops_->count(origin(&s)) != 0;
   const bool roll = roll_first_ && !must_unroll;
-  if (lo.known && hi.known && !roll && !moving_bound) {
+  auto small_callback_unroll = [&](int64_t trips) -> bool {
+    if (!unroll_small_loops_ || exits || trips <= 0 || trips > 16) return false;
+    if (unroll_trip_product_ > 16 / trips) return false;
+    const bool has_inner_loop = contains(s.body, Stmt::For, false) ||
+                                contains(s.body, Stmt::While, false);
+    if (has_inner_loop && trips > 4) return false;
+    return mir_nodes(s) <= 2048 / (unroll_trip_product_ * trips);
+  };
+  if (lo.known && hi.known && !moving_bound) {
     const long first = (long)lo.kv[0], last = (long)hi.kv[0];
-    if (last < first) return;
-    const int64_t trips = (int64_t)last - first + 1;
-    const int64_t most = must_unroll ? kUnrollRetryMax : unroll_max;
-    const int64_t most_exits = must_unroll ? kUnrollMax : kUnrollFlagsMax;
-    if (trips <= most && (!exits || trips <= most_exits)) {
-      unroll_for_scoped(*this, s, first, last);
-      return;
+    if (last < first) {
+      if (!roll || unroll_small_loops_) return;
+    } else {
+      const int64_t trips = (int64_t)last - first + 1;
+      const int64_t most = must_unroll ? kUnrollRetryMax : unroll_max;
+      const int64_t most_exits = must_unroll ? kUnrollMax : kUnrollFlagsMax;
+      if ((!roll && trips <= most && (!exits || trips <= most_exits)) ||
+          (roll && small_callback_unroll(trips))) {
+        unroll_for_scoped(*this, s, first, last);
+        return;
+      }
     }
   }
   // A refusal inside the rolled form that lower_model would answer by
@@ -12769,14 +12772,17 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
     return refused(std::move(pack_err));
   RetryState retry;
   return with_lower_restarts(
-      &retry, /*allow_unroll=*/false, /*allow_version=*/false,
-      [&](vector<const Stmt*>*) -> LowerResult {
-        LowerSession S(&funs, nullptr);
+      &retry, /*allow_unroll=*/true, /*allow_version=*/false,
+      [&](vector<const Stmt*>* int_loops) -> LowerResult {
+        LowerSession S(&funs, int_loops);
         auto& m = S.m;
         Lowerer& L = S.L;
         L.opts.funs = &funs;
         L.opts.higher_order = higher_order;
         L.callback_values_only_ = values_only;
+        L.roll_first_ = true;
+        L.unroll_small_loops_ = true;
+        L.unroll_loops_ = &retry.unroll_loops;
         L.local_shapes = retry.local_shapes;
         L.begin(FunctionRole::Callback);
         Builder& b = L.builder();
@@ -12849,6 +12855,19 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
                  " values for " + to_string(want) + " states");
         }
         b.set_results({L.as_real(*out)});
+        if (has_op(*m, {OpKind::For})) {
+          PassOptions po;
+          po.const_fold = true;
+          po.licm = true;
+          po.store_forward = true;
+          po.unswitch = false;
+          po.cse = false;
+          po.eigen_share = false;
+          po.target_sums = false;
+          po.gp_cov_fusion = false;
+          po.dce = true;
+          run_stanlir_passes(*m, L.fn_, po);
+        }
         // A solver callback keeps CmdStan's order of evaluation: CmdStan's
         // right-hand side is a var function, which contracts nothing.
         auto p = finish_program(m, L.fn_, true, true, false);
@@ -13765,6 +13784,36 @@ bool exact_direct_callback(const StanLirProgram& program, std::string* why) {
               (SumGrouping)op.law == SumGrouping::Pairwise)
             return no("a grouped reduction");
           break;
+        case OpKind::CallKernel: {
+          if (op.sub == (uint16_t)KernelCall::Forward &&
+              op.aux < m.sites.size()) {
+            const KernelSite& site = m.sites[op.aux];
+            const bool static_io = op.n_in == 2 && op.n_out == 1 &&
+                                   !m.type(m.in(op, 0)).is_dyn() &&
+                                   !m.type(m.in(op, 1)).is_dyn() &&
+                                   !m.type(m.out(op, 0)).is_dyn();
+            const bool ok_base = !site.stateful && !site.state_stack &&
+                                 !site.udata && site.scratch_len == 0 &&
+                                 site.variant == 0 && site.n_in == 2 &&
+                                 static_io;
+            if (ok_base && site.idata.size() >= 2 && site.idata[0] > 0 &&
+                site.idata[1] > 0) {
+              const int64_t rows = site.idata[0], cols = site.idata[1];
+              const bool dims_ok =
+                  rows <= std::numeric_limits<int64_t>::max() / cols &&
+                  m.type(m.in(op, 0)).size() == rows * cols &&
+                  m.type(m.in(op, 1)).size() == cols &&
+                  m.type(m.out(op, 0)).size() == rows;
+              const bool ok_matvec = site.opcode == OP_MATVEC &&
+                                     !(site.adjoint_mask & 0x1u) &&
+                                     !m.type(m.in(op, 0)).has(kStaticVar);
+              const bool ok_gemv = site.opcode == OP_GEMM &&
+                                   site.idata.size() >= 3 && site.idata[2] == 1;
+              if (dims_ok && (ok_matvec || ok_gemv)) break;
+            }
+          }
+          return no("op kind " + std::to_string((int)op.kind));
+        }
         default: {
           static constexpr OpKind kOk[] = {
               OpKind::Const,   OpKind::Arg,       OpKind::Copy,

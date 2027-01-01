@@ -47,10 +47,10 @@ There are <!--gen:stdlib_files-->146<!--/gen--> `.stanfunctions` files in total.
 
 | Folder | Files | What is in it |
 | --- | --- | --- |
-| [`scalar/`](scalar/) | 88 | Univariate distributions, one function per file: 27 `_lpdf`, 12 `_lpmf`, 17 `_cdf`, 16 `_lcdf` and 16 `_lccdf`. Examples: `normal_lpdf`, `poisson_log_lpmf`, `weibull_lccdf`, `von_mises_lpdf`. |
-| [`matrix/`](matrix/) | 28 | Distributions over vectors and matrices: `wishart`, `inv_wishart`, `lkj_corr`, `multi_gp`, `multi_student_t` and `multi_normal`, each with its `_cholesky` form, plus `lkj_cov`, `multi_normal_prec`, `multinomial`, `multinomial_logit`, `dirichlet_multinomial` and `dirichlet`; the array forms of `categorical`, `categorical_logit`, `ordered_logistic` and `ordered_probit`; and GP covariance functions (`gp_dot_prod_cov`, `gp_exp_quad_cov`, `gp_exponential_cov`, `gp_matern32_cov`, `gp_matern52_cov`, `gp_periodic_cov`). `multi_normal` and `multi_normal_cholesky` hold only the overloads where `y` or `mu` is an array, `categorical` and `categorical_logit` only those with an array of outcomes, and `ordered_logistic` and `ordered_probit` only those with an array of cutpoint vectors. |
+| [`scalar/`](scalar/) | 96 | Univariate distributions, one function per file: 27 `_lpdf`, 12 `_lpmf`, 20 `_cdf`, 19 `_lcdf` and 18 `_lccdf`. Examples: `normal_lpdf`, `poisson_log_lpmf`, `weibull_lccdf`, `von_mises_lpdf`. |
+| [`matrix/`](matrix/) | 35 | Distributions over vectors and matrices: `wishart`, `inv_wishart`, `lkj_corr`, `multi_gp`, `multi_student_t` and `multi_normal`, each with its `_cholesky` form, plus `lkj_cov`, `multi_normal_prec`, `multinomial`, `multinomial_logit`, `dirichlet_multinomial` and `dirichlet`; the array forms of `categorical`, `categorical_logit`, `ordered_logistic` and `ordered_probit`; and GP covariance functions (`gp_dot_prod_cov`, `gp_exp_quad_cov`, `gp_exponential_cov`, `gp_matern32_cov`, `gp_matern52_cov`, `gp_periodic_cov`). `multi_normal` and `multi_normal_cholesky` hold only the overloads where `y` or `mu` is an array, `categorical` and `categorical_logit` only those with an array of outcomes, and `ordered_logistic` and `ordered_probit` only those with an array of cutpoint vectors. |
 | [`special/`](special/) | 2 | Functions with a hand-written derivative (`@vjp`): `log_inv_logit_diff` and `std_normal_lcdf_scaled`. |
-| [`common/`](common/) | 9 | Shared helpers that the other files call. See below. |
+| [`common/`](common/) | 13 | Shared helpers that the other files call. See below. |
 | [`gen/`](gen/) | 2 | Generated build output (`stdlib_mir.inc`, `stdlib_names.inc`). You can skip it when reading. Do not edit it. |
 
 The files in `common/`:
@@ -66,6 +66,10 @@ The files in `common/`:
 | `log_erfc_dx.stanfunctions` | `log(erfc(x + dx))`, for `skew_normal_lpdf`. |
 | `log_i0_minus_z.stanfunctions` | `log(I_0(z)) - z`, for `von_mises_lpdf` at large `kappa`. |
 | `gp.stanfunctions` | Shared checks and pairwise-distance helpers for the GP covariance kernels in `matrix/`. |
+| `glm_checks.stanfunctions` | Generated shared argument checks for GLM Stan stdlib densities (`tools/stdlib_emit/gen_glm_stdlib.py`). |
+| `exp_mod_normal_erfcx.stanfunctions` | Asymptotic `erfcx(x) = exp(x^2) * erfc(x)` helper for `x >= 20`. |
+| `stop_grad.stanfunctions` | `stop_grad(x)` identity whose `@vjp` returns zero to detach normalizing shifts from AD. |
+| `student_t_std_cdf.stanfunctions` | Standardized Student-t CDF/CCDF helper handling `t == 0` derivatives and large-`nu` asymptotics. |
 
 Some tips on names:
 

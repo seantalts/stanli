@@ -12,6 +12,7 @@
 #include <stanli/stanlir_udf.hpp>
 #include <stanli/stanlir_verify.hpp>
 
+#include <atomic>
 #include <climits>
 
 #include <cmath>
@@ -21,6 +22,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace stanli::ir;
@@ -1834,6 +1836,146 @@ void test_native_jit_calludf_matrix() {
   std::printf("PASS test_native_jit_calludf_matrix\n");
 }
 
+void test_concurrent_shared_program_and_depth_recovery() {
+  // 1. Concurrent 8-runner shared-program test: one immutable Module + one
+  //    compiled JitRunner shared across 8 threads with distinct parameters,
+  //    depths, interrupt schedules, and tight depth limits (zero cross-runner
+  //    pool or adjoint contamination under TSan).
+  {
+    DirectRecModel dm = build_direct_rec(false, true, 0.99);
+    std::shared_ptr<const JitRunner> shared_jit;
+    if (jit_available()) {
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      JitEntries entries;
+      entries.fwd = dm.main_ad.fwd_fn;
+      entries.bwd = dm.main_ad.bwd_fn;
+      entries.plain = dm.main_fn;
+      shared_jit =
+          JitRunner::compile(dm.m, entries, pol, "udf_concurrent_shared");
+      check(shared_jit && shared_jit->compiled(),
+            "concurrent shared_jit compiled");
+    }
+
+    std::atomic<int> thread_fails{0};
+    std::vector<std::thread> threads;
+    threads.reserve(8);
+    for (int tid = 0; tid < 8; ++tid) {
+      threads.emplace_back([&, tid]() {
+        InterpRunner runner(dm.m, dm.main_ad, dm.main_fn);
+        if (shared_jit && shared_jit->compiled() && (tid % 2 == 0))
+          runner.set_jit(shared_jit);
+        auto* pool = static_cast<UdfActivationPool*>(runner.frame().udf_ctx);
+
+        // Threads 0 & 4: trigger an interrupt mid-recursion, then clear and
+        // confirm the same runner recovers with exact value + grad.
+        if (tid == 0 || tid == 4) {
+          static thread_local int ticks = 0;
+          ticks = 0;
+          pool->interrupt_check = +[]() -> bool { return ++ticks > 15; };
+          bool threw_int = false;
+          try {
+            const double p[2] = {120.0, 1.5 + 0.1 * tid};
+            double g[2] = {};
+            (void)runner.gradient(p, 1.0, g);
+          } catch (const std::runtime_error& e) {
+            threw_int =
+                std::string(e.what()).find("interrupted") != std::string::npos;
+          }
+          pool->interrupt_check = nullptr;
+          if (!threw_int) thread_fails.fetch_add(1);
+        }
+
+        // Threads 1 & 5: hit a tight depth_limit, catch, restore, then run.
+        if (tid == 1 || tid == 5) {
+          pool->depth_limit = 20;
+          bool threw_depth = false;
+          try {
+            const double p[2] = {30.0, 0.75 + 0.1 * tid};
+            double g[2] = {};
+            (void)runner.gradient(p, 1.0, g);
+          } catch (const std::runtime_error& e) {
+            threw_depth =
+                std::string(e.what()).find("depth limit") != std::string::npos;
+          }
+          pool->depth_limit = kMaxUdfDepth;
+          if (!threw_depth) thread_fails.fetch_add(1);
+        }
+
+        // All 8 threads run 12 evaluations at distinct depths & parameters.
+        for (int iter = 0; iter < 12; ++iter) {
+          const int depth = 15 + tid * 7 + (iter % 5) * 3;
+          const double x = 0.5 + 0.25 * tid + 0.05 * iter;
+          const double p[2] = {static_cast<double>(depth), x};
+          double g[2] = {};
+          const double lp = runner.gradient(p, 1.0, g);
+          // use_target_add=true adds px at each of the (depth + 1) activations.
+          const double want_lp = static_cast<double>(depth + 1) * x;
+          const double want_dx = static_cast<double>(depth + 1);
+          if (!(std::fabs(lp - want_lp) <=
+                1e-11 * std::max(1.0, std::fabs(want_lp))) ||
+              !(std::fabs(g[1] - want_dx) <=
+                1e-11 * std::max(1.0, std::fabs(want_dx)))) {
+            thread_fails.fetch_add(1);
+          }
+        }
+      });
+    }
+    for (auto& th : threads) th.join();
+    check(thread_fails.load() == 0,
+          "8-thread concurrent shared-program UDF recursion zero failures");
+  }
+
+  // 2. Depth-65 throw -> depth-63 retry -> reverse with non-unit seed on one
+  //    reused runner (both pure interp and forced native JIT).
+  {
+    DirectRecModel dm = build_direct_rec(false, false, 0.99);
+    std::shared_ptr<const JitRunner> jit;
+    if (jit_available()) {
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      JitEntries entries;
+      entries.fwd = dm.main_ad.fwd_fn;
+      entries.bwd = dm.main_ad.bwd_fn;
+      entries.plain = dm.main_fn;
+      jit = JitRunner::compile(dm.m, entries, pol, "udf_depth65_retry");
+      check(jit && jit->compiled(), "depth65 retry JIT compiled");
+    }
+    for (bool use_jit : {false, true}) {
+      if (use_jit && !(jit && jit->compiled())) continue;
+      InterpRunner runner(dm.m, dm.main_ad, dm.main_fn);
+      if (use_jit) runner.set_jit(jit);
+      auto* pool = static_cast<UdfActivationPool*>(runner.frame().udf_ctx);
+      pool->depth_limit = 64;
+      bool threw65 = false;
+      try {
+        const double p65[2] = {65.0, 1.3};
+        (void)runner.forward(p65);
+      } catch (const std::runtime_error& e) {
+        threw65 =
+            std::string(e.what()).find("depth limit") != std::string::npos;
+      }
+      check(threw65, "depth-65 throws recursion depth error at limit 64");
+      check(pool->active_depth == 0 && pool->retained.empty(),
+            "depth-65 unwind leaves pool clean");
+
+      // Retry at depth 63 (64 activations <= limit 64), then reverse with
+      // non-unit seed = 2.75.
+      const double x = 1.3;
+      const double p63[2] = {63.0, x};
+      const double lp = runner.forward(p63);
+      const double seed = 2.75;
+      double g[2] = {};
+      runner.reverse(nullptr, seed, g);
+      const double geom = (1.0 - std::pow(0.99, 64)) / (1.0 - 0.99);
+      check_near(lp, x * geom, 1e-11, "depth-63 retry lp exact");
+      check_near(g[1], seed * geom, 1e-11,
+                 "depth-63 retry non-unit seed reverse grad exact");
+    }
+  }
+  std::printf("PASS test_concurrent_shared_program_and_depth_recovery\n");
+}
+
 int main() {
   test_verifier_negative();
   test_direct_depths_and_jit();
@@ -1845,6 +1987,7 @@ int main() {
   test_r3_read_target_grad();
   test_trampoline_for_trip_preserved();
   test_native_jit_calludf_matrix();
+  test_concurrent_shared_program_and_depth_recovery();
   if (g_fail != 0) {
     std::fprintf(stderr, "FAILED: %d checks\n", g_fail);
     return 1;

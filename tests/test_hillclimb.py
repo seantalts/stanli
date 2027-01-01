@@ -1523,6 +1523,285 @@ class AbBenchCorpusPinCoresTests(unittest.TestCase):
       popen_mock.assert_not_called()
       self.assertEqual(runner.active, set())
 
+  def test_failed_records_are_retried_and_latest_wins(self) -> None:
+    ab = self._load_ab()
+    with tempfile.TemporaryDirectory() as td:
+      results = pathlib.Path(td) / "results.jsonl"
+      cfg = ab.compute_config_hash(
+          {"base": "aaa", "new": "bbb"},
+          {"base": [], "new": []},
+          3,
+          200,
+          250,
+          "benchmark_points",
+          "ccc",
+      )
+      in_hashes = {
+          "m_fail": ab.compute_input_hash("s1", "d1", [[0.1]]),
+          "m_ok": ab.compute_input_hash("s2", "d2", [[0.2]]),
+          "m_retry_ok": ab.compute_input_hash("s3", "d3", [[0.3]]),
+          "m_regressed": ab.compute_input_hash("s4", "d4", [[0.4]]),
+      }
+      rows = [
+          {"model": "m_fail", "status": "failed", "config_hash": cfg, "input_hash": in_hashes["m_fail"]},
+          {"model": "m_ok", "status": "ok", "config_hash": cfg, "input_hash": in_hashes["m_ok"]},
+          {"model": "m_retry_ok", "status": "failed", "config_hash": cfg, "input_hash": in_hashes["m_retry_ok"]},
+          {"model": "m_retry_ok", "status": "ok", "config_hash": cfg, "input_hash": in_hashes["m_retry_ok"]},
+          {"model": "m_regressed", "status": "ok", "config_hash": cfg, "input_hash": in_hashes["m_regressed"]},
+          {"model": "m_regressed", "status": "failed", "config_hash": cfg, "input_hash": in_hashes["m_regressed"]},
+      ]
+      results.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+      self.assertEqual(ab.load_done_models(results, cfg, in_hashes), {"m_ok", "m_retry_ok"})
+      self.assertEqual(ab.load_done_models(results), {"m_ok", "m_retry_ok"})
+
+  def test_changed_config_or_input_hash_invalidates_reuse(self) -> None:
+    ab = self._load_ab()
+    with tempfile.TemporaryDirectory() as td:
+      results = pathlib.Path(td) / "results.jsonl"
+      cfg1 = ab.compute_config_hash(
+          {"base": "aaa", "new": "bbb"},
+          {"base": [], "new": []},
+          3,
+          200,
+          250,
+          "benchmark_points",
+          "ccc",
+      )
+      cfg2 = ab.compute_config_hash(
+          {"base": "aaa", "new": "ddd"},
+          {"base": [], "new": []},
+          3,
+          200,
+          250,
+          "benchmark_points",
+          "ccc",
+      )
+      in1 = ab.compute_input_hash("s1", "d1", [[0.1]])
+      in2 = ab.compute_input_hash("s1", "d1", [[0.2]])
+      results.write_text(
+          json.dumps({
+              "model": "m1",
+              "status": "ok",
+              "config_hash": cfg1,
+              "input_hash": in1,
+          })
+          + "\n"
+      )
+      self.assertEqual(ab.load_done_models(results, cfg1, {"m1": in1}), {"m1"})
+      self.assertEqual(ab.load_done_models(results, cfg2, {"m1": in1}), set())
+      self.assertEqual(ab.load_done_models(results, cfg1, {"m1": in2}), set())
+      self.assertEqual(ab.load_done_models(results, cfg1, {}), set())
+
+  def test_summarize_timing_points_aggregates_finite_only(self) -> None:
+    ab = self._load_ab()
+    timing = {
+        "points": [
+            {"point": 0, "finite": False},
+            {"point": 1, "finite": True, "elapsed_ns": 1000, "iterations": 10, "values": [1.5, 2.5]},
+            {"point": 2, "finite": True, "elapsed_ns": 3000, "iterations": 30, "values": [3.5, 4.5]},
+        ]
+    }
+    ns, vals, finite_ids, dropped_ids = ab.summarize_timing_points(timing)
+    self.assertAlmostEqual(ns, 100.0)
+    self.assertEqual(vals, [1.5, 2.5])
+    self.assertEqual(finite_ids, (1, 2))
+    self.assertEqual(dropped_ids, (0,))
+    with self.assertRaises(ValueError):
+      ab.summarize_timing_points({"points": [{"point": 0, "finite": False}]})
+
+  def test_config_hash_tracks_pin_load_compiler_and_env(self) -> None:
+    ab = self._load_ab()
+    base = ab.compute_config_hash(
+        {"a": "1"}, {"a": []}, 3, 200, 250, "benchmark_points", "p",
+        pin_cores=[0, 2], load_limit=2.5, compiler_sha256="c1", env_vars={"STANLI_FOO": "1"},
+    )
+    self.assertNotEqual(
+        base,
+        ab.compute_config_hash(
+            {"a": "1"}, {"a": []}, 3, 200, 250, "benchmark_points", "p",
+            pin_cores=[1, 3], load_limit=2.5, compiler_sha256="c1", env_vars={"STANLI_FOO": "1"},
+        ),
+    )
+    self.assertNotEqual(
+        base,
+        ab.compute_config_hash(
+            {"a": "1"}, {"a": []}, 3, 200, 250, "benchmark_points", "p",
+            pin_cores=[0, 2], load_limit=4.0, compiler_sha256="c1", env_vars={"STANLI_FOO": "1"},
+        ),
+    )
+    self.assertNotEqual(
+        base,
+        ab.compute_config_hash(
+            {"a": "1"}, {"a": []}, 3, 200, 250, "benchmark_points", "p",
+            pin_cores=[0, 2], load_limit=2.5, compiler_sha256="c2", env_vars={"STANLI_FOO": "1"},
+        ),
+    )
+    self.assertNotEqual(
+        base,
+        ab.compute_config_hash(
+            {"a": "1"}, {"a": []}, 3, 200, 250, "benchmark_points", "p",
+            pin_cores=[0, 2], load_limit=2.5, compiler_sha256="c1", env_vars={"STANLI_FOO": "2"},
+        ),
+    )
+
+  def test_truncated_trailing_jsonl_warned_and_interior_raises(self) -> None:
+    ab = self._load_ab()
+    with tempfile.TemporaryDirectory() as td:
+      results = pathlib.Path(td) / "results.jsonl"
+      for suffix in ('{"model": "m2", "sta\n', '{"model": "m2", "sta'):
+        results.write_text('{"model": "m1", "status": "ok"}\n' + suffix)
+        self.assertEqual(ab.load_latest_records(results), {"m1": {"model": "m1", "status": "ok"}})
+        # Subsequent append must stay valid JSONL and reload cleanly.
+        ab.append_result(results, {"model": "m2", "status": "ok"})
+        self.assertEqual(
+            ab.load_latest_records(results),
+            {"m1": {"model": "m1", "status": "ok"}, "m2": {"model": "m2", "status": "ok"}},
+        )
+      results.write_text('{"model": "m1", "status": "ok"}\n{bad}\n{"model": "m2", "status": "ok"}\n')
+      with self.assertRaisesRegex(ValueError, r"results\.jsonl:2: corrupt JSONL"):
+        ab.load_latest_records(results)
+
+  def test_ab_bench_rejects_unknown_models_and_nonpositive_rounds(self) -> None:
+    ab = self._load_ab()
+    with tempfile.TemporaryDirectory() as td:
+      root = pathlib.Path(td)
+      base_bin = root / "base"
+      new_bin = root / "new"
+      base_bin.write_bytes(b"base")
+      new_bin.write_bytes(b"new")
+      models_f = root / "models.txt"
+      models_f.write_text("known\nmissing_model\n")
+      out_dir = root / "out"
+      argv_rounds = [
+          "ab_bench_corpus.py", str(root), str(out_dir),
+          "--arm", f"base={base_bin}", "--arm", f"new={new_bin}",
+          "--synthetic", "--rounds", "0",
+      ]
+      with mock.patch.object(sys, "argv", argv_rounds):
+        with self.assertRaisesRegex(SystemExit, "--rounds must be >= 1"):
+          ab.main()
+      argv_unknown = [
+          "ab_bench_corpus.py", str(root), str(out_dir),
+          "--arm", f"base={base_bin}", "--arm", f"new={new_bin}",
+          "--synthetic", "--models", str(models_f), "--rounds", "1",
+      ]
+      with mock.patch.object(sys, "argv", argv_unknown), mock.patch.object(
+          ab, "corpus_cases", return_value={"known": mock.Mock()}
+      ):
+        with self.assertRaisesRegex(SystemExit, "missing_model"):
+          ab.main()
+
+  def test_run_model_record_rejects_mismatched_finite_points(self) -> None:
+    ab = self._load_ab()
+    with tempfile.TemporaryDirectory() as td:
+      root = pathlib.Path(td)
+      src = root / "m.stan"
+      data_src = root / "m.json"
+      src.write_text("parameters { real x; } model { x ~ normal(0, 1); }")
+      data_src.write_text("{}")
+      work = root / "work"
+      work.mkdir()
+      results = root / "results.jsonl"
+
+      class FakeRunner:
+        def __init__(self):
+          self.calls = 0
+
+        def require(self, phase, cmd, timeout):
+          return {"phase": phase}
+
+        def text(self, event):
+          if event["phase"].endswith("/base"):
+            return json.dumps({
+                "points": [
+                    {"point": 0, "finite": True, "elapsed_ns": 1000, "iterations": 10, "values": [1.0]},
+                    {"point": 1, "finite": True, "elapsed_ns": 1000, "iterations": 10, "values": [2.0]},
+                ]
+            })
+          return json.dumps({
+              "points": [
+                  {"point": 0, "finite": True, "elapsed_ns": 1000, "iterations": 10, "values": [1.0]},
+                  {"point": 1, "finite": False},
+              ]
+          })
+
+      fake_case = mock.Mock(source=src)
+      with mock.patch("ab_bench_corpus.materialize_data", return_value=data_src), mock.patch(
+          "ab_bench_corpus.parse_timing",
+          side_effect=lambda txt, *a: json.loads(txt),
+      ), mock.patch("ab_bench_corpus.os.getloadavg", return_value=(0.5, 0.5, 0.5)):
+        rec = ab.run_model_record(
+            index=0,
+            total=1,
+            name="m1",
+            case=fake_case,
+            names=["base", "new"],
+            binaries={"base": root / "base", "new": root / "new"},
+            arm_env={"base": [], "new": []},
+            rounds=1,
+            warmup_ms=10,
+            measure_ms=10,
+            timeout=10,
+            load_limit=3.0,
+            runner=FakeRunner(),
+            work=work,
+            results=results,
+            pauses=[],
+            points_data=[[0.1], [0.2]],
+            point_source="reference_run",
+        )
+      self.assertEqual(rec["status"], "failed")
+      self.assertIn("finite point set mismatch", rec["note"])
+
+  def test_ab_bench_main_exits_nonzero_when_any_model_fails(self) -> None:
+    ab = self._load_ab()
+    with tempfile.TemporaryDirectory() as td:
+      root = pathlib.Path(td)
+      base_bin = root / "base"
+      new_bin = root / "new"
+      base_bin.write_bytes(b"base")
+      new_bin.write_bytes(b"new")
+      src = root / "m.stan"
+      data = root / "m.json"
+      src.write_text("parameters { real x; } model { x ~ normal(0, 1); }")
+      data.write_text("{}")
+      out_dir = root / "out"
+      fake_case = mock.Mock(source=src)
+
+      def fake_run(**kwargs):
+        rec = {
+            "model": kwargs["name"],
+            "status": "failed",
+            "note": "boom",
+            "config_hash": kwargs["config_hash"],
+            "input_hash": kwargs["input_hash"],
+        }
+        ab.append_result(kwargs["results"], rec)
+        return rec
+
+      argv = [
+          "ab_bench_corpus.py",
+          str(root),
+          str(out_dir),
+          "--arm",
+          f"base={base_bin}",
+          "--arm",
+          f"new={new_bin}",
+          "--synthetic",
+          "--rounds",
+          "1",
+      ]
+      with mock.patch.object(sys, "argv", argv), mock.patch.object(
+          ab, "corpus_cases", return_value={"m_bad": fake_case}
+      ), mock.patch.object(
+          ab, "materialize_data", return_value=data
+      ), mock.patch.object(
+          ab, "run_model_record", side_effect=fake_run
+      ):
+        with self.assertRaises(SystemExit) as ctx:
+          ab.main()
+      self.assertEqual(ctx.exception.code, 1)
+
 
 if __name__ == "__main__":
   unittest.main()

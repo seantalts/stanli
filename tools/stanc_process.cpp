@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -26,10 +27,12 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <spawn.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+extern char** environ;
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
@@ -237,6 +240,53 @@ bool read_fd(int fd, std::string& out) {
   }
 }
 
+struct ScopedFd {
+  int fd = -1;
+  ScopedFd() = default;
+  explicit ScopedFd(int value) : fd(value) {}
+  ScopedFd(const ScopedFd&) = delete;
+  ScopedFd& operator=(const ScopedFd&) = delete;
+  ~ScopedFd() { reset(); }
+  void reset(int value = -1) {
+    if (fd >= 0) close(fd);
+    fd = value;
+  }
+};
+
+void make_cloexec_pipe(ScopedFd& read_end, ScopedFd& write_end) {
+  int fds[2] = {-1, -1};
+#if defined(__linux__)
+  if (pipe2(fds, O_CLOEXEC) != 0)
+    throw std::runtime_error(std::string("pipe2 failed: ") +
+                             std::strerror(errno));
+  read_end.reset(fds[0]);
+  write_end.reset(fds[1]);
+#else
+  if (pipe(fds) != 0)
+    throw std::runtime_error(std::string("pipe failed: ") +
+                             std::strerror(errno));
+  read_end.reset(fds[0]);
+  write_end.reset(fds[1]);
+  for (int fd : {read_end.fd, write_end.fd}) {
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) == -1)
+      throw std::runtime_error(std::string("fcntl(F_SETFD) failed: ") +
+                               std::strerror(errno));
+  }
+#endif
+}
+
+// Keep pipe descriptors strictly above STDERR_FILENO so adddup2/addclose in
+// posix_spawn can never collide with or close stdin/stdout/stderr even when a
+// caller closed fds 0..2.
+void move_above_stdio(ScopedFd& slot) {
+  if (slot.fd > STDERR_FILENO) return;
+  const int moved = fcntl(slot.fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+  if (moved == -1)
+    throw std::runtime_error(std::string("fcntl(F_DUPFD_CLOEXEC) failed: ") +
+                             std::strerror(errno));
+  slot.reset(moved);
+}
+
 ProcessResult run_process_posix(const std::string& exe,
                                 const std::vector<std::string>& args) {
   std::vector<char*> argv;
@@ -244,51 +294,80 @@ ProcessResult run_process_posix(const std::string& exe,
   for (const auto& arg : args) argv.push_back(const_cast<char*>(arg.c_str()));
   argv.push_back(nullptr);
 
-  int descriptors[2];
-  if (pipe(descriptors) != 0)
-    throw std::runtime_error(std::string("pipe failed: ") +
-                             std::strerror(errno));
-  int error_descriptors[2];
-  if (pipe(error_descriptors) != 0) {
-    const int error = errno;
-    close(descriptors[0]);
-    close(descriptors[1]);
-    throw std::runtime_error(std::string("pipe failed: ") +
-                             std::strerror(error));
+  ScopedFd out_read;
+  ScopedFd out_write;
+  ScopedFd err_read;
+  ScopedFd err_write;
+  pid_t child = 0;
+  int spawn_err = 0;
+
+  // Serialize pipe creation, CLOEXEC marking, and posix_spawn so concurrent
+  // spawns on platforms without pipe2() cannot inherit a transiently
+  // non-CLOEXEC pipe descriptor.
+  {
+    static std::mutex spawn_mu;
+    std::lock_guard<std::mutex> lock(spawn_mu);
+
+    make_cloexec_pipe(out_read, out_write);
+    make_cloexec_pipe(err_read, err_write);
+    move_above_stdio(out_read);
+    move_above_stdio(out_write);
+    move_above_stdio(err_read);
+    move_above_stdio(err_write);
+
+    posix_spawn_file_actions_t actions;
+    if (const int err = posix_spawn_file_actions_init(&actions); err != 0)
+      throw std::runtime_error(
+          std::string("posix_spawn_file_actions_init failed: ") +
+          std::strerror(err));
+    struct ActionsGuard {
+      posix_spawn_file_actions_t* actions;
+      ~ActionsGuard() { posix_spawn_file_actions_destroy(actions); }
+    } actions_guard{&actions};
+
+    auto add_action = [&](int rc) {
+      if (rc != 0)
+        throw std::runtime_error(
+            std::string("posix_spawn_file_actions failed: ") +
+            std::strerror(rc));
+    };
+    // posix_spawn_file_actions_adddup2 clears FD_CLOEXEC on STDOUT/STDERR in
+    // the child while avoiding fork() (unsafe with JIT W^X / ASan / threads).
+    add_action(posix_spawn_file_actions_adddup2(&actions, out_write.fd,
+                                                STDOUT_FILENO));
+    add_action(posix_spawn_file_actions_adddup2(&actions, err_write.fd,
+                                                STDERR_FILENO));
+    add_action(posix_spawn_file_actions_addclose(&actions, out_read.fd));
+    add_action(posix_spawn_file_actions_addclose(&actions, out_write.fd));
+    add_action(posix_spawn_file_actions_addclose(&actions, err_read.fd));
+    add_action(posix_spawn_file_actions_addclose(&actions, err_write.fd));
+
+    spawn_err = posix_spawn(&child, exe.c_str(), &actions, nullptr, argv.data(),
+                            environ);
   }
 
-  const pid_t child = fork();
-  if (child == -1) {
-    const int error = errno;
-    close(descriptors[0]);
-    close(descriptors[1]);
-    close(error_descriptors[0]);
-    close(error_descriptors[1]);
-    throw std::runtime_error(std::string("fork failed: ") +
-                             std::strerror(error));
-  }
-  if (child == 0) {
-    close(descriptors[0]);
-    if (dup2(descriptors[1], STDOUT_FILENO) == -1) _exit(127);
-    close(descriptors[1]);
-    close(error_descriptors[0]);
-    if (dup2(error_descriptors[1], STDERR_FILENO) == -1) _exit(127);
-    close(error_descriptors[1]);
-    execv(exe.c_str(), argv.data());
-    _exit(127);
+  if (spawn_err != 0) {
+    if (spawn_err == ENOENT || spawn_err == EACCES || spawn_err == ENOTDIR ||
+        spawn_err == ENOEXEC) {
+      ProcessResult failed;
+      failed.status = 127;
+      return failed;
+    }
+    throw std::runtime_error(std::string("posix_spawn failed: ") +
+                             std::strerror(spawn_err));
   }
 
-  close(descriptors[1]);
-  close(error_descriptors[1]);
+  out_write.reset();
+  err_write.reset();
   // The compiler can fill either pipe, so stderr drains on its own thread.
   ProcessResult result;
   std::string error_text;
-  std::thread error_reader([&] { read_fd(error_descriptors[0], error_text); });
-  const bool read_ok = read_fd(descriptors[0], result.out);
+  std::thread error_reader([&] { read_fd(err_read.fd, error_text); });
+  const bool read_ok = read_fd(out_read.fd, result.out);
   const int read_error = errno;
-  close(descriptors[0]);
+  out_read.reset();
   error_reader.join();
-  close(error_descriptors[0]);
+  err_read.reset();
   result.err = std::move(error_text);
   int status = 0;
   while (waitpid(child, &status, 0) == -1) {

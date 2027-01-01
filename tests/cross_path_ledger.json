@@ -4,7 +4,7 @@
     "quantity": "grad[5]",
     "pair": "default/no_ode_direct_rk",
     "bound_ulp": -1,
-    "cause": "OPEN BUG, not yet root-caused -- see default/no_island on this same fixture and quantity for the full account.",
+    "cause": "OPEN BUG, not yet root-caused under Windows x86-64 developer-switch default/no_ode_direct_rk comparison; bitwise on Linux (glibc) and macOS (Apple libm).",
     "since": "2026-09-03",
     "platform": "windows-x86_64"
   },
@@ -13,7 +13,7 @@
     "quantity": "grad[4]",
     "pair": "default/no_ode_direct_rk",
     "bound_ulp": -1,
-    "cause": "OPEN BUG, not yet root-caused -- see higher_order_all_contexts default/no_island for the fuller account of the still-open issue this fixture's grad[4] was also riding the now-fixed reentrancy bug alongside. Only observed once post-fix, at 101 ULP; downgraded from a numeric bound to OPEN BUG because that single observation is not enough evidence to trust as stable, given the same fixture's default/island_always pair (also below) showed 1 ULP once. Bitwise on Linux (glibc) and macOS (Apple libm).",
+    "cause": "OPEN BUG, not yet root-caused under Windows x86-64 developer-switch default/no_ode_direct_rk comparison (observed once at 101 ULP post-fix; kept open until revalidated with Windows developer switches enabled). Bitwise on Linux (glibc) and macOS (Apple libm).",
     "since": "2026-09-03",
     "platform": "windows-x86_64"
   }

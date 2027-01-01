@@ -26,7 +26,7 @@
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_verify.hpp>
 #include "../runtime/src/stanlir_passes_internal.hpp"
-#ifdef STANLI_EMBED_STANC
+#if defined(STANLI_EMBED_STANC) || defined(STANLI_HAS_TEST_STANC)
 #include <stanli/compile.hpp>
 #include <stanli/data.hpp>
 #include <stanli/stanc_result.hpp>

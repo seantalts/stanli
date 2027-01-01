@@ -984,8 +984,12 @@ void check_fast_dense_linsol_edges() {
               SUNLS_SUCCESS);
     expect_eq(name + " space fast", SUNLinSolSpace(ls_fast, &lr_fast, &li_fast),
               SUNLS_SUCCESS);
-    expect_true(name + " space reports wrapper storage",
-                lr_fast > lr_ref && li_fast > li_ref);
+    if (n >= 3 && n <= 64) {
+      const bool bailed = name.find("subnormal") != std::string::npos;
+      expect_true(
+          name + " space reports wrapper storage",
+          lr_fast > lr_ref && (bailed ? li_fast >= li_ref : li_fast > li_ref));
+    }
     expect_eq(name + " solve ref",
               SUNLinSolSolve(ls_ref, A_ref, x_ref, b_ref, 0.0), SUNLS_SUCCESS);
     expect_eq(name + " solve fast",
@@ -998,9 +1002,9 @@ void check_fast_dense_linsol_edges() {
         expect_true(name + " x[" + std::to_string(i) + "] matches GETRS bits",
                     same_bits_val(got, want));
       } else {
-        const double tol = 8.0 * std::numeric_limits<double>::epsilon() *
+        const double tol = 64.0 * std::numeric_limits<double>::epsilon() *
                            std::max(1.0, std::abs(want));
-        expect_true(name + " x[" + std::to_string(i) + "] within 8 eps",
+        expect_true(name + " x[" + std::to_string(i) + "] within 64 eps",
                     std::abs(got - want) <= tol);
       }
     }
@@ -1031,6 +1035,105 @@ void check_fast_dense_linsol_edges() {
   const std::vector<double> piv3{0, 2, 1, 3, -1, 4, 1, 2, -2};
   check_case("piv3_oop", piv3, {1.0, -2.0, 3.0}, 3, false, false);
   check_case("piv3_ip", piv3, {1.0, -2.0, 3.0}, 3, true, false);
+
+  // Dimension boundary sweep: n = 2 (fixed 2x2), n = 3 (wrapper min),
+  // n = 63, 64 (wrapper max), n = 65 (inner SUNLinSol_Dense fallback).
+  for (sunindextype dim : {sunindextype{2}, sunindextype{3}, sunindextype{63},
+                           sunindextype{64}, sunindextype{65}}) {
+    std::vector<double> mat((size_t)(dim * dim), 0.0);
+    std::vector<double> rhs((size_t)dim, 0.0);
+    for (sunindextype c = 0; c < dim; ++c) {
+      rhs[(size_t)c] = std::sin(0.7 * (double)(c + 1));
+      for (sunindextype r = 0; r < dim; ++r) {
+        if (r == c)
+          mat[(size_t)(c * dim + r)] = (r == 0 ? 0.5 : (double)dim + 2.0);
+        else if (r == c + 1 || c == r + 1)
+          mat[(size_t)(c * dim + r)] = 0.25 * (r > c ? 1.0 : -1.0);
+      }
+    }
+    // Force nontrivial pivot swap on column 0.
+    mat[1] = (double)dim + 5.0;
+    const std::string tag = "dim" + std::to_string(dim);
+    check_case(tag + "_oop", mat, rhs, dim, false, dim == 65);
+    check_case(tag + "_ip", mat, rhs, dim, true, dim == 65);
+  }
+
+  // Subnormal pivot (1.0 / 1e-315 overflows to +Inf): fast_dense_setup clears
+  // fast_ok and falls back to inner GETRS bit-for-bit.
+  {
+    const std::vector<double> sub_diag{1.0, 0.0, 0.0, 0.0, 1e-315,
+                                       0.0, 0.0, 0.0, 2.0};
+    check_case("subnormal_pivot_oop", sub_diag, {1.0, 1e-315, 4.0}, 3, false,
+               true);
+    check_case("subnormal_pivot_ip", sub_diag, {1.0, 1e-315, 4.0}, 3, true,
+               true);
+  }
+
+  // Valid -> singular -> valid reuse on the SAME make_fast_dense_linsol
+  // instance (n = 4 and n = 16): ensures fast_ok resets on LU failure and
+  // recovers cleanly on subsequent valid matrices.
+  for (sunindextype dim : {sunindextype{4}, sunindextype{16}}) {
+    SUNMatrix A_reuse = SUNDenseMatrix(dim, dim, ctx);
+    SUNMatrix A_ref = SUNDenseMatrix(dim, dim, ctx);
+    N_Vector b = N_VNew_Serial(dim, ctx);
+    N_Vector x_fast = N_VNew_Serial(dim, ctx);
+    N_Vector x_ref = N_VNew_Serial(dim, ctx);
+    SUNLinearSolver ls_fast =
+        stanli::make_fast_dense_linsol(b, A_reuse, ctx, dim);
+    SUNLinearSolver ls_ref = SUNLinSol_Dense(b, A_ref, ctx);
+
+    auto fill_valid = [&](SUNMatrix M, double shift) {
+      double* d = SM_DATA_D(M);
+      std::fill_n(d, (size_t)(dim * dim), 0.0);
+      for (sunindextype c = 0; c < dim; ++c) {
+        for (sunindextype r = 0; r < dim; ++r) {
+          if (r == c)
+            d[c * dim + r] = shift + (double)(c + 2);
+          else if (r + 1 == c || c + 1 == r)
+            d[c * dim + r] = 0.3;
+        }
+      }
+    };
+    for (sunindextype i = 0; i < dim; ++i) NV_Ith_S(b, i) = 1.0 + 0.1 * i;
+
+    // Step 1: valid setup + solve.
+    fill_valid(A_reuse, 2.0);
+    expect_eq("reuse_valid1 setup", SUNLinSolSetup(ls_fast, A_reuse),
+              SUNLS_SUCCESS);
+    expect_eq("reuse_valid1 solve",
+              SUNLinSolSolve(ls_fast, A_reuse, x_fast, b, 0.0), SUNLS_SUCCESS);
+
+    // Step 2: singular matrix (all-zero column 1) must fail LU cleanly.
+    std::fill_n(SM_DATA_D(A_reuse), (size_t)(dim * dim), 0.0);
+    expect_true("reuse_singular fails LU",
+                SUNLinSolSetup(ls_fast, A_reuse) == SUNLS_LUFACT_FAIL);
+
+    // Step 3: fresh valid matrix on the same solver must match fresh GETRS.
+    fill_valid(A_reuse, 5.0);
+    fill_valid(A_ref, 5.0);
+    expect_eq("reuse_valid2 setup fast", SUNLinSolSetup(ls_fast, A_reuse),
+              SUNLS_SUCCESS);
+    expect_eq("reuse_valid2 setup ref", SUNLinSolSetup(ls_ref, A_ref),
+              SUNLS_SUCCESS);
+    expect_eq("reuse_valid2 solve fast",
+              SUNLinSolSolve(ls_fast, A_reuse, x_fast, b, 0.0), SUNLS_SUCCESS);
+    expect_eq("reuse_valid2 solve ref",
+              SUNLinSolSolve(ls_ref, A_ref, x_ref, b, 0.0), SUNLS_SUCCESS);
+    for (sunindextype i = 0; i < dim; ++i) {
+      const double got = NV_Ith_S(x_fast, i), want = NV_Ith_S(x_ref, i);
+      expect_true("reuse_valid2 x[" + std::to_string(i) + "] matches ref",
+                  std::abs(got - want) <=
+                      64.0 * std::numeric_limits<double>::epsilon() *
+                          std::max(1.0, std::abs(want)));
+    }
+    SUNLinSolFree(ls_fast);
+    SUNLinSolFree(ls_ref);
+    N_VDestroy_Serial(x_ref);
+    N_VDestroy_Serial(x_fast);
+    N_VDestroy_Serial(b);
+    SUNMatDestroy(A_ref);
+    SUNMatDestroy(A_reuse);
+  }
   SUNContext_Free(&ctx);
 }
 

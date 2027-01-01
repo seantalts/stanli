@@ -953,6 +953,46 @@ void check_digamma_and_specials() {
               same_bits(inv_Phi_unchecked_scalar(1.0), kInf));
   expect_true("inv_Phi(0.5) == 0",
               same_bits(inv_Phi_unchecked_scalar(0.5), 0.0));
+
+  // inv_Phi_pullback_scalar: extreme-tail split-exponent accuracy & guards.
+  {
+    const double p_tiny = 1e-310;
+    const double y_tiny = inv_Phi_unchecked_scalar(p_tiny);
+    expect_true("inv_Phi(1e-310) finite", std::isfinite(y_tiny));
+    const double pdf_tiny = kPhiInvSqrtTwoPi * std::exp(-0.5 * y_tiny * y_tiny);
+    const double want_tiny = p_tiny / pdf_tiny;
+    const double got_tiny = inv_Phi_pullback_scalar(y_tiny, p_tiny);
+    const double rel_tiny =
+        std::fabs(got_tiny - want_tiny) / std::max(1.0, std::fabs(want_tiny));
+    expect_true("inv_Phi_pullback(1e-310, 1e-310) finite and accurate",
+                std::isfinite(got_tiny) && rel_tiny < 1e-12);
+    expect_true("inv_Phi_pullback(1e-310, 0.0) == 0.0 without NaN",
+                same_bits(inv_Phi_pullback_scalar(y_tiny, 0.0), 0.0));
+
+    // Below kInvPhiTinyMin (8e-311): inv_Phi clamps to -inf; pullback follows
+    // IEEE-754 sign / NaN rules matching Stan Math.
+    for (double p_under : {0.0, 1e-311, 5e-311, std::nextafter(8e-311, 0.0)}) {
+      const double y_under = inv_Phi_unchecked_scalar(p_under);
+      expect_true("inv_Phi(< 8e-311) == -inf", same_bits(y_under, -kInf));
+      expect_true("inv_Phi_pullback(-inf, +1) == +inf",
+                  same_bits(inv_Phi_pullback_scalar(y_under, 1.0), kInf));
+      expect_true("inv_Phi_pullback(-inf, -1) == -inf",
+                  same_bits(inv_Phi_pullback_scalar(y_under, -1.0), -kInf));
+      expect_true("inv_Phi_pullback(-inf, 0) is NaN",
+                  std::isnan(inv_Phi_pullback_scalar(y_under, 0.0)));
+    }
+    // Upper mirror boundary p = 1.0 -> +inf, nextafter(1.0, 0.0) -> finite.
+    expect_true(
+        "inv_Phi_pullback(+inf, +1) == +inf",
+        same_bits(inv_Phi_pullback_scalar(inv_Phi_unchecked_scalar(1.0), 1.0),
+                  kInf));
+    const double y_hi = inv_Phi_unchecked_scalar(std::nextafter(1.0, 0.0));
+    const double pb_hi = inv_Phi_pullback_scalar(y_hi, 1.0);
+    const double want_hi = kSqrtTwoPi * std::exp(0.5 * y_hi * y_hi);
+    expect_true("inv_Phi_pullback(nextafter(1,0), 1) accurate",
+                std::isfinite(y_hi) && std::isfinite(pb_hi) &&
+                    std::fabs(pb_hi - want_hi) <= 1e-12 * want_hi);
+  }
 }
 
 void check_block_libm_and_pow() {
@@ -2501,7 +2541,9 @@ void check_tanh_slope_saturation_tails() {
 
 void check_block_lbeta_regimes() {
   int bad = 0;
-  for (int n : {16, 24, 32, 35, 40, 64}) {
+  // Cover 7/8/9 packing boundary, small/medium lengths, scattered big/small
+  // positions, and overlapping input/output buffers.
+  for (int n : {1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 24, 32, 35, 40, 64}) {
     std::vector<double> a(n), b(n), out(n);
     auto verify = [&](const char* tag) {
       block_lbeta(a.data(), b.data(), out.data(), n);
@@ -2517,6 +2559,29 @@ void check_block_lbeta_regimes() {
           bad += (ulps(out[i], want) > 2);
         }
       }
+      // Verify overlapping in-place (out==a, out==b) and shifted overlaps
+      // agree bitwise with out-of-place block_lbeta.
+      std::vector<double> ipa = a;
+      block_lbeta(ipa.data(), b.data(), ipa.data(), n);
+      std::vector<double> ipb = b;
+      block_lbeta(a.data(), ipb.data(), ipb.data(), n);
+      for (int i = 0; i < n; ++i) {
+        bad += !same_bits(ipa[i], out[i]) && !both_nan(ipa[i], out[i]);
+        bad += !same_bits(ipb[i], out[i]) && !both_nan(ipb[i], out[i]);
+      }
+      if (n >= 7) {
+        std::vector<double> buf(static_cast<size_t>(n + 6), 0.0);
+        std::copy(a.begin(), a.end(), buf.begin());
+        block_lbeta(buf.data(), b.data(), buf.data() + 3, n);
+        for (int i = 0; i < n; ++i)
+          bad += !same_bits(buf[static_cast<size_t>(3 + i)], out[i]) &&
+                 !both_nan(buf[static_cast<size_t>(3 + i)], out[i]);
+        std::copy(a.begin(), a.end(), buf.begin() + 3);
+        block_lbeta(buf.data() + 3, b.data(), buf.data(), n);
+        for (int i = 0; i < n; ++i)
+          bad += !same_bits(buf[static_cast<size_t>(i)], out[i]) &&
+                 !both_nan(buf[static_cast<size_t>(i)], out[i]);
+      }
       (void)tag;
     };
     for (int i = 0; i < n; ++i) {
@@ -2526,16 +2591,25 @@ void check_block_lbeta_regimes() {
     verify("all_small");
     a[n - 1] = 25.0;
     b[n - 1] = 30.0;
-    verify("mix_1big");
+    verify("mix_1big_last");
+    // Scattered big entries (first, middle, packing boundary 7/8).
+    for (int i = 0; i < n; ++i) {
+      const bool big = (i == 0 || i == 3 || i == 7 || i == 8 || i == n - 1);
+      a[i] = big ? (15.0 + 0.7 * i) : (1.3 + 0.1 * (i % 5));
+      b[i] = big ? (22.0 + 0.4 * i) : (2.1 + 0.15 * (i % 5));
+    }
+    verify("mix_scattered");
     for (int i = 0; i < n; ++i) {
       a[i] = (i % 2 == 0) ? 2.5 : 18.0;
       b[i] = (i % 2 == 0) ? 3.0 : 25.0;
     }
     verify("mix_half");
-    a[0] = -1.0;
-    a[1] = 1e308;
-    b[1] = 1e308;
-    verify("mix_neg_ovf");
+    if (n >= 2) {
+      a[0] = -1.0;
+      a[1] = 1e308;
+      b[1] = 1e308;
+      verify("mix_neg_ovf");
+    }
     for (int i = 0; i < n; ++i) {
       a[i] = 12.0 + 0.5 * i;
       b[i] = 15.0 + 0.3 * i;

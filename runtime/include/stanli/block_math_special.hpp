@@ -536,6 +536,19 @@ inline double inv_Phi_unchecked_scalar(double p) noexcept {
   return q < 0.0 ? -sign * val : sign * val;
 }
 
+// Split-exponent derivative of inv_Phi(p) at y = inv_Phi(p) scaled by d:
+//   d * sqrt(2*pi) * exp(0.5 * y^2) = (d * (sqrt(2*pi) * e_half)) * e_half
+// where e_half = exp_scalar(0.25 * (y * y)). Because inv_Phi_unchecked_scalar
+// clamps p < kInvPhiTinyMin (8e-311) to +-inf, every finite y has
+// e_half <= 3e154, avoiding reciprocal-density overflow (e.g. p = 1e-310)
+// and 0 * Inf = NaN when d == 0.
+STANLI_BLOCK_ALWAYS_INLINE double inv_Phi_pullback_scalar(double y,
+                                                          double d) noexcept {
+  const double e_half = exp_scalar(0.25 * (y * y));
+  const double scale = kSqrtTwoPi * e_half;
+  return (d * scale) * e_half;
+}
+
 }  // namespace block_math
 }  // namespace stanli
 
