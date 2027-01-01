@@ -150,6 +150,8 @@ enum class UnrollSite {
 struct UnrollContext {
   const Stmt* loop = nullptr;
   size_t mark = 0;
+  size_t scope_depth = 0;
+  const vector<string>* assigned = nullptr;
   bool can_unroll = false;
   bool in_rolled_loop() const { return loop != nullptr; }
 };
@@ -4087,6 +4089,8 @@ void Lowerer::for_stmt(const Stmt& s) {
       rolled_outcomes_ = outcomes_for_self;
       unroll_.loop = self;
       unroll_.mark = int_loops_.size();
+      unroll_.scope_depth = scopes_.size();
+      unroll_.assigned = &assigned;
       unroll_.can_unroll =
           (bool)tx || (unroll_loops_ && refusal_catchers_ == 0 &&
                        unroll_loops_->count(self) == 0 &&

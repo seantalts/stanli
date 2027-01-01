@@ -7276,7 +7276,10 @@ void test_fuse_dyn_1d_loops_soundness() {
     const ValueId a1 = b.dyn_alloc({d1}, Elem::F64, DynInitKind::Zero);
     b.target_add(b.cast(CastOp::ToF64, b.dyn_dim(a1, 0)));
     pass_fuse_loops(m, fn, opt, kFuseElementwise);
-    const int expected_allocs = sizeof(size_t) < sizeof(int64_t) ? 2 : 1;
+    // On 32-bit, neither m2 (dim1 > kMaxDynElems) nor a1 can be dropped. On
+    // 64-bit, DynDim folds d1 -> 536870912 and both dead non-throwing allocs
+    // are cleanly eliminated.
+    const int expected_allocs = sizeof(size_t) < sizeof(int64_t) ? 2 : 0;
     expect_eq("wasm32_empty_2d_dyndim_dynalloc",
               count_kind(m, fn, OpKind::DynAlloc), expected_allocs);
   }

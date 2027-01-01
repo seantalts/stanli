@@ -44,6 +44,7 @@ bool dce_root(const Op& op) {
   if (op.kind == OpKind::CallKernel &&
       static_cast<KernelCall>(op.sub) != KernelCall::Forward)
     return true;
+  if (op.kind == OpKind::DynAlloc) return false;
   return op_is_effect_or_throw(op.kind);
 }
 
