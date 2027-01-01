@@ -23,10 +23,11 @@ enum class UnaryDerivStatus : uint8_t {
 
 // Emits the local IR derivative `f'(x) * d` for `y = op(x)` using `b`.
 // Shared by reverse AD (value-rule path, where `d` is the adjoint seed) and
-// forward tangent cloning (where `d` is `dx`).
+// forward tangent cloning (where `d` is `dx` and `forward_tangent = true`).
 inline ValueId emit_unary_ir_deriv(Builder& b, UnaryOp op, ValueId x, ValueId y,
                                    ValueId d,
-                                   UnaryDerivStatus* status = nullptr) {
+                                   UnaryDerivStatus* status = nullptr,
+                                   bool forward_tangent = false) {
   auto ok = [&](ValueId v) {
     if (status) *status = UnaryDerivStatus::Ok;
     return v;
@@ -64,8 +65,11 @@ inline ValueId emit_unary_ir_deriv(Builder& b, UnaryOp op, ValueId x, ValueId y,
                    b.constant(0.0)));
     }
     case UnaryOp::Square:
-      return ok(b.binary(BinaryOp::Mul,
-                         b.binary(BinaryOp::Mul, d, b.constant(2.0)), x));
+      return ok(forward_tangent
+                    ? b.binary(BinaryOp::Mul,
+                               b.binary(BinaryOp::Mul, b.constant(2.0), x), d)
+                    : b.binary(BinaryOp::Mul,
+                               b.binary(BinaryOp::Mul, d, b.constant(2.0)), x));
     case UnaryOp::Fabs: {
       const ValueId pos = b.cmp(CmpOp::Gt, x, b.constant(0.0));
       const ValueId neg = b.cmp(CmpOp::Lt, x, b.constant(0.0));
@@ -143,14 +147,17 @@ inline ValueId emit_unary_ir_deriv(Builder& b, UnaryOp op, ValueId x, ValueId y,
           d));
     }
     case UnaryOp::InvPhi: {
-      // Match stanlir_semantics.hpp: d * (sqrt(2*pi) * exp(0.5 * y^2)),
-      // avoiding tail underflow of exp(-0.5 * y^2) -> 0 / 0 = NaN.
-      const ValueId e =
-          b.unary(UnaryOp::Exp, b.binary(BinaryOp::Mul, b.constant(0.5),
+      // Split exp(0.5 * y^2) = e_half * e_half with e_half = exp(0.25 * y^2)
+      // (<= 1.3e161 across all finite IEEE-754 probabilities) so neither the
+      // reciprocal density overflows for tiny p (e.g. p = 1e-310, d = 1e-310)
+      // nor d = 0 produces 0 * Inf = NaN.
+      const ValueId e_half =
+          b.unary(UnaryOp::Exp, b.binary(BinaryOp::Mul, b.constant(0.25),
                                          b.unary(UnaryOp::Square, y)));
-      const ValueId inv_pdf =
-          b.binary(BinaryOp::Mul, b.constant(block_math::kSqrtTwoPi), e);
-      return ok(b.binary(BinaryOp::Mul, d, inv_pdf));
+      const ValueId scale =
+          b.binary(BinaryOp::Mul, b.constant(block_math::kSqrtTwoPi), e_half);
+      return ok(
+          b.binary(BinaryOp::Mul, b.binary(BinaryOp::Mul, d, scale), e_half));
     }
     case UnaryOp::Floor:
     case UnaryOp::Ceil:
@@ -187,9 +194,22 @@ inline std::pair<ValueId, ValueId> emit_lbeta_ir_partials(
   return {ta, tb};
 }
 
-// Emits signed partial contributions `{da / bb, (-y) * (db / bb)}` for
-// `y = a / bb`. When `da == db && need_a && need_b` (reverse AD), shares a
-// single `q = da / bb` (or `da * recip`). When `zero_safe` is true, guards
+// Emits forward-tangent partial contributions `{da / bb, (y / bb) * db}` for
+// `y = a / bb` (caller combines via `sub_opt(ta, tb)`). Forming `y / bb` before
+// multiplying by `db` avoids intermediate `db / bb` overflow and `0 * Inf =
+// NaN` when `a == 0` and `bb` is subnormal.
+inline std::pair<ValueId, ValueId> emit_div_tangent_partials(
+    Builder& b, ValueId bb, ValueId y, ValueId da, ValueId db) {
+  const ValueId ta = da.valid() ? b.binary(BinaryOp::Div, da, bb) : ValueId{};
+  const ValueId tb =
+      db.valid() ? b.binary(BinaryOp::Mul, b.binary(BinaryOp::Div, y, bb), db)
+                 : ValueId{};
+  return {ta, tb};
+}
+
+// Emits signed reverse-AD partial contributions `{da / bb, (-y) * (db / bb)}`
+// for `y = a / bb`. When `da == db && need_a && need_b`, shares a single
+// `q = da / bb` (or `da * recip`). When `zero_safe` is true, guards
 // `(-y) * q` against `(-0) * inf = NaN` when `y == 0`.
 inline std::pair<ValueId, ValueId> emit_div_ir_partials(
     Builder& b, ValueId bb, ValueId y, bool need_a, bool need_b, ValueId da,

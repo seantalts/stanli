@@ -4382,6 +4382,80 @@ void test_stage3_ssot_invariants() {
     const double rel = std::fabs(res_v - want) / std::max(1.0, std::fabs(want));
     expect(std::isfinite(res_v) && rel < 1e-12,
            "tangent InvPhi extreme-tail & multi-step carry swap exact");
+    // Extreme tail where sqrt(2*pi) * exp(0.5 * y^2) alone overflows DBL_MAX:
+    // p = 1e-310, d = 1e-310 must stay finite (~0.0265325) and d = 0 -> 0.0.
+    const double p_tiny = 1e-310;
+    const double y_tiny = stanli::block_math::inv_Phi_unchecked_scalar(p_tiny);
+    const double pdf_tiny =
+        stanli::block_math::kPhiInvSqrtTwoPi * std::exp(-0.5 * y_tiny * y_tiny);
+    const double want_tiny = p_tiny / pdf_tiny;
+    const double params_tiny[2] = {p_tiny, p_tiny};
+    double res_tiny = 0.0;
+    runner.write_array(params_tiny, &res_tiny);
+    const double rel_tiny =
+        std::fabs(res_tiny - want_tiny) / std::max(1.0, std::fabs(want_tiny));
+    expect(std::isfinite(res_tiny) && rel_tiny < 1e-12,
+           "tangent InvPhi p=1e-310 d=1e-310 avoids reciprocal-density "
+           "overflow");
+    const double params_zero[2] = {p_tiny, 0.0};
+    double res_zero = 1.0;
+    runner.write_array(params_zero, &res_zero);
+    expect(res_zero == 0.0,
+           "tangent InvPhi p=1e-310 d=0.0 returns 0.0 without NaN");
+  }
+
+  // 4. build_tangent_ir Div & Square overflow/0*Inf edge cases.
+  {
+    // Div: a / b with b = 1e-309, db = 1.0 must use -(y / b) * db so a=1e-310
+    // gives -1e308 (not -Inf) and a=0.0 gives 0.0 (not NaN).
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::Callback);
+    const ValueId a = b.param(Type::scalar());
+    const ValueId bb = b.param(Type::scalar());
+    b.set_results({b.binary(BinaryOp::Div, a, bb)});
+    TangentOptions topt;
+    topt.active_params = {0, 1};
+    const TangentResult tr = build_tangent_ir(m, fn, topt);
+    expect(tr.ok, "build_tangent_ir Div succeeded");
+    layout_values(m);
+    lower_to_core(m);
+    expect_valid(m, IrStage::Core, "tangent Div valid");
+    InterpRunner runner(m, AdResult{}, kNone, tr.fn_idx);
+    const double p1[4] = {1e-310, 1e-309, 0.0, 1.0};
+    double r1 = 0.0;
+    runner.write_array(p1, &r1);
+    const double want1 = -(1e-310 / 1e-309) / 1e-309;
+    expect(
+        std::isfinite(r1) && std::fabs(r1 - want1) / std::fabs(want1) < 1e-12,
+        "tangent Div a=1e-310 b=1e-309 db=1 avoids intermediate overflow");
+    const double p2[4] = {0.0, 1e-309, 0.0, 1.0};
+    double r2 = 1.0;
+    runner.write_array(p2, &r2);
+    expect(r2 == 0.0, "tangent Div a=0 b=1e-309 db=1 returns 0.0 without NaN");
+  }
+  {
+    // Square: x = 1e-200, dx = 1e308 must evaluate (2 * x) * dx = 2e108 (not
+    // (dx * 2) * x = Inf).
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::Callback);
+    const ValueId x = b.param(Type::scalar());
+    b.set_results({b.unary(UnaryOp::Square, x)});
+    TangentOptions topt;
+    topt.active_params = {0};
+    const TangentResult tr = build_tangent_ir(m, fn, topt);
+    expect(tr.ok, "build_tangent_ir Square succeeded");
+    layout_values(m);
+    lower_to_core(m);
+    expect_valid(m, IrStage::Core, "tangent Square valid");
+    InterpRunner runner(m, AdResult{}, kNone, tr.fn_idx);
+    const double p[2] = {1e-200, 1e308};
+    double r = 0.0;
+    runner.write_array(p, &r);
+    const double want = 2.0e108;
+    expect(std::isfinite(r) && std::fabs(r - want) / want < 1e-12,
+           "tangent Square x=1e-200 dx=1e308 avoids dx*2 overflow");
   }
 }
 

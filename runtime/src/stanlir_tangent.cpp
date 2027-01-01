@@ -1105,7 +1105,8 @@ class TangentCloner {
 
   ValueId emit_unary_tangent(UnaryOp op, ValueId x, ValueId y, ValueId dx) {
     UnaryDerivStatus st = UnaryDerivStatus::Unsupported;
-    const ValueId res = emit_unary_ir_deriv(b_, op, x, y, dx, &st);
+    const ValueId res = emit_unary_ir_deriv(b_, op, x, y, dx, &st,
+                                            /*forward_tangent=*/true);
     if (st != UnaryDerivStatus::Unsupported) return res;
     if (op == UnaryOp::Digamma)
       fail(
@@ -1129,9 +1130,8 @@ class TangentCloner {
       case BinaryOp::Mul:
         return add_opt(mul_t(bb, da), mul_t(a, db));
       case BinaryOp::Div: {
-        const auto [ta, tb] =
-            emit_div_ir_partials(b_, bb, y, da.valid(), db.valid(), da, db);
-        return add_opt(ta, tb);
+        const auto [ta, tb] = emit_div_tangent_partials(b_, bb, y, da, db);
+        return sub_opt(ta, tb);
       }
       case BinaryOp::Pow: {
         ValueId t;
