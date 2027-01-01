@@ -4159,6 +4159,25 @@ void test_dyn_store_pull_from_cell_contracts() {
   }
 }
 
+void test_dyn_materialize_law_contracts() {
+  auto make_mat = [](uint8_t law) {
+    Module m;
+    Builder b(m);
+    b.begin_function(FunctionRole::LogProb);
+    const ValueId src = b.constant_vec({1.0, 2.0});
+    const ValueId dv = b.dyn_materialize(src, Elem::F64);
+    const OpId oi{static_cast<uint32_t>(m.num_ops() - 1)};
+    m.set_op_law(oi, law);
+    b.target_add(b.dyn_load(dv, {b.constant_i32(0)}));
+    return m;
+  };
+  expect_valid(make_mat(0), IrStage::High, "DynMaterialize law=0 valid");
+  expect_valid(make_mat(kDynMaterializeBorrow), IrStage::High,
+               "DynMaterialize kDynMaterializeBorrow valid");
+  expect_invalid(make_mat(0x2), IrStage::High,
+                 "DynMaterialize unknown law bit rejected", "unknown law bits");
+}
+
 int main() {
   test_structural_bounds();
   test_stage_and_arity();
@@ -4191,6 +4210,7 @@ int main() {
   test_op_effects_and_callee_effects();
   test_core_contracts();
   test_dyn_store_pull_from_cell_contracts();
+  test_dyn_materialize_law_contracts();
   if (g_failed == 0) {
     std::printf("test_stanlir_verify: PASS\n");
     return 0;

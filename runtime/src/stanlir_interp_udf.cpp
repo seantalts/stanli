@@ -208,6 +208,7 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
     OpId parent_op{};
     int64_t loop_i = 0;
     int64_t loop_end = 0;
+    int64_t loop_trip = 0;
     size_t n_carried = 0;
     bool cond = false;
     bool push_trip = false;
@@ -450,10 +451,7 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
         }
         const Op pop = m.op(finished.parent_op);
         if (finished.kind == RegFrame::IfBranch) {
-          if (pop.n_out > 0)
-            eval.exec_yield(yield_oi, 0, m.operands.data() + pop.first_out,
-                            pop.n_out, false);
-          if (pop.law & kIfPushBit) cur_act->frame.tape.push_bit(finished.cond);
+          eval.finish_if_branch(pop, yield_oi, finished.cond);
           act_stack[top_idx].regs.pop_back();
           return;
         }
@@ -480,30 +478,17 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
             act_stack[top_idx].regs.back().loop_i = next_i;
             act_stack[top_idx].regs.back().pc = 0;
           } else {
-            if (finished.n_carried > 0)
-              eval.assign_values(carried, m.operands.data() + pop.first_out,
-                                 finished.n_carried, false);
-            if (finished.push_trip) {
-              const int64_t lo = static_cast<int64_t>(
-                  cur_act->frame.vals[m.val_offset[m.in(pop, 0).v]]);
-              cur_act->frame.tape.push_trip(finished.loop_end - lo);
-            }
+            eval.finish_for_fwd(pop, carried, finished.n_carried,
+                                finished.push_trip, finished.loop_trip);
             act_stack[top_idx].regs.pop_back();
           }
           return;
         }
         if (finished.kind == RegFrame::WhileBefore) {
-          if (!yield_oi.valid() || m.op(yield_oi).n_in < 1)
-            throw std::logic_error("StanLIR: while condition");
-          const Op& ybo = m.op(yield_oi);
           const Region& after = m.region(pop, 1);
-          const ValueId cond_v = m.in(ybo, 0);
-          if (cur_act->frame.vals[m.val_offset[cond_v.v]] == 0.0) {
-            if (pop.n_out > 0)
-              eval.exec_yield(yield_oi, 1, m.operands.data() + pop.first_out,
-                              pop.n_out, false);
-            if (finished.push_trip)
-              cur_act->frame.tape.push_trip(finished.loop_i);
+          if (!eval.decode_while_cond(yield_oi)) {
+            eval.finish_while_exit(pop, yield_oi, finished.push_trip,
+                                   finished.loop_i);
             act_stack[top_idx].regs.pop_back();
           } else {
             if (!after.args.empty())
@@ -567,43 +552,31 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
             act_stack[top_idx].regs.push_back(nr);
           }
         } else {
-          const int64_t lo = static_cast<int64_t>(
-              cur_act->frame.vals[m.val_offset[m.in(op, 0).v]]);
-          const int64_t hi = static_cast<int64_t>(
-              cur_act->frame.vals[m.val_offset[m.in(op, 1).v]]);
-          const int64_t trip = std::max<int64_t>(0, hi - lo + 1);
-          const size_t n_carried = body.args.size() - 1;
-          const ValueId* carried = n_carried ? body.args.data() + 1 : nullptr;
-          const bool push_trip = (op.law & kLoopPushTrip) != 0;
-          if (n_carried > 0)
-            eval.assign_values(m.operands.data() + op.first_in + 2, carried,
-                               n_carried, false);
-          if (trip > 0) {
+          const DirectEval::ForFwdPlan plan = eval.decode_for_fwd(op, body);
+          eval.enter_for_carried(op, plan);
+          if (plan.trip > 0) {
             cur_act->frame.vals[m.val_offset[body.args[0].v]] =
-                static_cast<double>(lo);
+                static_cast<double>(plan.lo);
             RegFrame nr;
             nr.region_id = op.first_region;
             nr.kind = RegFrame::ForFwd;
             nr.parent_op = oi;
-            nr.loop_i = lo;
-            nr.loop_end = lo + trip;
-            nr.n_carried = n_carried;
-            nr.push_trip = push_trip;
+            nr.loop_i = plan.lo;
+            nr.loop_end = plan.lo + plan.trip;
+            nr.loop_trip = plan.trip;
+            nr.n_carried = plan.n_carried;
+            nr.push_trip = plan.push_trip;
             act_stack[top_idx].regs.push_back(nr);
           } else {
-            if (n_carried > 0)
-              eval.assign_values(carried, m.operands.data() + op.first_out,
-                                 n_carried, false);
-            if (push_trip) cur_act->frame.tape.push_trip(0);
+            eval.finish_for_fwd(op, plan.carried, plan.n_carried,
+                                plan.push_trip, 0);
           }
         }
         continue;
       }
       if (op.kind == OpKind::While) {
         const Region& before = m.region(op, 0);
-        if (!before.args.empty())
-          eval.assign_values(m.operands.data() + op.first_in,
-                             before.args.data(), before.args.size(), false);
+        eval.enter_while_before(op, before);
         RegFrame nr;
         nr.region_id = op.first_region;
         nr.kind = RegFrame::WhileBefore;
@@ -694,19 +667,8 @@ int32_t interpret_assign_values(const Module& m, uint32_t fn_idx,
 }
 
 static void init_activation_sites(const Module& m, UdfActivation& act) {
-  act.ctxs.resize(m.sites.size() + kernel_call_ops(m));
-  act.states.resize(m.sites.size());
-  act.state_ptrs.assign(m.sites.size(), nullptr);
-  bool any_state_stack = false;
-  for (size_t k = 0; k < m.sites.size(); ++k) {
-    const KernelSite& s = m.sites[k];
-    if (s.make_state) {
-      act.states[k].reset(s.make_state(kernel_shape(s)));
-      act.state_ptrs[k] = act.states[k].get();
-      if (s.state_stack) any_state_stack = true;
-    }
-  }
-  if (any_state_stack) act.state_stacks.resize(m.sites.size());
+  init_kernel_site_storage(m, act.ctxs, act.states, act.state_ptrs,
+                           act.state_stacks);
 }
 
 bool is_dyn_solver_opcode(uint16_t opcode) noexcept {

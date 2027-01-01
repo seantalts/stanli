@@ -6014,8 +6014,9 @@ model {
           r = m.storage_of[r];
         return r;
       };
-      int n_if = 0, n_ds = 0, n_ds_same_root = 0;
+      int n_if = 0, n_ds = 0, n_ds_same_root = 0, n_ds_act = 0;
       int n_pull_cell = 0, n_zero = 0, n_skip = 0;
+      const auto& fn1 = m.functions[1];
       auto walk = [&](auto&& self, RegionId r) -> void {
         for (OpId oi : m.region(r).ops) {
           const ir::Op op = m.op(oi);
@@ -6023,6 +6024,10 @@ model {
           if (op.kind == OpKind::DynStore) {
             ++n_ds;
             if (root_of(m.in(op, 0)) == root_of(m.out(op, 0))) ++n_ds_same_root;
+            const ValueId ov = m.out(op, 0);
+            if (ov.v < fn1.val_to_adj_cell.size() &&
+                fn1.val_to_adj_cell[ov.v] != kNone)
+              ++n_ds_act;
           }
           if (op.kind == OpKind::AdjAccum) {
             const AdjMode dm = static_cast<AdjMode>(op.sub);
@@ -6039,8 +6044,12 @@ model {
       expect_true("dyn_filter loop stayed rolled (n_if < 120)", n_if < 120);
       expect_true("dyn_filter has DynStores", n_ds > 0);
       expect_eq("dyn_filter all DynStores coalesced", n_ds_same_root, n_ds);
-      expect_true("dyn_filter uses DynStorePullFromCell + DynZeroSlot",
-                  n_pull_cell > 0 && n_zero > 0);
+      // When 1D dynamic fusion eliminates all active intermediate DynStores,
+      // no DynStorePullFromCell/DynZeroSlot ops are needed; otherwise both
+      // must be present.
+      expect_true(
+          "dyn_filter uses DynStorePullFromCell + DynZeroSlot (or fused away)",
+          n_ds_act == 0 || (n_pull_cell > 0 && n_zero > 0));
       expect_eq("dyn_filter zero DynSkipIdx copies", n_skip, 0);
     }
   }
@@ -6187,6 +6196,7 @@ model {
     }
   }
 }
+
 #endif
 
 void test_log_sum_exp_nan() {
@@ -8025,6 +8035,159 @@ void test_stage2b_lowering_contracts_source() {
     }
   }
 }
+
+void test_dyn_fused_slice_matmul_and_fusion_source() {
+  // 1. Active M[keep[1:n]] * beta and active y[keep[1:n]] for both n > 0 and
+  //    n == 0, verified against analytical values/gradients on interp and JIT.
+  {
+    const std::string code = R"(
+      data { int N; int P; array[N] int keep; int n_in; }
+      parameters { matrix[N, P] M; vector[P] beta; vector[N] y; }
+      model {
+        int n = n_in;
+        if (beta[1] > 1e9) n = 0;
+        if (n > 0) {
+          vector[n] mu = M[keep[1:n]] * beta;
+          vector[n] ys = y[keep[1:n]];
+          target += -0.5 * dot_self(ys - mu);
+        } else {
+          vector[n] mu = M[keep[1:n]] * beta;
+          vector[n] ys = y[keep[1:n]];
+          target += sum(mu) + sum(ys);
+        }
+      }
+    )";
+    // N=3, P=2, keep=[3, 1, 2], n=2 -> selects rows 3 (idx 2) and 1 (idx 0).
+    // M = [[1, 2], [3, 4], [5, 6]], beta = [0.5, -1.0], y = [10, 20, 30]
+    // row 3: 5*0.5 + 6*(-1) = -3.5, y[3]=30 -> diff = 33.5
+    // row 1: 1*0.5 + 2*(-1) = -1.5, y[1]=10 -> diff = 11.5
+    // lp = -0.5 * (33.5^2 + 11.5^2) = -0.5 * (1122.25 + 132.25) = -627.25
+    const std::string data_pos = R"({"N":3,"P":2,"keep":[3,1,2],"n_in":2})";
+    const std::vector<double> pt = {1, 3, 5, 2, 4, 6, 0.5, -1.0, 10, 20, 30};
+    const double exp_lp = -627.25;
+    // d/d(mu) = (y - mu) = [33.5, 11.5]
+    const std::vector<double> exp_grad = {
+        11.5 * 0.5,
+        0.0,
+        33.5 * 0.5,  // dM[:,0]
+        11.5 * (-1.0),
+        0.0,
+        33.5 * (-1.0),            // dM[:,1]
+        33.5 * 5.0 + 11.5 * 1.0,  // dbeta[0]
+        33.5 * 6.0 + 11.5 * 2.0,  // dbeta[1]
+        -11.5,
+        0.0,
+        -33.5  // dy
+    };
+    for (int native = 0; native <= 1; ++native) {
+      if (native && !jit_available()) break;
+      const SourceRun r =
+          run_source("dyn_fused_active_pos", code, data_pos, pt, native != 0);
+      expect_true("dyn_fused_active_pos runs: " + r.error, r.error.empty());
+      close("dyn_fused_active_pos lp", r.lp, exp_lp, 1e-10);
+      expect_eq("dyn_fused_active_pos grad size", r.grad.size(),
+                exp_grad.size());
+      for (size_t k = 0; k < std::min(r.grad.size(), exp_grad.size()); ++k)
+        close("dyn_fused_active_pos grad", r.grad[k], exp_grad[k], 1e-9);
+    }
+    const std::string data_zero = R"({"N":3,"P":2,"keep":[3,1,2],"n_in":0})";
+    for (int native = 0; native <= 1; ++native) {
+      if (native && !jit_available()) break;
+      const SourceRun r =
+          run_source("dyn_fused_active_zero", code, data_zero, pt, native != 0);
+      expect_true("dyn_fused_active_zero runs: " + r.error, r.error.empty());
+      close("dyn_fused_active_zero lp", r.lp, 0.0, 1e-12);
+      for (double g : r.grad)
+        close("dyn_fused_active_zero grad", g, 0.0, 1e-12);
+    }
+  }
+
+  // 2. OOB range upper bound and OOB index element reject in both interp & JIT.
+  {
+    const std::string code = R"(
+      data { int N; int P; matrix[N, P] X; vector[N] y; array[N] int keep; int n_in; }
+      parameters { vector[P] beta; }
+      model {
+        int n = n_in;
+        if (beta[1] > 1e9) n = 1;
+        vector[n] mu = X[keep[1:n]] * beta;
+        vector[n] ys = y[keep[1:n]];
+        target += dot_product(ys, mu);
+      }
+    )";
+    const std::string data_oob_hi =
+        R"({"N":3,"P":2,"X":[[1,2],[3,4],[5,6]],"y":[1,2,3],"keep":[1,2,3],"n_in":4})";
+    const std::string data_oob_elem =
+        R"({"N":3,"P":2,"X":[[1,2],[3,4],[5,6]],"y":[1,2,3],"keep":[1,99,2],"n_in":2})";
+    for (int native = 0; native <= 1; ++native) {
+      if (native && !jit_available()) break;
+      const SourceRun r1 = run_source("dyn_fused_oob_hi", code, data_oob_hi,
+                                      {0.5, -0.25}, native != 0);
+      expect_true("dyn_fused_oob_hi rejects", !r1.error.empty());
+      const SourceRun r2 = run_source("dyn_fused_oob_elem", code, data_oob_elem,
+                                      {0.5, -0.25}, native != 0);
+      expect_true("dyn_fused_oob_elem rejects", !r2.error.empty());
+    }
+  }
+
+  // 3. Full segmented-threshold regression pattern (Win 1-6 fused end-to-end):
+  //    verify interp == JIT == finite differences.
+  {
+    const std::string code = R"(
+      data { int N; int P; matrix[N, P] X; vector[N] z; vector[N] y; }
+      parameters { real alpha; vector[P] beta; real gamma; real tau; real<lower=0> sigma; }
+      model {
+        array[N] int keep_hi;
+        array[N] int keep_lo;
+        int nk = 0;
+        int nlo = 0;
+        for (i in 1:N) {
+          if (z[i] > tau) {
+            nk += 1;
+            keep_hi[nk] = i;
+          } else {
+            nlo += 1;
+            keep_lo[nlo] = i;
+          }
+        }
+        if (nlo > 0) {
+          vector[nlo] mu_lo = alpha + X[keep_lo[1:nlo]] * beta;
+          target += normal_lpdf(y[keep_lo[1:nlo]] | mu_lo, sigma);
+        }
+        if (nk > 0) {
+          vector[nk] z_hi = z[keep_hi[1:nk]];
+          vector[nk] mu_hi = alpha + X[keep_hi[1:nk]] * beta + gamma * (z_hi - tau);
+          target += normal_lpdf(y[keep_hi[1:nk]] | mu_hi, sigma);
+        }
+      }
+    )";
+    const std::string data =
+        R"({"N":6,"P":2,"X":[[1,0.5],[0.2,-1],[-0.5,0.8],[1.1,0.3],[-0.9,-0.4],[0.4,1.2]],"z":[-1.2,-0.3,0.1,0.6,1.4,-0.8],"y":[0.1,-0.5,0.8,1.5,2.2,-0.4]})";
+    const std::vector<double> pt = {0.2, 0.7, -0.4, 0.9, 0.0, -0.2};
+    const SourceRun ri =
+        run_source("dyn_seg_thresh_interp", code, data, pt, false);
+    expect_true("dyn_seg_thresh_interp runs: " + ri.error, ri.error.empty());
+    if (jit_available()) {
+      const SourceRun rj =
+          run_source("dyn_seg_thresh_jit", code, data, pt, true);
+      expect_true("dyn_seg_thresh_jit runs: " + rj.error, rj.error.empty());
+      close("dyn_seg_thresh lp interp==jit", ri.lp, rj.lp, 1e-11);
+      expect_eq("dyn_seg_thresh grad size", ri.grad.size(), rj.grad.size());
+      for (size_t k = 0; k < std::min(ri.grad.size(), rj.grad.size()); ++k)
+        close("dyn_seg_thresh grad interp==jit", ri.grad[k], rj.grad[k], 1e-10);
+    }
+    const double eps = 1e-6;
+    for (size_t k = 0; k < pt.size() && k < ri.grad.size(); ++k) {
+      std::vector<double> pp = pt, pm = pt;
+      pp[k] += eps;
+      pm[k] -= eps;
+      const double fd = (run_source("dyn_seg_fd_p", code, data, pp, false).lp -
+                         run_source("dyn_seg_fd_m", code, data, pm, false).lp) /
+                        (2.0 * eps);
+      close("dyn_seg_thresh grad vs fd", ri.grad[k], fd, 1e-6);
+    }
+  }
+}
 #endif
 
 void test_laplace_ll_contracts() {
@@ -8137,6 +8300,8 @@ int main() {
       {"audit_regressions_source", test_audit_regressions_source},
       {"stage2b_lowering_contracts_source",
        test_stage2b_lowering_contracts_source},
+      {"dyn_fused_slice_matmul_and_fusion_source",
+       test_dyn_fused_slice_matmul_and_fusion_source},
 #endif
       {"log_sum_exp_nan", test_log_sum_exp_nan},
       {"slice_assign_in_place", test_slice_assign_in_place},

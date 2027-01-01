@@ -2178,6 +2178,9 @@ void ReverseAd::plan_in_place() {
           bk != OpKind::DynStore && bk != OpKind::DynGather &&
           bk != OpKind::DynScatterAdd && bk != OpKind::DynScatterAssign)
         continue;
+      if (bk == OpKind::DynMaterialize &&
+          (m_.op(info_.def_op[x.v]).law & kDynMaterializeBorrow))
+        continue;
       if (m_.type(x).rank != m_.type(y).rank) continue;
     }
     if (info_.def_op[x.v].valid()) {

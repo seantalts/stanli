@@ -1969,6 +1969,8 @@ struct Verifier {
           if (op.n_in != 1 || op.n_out != 1)
             return fail("DynMaterialize requires 1 input and 1 output", fn_id,
                         r, oi);
+          if ((op.law & ~kDynMaterializeBorrow) != 0)
+            return fail("DynMaterialize has unknown law bits", fn_id, r, oi);
           const Type& st = m.type(m.in(op, 0));
           const Type& dt = m.type(m.out(op, 0));
           if (st.is_dyn() || st.rank < 1 || !dt.is_dyn() ||

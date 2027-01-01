@@ -4421,15 +4421,71 @@ struct DirectEval : ColdCtx {
     }
   }
 
+  struct ForFwdPlan {
+    int64_t lo = 0;
+    int64_t trip = 0;
+    size_t n_carried = 0;
+    const ValueId* carried = nullptr;
+    bool push_trip = false;
+  };
+
+  ForFwdPlan decode_for_fwd(const Op& op, const Region& body) const {
+    const int64_t lo = (int64_t)V(in(op, 0))[0];
+    const int64_t hi = (int64_t)V(in(op, 1))[0];
+    const size_t n_carried = body.args.size() - 1;
+    return ForFwdPlan{
+        lo,
+        std::max<int64_t>(0, hi - lo + 1),
+        n_carried,
+        n_carried ? body.args.data() + 1 : nullptr,
+        (op.law & kLoopPushTrip) != 0,
+    };
+  }
+
+  void finish_if_branch(const Op& op, OpId y, bool cond) {
+    if (op.n_out > 0)
+      exec_yield(y, 0, m_.operands.data() + op.first_out, op.n_out, false);
+    if (op.law & kIfPushBit) f_.tape.push_bit(cond);
+  }
+
+  void enter_for_carried(const Op& op, const ForFwdPlan& plan) {
+    if (plan.n_carried > 0)
+      assign_values(m_.operands.data() + op.first_in + 2, plan.carried,
+                    plan.n_carried, false);
+  }
+
+  void finish_for_fwd(const Op& op, const ValueId* carried, size_t n_carried,
+                      bool push_trip, int64_t trip) {
+    if (n_carried > 0)
+      assign_values(carried, m_.operands.data() + op.first_out, n_carried,
+                    false);
+    if (push_trip) f_.tape.push_trip(trip);
+  }
+
+  void enter_while_before(const Op& op, const Region& before) {
+    if (!before.args.empty())
+      assign_values(m_.operands.data() + op.first_in, before.args.data(),
+                    before.args.size(), false);
+  }
+
+  bool decode_while_cond(OpId yb) const {
+    if (!yb.valid() || m_.op(yb).n_in < 1) [[unlikely]]
+      throw std::logic_error("StanLIR: while condition");
+    return V(in(m_.op(yb), 0))[0] != 0.0;
+  }
+
+  void finish_while_exit(const Op& op, OpId yb, bool push_trip, int64_t trips) {
+    if (op.n_out > 0)
+      exec_yield(yb, 1, m_.operands.data() + op.first_out, op.n_out, false);
+    if (push_trip) f_.tape.push_trip(trips);
+  }
+
   int32_t exec_if(const Op& op) {
     const bool cond = V(in(op, 0))[0] != 0.0;
-    const ValueId* outs =
-        op.n_out ? m_.operands.data() + op.first_out : nullptr;
     const Region& r = m_.region(op, cond ? 0 : 1);
     OpId y;
     if (exec_region(r, y) != 0) return 1;
-    if (op.n_out > 0) exec_yield(y, 0, outs, op.n_out, false);
-    if (op.law & kIfPushBit) f_.tape.push_bit(cond);
+    finish_if_branch(op, y, cond);
     return 0;
   }
 
@@ -4443,56 +4499,41 @@ struct DirectEval : ColdCtx {
       }
       return 0;
     }
-    const int64_t lo = (int64_t)V(in(op, 0))[0];
-    const int64_t hi = (int64_t)V(in(op, 1))[0];
-    const int64_t trip = std::max<int64_t>(0, hi - lo + 1);
-    const size_t n_carried = body.args.size() - 1;
-    const ValueId* carried = n_carried ? body.args.data() + 1 : nullptr;
-    const bool push_trip = (op.law & kLoopPushTrip) != 0;
-    if ((op.law & kForBlock) && !push_trip && op.n_out == 0 &&
-        op.n_regions == 1 && n_carried == 0 && trip >= kMinTileTrips) {
+    const ForFwdPlan plan = decode_for_fwd(op, body);
+    if ((op.law & kForBlock) && !plan.push_trip && op.n_out == 0 &&
+        op.n_regions == 1 && plan.n_carried == 0 &&
+        plan.trip >= kMinTileTrips) {
       VmScratch local_sc;
       VmScratch& use_sc = sc_ ? *sc_ : local_sc;
       const int32_t brc = vm_run_block_for(m_, fn_idx_, f_, skips_, use_sc, oi,
-                                           lo, trip, block_plans_);
+                                           plan.lo, plan.trip, block_plans_);
       if (brc > 0) return 1;
       if (brc == 0) return 0;
     }
-    if (n_carried > 0)
-      assign_values(m_.operands.data() + op.first_in + 2, carried, n_carried,
-                    false);
+    enter_for_carried(op, plan);
     double* const iv = V(body.args[0]);
-    for (int64_t i = lo; i < lo + trip; ++i) {
+    for (int64_t i = plan.lo; i < plan.lo + plan.trip; ++i) {
       *iv = (double)i;
       OpId y;
       if (exec_region(body, y) != 0) return 1;
-      if (n_carried > 0) exec_yield(y, 0, carried, n_carried, true);
+      if (plan.n_carried > 0)
+        exec_yield(y, 0, plan.carried, plan.n_carried, true);
     }
-    if (n_carried > 0)
-      assign_values(carried, m_.operands.data() + op.first_out, n_carried,
-                    false);
-    if (push_trip) f_.tape.push_trip(trip);
+    finish_for_fwd(op, plan.carried, plan.n_carried, plan.push_trip, plan.trip);
     return 0;
   }
 
   int32_t exec_while(const Op& op) {
     const Region& before = m_.region(op, 0);
     const Region& after = m_.region(op, 1);
-    if (!before.args.empty())
-      assign_values(m_.operands.data() + op.first_in, before.args.data(),
-                    before.args.size(), false);
+    enter_while_before(op, before);
     const bool push_trip = (op.law & kLoopPushTrip) != 0;
     int64_t trips = 0;
     for (;;) {
       OpId yb;
       if (exec_region(before, yb) != 0) return 1;
-      if (!yb.valid() || m_.op(yb).n_in < 1) [[unlikely]]
-        throw std::logic_error("StanLIR: while condition");
-      const Op& ybo = m_.op(yb);
-      if (V(in(ybo, 0))[0] == 0.0) {
-        if (op.n_out > 0)
-          exec_yield(yb, 1, m_.operands.data() + op.first_out, op.n_out, false);
-        if (push_trip) f_.tape.push_trip(trips);
+      if (!decode_while_cond(yb)) {
+        finish_while_exit(op, yb, push_trip, trips);
         return 0;
       }
       if (!after.args.empty())
@@ -5321,6 +5362,11 @@ struct DirectEval : ColdCtx {
         int32_t dims[4] = {1, 1, 1, 1};
         for (int k = 0; k < st.rank; ++k) dims[k] = st.dims[(size_t)k];
         const int64_t n = st.size();
+        if (op.law & kDynMaterializeBorrow) {
+          store_dyn_buf(V(d), n == 0 ? DynBuf::empty(st.rank, dims)
+                                     : DynBuf::view(K(s), st.rank, dims));
+          return 0;
+        }
         const HomeId h = primal_home(d);
         double* p = dyn_pool().resize(h.id, n);
         if (n > 0) std::memcpy(p, K(s), (size_t)n * sizeof(double));
@@ -5584,6 +5630,26 @@ int32_t run_direct_function(const Module& m, uint32_t fn_idx, IrFrame& frame,
 
 }  // namespace
 
+static void init_kernel_site_storage(
+    const Module& m, std::vector<KernelCtx>& ctxs,
+    std::vector<std::unique_ptr<KernelState>>& states,
+    std::vector<KernelState*>& state_ptrs,
+    std::vector<KernelStateStack>& state_stacks) {
+  ctxs.resize(m.sites.size() + kernel_call_ops(m));
+  states.resize(m.sites.size());
+  state_ptrs.assign(m.sites.size(), nullptr);
+  bool any_state_stack = false;
+  for (size_t k = 0; k < m.sites.size(); ++k) {
+    const KernelSite& s = m.sites[k];
+    if (s.make_state) {
+      states[k].reset(s.make_state(kernel_shape(s)));
+      state_ptrs[k] = states[k].get();
+      if (s.state_stack) any_state_stack = true;
+    }
+  }
+  if (any_state_stack) state_stacks.resize(m.sites.size());
+}
+
 #include "stanlir_interp_udf.cpp"  // NOLINT(bugprone-suspicious-include)
 
 struct InterpRunner::VmCache {
@@ -5595,19 +5661,7 @@ struct InterpRunner::VmCache {
 // InterpRunner
 
 SiteStorage::SiteStorage(const Module& m) {
-  ctxs_.resize(m.sites.size() + kernel_call_ops(m));
-  states_.resize(m.sites.size());
-  state_ptrs_.assign(m.sites.size(), nullptr);
-  bool any_state_stack = false;
-  for (size_t k = 0; k < m.sites.size(); ++k) {
-    const KernelSite& s = m.sites[k];
-    if (s.make_state) {
-      states_[k].reset(s.make_state(kernel_shape(s)));
-      state_ptrs_[k] = states_[k].get();
-      if (s.state_stack) any_state_stack = true;
-    }
-  }
-  if (any_state_stack) state_stacks_.resize(m.sites.size());
+  init_kernel_site_storage(m, ctxs_, states_, state_ptrs_, state_stacks_);
 }
 
 void SiteStorage::bind(const Module& m, IrFrame& frame, EvalState& eval) {

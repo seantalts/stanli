@@ -47,6 +47,11 @@ enum class DynInitKind : uint8_t {
 inline constexpr uint8_t kDynStoreInPlace = 1u << 0;
 inline constexpr uint8_t kDynStoreSaveOld = 1u << 1;
 
+// Law flag for DynMaterialize (Op::law): borrow the static frame buffer
+// directly as a read-only DynBuf::view (safe only when the source value is
+// immutable for the lifetime of the frame, e.g., OpKind::Arg or OpKind::Const).
+inline constexpr uint8_t kDynMaterializeBorrow = 1u << 0;
+
 // Law flag for AdjAccum(DynStorePull): operand 1 is the adjoint-owning value
 // itself (read via C(in(1))) instead of an AdjRead snapshot (read via
 // K(in(1))).
