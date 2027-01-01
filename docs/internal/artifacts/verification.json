@@ -1792,8 +1792,8 @@
   "status": "VERIFIED"
  },
  "complex_circulant_gp_fft": {
-  "max_rel": 4.506145840064017e-15,
-  "max_ulp": 24,
+  "max_rel": 1.5151145240847324e-14,
+  "max_ulp": 134,
   "n_values": 8,
   "point": 0,
   "status": "VERIFIED"
@@ -2366,8 +2366,8 @@
   "status": "MISMATCH"
  },
  "laplace_gp_poisson": {
-  "max_rel": 6.540391373171009e-12,
-  "max_ulp": 40756,
+  "max_rel": 6.354729254848533e-12,
+  "max_ulp": 38826,
   "n_values": 4,
   "point": 0,
   "status": "VERIFIED"

@@ -28,5 +28,5 @@ model {
   complex_vector[T] r_hat = fft(to_complex(r, 0.0));
   complex_vector[T] r_white = inv_fft(r_hat ./ to_complex(sqrt(psd), 0.0));
   real quad = dot_self(get_real(r_white));
-  target += -0.5 * (sum(log(psd)) + T * quad);
+  target += -0.5 * (sum(log(psd)) + quad);
 }
