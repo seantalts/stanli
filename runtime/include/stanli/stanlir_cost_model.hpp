@@ -36,6 +36,18 @@ struct TargetCostModel {
   int64_t unswitch_max_loop_ops = 256;
   int64_t unswitch_min_saved_ops = 8;
   int unswitch_min_saved_pct = 20;
+  // Net-growth unswitch caps (measured after folding dead If arms and, when
+  // const_fold is enabled, Select conditions).
+  int64_t unswitch_max_growth_ops = 256;
+  int64_t unswitch_max_growth_bytes = 8 * 1024;
+  int64_t unswitch_max_select_growth_bytes = 4 * 1024;
+  int64_t unswitch_max_scan_ops = 2048;
+  int64_t unswitch_clone_budget_ops = 8192;
+  int unswitch_max_candidates = 16;
+  int unswitch_max_peel_depth = 4;
+  int unswitch_max_total_copies = 8;
+  int unswitch_select_min_saved_ratio_pct = 15;
+  int64_t unswitch_peel_max_ops = 4;
   // Logical SIMD width in f64 lanes.
   int64_t simd_f64_lanes = 4;
   // Advisory register-file sizes.
