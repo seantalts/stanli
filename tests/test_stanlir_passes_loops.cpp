@@ -6598,6 +6598,56 @@ void test_unswitch_bounds() {
                  count_kind(after, OpKind::For), 1);
   }
 
+  // 6f. Non-peel If that wraps a CheckIndex inside an otherwise tiny-savings
+  //     loop must remain eligible because unswitching lifts CheckIndex out of
+  //     the active If (unblocking kForBlock planning).
+  const Prog check_index_if = build([](Builder& b) {
+    const ValueId x = b.param(Type::scalar());
+    const ValueId flag = b.param(Type::scalar());
+    const ValueId c = b.cmp(CmpOp::Gt, flag, b.constant(0.0));
+    b.for_loop(i32(b, 0), i32(b, 4), {},
+               [&](ValueId i, const std::vector<ValueId>&) {
+                 ValueId acc = add(b, x, b.cast(CastOp::ToF64, i));
+                 for (int k = 0; k < 24; ++k) acc = add(b, acc, acc);
+                 b.if_else(
+                     c,
+                     [&] {
+                       const ValueId idx = b.check_index(i, 4, "if_ci");
+                       b.target_add(add(b, acc, b.cast(CastOp::ToF64, idx)));
+                       return std::vector<ValueId>{};
+                     },
+                     [&] {
+                       b.target_add(add(b, acc, b.constant(2.0)));
+                       return std::vector<ValueId>{};
+                     });
+                 return std::vector<ValueId>{};
+               });
+  });
+  {
+    Prog after = check_index_if;
+    PassOptions opt;
+    const int n = pass_unswitch_loops(after.m, after.fn, opt);
+    expect_true("non-peel CheckIndex If still unswitches", n >= 1);
+    int guarded_checks = 0;
+    auto count_guarded = [&](auto&& self, RegionId r, bool in_for,
+                             bool in_if) -> void {
+      for (OpId oi : after.m.region(r).ops) {
+        const Op op = after.m.op(oi);
+        if (op.kind == OpKind::CheckIndex && in_for && in_if) ++guarded_checks;
+        const bool next_for = in_for || op.kind == OpKind::For;
+        const bool next_if = in_if || (in_for && op.kind == OpKind::If);
+        for (int k = 0; k < op.n_regions; ++k)
+          self(self, op.region_id(k), next_for, next_if);
+      }
+    };
+    count_guarded(count_guarded, after.m.functions[after.fn].body, false,
+                  false);
+    expect_count("CheckIndex lifted out of active If inside For",
+                 guarded_checks, 0);
+    check_parity("non-peel CheckIndex If parity", check_index_if, after,
+                 {{0.3, 1.0}, {0.3, -1.0}}, 1e-12, true);
+  }
+
   // 7. Nested For carries and external captures survive specialization intact.
   const Prog nested_carry = build([](Builder& b) {
     const ValueId x = b.param(Type::scalar());

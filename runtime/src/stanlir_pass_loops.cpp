@@ -5089,6 +5089,20 @@ bool unswitch_region_nontrivial(const Module& m, RegionId r) {
   return false;
 }
 
+// True if `r` (or a nested non-loop region inside `r`) contains a CheckIndex,
+// which blocks kForBlock planning while guarded by an active If.
+bool unswitch_region_has_check_index(const Module& m, RegionId r) {
+  for (OpId oi : m.region(r).ops) {
+    const Op op = m.op(oi);
+    if (op.kind == OpKind::CheckIndex) return true;
+    if (op.kind == OpKind::For || op.kind == OpKind::While) continue;
+    for (int k = 0; k < op.n_regions; ++k) {
+      if (unswitch_region_has_check_index(m, op.region_id(k))) return true;
+    }
+  }
+  return false;
+}
+
 // Mirrors dce_root() plus stateful forward kernels so unswitching only credits
 // elimination of ops that DCE will truly drop (untaken If-arm effects vanish
 // because the arm is not cloned; Select-producer effects always stay live).
@@ -5131,6 +5145,7 @@ struct UnswitchArmCost {
   int64_t surv_heavy = 0;
   int64_t raw_cloned_ops = 0;
   bool folds_nontrivial_if = false;
+  bool removes_block_barrier = false;
   bool folds_select = false;
   bool has_other_split = false;
 };
@@ -5146,6 +5161,7 @@ struct UnswitchCost {
   int64_t max_saved_bytes = 0;
   int64_t max_saved_heavy = 0;
   bool folds_nontrivial_if = false;
+  bool removes_block_barrier = false;
   bool folds_select = false;
   bool is_trivial_peel = false;
 };
@@ -5175,6 +5191,9 @@ bool estimate_unswitch_region(const Module& m, RegionId r, ValueId cond,
       if (unswitch_region_nontrivial(m, op.region_id(0)) ||
           unswitch_region_nontrivial(m, op.region_id(1)))
         out->folds_nontrivial_if = true;
+      if (unswitch_region_has_check_index(m, op.region_id(0)) ||
+          unswitch_region_has_check_index(m, op.region_id(1)))
+        out->removes_block_barrier = true;
       for (int k = 0; k < op.n_out; ++k) {
         if (live_vals->count(m.out(op, k).v))
           live_vals->insert(m.in(y_op, k).v);
@@ -5276,6 +5295,7 @@ UnswitchCost estimate_unswitch(const Module& m, const Op& loop, RegionId body,
                              /*force_all_yields=*/true, all_fn_defs,
                              inside_defs, consts, &live_vals, &cost.arm[arm]);
     cost.folds_nontrivial_if |= cost.arm[arm].folds_nontrivial_if;
+    cost.removes_block_barrier |= cost.arm[arm].removes_block_barrier;
     cost.folds_select |= cost.arm[arm].folds_select;
     const int64_t saved_ops = body_nonconst_ops - cost.arm[arm].surv_ops;
     const int64_t saved_bytes = body_only_bytes - cost.arm[arm].surv_bytes;
@@ -5323,6 +5343,10 @@ bool unswitch_cost_eligible(const UnswitchCost& cost,
   if (cost.net_growth_bytes > byte_budget) return false;
   if (cost.est_cloned_ops > clone_budget) return false;
   if (cost.is_trivial_peel) return true;
+  // Unswitching an If that wraps a CheckIndex lifts it into straight-line code
+  // (or drops the dead arm), unlocking kForBlock planning even when direct
+  // saved op counts are small.
+  if (cost.folds_nontrivial_if && cost.removes_block_barrier) return true;
   // Require minimum savings before duplicating a loop body for non-peel If or
   // Select-only splits (preventing bloated clones for tiny saved work).
   const bool min_saved =

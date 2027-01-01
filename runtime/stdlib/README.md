@@ -47,7 +47,7 @@ There are <!--gen:stdlib_files-->146<!--/gen--> `.stanfunctions` files in total.
 
 | Folder | Files | What is in it |
 | --- | --- | --- |
-| [`scalar/`](scalar/) | 96 | Univariate distributions, one function per file: 27 `_lpdf`, 12 `_lpmf`, 17 `_cdf`, 16 `_lcdf` and 16 `_lccdf`. Examples: `normal_lpdf`, `poisson_log_lpmf`, `weibull_lccdf`, `von_mises_lpdf`. |
+| [`scalar/`](scalar/) | 96 | Univariate distributions, one function per file: 27 `_lpdf`, 12 `_lpmf`, 20 `_cdf`, 19 `_lcdf` and 18 `_lccdf`. Examples: `normal_lpdf`, `poisson_log_lpmf`, `weibull_lccdf`, `von_mises_lpdf`. |
 | [`matrix/`](matrix/) | 35 | Distributions over vectors and matrices: `wishart`, `inv_wishart`, `lkj_corr`, `multi_gp`, `multi_student_t` and `multi_normal`, each with its `_cholesky` form, plus `lkj_cov`, `multi_normal_prec`, `multinomial`, `multinomial_logit`, `dirichlet_multinomial` and `dirichlet`; the array forms of `categorical`, `categorical_logit`, `ordered_logistic` and `ordered_probit`; and GP covariance functions (`gp_dot_prod_cov`, `gp_exp_quad_cov`, `gp_exponential_cov`, `gp_matern32_cov`, `gp_matern52_cov`, `gp_periodic_cov`). `multi_normal` and `multi_normal_cholesky` hold only the overloads where `y` or `mu` is an array, `categorical` and `categorical_logit` only those with an array of outcomes, and `ordered_logistic` and `ordered_probit` only those with an array of cutpoint vectors. |
 | [`special/`](special/) | 2 | Functions with a hand-written derivative (`@vjp`): `log_inv_logit_diff` and `std_normal_lcdf_scaled`. |
 | [`common/`](common/) | 13 | Shared helpers that the other files call. See below. |
