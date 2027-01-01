@@ -28,5 +28,8 @@ features that are underrepresented in older fixed-shape corpora:
 | `bmm_sdt_owens_map_rect` | `multilevel` | `owens_t` bivariate-normal CDF + 20-pt Gauss-Legendre quadrature + 32-shard ragged `map_rect` panel |
 | `measr_dina_dcm` | `mixture` | 2⁴-profile DINA Diagnostic Classification Model with ragged per-respondent item slices and `log_sum_exp` |
 | `unwrap_circular_bessel` | `multilevel` | Hierarchical circular model exercising `log_modified_bessel_first_kind` and high-concentration `von_mises` |
+| `spectral_special_linalg` | `dense` | Active `chol2inv`, `matrix_power`, `generalized_inverse`, `trace_gen_quad_form`, `qr_thin_{Q,R}`, `singular_values`, `svd_{U,V}`, `eigenvalues`, phase-invariant `eigenvectors`, `column_stochastic_matrix`, `lambert_w0`, `inc_beta`, and `student_t_qf` |
+| `solver_mvchol_dists` | `ode` | `ode_ckrk_tol` (direct RK) + full `gp_dot_prod_cov` likelihood + `wishart_cholesky`, `inv_wishart_cholesky`, `multi_student_t_cholesky`, `lkj_cov`, `beta_neg_binomial`, `loglogistic`, and `scaled_inv_chi_square` |
+| `map_rect_ragged_dyn_views` | `multilevel` | Variable-output `map_rect` with zero-length shards, direct `col()`/`row()` on dynamic views, tuple `.1` & `.2` consumption, and `poisson_binomial_lpmf` endpoints (`y == 0`, `y == n`) |
 
-All twenty-three datasets are deterministically simulated with `seed=1`.
+All twenty-six datasets are deterministically simulated with `seed=1`.

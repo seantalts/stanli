@@ -832,6 +832,17 @@ class LedgerTest(unittest.TestCase):
         self.assertIn("REGRESSED", g.ledger_verdict(
             "points", {"4": "mismatch"}, cap_entry,
             ["point 4: lp_grad[3] differs"]))
+        # Unrounded compare_values output must catch just-above-cap values
+        # that .3g formatting would have rounded down to 1e-07.
+        just_over = g.compare_values(
+            ["1.0"], [repr(1.0 + 1.0004e-7)], "lp_grad")
+        self.assertEqual(len(just_over), 1)
+        self.assertIn("REGRESSED", g.ledger_verdict(
+            "points", {"4": "mismatch"},
+            {"cause": "cap", "points": {"4": "mismatch"},
+             "allowed_mismatches": ["lp_grad[0] "],
+             "allowed_max_rel": 1e-7},
+            [f"point 4: {just_over[0]}"]))
 
         # Shared validate_ledger() contract.
         known = {"m.stan"}

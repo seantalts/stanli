@@ -218,7 +218,7 @@ def compare_values(want, got, field, labels=None,
             rel, _ = pair_dev(ft, fb)
             if rel > MAX_REL:
                 out.append(f"{field}[{label}] stanli={b} "
-                           f"truth={truth_overrides[label]} rel={rel:.3g}")
+                           f"truth={truth_overrides[label]} rel={rel:.17g}")
             continue
         if (cmdstan_nan_zero_indices and i >= 1 and
                 i in cmdstan_nan_zero_indices and
@@ -232,7 +232,7 @@ def compare_values(want, got, field, labels=None,
         rel, _ = pair_dev(fa, fb)
         if rel > MAX_REL:
             out.append(f"{field}[{label}] stanli={b} CmdStan={a} "
-                       f"rel={rel:.3g}")
+                       f"rel={rel:.17g}")
     if truth_overrides:
         for label in sorted(set(truth_overrides) - seen_truth):
             out.append(f"{field} missing truth override column {label!r}")

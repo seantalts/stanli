@@ -44,13 +44,13 @@ model {
   for (t in 1:T) {
     y_ode[t] ~ normal(sol[t], sigma_ode);
   }
-  k1 ~ lognormal(-0.5, 0.4);
-  k2 ~ lognormal(-0.8, 0.4);
-  sigma_ode ~ lognormal(-1.0, 0.4);
+  k1 ~ gamma(4.0, 6.0);
+  k2 ~ gamma(4.0, 8.0);
+  sigma_ode ~ gamma(4.0, 10.0);
 
   // Dot-product GP covariance.
   matrix[D, D] K_dp = add_diag(gp_dot_prod_cov(x_gp, sigma_gp), 0.5);
-  sigma_gp ~ lognormal(0.0, 0.4);
+  sigma_gp ~ gamma(4.0, 3.0);
 
   // Multivariate Cholesky distributions & LKJ covariance prior.
   matrix[D, D] L_base = diag_pre_multiply(rep_vector(1.2, D),
@@ -59,7 +59,7 @@ model {
   L_iw ~ inv_wishart_cholesky(D + 5.0, L_base);
   S_lkj ~ lkj_cov(rep_vector(0.0, D), rep_vector(0.8, D), 2.0);
   y_mt ~ multi_student_t_cholesky(nu_mt, mu_mt, L_w);
-  target += -0.05 * sum(diagonal(K_dp));
+  target += multi_normal_lpdf(y_mt | mu_mt, K_dp);
   mu_mt ~ std_normal();
   nu_mt ~ gamma(4, 0.6);
   L_corr ~ lkj_corr_cholesky(2.0);
@@ -71,8 +71,8 @@ model {
   r_bnb ~ gamma(3, 1);
   a_bnb ~ gamma(3, 1);
   b_bnb ~ gamma(3, 1);
-  alpha_ll ~ lognormal(0.0, 0.4);
-  beta_ll ~ lognormal(1.0, 0.3);
+  alpha_ll ~ gamma(4.0, 3.0);
+  beta_ll ~ gamma(6.0, 2.0);
   nu_sics ~ gamma(4, 0.7);
-  tau_sics ~ lognormal(0.0, 0.4);
+  tau_sics ~ gamma(4.0, 3.0);
 }

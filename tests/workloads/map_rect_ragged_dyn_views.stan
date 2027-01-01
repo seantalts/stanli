@@ -49,7 +49,7 @@ parameters {
 }
 model {
   mu ~ normal(0, 1);
-  scale_t ~ lognormal(0, 0.4);
+  scale_t ~ gamma(4.0, 3.0);
   b_row ~ std_normal();
   b_col ~ std_normal();
   a_pb ~ normal(0, 1);
