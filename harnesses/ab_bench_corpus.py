@@ -123,9 +123,19 @@ def _sha256_file(path):
     return _sha256_bytes(pathlib.Path(path).read_bytes())
 
 
+def _inherited_stanli_env():
+    """Return sorted snapshot of inherited STANLI_* / STAN_NUM_THREADS env vars."""
+    return {
+        k: v
+        for k, v in sorted(os.environ.items())
+        if k.startswith("STANLI_") or k == "STAN_NUM_THREADS"
+    }
+
+
 def compute_config_hash(arm_hashes, arm_env, rounds, warmup_ms, measure_ms,
-                        point_mode, points_sha256=""):
-    """Digest identifying the exact binary, env, timing, and point settings."""
+                        point_mode, points_sha256="", pin_cores=None,
+                        load_limit=None, compiler_sha256="", env_vars=None):
+    """Digest identifying the exact binary, env, compiler, timing, and point settings."""
     payload = {
         "arms": dict(sorted(arm_hashes.items())),
         "arm_env": {k: list(v) for k, v in sorted(arm_env.items())},
@@ -134,6 +144,10 @@ def compute_config_hash(arm_hashes, arm_env, rounds, warmup_ms, measure_ms,
         "measure_ms": int(measure_ms),
         "point_mode": str(point_mode),
         "points_sha256": str(points_sha256 or ""),
+        "pin_cores": list(pin_cores) if pin_cores is not None else None,
+        "load_limit": float(load_limit) if load_limit is not None else None,
+        "compiler_sha256": str(compiler_sha256 or ""),
+        "env_vars": dict(sorted((env_vars or {}).items())),
     }
     return _sha256_bytes(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode())
 
@@ -149,16 +163,26 @@ def compute_input_hash(stan_sha256, data_sha256, points_data=None):
 
 
 def load_latest_records(results_path):
-    """Map model name -> latest JSONL record from OUT_DIR/results.jsonl."""
+    """Map model name -> latest JSONL record from OUT_DIR/results.jsonl.
+
+    Tolerates (with a warning) a single truncated trailing line left by an
+    interrupted write, while reporting filename:lineno for interior corruption.
+    """
     latest = {}
     if not results_path.exists():
         return latest
-    with results_path.open() as fh:
-        for line in fh:
-            if not line.strip():
-                continue
+    raw_lines = [(lineno, line) for lineno, line in enumerate(results_path.read_text().splitlines(), 1)
+                 if line.strip()]
+    for idx, (lineno, line) in enumerate(raw_lines):
+        try:
             rec = json.loads(line)
-            latest[rec["model"]] = rec
+        except json.JSONDecodeError as exc:
+            if idx == len(raw_lines) - 1:
+                print(f"ab_bench_corpus: ignoring truncated trailing record at "
+                      f"{results_path}:{lineno}: {exc}", file=sys.stderr, flush=True)
+                continue
+            raise ValueError(f"{results_path}:{lineno}: corrupt JSONL record: {exc}") from exc
+        latest[rec["model"]] = rec
     return latest
 
 
@@ -185,15 +209,18 @@ def load_done_models(results_path, expected_config_hash=None,
 
 
 def summarize_timing_points(timing):
-    """Aggregate (ns_per_grad, values) across all finite points in one timing run."""
-    finite_pts = [p for p in timing.get("points", []) if p.get("finite", True)]
+    """Aggregate (ns_per_grad, values, finite_ids, dropped_ids) across finite points."""
+    points = timing.get("points", [])
+    finite_pts = [p for p in points if p.get("finite", True)]
+    finite_ids = tuple(int(p.get("point", i)) for i, p in enumerate(points) if p.get("finite", True))
+    dropped_ids = tuple(int(p.get("point", i)) for i, p in enumerate(points) if not p.get("finite", True))
     if not finite_pts:
         raise ValueError("timing returned no finite points")
     total_ns = sum(float(p["elapsed_ns"]) for p in finite_pts)
     total_iters = sum(int(p["iterations"]) for p in finite_pts)
     if total_iters <= 0:
         raise ValueError("timing returned non-positive iteration count")
-    return total_ns / total_iters, finite_pts[0].get("values")
+    return total_ns / total_iters, finite_pts[0].get("values"), finite_ids, dropped_ids
 
 
 def run_model_record(
@@ -276,6 +303,9 @@ def run_model_record(
                            pin_command([STANLI_COMPILE, "--output", mir, source],
                                        core, taskset_path),
                            timeout)
+            if rounds < 1:
+                raise ValueError(f"rounds must be >= 1, got {rounds}")
+            expected_finite_ids = None
             for round_index in range(rounds):
                 order = rotation(names, round_index)
                 record["orders"].append(order)
@@ -292,10 +322,23 @@ def run_model_record(
                         timeout)
                     timing = parse_timing(runner.text(event), warmup_ms, measure_ms,
                                           expected_points)
-                    ns_per_grad, first_vals = summarize_timing_points(timing)
+                    ns_per_grad, first_vals, finite_ids, dropped_ids = summarize_timing_points(timing)
+                    if expected_finite_ids is None:
+                        expected_finite_ids = finite_ids
+                        record["finite_points"] = list(finite_ids)
+                        record["dropped_points"] = list(dropped_ids)
+                    elif finite_ids != expected_finite_ids:
+                        raise ValueError(
+                            f"finite point set mismatch on round {round_index} arm {arm}: "
+                            f"{list(finite_ids)} != {list(expected_finite_ids)}")
                     record["samples"][arm].append(ns_per_grad)
                     if first_vals is not None:
                         record["values"].setdefault(arm, first_vals)
+            for arm in names:
+                if len(record["samples"][arm]) != rounds:
+                    raise ValueError(
+                        f"incomplete sample count for arm {arm}: "
+                        f"{len(record['samples'][arm])} != {rounds}")
             record["status"] = "ok"
         finally:
             if active_counter is not None and active_lock is not None:
@@ -418,8 +461,14 @@ def main():
         arm_env[arm].append(assignment)
     args.output.mkdir(parents=True, exist_ok=True)
     results = args.output / "results.jsonl"
+    if args.rounds < 1:
+        raise SystemExit("ab_bench_corpus: --rounds must be >= 1")
     cases = corpus_cases(args.pdb, "all")
     wanted = set(pathlib.Path(args.models).read_text().split()) if args.models else None
+    if wanted is not None:
+        unknown = sorted(wanted - set(cases))
+        if unknown:
+            raise SystemExit("ab_bench_corpus: unknown models: " + ", ".join(unknown))
     selected = [n for n in sorted(cases)
                 if args.filter in n and (wanted is None or n in wanted)]
     if args.limit:
@@ -434,9 +483,14 @@ def main():
                 "(pass --synthetic to use synthetic point 0)")
         points_sha = _sha256_file(args.points_file)
         points_doc = benchmark_points.load(args.points_file)
+    compiler_path = pathlib.Path(STANLI_COMPILE)
+    compiler_sha = _sha256_file(compiler_path) if compiler_path.exists() else ""
+    env_snapshot = _inherited_stanli_env()
     config_hash = compute_config_hash(
         arm_hashes, arm_env, args.rounds, args.warmup_ms, args.measure_ms,
-        point_mode, points_sha)
+        point_mode, points_sha, pin_cores=pin_cores,
+        load_limit=args.load_limit, compiler_sha256=compiler_sha,
+        env_vars=env_snapshot)
     runner = Runner(args.output)
     work = args.output / "work"
     work.mkdir(exist_ok=True)
@@ -476,6 +530,8 @@ def main():
         points_file=None if args.synthetic else str(args.points_file),
         points_sha256=points_sha or None,
         config_hash=config_hash,
+        compiler_sha256=compiler_sha or None,
+        env_vars=env_snapshot,
         thread_env="STAN_NUM_THREADS=1",
         pin_cores=pin_cores,
         started=time.ctime()), indent=1))

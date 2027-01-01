@@ -205,8 +205,9 @@ int benchmark_main(int argc, char** argv) {
   }
   data = stanli::DataMap();
   const bool wants_team =
-      !cm.reduce_sum_chunks.empty() ||
-      (threads > 1 && (!cm.row_chunks.empty() || !cm.parfor_chunks.empty()));
+      (threads > 1 || outline_parfor) &&
+      (!cm.reduce_sum_chunks.empty() ||
+       (threads > 1 && (!cm.row_chunks.empty() || !cm.parfor_chunks.empty())));
   // Declared before ex so ex dies before its borrowed team.
   std::unique_ptr<stanli::ReduceExecutionContext> reduce_team;
   pt = prep_now();
