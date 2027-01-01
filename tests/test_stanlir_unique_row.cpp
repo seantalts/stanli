@@ -960,7 +960,7 @@ void test_gather_intercept_collapse() {
     const Eval wt = eval(*toff.ex, qt), gt = eval(*ton.ex, qt);
     const double want_dalpha = static_cast<double>(Nt) * 12.0 *
                                std::exp(-26.0) / (1.0 + std::exp(-26.0));
-    agree("binomial_logit eta=26 tail parity", gt, wt, 1e-12, 1e-10);
+    agree("binomial_logit eta=26 tail parity", gt, wt);
     expect_true("binomial_logit eta=26 d/dalpha matches analytic",
                 std::fabs(gt.grad[0] - want_dalpha) <= 1e-12 * want_dalpha);
   }
