@@ -320,6 +320,62 @@ static void gp_dist_table_rebind_test() {
   }
 }
 
+// Reference reverse-mode Cholesky wrapper. Stan Math's blocked cholesky_lambda
+// (n > 35) omits an empty-panel guard on R_adj (lines 113-114), binding an
+// empty Eigen Block reference (&rhs.coeffRef(0, 0) on the (k, 0) panel when
+// j == 0 in Eigen 5.0.1) and tripping UBSan. Mirror the exact same blocked
+// Murray recurrence with `if (R_adj.size() > 0)` so all n > 35 tests (including
+// non-finite seeds) run bit-for-bit identically under
+// UBSAN_OPTIONS=halt_on_error=1 without modifying deps/math/.
+static stan::math::var_value<Mat> chol_ref_rev(
+    const stan::math::var_value<Mat>& A) {
+  if (A.rows() <= 35) return stan::math::cholesky_decompose(A);
+  stan::math::check_symmetric("cholesky_decompose", "A", A.val());
+  stan::math::var_value<Mat> L(stan::math::cholesky_decompose(A.val()));
+  auto L_A = L.val();
+  stan::math::reverse_pass_callback([L_A, L, A]() mutable {
+    using Eigen::Lower;
+    using Eigen::StrictlyUpper;
+    using Eigen::Upper;
+    Eigen::MatrixXd L_adj = Eigen::MatrixXd::Zero(L.rows(), L.cols());
+    L_adj.template triangularView<Lower>() = L.adj();
+    const int M_ = static_cast<int>(L_A.rows());
+    int block_size_ = std::max(M_ / 8, 8);
+    block_size_ = std::min(block_size_, 128);
+    for (int k = M_; k > 0; k -= block_size_) {
+      int j = std::max(0, k - block_size_);
+      auto R = L_A.block(j, 0, k - j, j);
+      auto D = L_A.block(j, j, k - j, k - j).eval();
+      auto B = L_A.block(k, 0, M_ - k, j);
+      auto C = L_A.block(k, j, M_ - k, k - j);
+      auto R_adj = L_adj.block(j, 0, k - j, j);
+      auto D_adj = L_adj.block(j, j, k - j, k - j);
+      auto B_adj = L_adj.block(k, 0, M_ - k, j);
+      auto C_adj = L_adj.block(k, j, M_ - k, k - j);
+      D.transposeInPlace();
+      if (C_adj.size() > 0) {
+        C_adj = D.template triangularView<Upper>()
+                    .solve(C_adj.transpose())
+                    .transpose();
+        if (R_adj.size() > 0) B_adj.noalias() -= C_adj * R;
+        D_adj.noalias() -= C_adj.transpose() * C;
+      }
+      D_adj = (D * D_adj.template triangularView<Lower>()).eval();
+      D_adj.template triangularView<StrictlyUpper>() =
+          D_adj.adjoint().template triangularView<StrictlyUpper>();
+      D.template triangularView<Upper>().solveInPlace(D_adj);
+      D.template triangularView<Upper>().solveInPlace(D_adj.transpose());
+      if (R_adj.size() > 0) {
+        if (C_adj.size() > 0) R_adj.noalias() -= C_adj.transpose() * B;
+        R_adj.noalias() -= D_adj.template selfadjointView<Lower>() * R;
+      }
+      D_adj.diagonal() *= 0.5;
+    }
+    A.adj().template triangularView<Lower>() += L_adj;
+  });
+  return L;
+}
+
 static void chol(int n) {
   using namespace stanli;
   Mat m(n, n), seed(n, n), out(n, n), adj = Mat::Constant(n, n, 0.125);
@@ -345,7 +401,7 @@ static void chol(int n) {
   if (n == 0) return;  // No factor entries and no adjoint contributions.
   stan::math::nested_rev_autodiff scope;
   stan::math::var_value<Mat> av(a);
-  auto factor = stan::math::cholesky_decompose(av);
+  auto factor = chol_ref_rev(av);
   Var objective = stan::math::sum(stan::math::elt_multiply(factor, seed));
   stan::math::grad(objective.vi_);
   // Canonical OP_CHOLESKY dispatches dense_blas::potrf_lower/trsm_lower at or
@@ -391,7 +447,7 @@ static void chol_in_place(int n, int misalign) {
   k.backward(ctx);
   stan::math::nested_rev_autodiff scope;
   stan::math::var_value<Mat> av(a);
-  auto factor = stan::math::cholesky_decompose(av);
+  auto factor = chol_ref_rev(av);
   Var objective = stan::math::sum(stan::math::elt_multiply(
       factor, Eigen::Map<const Mat>(seed.data() + misalign, n, n)));
   stan::math::grad(objective.vi_);
@@ -480,7 +536,7 @@ static void chol_vs_stan(stanli::KernelCtx& ctx, const Mat& a,
   if (!want_error.empty()) return;
   stan::math::nested_rev_autodiff scope;
   stan::math::var_value<Mat> av(a);
-  auto l = stan::math::cholesky_decompose(av);
+  auto l = chol_ref_rev(av);
   Var objective = stan::math::sum(
       stan::math::elt_multiply(l, Eigen::Map<const Mat>(seed.data(), n, n)));
   stan::math::grad(objective.vi_);
@@ -1575,9 +1631,11 @@ static void solve_case(bool left, SolveKindTag kind, uint16_t opcode, int n,
   else
     result = left ? stan::math::mdivide_left_tri_low(av, bv)
                   : stan::math::mdivide_right_tri_low(bv, av);
-  var objective = stan::math::sum(stan::math::elt_multiply(
-      result, Eigen::Map<Mat>(seed.data(), outr, outc)));
-  stan::math::grad(objective.vi_);
+  if (result.size() > 0) {
+    var objective = stan::math::sum(stan::math::elt_multiply(
+        result, Eigen::Map<Mat>(seed.data(), outr, outc)));
+    stan::math::grad(objective.vi_);
+  }
 
   const std::string tag =
       " left=" + std::to_string(left) + " kind=" + std::to_string((int)kind) +
@@ -2506,14 +2564,13 @@ static void test_midsize_linalg_parity() {
     for (int i = 0; i < n * n; ++i)
       check(out[i], ref.data()[i], "mid chol fwd");
     stan::math::nested_rev_autodiff scope;
-    Eigen::Matrix<Var, -1, -1> Av(n, n);
-    for (int i = 0; i < n * n; ++i) Av.data()[i] = A.data()[i];
-    auto Lv = stan::math::cholesky_decompose(Av);
+    stan::math::var_value<Mat> Av(A);
+    auto Lv = chol_ref_rev(Av);
     Var obj = stan::math::sum(
         stan::math::elt_multiply(Lv, Eigen::Map<Mat>(seed.data(), n, n)));
     stan::math::grad(obj.vi_);
     for (int i = 0; i < n * n; ++i)
-      check(adj[i], Av.data()[i].adj(), "mid chol bwd");
+      check(adj[i], Av.adj().data()[i], "mid chol bwd");
   }
 
   // matrix_exp_multiply & scale_matrix_exp_multiply for n = 2..32 with scratch
@@ -2769,6 +2826,106 @@ static void test_midsize_linalg_parity() {
     const Mat exact = stan::math::matrix_exp((t * A).eval()) * B;
     for (int i = 0; i < n * cols; ++i)
       check(out[(size_t)i], exact.data()[i], "sexpm high-norm vs matrix_exp*B");
+  }
+
+  // n = 40, ||t*Q||_1 ~ 304 (above old kExpMulPadeMax = 32): verifies both
+  // value and reverse-mode gradients (t, A, B) match matrix_exp(t*A)*B and
+  // central finite differences accurately while reusing cached exp(t*A).
+  // Also tests a smaller t where dt is strictly O(1).
+  {
+    const int n = 40, cols = 2;
+    Mat Q = Mat::Zero(n, n);
+    for (int i = 0; i < n; ++i) {
+      double row_sum = 0.0;
+      for (int j = 0; j < n; ++j) {
+        if (i == j) continue;
+        const double v = ((i + j) % 5 == 0) ? 3.5 : 1.0;
+        Q(i, j) = v;
+        row_sum += v;
+      }
+      Q(i, i) = -row_sum;
+    }
+    const double q_l1 = Q.cwiseAbs().colwise().sum().maxCoeff();
+    Mat B(n, cols);
+    for (int j = 0; j < cols; ++j)
+      for (int i = 0; i < n; ++i)
+        B(i, j) = std::sin(0.17 * (i + 1) + 0.31 * (j + 1));
+    Mat G(n, cols);
+    for (int j = 0; j < cols; ++j)
+      for (int i = 0; i < n; ++i)
+        G(i, j) = std::cos(0.13 * (i + 2) - 0.23 * (j + 1));
+    int dims[4] = {n, n, n, cols};
+    KernelShape shape;
+    shape.n_in = 3;
+    shape.idata = dims;
+    shape.n_idata = 4;
+    auto check_tol = [&](double got, double want, const char* tag, double tol) {
+      const double scale = std::max(1.0, std::abs(want));
+      if (!(std::abs(got - want) <= tol * scale)) {
+        ++failures;
+        std::printf("FAIL %s: got=%.17g want=%.17g rel=%.3e tol=%.3e\n", tag,
+                    got, want, std::abs(got - want) / scale, tol);
+      }
+    };
+    for (double target_norm : {304.0, 2.0}) {
+      double t = target_norm / q_l1;
+      std::vector<double> out((size_t)(n * cols), 0.0);
+      double dt = 0.0;
+      std::vector<double> dQ((size_t)(n * n), 0.0);
+      std::vector<double> dB((size_t)(n * cols), 0.0);
+      std::vector<double> scratch_buf(
+          (size_t)std::max<int64_t>(0, sexpm_k.scratch_size(shape)), 0.0);
+      KernelCtx ctx;
+      ctx.n_in = 3;
+      ctx.idata = dims;
+      ctx.n_idata = 4;
+      ctx.eval_state = &es;
+      ctx.scratch = scratch_buf.empty() ? nullptr : scratch_buf.data();
+      ctx.in[0] = {&t, 1};
+      ctx.in[1] = {Q.data(), n * n};
+      ctx.in[2] = {B.data(), n * cols};
+      ctx.in_adj[0] = {&dt, 1};
+      ctx.in_adj[1] = {dQ.data(), n * n};
+      ctx.in_adj[2] = {dB.data(), n * cols};
+      ctx.out = {out.data(), n * cols};
+      ctx.out_adj_vec = {G.data(), n * cols};
+      sexpm_k.forward(ctx);
+      sexpm_k.backward(ctx);
+      expect_true("sexpm n=40 caches exp(tA)",
+                  !scratch_buf.empty() && scratch_buf[0] == 1.0);
+      const Mat exact = stan::math::matrix_exp((t * Q).eval()) * B;
+      for (int i = 0; i < n * cols; ++i)
+        check_tol(out[(size_t)i], exact.data()[i], "sexpm n=40 value", 1e-11);
+      const double eps = (target_norm > 10.0) ? 1e-6 : 1e-7;
+      auto eval_loss = [&](double tt, Mat QQ, Mat BB) {
+        std::vector<double> tmp((size_t)(n * cols), 0.0);
+        KernelCtx c2;
+        c2.n_in = 3;
+        c2.idata = dims;
+        c2.n_idata = 4;
+        c2.eval_state = &es;
+        c2.in[0] = {&tt, 1};
+        c2.in[1] = {QQ.data(), n * n};
+        c2.in[2] = {BB.data(), n * cols};
+        c2.out = {tmp.data(), n * cols};
+        sexpm_k.forward(c2);
+        return Eigen::Map<const Mat>(tmp.data(), n, cols).cwiseProduct(G).sum();
+      };
+      const double fd_t =
+          (eval_loss(t + eps, Q, B) - eval_loss(t - eps, Q, B)) / (2.0 * eps);
+      check_tol(dt, fd_t, "sexpm n=40 dt vs fd", 1e-6);
+      const Mat dB_ref = stan::math::matrix_exp((t * Q).eval()).transpose() * G;
+      for (int i = 0; i < n * cols; ++i)
+        check_tol(dB[(size_t)i], dB_ref.data()[i], "sexpm n=40 dB", 1e-11);
+      for (int idx : {0, 1, 5, 39, 41, 123, 799, 1599}) {
+        Mat Qp = Q, Qm = Q;
+        Qp.data()[idx] += eps;
+        Qm.data()[idx] -= eps;
+        const double fd_q =
+            (eval_loss(t, Qp, B) - eval_loss(t, Qm, B)) / (2.0 * eps);
+        check_tol(dQ[(size_t)idx], fd_q, "sexpm n=40 dQ vs fd", 1e-6);
+      }
+    }
   }
 
   // diag_pre_multiply(v_with_NaN, L) -> 32x32 triangular GEMM backward with
@@ -3330,7 +3487,7 @@ int main(int argc, char** argv) {
       ck.backward(ctx);
       stan::math::nested_rev_autodiff scope;
       stan::math::var_value<Mat> av(A);
-      auto fac = stan::math::cholesky_decompose(av);
+      auto fac = chol_ref_rev(av);
       Var obj = stan::math::sum(stan::math::elt_multiply(fac, G));
       stan::math::grad(obj.vi_);
       for (int c = 0; c < n; ++c)

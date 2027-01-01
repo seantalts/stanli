@@ -71,7 +71,7 @@ void check_length(sunindextype n) {
               p.fix0->ops->nvlinearsumvectorarray != nullptr &&
                   p.fix[0]->ops->nvlinearsumvectorarray != nullptr &&
                   p.ref[0]->ops->nvlinearsumvectorarray == nullptr);
-  if (n <= 4)
+  if (n <= 16)
     expect_true(tag + "fixed-length copy",
                 p.fix0->ops->nvlinearsum != N_VLinearSum_Serial &&
                     p.fix[0]->ops->nvlinearsum != N_VLinearSum_Serial);
@@ -146,11 +146,25 @@ void check_length(sunindextype n) {
   // Norms stay the serial vector's own, now with fused vector arrays.
   expect_eq(tag + "wrmsnorm", N_VWrmsNorm(p.fix[0], p.fix[1]),
             N_VWrmsNorm(p.ref[0], p.ref[1]));
+  {
+    N_Vector fx[3] = {p.fix[0], p.fix[1], p.fix[2]};
+    N_Vector fw[3] = {p.fix[3], p.fix[4], p.fix[5]};
+    N_Vector rx[3] = {p.ref[0], p.ref[1], p.ref[2]};
+    N_Vector rw[3] = {p.ref[3], p.ref[4], p.ref[5]};
+    double fnrm[3] = {0.0, 0.0, 0.0}, rnrm[3] = {0.0, 0.0, 0.0};
+    N_VWrmsNormVectorArray(3, fx, fw, fnrm);
+    N_VWrmsNormVectorArray(3, rx, rw, rnrm);
+    for (int i = 0; i < 3; ++i)
+      expect_eq(tag + "wrmsnormva[" + std::to_string(i) + "]", fnrm[i],
+                rnrm[i]);
+  }
 }
 
 }  // namespace
 
 int main() {
-  for (sunindextype n : {1, 2, 3, 4, 5, 8, 9, 13}) check_length(n);
+  for (sunindextype n :
+       {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 32})
+    check_length(n);
   return finish("test_fixed_nvector");
 }

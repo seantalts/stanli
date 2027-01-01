@@ -132,4 +132,16 @@ set(STANLI_FIXED_NVECTOR_SOURCES
   runtime/kernels/fixed_nvector_n1.c
   runtime/kernels/fixed_nvector_n2.c
   runtime/kernels/fixed_nvector_n3.c
-  runtime/kernels/fixed_nvector_n4.c)
+  runtime/kernels/fixed_nvector_n4.c
+  runtime/kernels/fixed_nvector_n5.c
+  runtime/kernels/fixed_nvector_n6.c
+  runtime/kernels/fixed_nvector_n7.c
+  runtime/kernels/fixed_nvector_n8.c
+  runtime/kernels/fixed_nvector_n9.c
+  runtime/kernels/fixed_nvector_n10.c
+  runtime/kernels/fixed_nvector_n11.c
+  runtime/kernels/fixed_nvector_n12.c
+  runtime/kernels/fixed_nvector_n13.c
+  runtime/kernels/fixed_nvector_n14.c
+  runtime/kernels/fixed_nvector_n15.c
+  runtime/kernels/fixed_nvector_n16.c)
