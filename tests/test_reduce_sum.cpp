@@ -1081,6 +1081,38 @@ void solver_work_estimate_floors() {
               eval_elems(OP_QUADRATURE) >= 50000.0);
   expect_true("OP_WIENER_LPDF floor >= 3125 elems",
               eval_elems(OP_WIENER_LPDF) >= 3125.0);
+
+  // Nested huge-trip loops over OP_ODE must saturate cleanly without overflow
+  // to Inf or UB during work estimation.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::vec(3), true, true);
+    KernelSite ks;
+    ks.opcode = OP_ODE;
+    ks.n_in = 1;
+    ks.in_len[0] = 3;
+    ks.out_len = 3;
+    const uint32_t sid = b.add_site(ks);
+    const ValueId lo = b.constant_i32(1);
+    const ValueId hi = b.constant_i32(1000000000);
+    const ValueId acc0 = b.constant(0.0);
+    const ValueId out = b.for_loop(
+        lo, hi, {acc0}, [&](ValueId, const std::vector<ValueId>& a1) {
+          return b.for_loop(
+              lo, hi, {a1[0]}, [&](ValueId, const std::vector<ValueId>& a2) {
+                const ValueId y = b.call_kernel(sid, {x}, {Type::vec(3)})[0];
+                return std::vector<ValueId>{b.binary(
+                    BinaryOp::Add, a2[0], b.extract(y, {b.constant_i32(0)}))};
+              });
+        })[0];
+    b.set_results({out});
+    const WorkEstimate w = estimate_work(m, &fn, 1);
+    expect_true(
+        "nested huge-trip OP_ODE kernel_elements stays finite",
+        std::isfinite(w.kernel_elements) && w.kernel_elements >= 125000.0);
+  }
 }
 
 void shared_program_concurrent_4t() {

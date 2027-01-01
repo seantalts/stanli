@@ -489,7 +489,10 @@ struct WorkWalker {
       for (uint8_t j = 0; j < s.n_in && j < s.in_len.size(); ++j)
         n += (double)std::max<int64_t>(0, s.in_len[j]);
       n += solver_kernel_work_elements(s.opcode);
-      elements += trips * n;
+      const double cap = static_cast<double>(kWorkCap);
+      const double add = trips * n;
+      elements =
+          (!std::isfinite(add) || add >= cap - elements) ? cap : elements + add;
     }
     if (op.kind == OpKind::While) dynamic = true;
     uint64_t w = 1;

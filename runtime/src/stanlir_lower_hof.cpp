@@ -266,13 +266,27 @@ optional<Val> Lowerer::parallel_reduce_sum(const Expr& e, const mir::FunDef& f,
   if (policy.min_chunk_ns > 0) {
     const double min_ns = double(policy.min_chunk_ns);
     const double chunk_ns = program_work_ns(*first_chunk->program);
-    const int64_t affordable =
-        fixed ? (chunk_ns >= min_ns ? chunks : 0)
-              : std::min<int64_t>(chunks, int64_t(chunk_ns * chunks / min_ns));
-    if (affordable < 2)
+    const double total_ns = chunk_ns * double(chunks);
+    int64_t affordable = 0;
+    if (fixed) {
+      affordable =
+          (!std::isfinite(chunk_ns) || chunk_ns >= min_ns) ? chunks : 0;
+    } else {
+      const double raw = total_ns / min_ns;
+      if (!std::isfinite(raw) || raw >= double(chunks))
+        affordable = chunks;
+      else if (raw > 0.0)
+        affordable = static_cast<int64_t>(raw);
+    }
+    if (affordable < 2) {
+      const double total_us = total_ns / 1000.0;
+      const int64_t us_i =
+          (std::isfinite(total_us) && total_us > 0.0 && total_us < 1e15)
+              ? static_cast<int64_t>(total_us)
+              : 0;
       return decline("estimated work is below the dispatch cost (" +
-                     to_string(int64_t(chunk_ns * chunks / 1000)) +
-                     " us for the slice)");
+                     to_string(us_i) + " us for the slice)");
+    }
     // Fewer, longer chunks for cheap work, but none longer than
     // kParForMaxChunkLen.
     const int64_t affordable_chunks =
@@ -475,16 +489,16 @@ Val Lowerer::map_rect(const Expr& e) {
                   refuse("map_rect: callback result is not a vector");
                 const Val sv = to_dyn(to_real(*out), 1, Elem::F64);
                 const ValueId add_n = b_.dyn_dim(sv.v, 0);
+                constexpr int64_t kMaxVecElems = std::min<int64_t>(
+                    std::numeric_limits<int32_t>::max(), kMaxDynElems);
+                const ValueId f_max =
+                    b_.constant(static_cast<double>(kMaxVecElems));
                 const ValueId f_new =
                     b_.binary(BinaryOp::Add, b_.cast(CastOp::ToF64, used),
                               b_.cast(CastOp::ToF64, add_n));
                 reject_if_args(
-                    b_,
-                    b_.cmp(CmpOp::Gt, f_new,
-                           b_.constant(static_cast<double>(
-                               std::numeric_limits<int32_t>::max()))),
-                    MessageError::Domain,
-                    {"map_rect: output size exceeds int32 range"});
+                    b_, b_.cmp(CmpOp::Gt, f_new, f_max), MessageError::Domain,
+                    {"map_rect: output size exceeds dynamic vector limit"});
                 const ValueId new_used = i32_add(b_, used, add_n);
                 const ValueId cap = b_.dyn_dim(buf, 0);
                 const ValueId grown = if_one(
@@ -498,9 +512,7 @@ Val Lowerer::map_rect(const Expr& e) {
                       const ValueId f_need =
                           b_.binary(BinaryOp::Fmax, f_min, f_new);
                       const ValueId f_clamped =
-                          b_.binary(BinaryOp::Fmin, f_need,
-                                    b_.constant(static_cast<double>(
-                                        std::numeric_limits<int32_t>::max())));
+                          b_.binary(BinaryOp::Fmin, f_need, f_max);
                       const ValueId new_cap = b_.cast(CastOp::ToI32, f_clamped);
                       ValueId next =
                           b_.dyn_alloc({new_cap}, Elem::F64, DynInitKind::Zero,
@@ -601,12 +613,13 @@ Val Lowerer::map_rect(const Expr& e) {
       f_total =
           b_.binary(BinaryOp::Add, f_total, b_.cast(CastOp::ToF64, len_v));
     }
-    reject_if_args(
-        b_,
-        b_.cmp(CmpOp::Gt, f_total,
-               b_.constant(
-                   static_cast<double>(std::numeric_limits<int32_t>::max()))),
-        MessageError::Domain, {"map_rect: output size exceeds int32 range"});
+    constexpr int64_t kMaxVecElems =
+        std::min<int64_t>(std::numeric_limits<int32_t>::max(), kMaxDynElems);
+    reject_if_args(b_,
+                   b_.cmp(CmpOp::Gt, f_total,
+                          b_.constant(static_cast<double>(kMaxVecElems))),
+                   MessageError::Domain,
+                   {"map_rect: output size exceeds dynamic vector limit"});
     ValueId acc =
         b_.dyn_alloc({total}, Elem::F64, DynInitKind::Zero, ValueId{}, false);
     for (size_t j = 0; j < svs.size(); ++j) {

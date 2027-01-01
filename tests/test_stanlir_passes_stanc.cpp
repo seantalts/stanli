@@ -542,7 +542,8 @@ model {
 
 void check_model_vm_jit_bitwise(const std::string& tag,
                                 const std::shared_ptr<const StanLirProgram>& p,
-                                const std::vector<double>& q) {
+                                const std::vector<double>& q,
+                                bool require_native = false) {
   auto bit_eq = [](double a, double b) {
     if (std::isnan(a) && std::isnan(b)) return true;
     if (a == 0.0 && b == 0.0) return true;
@@ -567,12 +568,24 @@ void check_model_vm_jit_bitwise(const std::string& tag,
     }
   }
   {
+    const JitCompile prev_compile = jit_compile_default();
+    if (require_native) set_jit_compile_default(JitCompile::Inline);
     StanLirRunner rjit(p, /*allow_native=*/true);
     std::vector<double> out(n_out, 0.0);
+    const int runs = (require_native && jit_available()) ? 16 : 1;
     try {
-      lp_jit = rjit.gradient(nullptr, q.data(), out.data(), g_jit.data());
+      for (int r = 0; r < runs; ++r) {
+        lp_jit = rjit.gradient(nullptr, q.data(), out.data(), g_jit.data());
+        if (rjit.gradient_engine() == Engine::Native) break;
+      }
     } catch (const std::exception&) {
       jit_threw = true;
+    }
+    if (require_native) {
+      set_jit_compile_default(prev_compile);
+      if (jit_available() && !jit_threw)
+        expect_true(tag + ": ran on native JIT",
+                    rjit.gradient_engine() == Engine::Native);
     }
   }
   expect_true(tag + ": throw parity", vm_threw == jit_threw);
@@ -1845,7 +1858,8 @@ model {
           1);
       const std::vector<double> q = {0.7, -0.4};
       check_model_vm_jit_bitwise("mr_dyn_s_G" + std::to_string(G),
-                                 cm.program.program, q);
+                                 cm.program.program, q,
+                                 /*require_native=*/true);
       Executor ex(std::move(cm.program));
       ex.params_data()[0] = q[0];
       ex.params_data()[1] = q[1];
@@ -1898,7 +1912,8 @@ model {
     expect_true("mr_static_rag: stanc3 ok", sr_r.mir.has_value());
     CompiledModel cm_r = compile_model(*sr_r.mir, DataMap{}, 1);
     const std::vector<double> q = {0.7, -0.4};
-    check_model_vm_jit_bitwise("mr_static_rag", cm_r.program.program, q);
+    check_model_vm_jit_bitwise("mr_static_rag", cm_r.program.program, q,
+                               /*require_native=*/true);
     Executor ex(std::move(cm_r.program));
     ex.params_data()[0] = q[0];
     ex.params_data()[1] = q[1];
