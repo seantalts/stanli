@@ -69,22 +69,9 @@ jobs:
       # CMake will not configure without the pinned stanc, though the fuzz
       # targets never run it. Take the one the last successful wheels run
       # on main built.
-      - name: Find the last wheels run on main
-        id: wheels
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          id=$(gh run list -R "$GITHUB_REPOSITORY" --workflow wheels.yml \
-            --branch main --event push --status success --limit 1 \
-            --json databaseId --jq '.[0].databaseId')
-          echo "id=$id" >> "$GITHUB_OUTPUT"
-
-      - name: Install the pinned stanc from that run
-        uses: actions/download-artifact@v4
+      - name: Install the pinned stanc from the last green main wheels run
+        uses: ./.github/actions/fetch-main-stanc
         with:
-          name: stanc-linux-x86_64
-          path: deps/stanc3
-          run-id: ${{ steps.wheels.outputs.id }}
           github-token: ${{ github.token }}
 
       - name: Check compiler provenance
@@ -202,22 +189,9 @@ jobs:
       - name: Fetch pinned dependencies
         run: ./deps/fetch.sh
 
-      - name: Find the last wheels run on main
-        id: wheels
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          id=$(gh run list -R "$GITHUB_REPOSITORY" --workflow wheels.yml \
-            --branch main --event push --status success --limit 1 \
-            --json databaseId --jq '.[0].databaseId')
-          echo "id=$id" >> "$GITHUB_OUTPUT"
-
-      - name: Install the pinned stanc from that run
-        uses: actions/download-artifact@v4
+      - name: Install the pinned stanc from the last green main wheels run
+        uses: ./.github/actions/fetch-main-stanc
         with:
-          name: stanc-linux-x86_64
-          path: deps/stanc3
-          run-id: ${{ steps.wheels.outputs.id }}
           github-token: ${{ github.token }}
 
       - name: Check compiler provenance

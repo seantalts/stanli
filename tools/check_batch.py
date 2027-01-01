@@ -128,34 +128,8 @@ class _WinJob:
 
 
 def status_from_text(raw):
-    """Parse JSONL status text into a check_status.CheckStatus.
-
-    Mirrors check_status.read(): each line is decoded independently and the
-    first malformed line sets `torn` while keeping earlier records.
-    """
-    status = check_status.CheckStatus()
-    if not raw:
-        return status
-    data = raw.encode("utf-8", errors="replace") if isinstance(raw, str) else raw
-    for line in data.split(b"\n"):
-        if not line.strip():
-            continue
-        try:
-            record = json.loads(line.decode("utf-8"))
-        except ValueError:
-            status.torn = True
-            break
-        if not isinstance(record, dict) or "record" not in record:
-            status.torn = True
-            break
-        if record["record"] == "compile":
-            status.compile = record
-        elif record["record"] == "point" and "point" in record:
-            status.points[record["point"]] = record
-        else:
-            status.torn = True
-            break
-    return status
+    """Parse JSONL status text into a check_status.CheckStatus."""
+    return check_status.status_from_text(raw)
 
 
 def _reader_loop(stream, out_queue):

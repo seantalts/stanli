@@ -2619,8 +2619,8 @@ jobs:
   # tags do not repeat it. It runs ctest and nothing else -- no corpus check,
   # no conformance, no wheel -- because those are covered by jobs that are
   # not paying for instrumentation, and the CTest suite is the target.
-  asan:
-    name: ctest under AddressSanitizer and UBSan signed overflow (${{ matrix.shard }})
+  asan-build:
+    name: build under AddressSanitizer and UBSan signed overflow
     permissions:
       contents: read
       packages: read
@@ -2630,21 +2630,9 @@ jobs:
       github.event_name != 'pull_request' &&
       startsWith(github.ref, 'refs/tags/') == false
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [core-cpp, core-models, signatures]
     env:
       CC: clang
       CXX: clang++
-    # The first shipped configuration could not finish: gcc at
-    # RelWithDebInfo (-O2 -g) with ASan took 8+ minutes per densities
-    # shard -- 18% built after half an hour, runner reclaimed before the
-    # end, and since the cache saved only on success, every subsequent
-    # run started cold again. The ceiling exists so a stuck build fails
-    # in bounded time instead of holding the concurrency queue.
-    # Clang is selected below, but its memory profile is not measured yet;
-    # retain these limits until a complete Clang run remeasures them.
     timeout-minutes: 110
     steps:
       - uses: actions/checkout@v4
@@ -2694,9 +2682,6 @@ jobs:
           test "$(cat deps/stanc3/stanc.src)" = "$STANC3_SRC_SHA"
           chmod +x deps/stanc3/stanc
           ./deps/stanc3/stanc --version
-      # This build does not embed stanc3, so stanli_check compiles through
-      # stanli-compile, the same pipeline as a native executable, which the
-      # browser-compiler job built and validated.
       - name: Install the portable compiler from the browser-compiler job
         uses: actions/download-artifact@v4
         with:
@@ -2711,25 +2696,8 @@ jobs:
             deps/stanc3/stanli-compile
           deps/stanc3/stanli-compile tests/fixtures/es.stan > /tmp/es.portable-mir
           head -c 8 /tmp/es.portable-mir | grep -q '^STANLI6:'
-      # Both fatal runs of this job died at the same place -- the density
-      # shards -- with "the runner has received a shutdown signal" while
-      # the sibling manylinux job on its own runner sailed on. That is the
-      # face an OOM-killed runner service wears: gcc's ASan instrumentation
-      # multiplies compiler memory on exactly those TUs, and the 16 GB VM
-      # has no swap at all. Swap converts the spike into slowness instead
-      # of a dead runner; it is touched only if the spike happens.
       - name: Swap, so a compiler memory spike degrades instead of killing
         run: |
-          # Not /swapfile: the runner image already runs ~4 GB of swap
-          # there (fallocate on it says "Text file busy"), and the job
-          # OOM'd straight through that allowance. And not on the root
-          # disk: 8 GB of swap there is exactly the 8 GB the link step
-          # later ran out of -- the debug-heavy ASan test binaries filled
-          # the rest ("No space left on device" at 88%). /mnt is the
-          # runner's ephemeral disk with room to spare. The before/after
-          # prints are the capacity record; measured on this job, the
-          # largest single compile peaks at 10.3 GB, so -j2 needs the
-          # swap and the swap needs to be off the build's disk.
           swapon --show && free -h && df -h / /mnt
           sudo fallocate -l 8G /mnt/swapfile-asan
           sudo chmod 600 /mnt/swapfile-asan
@@ -2742,23 +2710,9 @@ jobs:
         id: asan_build
         run: |
           which ccache || sudo apt-get install -y ccache
-          # 1G: at 600M one build overran the cap and evicted restored objects.
           export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=1G
           export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
           ccache -z
-          # -O1 -g1, and every number here was read off a failed run's
-          # log rather than guessed. -O1: ASan's checks do not depend on
-          # the optimizer, and gcc compiles the density shards several
-          # times faster than at -O2. -g1, not -g: line tables are what
-          # turn an ASan report into file:line, and they are ALL this job
-          # needs -- at full -g the 52 test binaries each carry stan-math's
-          # duplicated .debug_info and the build tree overran a disk that
-          # started with 86 GB free ("No space left on device" at the
-          # link, twice). -j2, not -j3: the largest single compile peaks
-          # at 10.3 GB, so two of them need the swap on a 16 GB VM and
-          # three of them killed the runner. None of this is shipped.
-          # STANLI_SANITIZE adds the flags globally, so the vendored
-          # SUNDIALS C is instrumented on the same terms as the kernels.
           cmake -B build-asan -DCMAKE_BUILD_TYPE=None \
             -DCMAKE_C_FLAGS="-O1 -g1" -DCMAKE_CXX_FLAGS="-O1 -g1" \
             -DSTANLI_SANITIZE=address,signed-integer-overflow \
@@ -2768,24 +2722,13 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DSTANLI_PORTABLE_COMPILER="$PWD/deps/stanc3/stanli-compile"
-          # Peak of the largest single compile, the wheel build's own
-          # instrumentation: GNU time reports the largest child, which is
-          # exactly the number -j has to fit. This job has been OOM-killed
-          # by guessed ceilings twice; from here the number is read off
-          # the log. The same cache-hit caveat applies -- a warm build
-          # compiles nothing and its peak is not a memory ceiling.
-          # On failure, dump the capacity picture BEFORE exiting: five
-          # attempts in, every theory so far died for want of exactly the
-          # number a failed run did not print.
-          target_args=()
-          if [ "${{ matrix.shard }}" = signatures ]; then
-            target_args=(--target stanli_check stanli_signature_models)
-          fi
-          /usr/bin/time -v -o /tmp/time.out cmake --build build-asan -j2 "${target_args[@]}" ||
+          /usr/bin/time -v -o /tmp/time.out cmake --build build-asan -j2 ||
             { df -h /; du -sh build-asan 2>/dev/null
               du -sh build-asan/* 2>/dev/null | sort -rh | head -15
               du -sh /mnt/swapfile-asan /home/runner/work 2>/dev/null
               exit 1; }
+          # Ensure signature-model fixtures are generated once in the shared bundle.
+          cmake --build build-asan -j2 --target stanli_check stanli_signature_models
           kb=$(awk '/[Mm]aximum resident/ {print $NF}' /tmp/time.out)
           miss=$(ccache -s | awk '
             tolower($0) ~ /misses:|cache miss/ {
@@ -2799,25 +2742,18 @@ jobs:
           free -h && swapon --show && df -h / /mnt
           du -sh build-asan
           ccache -s
-      # Main only, before saving: this build compiles every target of the
-      # seed and of san-pr-asan with the same flags. Only the core shard builds
-      # all targets and owns saving/trimming the shared ASan cache.
       - name: Trim the compiler cache to the files this build used
         if: >-
           always() && github.ref == 'refs/heads/main' &&
-          matrix.shard == 'core-cpp' &&
           steps.asan_build.outcome == 'success' &&
           steps.asan-cache.outputs.cache-hit != 'true'
         run: |
           python3 tools/ccache_delta.py trim .ccache "$RUNNER_TEMP/ccache-asan.snapshot"
           CCACHE_DIR="$PWD/.ccache" CCACHE_MAXSIZE=5G ccache -c
-      # A completed compile owns the canonical immutable key. Saving an
-      # interrupted cache there would freeze it as an exact hit forever.
       - name: Save the complete compiler cache
         id: save-ccache
         if: >-
           always() && github.ref == 'refs/heads/main' &&
-          matrix.shard == 'core-cpp' &&
           steps.asan_build.outcome == 'success' &&
           steps.asan-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -2829,13 +2765,9 @@ jobs:
         uses: ./.github/actions/drop-superseded-caches
         with:
           key: ${{ steps.asan-cache.outputs.cache-primary-key }}
-      # Preserve partial progress under a unique fallback key. The next run
-      # restores it through restore-keys and, once complete, promotes its
-      # contents by saving the canonical key above.
       - name: Save partial compiler progress
         if: >-
           always() && github.ref == 'refs/heads/main' &&
-          matrix.shard == 'core-cpp' &&
           steps.asan_build.outcome == 'failure' &&
           steps.asan-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -2843,6 +2775,90 @@ jobs:
           path: .ccache
           key: >-
             ${{ steps.asan-cache.outputs.cache-primary-key }}-partial-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Package ASan test bundle
+        run: |
+          # Strip heavy intermediate object files while keeping all executables,
+          # shared libraries, CTest metadata, and generated fixtures intact.
+          find build-asan/CMakeFiles -type f -name '*.o' -delete
+          tar -cf "$RUNNER_TEMP/asan-build.tar" build-asan tests/fixtures
+          ls -lh "$RUNNER_TEMP/asan-build.tar"
+      - name: Upload ASan test bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: asan-build-linux-x86_64
+          path: ${{ runner.temp }}/asan-build.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  asan:
+    name: ctest under AddressSanitizer and UBSan signed overflow (${{ matrix.shard }})
+    permissions:
+      contents: read
+      packages: read
+    needs: [asan-build, stanc-linux, browser-compiler]
+    if: >-
+      github.event_name != 'pull_request' &&
+      startsWith(github.ref, 'refs/tags/') == false
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [core-cpp, core-models, signatures]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/pins
+      - name: Install the Clang C/C++ runtime
+        run: |
+          tools/with_retry.sh sh -c \
+            'sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources && sudo apt-get update && sudo apt-get install -y clang'
+      - name: Restore the vendored dependencies
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            deps/math
+            deps/stan
+          key: deps-${{ runner.os }}-sources3-${{ hashFiles('deps/pins.env', 'deps/fetch.sh') }}
+      - name: Fetch pinned dependencies
+        run: ./deps/fetch.sh
+      - name: Fetch stanc3's test models
+        run: |
+          tools/with_retry.sh git clone --filter=blob:none --no-checkout \
+            "$STANC3_SRC_REPO" deps/stanc3-src
+          git -C deps/stanc3-src sparse-checkout set test/integration
+          git -C deps/stanc3-src checkout -q --detach "$STANC3_SRC_SHA"
+      - name: Install the pinned compiler from the native build
+        uses: actions/download-artifact@v4
+        with:
+          name: stanc-linux-x86_64
+          path: deps/stanc3
+      - name: Check compiler provenance
+        run: |
+          test "$(cat deps/stanc3/stanc.src)" = "$STANC3_SRC_SHA"
+          chmod +x deps/stanc3/stanc
+      - name: Install the portable compiler from the browser-compiler job
+        uses: actions/download-artifact@v4
+        with:
+          name: browser-compilers
+          path: browser-compilers
+      - name: Stage stanli-compile
+        run: |
+          source tools/stanc_embed/provenance.sh
+          stanc_embed_artifact_matches browser-compilers/stanli-compile \
+            "$STANC3_SRC_SHA" stancjs
+          install -D -m 755 browser-compilers/stanli-compile \
+            deps/stanc3/stanli-compile
+      - name: Download ASan test bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: asan-build-linux-x86_64
+          path: ${{ runner.temp }}
+      - name: Extract and verify ASan test bundle
+        run: |
+          tar -xf "$RUNNER_TEMP/asan-build.tar"
+          built_root=$(grep '^CMAKE_HOME_DIRECTORY:' build-asan/CMakeCache.txt | cut -d= -f2-)
+          test "$built_root" = "$PWD"
       - name: ctest
         run: |
           static_re='^(test_ci_policy|test_review_surface|test_python_abi|test_std_normal_lcdf_gen|test_stanc3_good_harness|test_signature_manifests|test_update_stanc3|test_dev_setup|test_windows_exports|test_isa_baseline|test_prune_caches|test_ccache_delta|test_signature_seed|test_hillclimb)'
@@ -2860,17 +2876,7 @@ jobs:
               -E "${models_re}|${static_re}"
           fi
         env:
-          # LeakSanitizer, which is a separate tool that ASan turns on by
-          # default on Linux. What it would find is stan-math's autodiff
-          # arena: it allocates blocks it deliberately never returns
-          # (stack_alloc's free_all runs only from a static's destructor),
-          # so every run would report it and nobody would read the rest.
-          # Off wholesale rather than suppressed entry by entry, because
-          # this job is here for overflows and use-after-free and a leak
-          # is neither. macOS arm64 has no LSan to turn off, which is why
-          # a local run needs nothing.
           ASAN_OPTIONS: detect_leaks=0
-          # Linux UBSan reports a file and line but no stack by default.
           UBSAN_OPTIONS: print_stacktrace=1
 
   # The threaded and concurrent C++ tests (CTest label tsan_threaded,

@@ -3,7 +3,7 @@
 // truthful @vjp calls inside solver callbacks — checked on both InterpRunner
 // and JitRunner (when ir::jit_available()) under STANLI_VERIFY_IR=1 and
 // STANLI_POISON_SCRATCH=1.
-#include "expect.hpp"
+#include "model_test.hpp"
 
 #include <stanli/compile.hpp>
 #include <stanli/data.hpp>
@@ -25,21 +25,30 @@ using namespace stanli;
 
 namespace {
 
-struct Eval {
-  double lp = 0.0;
-  std::vector<double> grad;
-};
+using Eval = stanli::test::ModelEval;
 
 CompiledModel compile_source(const std::string& name, const std::string& src,
                              const std::string& data_json = "{}",
                              const CompileOptions& opts = {}) {
-  const StancResult r = embedded_stanc_compile(
-      src.c_str(), (name + ".stan").c_str(), nullptr, 0, 0);
-  if (!r.mir) {
-    std::fprintf(stderr, "%s: stanc3: %s\n", name.c_str(), r.error.c_str());
-    throw std::runtime_error(name + " failed stanc3 compilation");
-  }
-  return compile_model(*r.mir, DataMap::from_json(data_json), 0, opts);
+  return stanli::test::compile_model_source(name, src, data_json, opts);
+}
+Eval eval_interp(const ir::StanLirProgram& prog, const std::vector<double>& p,
+                 ReduceExecutionContext* team = nullptr) {
+  return stanli::test::eval_model_interp(prog, p, team);
+}
+Eval eval_jit(const ir::StanLirProgram& prog, const std::vector<double>& p,
+              const std::string& label,
+              ReduceExecutionContext* team = nullptr) {
+  return stanli::test::eval_model_jit(prog, p, label, false, team);
+}
+std::vector<double> central_fd(const ir::StanLirProgram& prog,
+                               const std::vector<double>& p,
+                               double eps = 1e-6) {
+  return stanli::test::model_central_fd(prog, p, eps);
+}
+void check_close(const std::string& label, double got, double want,
+                 double rel_tol) {
+  stanli::test::check_model_close(label, got, want, rel_tol);
 }
 
 int max_kernel_n_in(const ir::StanLirProgram& prog, uint16_t opcode) {
@@ -60,66 +69,6 @@ int max_kernel_n_in(const ir::StanLirProgram& prog, uint16_t opcode) {
     }
   }
   return best;
-}
-
-Eval eval_interp(const ir::StanLirProgram& prog, const std::vector<double>& p,
-                 ReduceExecutionContext* team = nullptr) {
-  ir::InterpRunner runner(*prog.module, prog.ad, prog.plain_fn);
-  if (team) runner.set_reduce_context(team);
-  Eval out;
-  out.grad.assign(p.size(), 0.0);
-  out.lp = runner.gradient(p.data(), 1.0, out.grad.data());
-  return out;
-}
-
-Eval eval_jit(const ir::StanLirProgram& prog, const std::vector<double>& p,
-              const std::string& label,
-              ReduceExecutionContext* team = nullptr) {
-  ir::InterpRunner runner(*prog.module, prog.ad, prog.plain_fn);
-  if (team) runner.set_reduce_context(team);
-  ir::JitPolicy policy;
-  policy.mode = ir::JitMode::Force;
-  policy.count_runs = true;
-  ir::JitEntries e;
-  e.fwd = prog.ad.fwdbwd_fn != ir::kNone ? prog.ad.fwdbwd_fn : prog.ad.fwd_fn;
-  e.bwd = prog.ad.fwdbwd_fn != ir::kNone ? ir::kNone : prog.ad.bwd_fn;
-  e.write_array = prog.plain_fn;
-  auto jit = ir::JitRunner::compile(*prog.module, e, policy, label);
-  expect_true(label + " JIT compiled", jit && jit->compiled());
-  runner.set_jit(jit);
-  Eval out;
-  out.grad.assign(p.size(), 0.0);
-  out.lp = runner.gradient(p.data(), 1.0, out.grad.data());
-  expect_true(label + " JIT ran native entry", jit->jit_runs() > 0);
-  return out;
-}
-
-std::vector<double> central_fd(const ir::StanLirProgram& prog,
-                               const std::vector<double>& p,
-                               double eps = 1e-6) {
-  ir::InterpRunner runner(*prog.module, prog.ad, prog.plain_fn);
-  std::vector<double> g(p.size(), 0.0);
-  std::vector<double> x = p;
-  for (size_t i = 0; i < p.size(); ++i) {
-    x[i] = p[i] + eps;
-    const double hi = runner.forward_double(x.data());
-    x[i] = p[i] - eps;
-    const double lo = runner.forward_double(x.data());
-    x[i] = p[i];
-    g[i] = (hi - lo) / (2.0 * eps);
-  }
-  return g;
-}
-
-void check_close(const std::string& label, double got, double want,
-                 double rel_tol) {
-  const double scale = std::max(1.0, std::fabs(want));
-  const double diff = std::fabs(got - want);
-  if (!(diff <= rel_tol * scale)) {
-    std::fprintf(stderr, "FAIL %s: got=%.17g want=%.17g diff=%.3e tol=%.3e\n",
-                 label.c_str(), got, want, diff, rel_tol * scale);
-    ++failures;
-  }
 }
 
 void check_model(const std::string& label, const std::string& src,

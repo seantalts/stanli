@@ -1177,9 +1177,9 @@ def record(models, ctx, args):
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
     driver = REPO / "tools" / "ref_driver.cpp"
-    driver_sha = cmdstan_ref.driver_digest(driver)[:16]
     driver_o = cmdstan_ref.compile_driver_object(
         driver, compile_flags, work, name="ref_driver", run=must)
+    driver_key = driver_o.stem.rsplit("-", 1)[-1]
 
     def model_object(path, source):
         sha = sha256(source.read_bytes())
@@ -1229,7 +1229,7 @@ def record(models, ctx, args):
                                   status[len("stanc_fail: "):])))
         if status != "ok":
             raise RuntimeError(f"{path}: CmdStan build failed: {status}")
-        exe = work / "bin" / f"{obj.name[:24]}-{driver_sha}"
+        exe = work / "bin" / f"{obj.name[:24]}-{driver_key}"
         if not exe.exists():
             cmdstan_ref.link_prebuilt_exe(
                 obj / "model.o", driver_o, link_tail, exe,

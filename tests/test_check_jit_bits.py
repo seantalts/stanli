@@ -144,6 +144,11 @@ class ComparePair(unittest.TestCase):
         expected = {"rejected": {}, "drift": {}}
         ok_status = check_status.CheckStatus(
             compile={"record": "compile", "ok": True},
+            points={i: {"record": "point", "point": i, "ok": True, "lp_grad": ["-1", "0"]}
+                    for i in range(5)},
+        )
+        partial_status = check_status.CheckStatus(
+            compile={"record": "compile", "ok": True},
             points={0: {"record": "point", "point": 0, "ok": True, "lp_grad": ["-1", "0"]}},
         )
         empty_status = check_status.CheckStatus(compile=None, points={})
@@ -163,7 +168,12 @@ class ComparePair(unittest.TestCase):
         probs_empty = check_jit_bits.compare_pair(
             Case(), expected, jit_ok, empty_status, interp, empty_status
         )
-        self.assertTrue(any("empty or torn" in p for p in probs_empty), probs_empty)
+        self.assertTrue(any("empty, incomplete, or torn" in p for p in probs_empty), probs_empty)
+
+        probs_partial = check_jit_bits.compare_pair(
+            Case(), expected, jit_ok, partial_status, interp, partial_status
+        )
+        self.assertTrue(any("incomplete" in p for p in probs_partial), probs_partial)
 
         self.assertEqual(
             check_jit_bits.compare_pair(Case(), expected, jit_ok, ok_status, interp, ok_status),
@@ -201,6 +211,40 @@ class ComparePair(unittest.TestCase):
             ),
             [],
         )
+
+
+    def test_shared_jit_execution_and_nonfinite_helpers(self):
+        import check_status
+        import cmdstan_ref
+        import tempfile
+
+        ok = check_status.parse_jit_summary(
+            "stanli_jit summary: compiled=2 fallback=0 jit_runs=5 interp_runs=0")
+        self.assertIsNotNone(ok)
+        self.assertEqual(ok.validate("m"), [])
+
+        zero = check_status.parse_jit_summary(
+            "stanli_jit summary: compiled=1 fallback=0 jit_runs=0 interp_runs=0")
+        self.assertTrue(zero.validate("m"))
+
+        fb = check_status.parse_jit_summary(
+            "stanli_jit: stanlir island fallback=unsupported_op\n"
+            "stanli_jit summary: compiled=1 fallback=1 jit_runs=1 interp_runs=1")
+        self.assertEqual(len(fb.validate("m")), 2)
+
+        self.assertIsNone(check_status.parse_jit_summary("no summary here"))
+        self.assertEqual(check_status.classify_nonfinite_pair(float("nan"), float("nan")), "both_nan")
+        self.assertEqual(check_status.classify_nonfinite_pair(float("inf"), float("inf")), "both_pos_inf")
+        self.assertEqual(check_status.classify_nonfinite_pair(float("nan"), 1.0), "mismatch")
+        self.assertEqual(check_status.classify_nonfinite_pair(float("inf"), float("-inf")), "mismatch")
+        self.assertIsNone(check_status.classify_nonfinite_pair(1.0, 2.0))
+
+        with tempfile.TemporaryDirectory() as td:
+            drv = pathlib.Path(td) / "drv.cpp"
+            drv.write_text("int main() { return 0; }\n")
+            id1 = cmdstan_ref.driver_identity(drv, ["clang++", "-O1"])
+            id2 = cmdstan_ref.driver_identity(drv, ["clang++", "-O2"])
+            self.assertNotEqual(id1.digest("driver"), id2.digest("driver"))
 
 
 if __name__ == "__main__":

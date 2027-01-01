@@ -9,6 +9,10 @@ import subprocess
 import sys
 import tempfile
 
+_REPO = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(_REPO / "tools"))
+import check_status  # noqa: E402
+
 
 def run_stan(
     stanli_check: pathlib.Path,
@@ -30,6 +34,7 @@ def run_stan(
         if jit:
             env.pop("STANLI_DISABLE_JIT", None)
             env["STANLI_JIT_FORCE"] = "1"
+            env["STANLI_JIT_STATS"] = "1"
         else:
             env["STANLI_DISABLE_JIT"] = "1"
             env.pop("STANLI_JIT_FORCE", None)
@@ -60,6 +65,15 @@ def run_stan(
                 f"{name} (jit={int(jit)}): expected {expected_pts} OK lines, "
                 f"got {len(oks)}:\n{combined}"
             )
+        if jit:
+            jit_exec = check_status.parse_jit_summary(r.stderr)
+            if jit_exec is None:
+                raise AssertionError(
+                    f"{name}: forced JIT run printed no JIT summary:\n{combined}"
+                )
+            problems = jit_exec.validate(name)
+            if problems:
+                raise AssertionError("; ".join(problems) + f"\n{combined}")
         return oks, r.stdout
 
 

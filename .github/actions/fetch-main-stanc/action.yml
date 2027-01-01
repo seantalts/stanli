@@ -1,0 +1,31 @@
+name: Fetch pinned stanc from last green main wheels run
+description: Locate the latest successful main push wheels.yml run and download its stanc-linux-x86_64 artifact.
+inputs:
+  github-token:
+    description: GitHub token with actions:read access
+    required: true
+  dest:
+    description: Destination directory for the artifact
+    required: false
+    default: deps/stanc3
+runs:
+  using: composite
+  steps:
+    - name: Find the last wheels run on main
+      id: wheels
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: |
+        id=$(gh run list -R "$GITHUB_REPOSITORY" --workflow wheels.yml \
+          --branch main --event push --status success --limit 1 \
+          --json databaseId --jq '.[0].databaseId')
+        test -n "$id"
+        echo "id=$id" >> "$GITHUB_OUTPUT"
+    - name: Install the pinned stanc from that run
+      uses: actions/download-artifact@v4
+      with:
+        name: stanc-linux-x86_64
+        path: ${{ inputs.dest }}
+        run-id: ${{ steps.wheels.outputs.id }}
+        github-token: ${{ inputs.github-token }}

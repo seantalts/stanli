@@ -476,6 +476,17 @@ def truth_bound(entry, platform=None):
     return own if own is not None else max(entry["bound"], DEFAULT_ULP_BOUND)
 
 
+class _ValueEvidence:
+    """Computed true-value and CmdStan proximity evidence for one label."""
+    __slots__ = ("ulps", "contract")
+
+    def __init__(self, x, name, stored, cmdstan_value):
+        self.ulps = truth_ulps(x, stored["value"], stored["scale"])
+        floor = float(stored["scale"]) if output_kind(name) == "grad" else 0.0
+        self.contract = hp_contract.check(
+            x, stored["value"], A=0.0, floor=floor, cmdstan=cmdstan_value)
+
+
 def default_truth_gate(truth, point, got, measured=None, platform=None,
                        cmdstan_values=None):
     """A GateFailure for every value at `point` that fails the default
@@ -509,11 +520,9 @@ def default_truth_gate(truth, point, got, measured=None, platform=None,
                     f"no value for it, allowed {allowed}"))
                 continue
             x = got[name]
-            ulps = truth_ulps(x, stored["value"], stored["scale"])
-            floor = float(stored["scale"]) if output_kind(name) == "grad" else 0.0
             c = cmdstan_values.get(name) if cmdstan_values is not None else None
-            res = hp_contract.check(x, stored["value"], A=0.0, floor=floor,
-                                    cmdstan=c)
+            ev = _ValueEvidence(x, name, stored, c)
+            ulps, res = ev.ulps, ev.contract
             if res["verdict"] in ("pass", "cmdstan"):
                 continue
             if measured is not None:
@@ -551,15 +560,12 @@ def truth_excused(truth, point, got, platform=None, cmdstan_values=None):
         stored = entry["points"].get(str(point), {}).get(label)
         if label in KIND_ENTRIES or stored is None or label not in got:
             continue
-        ulps = truth_ulps(got[label], stored["value"], stored["scale"])
+        c = cmdstan_values.get(label) if cmdstan_values is not None else None
+        ev = _ValueEvidence(got[label], label, stored, c)
+        ulps, res = ev.ulps, ev.contract
         if allowed <= DEFAULT_ULP_BOUND and ulps <= allowed:
             out[label] = ulps
             continue
-        floor = (float(stored["scale"]) if output_kind(label) == "grad"
-                 else 0.0)
-        c = cmdstan_values.get(label) if cmdstan_values is not None else None
-        res = hp_contract.check(got[label], stored["value"], A=0.0,
-                                floor=floor, cmdstan=c)
         if res["verdict"] == "pass" or (
                 res["verdict"] == "cmdstan"
                 and res.get("reason") != "cmdstan_ulps"
