@@ -2878,7 +2878,7 @@ std::shared_ptr<StanLirProgram> dot_program(bool same_input, uint8_t mask) {
 }
 
 void test_direct_and_mask() {
-  // The oscillator rounds as its var overload does; fmax does not qualify.
+  // The oscillator and fmax qualify as exact direct callbacks; lgamma does not.
   {
     const FunDef f = oscillator();
     const FunMap funs{{"osc", &f}};
@@ -2902,8 +2902,22 @@ void test_direct_and_mask() {
     const LowerResult rg = compile_ode_callback(g, gfuns, 2, args);
     expect_true("fmax lowers", rg.ok);
     if (rg.ok) {
-      expect_true("fmax is not exact",
-                  !exact_direct_callback(*rg.program, &why));
+      expect_true("fmax is exact", exact_direct_callback(*rg.program, &why));
+    }
+    FunDef h = oscillator();
+    h.body = {ret(
+        fun("transpose",
+            {fun("FnMakeRowVec",
+                 {fun("lgamma", {index(var("y", kVec), {single(lit_int(1))})}),
+                  index(var("y", kVec), {single(lit_int(2))})},
+                 kRowVec, Expr::Lib::Internal)},
+            kVec))};
+    const FunMap hfuns{{"osc", &h}};
+    const LowerResult rh = compile_ode_callback(h, hfuns, 2, args);
+    expect_true("lgamma lowers", rh.ok);
+    if (rh.ok) {
+      expect_true("lgamma is not exact",
+                  !exact_direct_callback(*rh.program, &why));
       expect_true("the reason is named", !why.empty());
     }
   }

@@ -8,6 +8,7 @@
 #include <stanli/algebra.hpp>
 #include <stanli/compile.hpp>
 #include <stanli/data.hpp>
+#include <stanli/ode.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/reduce_sum.hpp>
 #include <stanli/stanc_result.hpp>
@@ -726,6 +727,203 @@ model {
   }
 }
 
+void test_direct_callback_expansion_and_runtime_data_cache() {
+  // 1. Expanded exact_direct_callback whitelist: trig, hyperbolic, inverse
+  //    trig, log1p/expm1, fmax/fmin, atan2, hypot, log_diff_exp, multiply_log.
+  {
+    CompiledModel cm = compile_source("ode_direct_expanded_ops", R"(
+functions {
+  vector rhs(real t, vector y, real a) {
+    real s = sin(0.2 * t) + cos(0.3 * t) + tan(0.1 * t)
+             + sinh(0.05 * t) + cosh(0.05 * t)
+             + asin(0.2) + acos(0.3) + atan(0.4)
+             + log1p(0.1) + expm1(0.1);
+    real b = fmax(y[1], 0.0) + fmin(y[1], 10.0)
+             + atan2(0.3, 0.7) + hypot(0.3, 0.4)
+             + log_diff_exp(1.0, 0.2) + lmultiply(0.2, 1.5);
+    return [-a * (0.01 * s + 0.01 * b) * y[1]]';
+  }
+}
+parameters { real<lower=0> a; }
+model {
+  array[2] vector[1] sol = ode_rk45_tol(rhs, [1.0]', 0.0, {0.2, 0.5},
+                                        1e-10, 1e-10, 10000, a);
+  target += sol[2, 1];
+})");
+    const ir::StanLirProgram& prog = *cm.program.program;
+    bool saw_direct_rk = false;
+    for (const ir::KernelSite& site : prog.module->sites) {
+      if (site.opcode == OP_ODE && site.udata) {
+        const auto* sp = static_cast<const OdeSpec*>(site.udata.get());
+        if (sp && sp->direct_rk_enabled) saw_direct_rk = true;
+      }
+    }
+    expect_true("expanded trig/min/max/etc ODE enables direct_rk",
+                saw_direct_rk);
+    const Eval interp = eval_interp(prog, {std::log(0.8)});
+    expect_true("expanded direct_rk interp finite",
+                std::isfinite(interp.lp) && interp.grad.size() == 1 &&
+                    std::isfinite(interp.grad[0]));
+    if (ir::jit_available()) {
+      const Eval jit =
+          eval_jit(prog, {std::log(0.8)}, "ode_direct_expanded_ops");
+      expect_true("expanded direct_rk interp/jit lp bitwise equal",
+                  interp.lp == jit.lp);
+      expect_true("expanded direct_rk interp/jit grad bitwise equal",
+                  jit.grad.size() == 1 && interp.grad[0] == jit.grad[0]);
+    }
+  }
+
+  // 2. Runtime-varying non-autodiff data inside a rolled ODE loop stays out of
+  //    sensitivity lanes (theta_active == false, is_runtime_data == true).
+  {
+    CompiledModel cm = compile_source("ode_runtime_data_no_sens", R"(
+functions {
+  vector rhs(real t, vector y, real k_data) {
+    return [-k_data * y[1]]';
+  }
+}
+data { int N; array[N] real k_arr; }
+parameters { real z; }
+model {
+  for (i in 1:N) {
+    array[1] vector[1] sol = ode_rk45_tol(rhs, [1.0]', 0.0, {1.0},
+                                          1e-10, 1e-10, 10000, k_arr[i]);
+    target += sol[1, 1];
+  }
+  target += -0.5 * square(z);
+})",
+                                      R"({"N": 2, "k_arr": [0.5, 1.0]})");
+    const ir::StanLirProgram& prog = *cm.program.program;
+    bool checked = false;
+    for (const ir::KernelSite& site : prog.module->sites) {
+      if (site.opcode == OP_ODE && site.udata) {
+        const auto* sp = static_cast<const OdeSpec*>(site.udata.get());
+        expect_true("runtime data ODE marks arg is_runtime_data",
+                    sp && sp->args.size() == 1 && sp->args[0].is_runtime_data);
+        expect_true("runtime data ODE clears theta sensitivity bit",
+                    (site.variant & 0x2u) == 0u);
+        checked = true;
+      }
+    }
+    expect_true("runtime data ODE site inspected", checked);
+    const Eval interp = eval_interp(prog, {0.2});
+    const double want = std::exp(-0.5) + std::exp(-1.0) - 0.5 * 0.04;
+    expect_true("runtime data ODE lp matches exact",
+                std::fabs(interp.lp - want) < 1e-8);
+    expect_true(
+        "runtime data ODE grad == -0.2",
+        interp.grad.size() == 1 && std::fabs(interp.grad[0] - (-0.2)) < 1e-12);
+    if (ir::jit_available()) {
+      const Eval jit = eval_jit(prog, {0.2}, "ode_runtime_data_no_sens");
+      expect_true("runtime data ODE interp/jit bitwise equal",
+                  interp.lp == jit.lp && jit.grad.size() == 1 &&
+                      interp.grad[0] == jit.grad[0]);
+    }
+  }
+
+  // 3. Mixed active param + runtime-varying data: only the active param is
+  //    differentiated inside the callback.
+  {
+    CompiledModel cm = compile_source("ode_mixed_param_and_runtime_data", R"(
+functions {
+  vector rhs(real t, vector y, real k_param, real scale_data) {
+    return [-k_param * scale_data * y[1]]';
+  }
+}
+data { int N; array[N] real scales; }
+parameters { real<lower=0> k; }
+model {
+  for (i in 1:N) {
+    array[1] vector[1] sol = ode_rk45_tol(rhs, [1.0]', 0.0, {1.0},
+                                          1e-10, 1e-10, 10000, k, scales[i]);
+    target += sol[1, 1];
+  }
+})",
+                                      R"({"N": 2, "scales": [0.5, 1.5]})");
+    const ir::StanLirProgram& prog = *cm.program.program;
+    bool checked = false;
+    for (const ir::KernelSite& site : prog.module->sites) {
+      if (site.opcode == OP_ODE && site.udata) {
+        const auto* sp = static_cast<const OdeSpec*>(site.udata.get());
+        expect_true("mixed ODE arg[0] active, arg[1] runtime_data",
+                    sp && sp->args.size() == 2 &&
+                        !sp->args[0].is_runtime_data &&
+                        sp->args[1].is_runtime_data);
+        checked = true;
+      }
+    }
+    expect_true("mixed ODE site inspected", checked);
+    const double k = 0.7;
+    const Eval interp = eval_interp(prog, {std::log(k)});
+    const double want_lp =
+        std::exp(-0.5 * k) + std::exp(-1.5 * k) + std::log(k);
+    const double want_g =
+        k * (-0.5 * std::exp(-0.5 * k) - 1.5 * std::exp(-1.5 * k)) + 1.0;
+    expect_true("mixed ODE lp matches exact",
+                std::fabs(interp.lp - want_lp) < 1e-7);
+    expect_true(
+        "mixed ODE grad matches exact",
+        interp.grad.size() == 1 && std::fabs(interp.grad[0] - want_g) < 1e-6);
+  }
+
+  // 4. Unrolled identical solver calls share one compiled StanLirProgram.
+  {
+    CompiledModel cm = compile_source("ode_callback_dedup_cache", R"(
+functions {
+  vector rhs(real t, vector y, real k) { return [-k * y[1]]'; }
+}
+parameters { real<lower=0> k; }
+model {
+  array[1] vector[1] s1 = ode_rk45_tol(rhs, [1.0]', 0.0, {0.5}, 1e-8, 1e-8, 1000, k);
+  array[1] vector[1] s2 = ode_rk45_tol(rhs, [1.0]', 0.0, {1.0}, 1e-8, 1e-8, 1000, k);
+  array[1] vector[1] s3 = ode_rk45_tol(rhs, [1.0]', 0.0, {1.5}, 1e-8, 1e-8, 1000, k);
+  array[1] vector[1] s4 = ode_rk45_tol(rhs, [1.0]', 0.0, {2.0}, 1e-8, 1e-8, 1000, k);
+  target += s1[1, 1] + s2[1, 1] + s3[1, 1] + s4[1, 1];
+})");
+    const ir::StanLirProgram& prog = *cm.program.program;
+    const ir::StanLirProgram* first = nullptr;
+    int count = 0;
+    for (const ir::KernelSite& site : prog.module->sites) {
+      if (site.opcode == OP_ODE && site.udata) {
+        const auto* sp = static_cast<const OdeSpec*>(site.udata.get());
+        if (sp && sp->prog) {
+          if (!first) first = sp->prog.get();
+          expect_true("unrolled ODE callback shares cached program",
+                      sp->prog.get() == first);
+          ++count;
+        }
+      }
+    }
+    expect_true("found 4 unrolled ODE sites sharing one program", count == 4);
+  }
+
+  // 5. ops_work_ns counts solver kernels conservatively so a serial reduce_sum
+  //    with 2 ODE calls emits the serial-fallback notice.
+  {
+    const std::string src = R"(
+functions {
+  vector rhs(real t, vector y, real k) { return [-k * y[1]]'; }
+  real ps(array[] int ids, int start, int end, real k) {
+    array[1] vector[1] s1 = ode_rk45_tol(rhs, [1.0]', 0.0, {0.5}, 1e-8, 1e-8, 1000, k);
+    array[1] vector[1] s2 = ode_rk45_tol(rhs, [1.0]', 0.0, {1.0}, 1e-8, 1e-8, 1000, k);
+    return s1[1, 1] + s2[1, 1];
+  }
+}
+data { array[4] int ids; }
+parameters { real<lower=0> k; }
+model {
+  target += reduce_sum(ps, ids, 1, k);
+})";
+    CompileOptions opts;
+    opts.reduce_sum_min_chunk_ns = 30000;
+    CompiledModel cm =
+        compile_source("ode_rs_notice", src, R"({"ids": [1, 2, 3, 4]})", opts);
+    expect_true("serial reduce_sum with 2 ODE calls reports notice",
+                !cm.reduce_sum_notice.empty());
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -738,5 +936,6 @@ int main() {
   test_rk45_step_budget_resets_per_observation();
   test_kinsol_repeated_solves_bitwise_fresh();
   test_dae_direct_jac_and_parity();
+  test_direct_callback_expansion_and_runtime_data_cache();
   return finish("test_solver_runtime");
 }

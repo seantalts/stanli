@@ -8,8 +8,9 @@
 // - ODE (rk45, ckrk, bdf, adams, their _tol forms and the legacy integrate_*
 //   forms): all 16 activity patterns of y0, theta, t0 and ts, on a
 //   right-hand side whose program has an exact direct Jacobian and on one
-//   without (sin), bit for bit against Stan Math's precomputed gradients
-//   accumulated as the kernel's backward pass accumulates its Jacobian.
+//   using sin (now also eligible for exact direct Jacobian), bit for bit
+//   against Stan Math's precomputed gradients accumulated as the kernel's
+//   backward pass accumulates its Jacobian.
 // - Adjoint ODE: value-only, runtime controls, and errors bit for bit against
 //   ode_adjoint_tol_ctl; active-mask calls check forward values and errors bit
 //   for bit, and input adjoints within a tight reassociation bound (cached
@@ -582,8 +583,8 @@ model {
       check_ode_site(label + " (direct Jacobian off)", *site, off, c, false);
     }
   }
-  expect_eq("ODE sites with an exact direct Jacobian", exact, 4);
-  expect_eq("ODE sites without one", inexact, 4);
+  expect_eq("ODE sites with an exact direct Jacobian", exact, 8);
+  expect_eq("ODE sites without one", inexact, 0);
 
   // Short first output interval (t_final - t0 << initial h = 0.1) exercises
   // initial-setup step clipping matching SUNDIALS arkInitialSetup.
