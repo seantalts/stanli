@@ -1155,6 +1155,41 @@ void test_pathfinder(stanli_model* m) {
                        sizeof err);
   expect("multi-path refuses zero num_psis_draws",
          rc != 0 && n == 0 && std::strstr(err, "num_psis_draws") != nullptr);
+  // Truncated struct_size ending before psis_resample with zeroed trailing
+  // bytes must agree across check, capacity query, and execution (preserving
+  // the default psis_resample = 1 rather than reading past struct_size).
+  {
+    stanli_pathfinder_opts trunc = o;
+    trunc.num_paths = 2;
+    trunc.num_draws = 50;
+    trunc.num_psis_draws = 25;
+    trunc.psis_resample = 0;  // deliberately zero beyond struct_size
+    trunc.struct_size = offsetof(stanli_pathfinder_opts, psis_resample);
+    const int64_t cap = stanli_pathfinder_max_draws(&trunc);
+    expect("truncated pathfinder_opts capacity ignores trailing psis_resample",
+           cap == 25);
+    expect("truncated pathfinder_opts check ignores trailing psis_resample",
+           stanli_pathfinder_opts_check(&trunc, err, sizeof err) == 0);
+    std::vector<double> tbuf((size_t)cap * kWidth);
+    int64_t tn = -1;
+    rc = call_pathfinder(m, &trunc, tbuf.data(), nullptr, nullptr, nullptr, &tn,
+                         nullptr, nullptr, nullptr, nullptr, nullptr, err,
+                         sizeof err);
+    expect("truncated pathfinder_opts run matches capacity",
+           rc == 0 && tn == cap);
+    // Truncated sample_opts ending inside resume_in with nonzero trailing
+    // bytes must not dereference the partial pointer.
+    stanli_sample_opts s_trunc;
+    stanli_sample_opts_init(&s_trunc);
+    s_trunc.warmup = 10;
+    s_trunc.samples = 12;
+    s_trunc.thin = 2;
+    std::memset(&s_trunc.resume_in, 0xFF, sizeof(s_trunc.resume_in));
+    std::memset(&s_trunc.resume_in_len, 0xFF, sizeof(s_trunc.resume_in_len));
+    s_trunc.struct_size = offsetof(stanli_sample_opts, resume_in) + 1;
+    expect("truncated sample_opts ignores partial resume_in pointer",
+           stanli_n_stored_draws(&s_trunc) == 6);
+  }
   o.num_psis_draws = o.num_draws;
 
   // Errors and interrupts.

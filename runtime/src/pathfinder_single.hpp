@@ -400,22 +400,25 @@ inline int run_pathfinder_single(
 
   const auto num_parameters = (Eigen::Index)cont_vector.size();
   std::stringstream lbfgs_ss;
-  pure_opt::LSOptions<double> ls_opts;
-  ls_opts.alpha0 = init_alpha;
-  pure_opt::ConvergenceOptions<double> conv_opts;
-  conv_opts.tolAbsF = tol_obj;
-  conv_opts.tolRelF = tol_rel_obj;
-  conv_opts.tolAbsGrad = tol_grad;
-  conv_opts.tolRelGrad = tol_rel_grad;
-  conv_opts.tolAbsX = tol_param;
-  conv_opts.maxIts = (size_t)num_iterations;
+  pure_opt::LbfgsOptions lbfgs_opts;
+  lbfgs_opts.history_size = (size_t)max_history_size;
+  lbfgs_opts.init_alpha = init_alpha;
+  lbfgs_opts.tol_obj = tol_obj;
+  lbfgs_opts.tol_rel_obj = tol_rel_obj;
+  lbfgs_opts.tol_grad = tol_grad;
+  lbfgs_opts.tol_rel_grad = tol_rel_grad;
+  lbfgs_opts.tol_param = tol_param;
+  lbfgs_opts.max_iters = (size_t)num_iterations;
+  pure_opt::LbfgsObjective lbfgs_obj;
+  lbfgs_obj.log_prob_fn = hooks.log_prob_value;
+  lbfgs_obj.value_and_grad_fn = hooks.value_and_grad;
   using lbfgs_update_t =
       stan::optimization::LBFGSUpdate<double, Eigen::Dynamic>;
-  lbfgs_update_t lbfgs_update((size_t)max_history_size);
-  pure_opt::BFGSMinimizer<pure_opt::ExecutorAdaptor<const PathfinderHooks>,
-                          lbfgs_update_t>
-      lbfgs(pure_opt::ExecutorAdaptor<const PathfinderHooks>(hooks, &lbfgs_ss),
-            ls_opts, conv_opts, std::move(lbfgs_update));
+  using lbfgs_adaptor_t =
+      pure_opt::ExecutorAdaptor<const pure_opt::LbfgsObjective>;
+  pure_opt::BFGSMinimizer<lbfgs_adaptor_t, lbfgs_update_t> lbfgs(
+      lbfgs_adaptor_t(lbfgs_obj, &lbfgs_ss));
+  pure_opt::configure_lbfgs(lbfgs, lbfgs_opts);
   lbfgs.initialize(cont_vector);
   if (refresh > 0) {
     logger.info(path_num + "Initial log joint density = " +

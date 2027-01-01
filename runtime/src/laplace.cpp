@@ -347,13 +347,15 @@ LbfgsFn wrap_lbfgs(F& f) {
 Minimum lbfgs(LbfgsFn f, VectorXd x0, int max_iterations, size_t history,
               double abs_grad, double rel_f) {
   pure_opt::BFGSMinimizer<LbfgsFn, stan::optimization::LBFGSUpdate<>> opt(f);
-  opt.get_qnupdate().set_history_size(history);
-  opt._conv_opts.maxIts = (size_t)std::max(max_iterations, 1);
-  opt._conv_opts.tolAbsGrad = abs_grad;
-  opt._conv_opts.tolRelF = rel_f / std::numeric_limits<double>::epsilon();
-  opt._conv_opts.tolAbsF = 0;
-  opt._conv_opts.tolAbsX = 0;
-  opt._conv_opts.tolRelGrad = 0;
+  pure_opt::LbfgsOptions lopts;
+  lopts.history_size = history;
+  lopts.max_iters = (size_t)std::max(max_iterations, 1);
+  lopts.tol_grad = abs_grad;
+  lopts.tol_rel_obj = rel_f / std::numeric_limits<double>::epsilon();
+  lopts.tol_obj = 0;
+  lopts.tol_param = 0;
+  lopts.tol_rel_grad = 0;
+  pure_opt::configure_lbfgs(opt, lopts);
   Minimum out;
   try {
     opt.initialize(x0);

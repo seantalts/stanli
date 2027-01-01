@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -308,6 +309,48 @@ class ExecutorAdaptor {
   std::ostream* _msgs;
   size_t _fevals;
 };
+
+// Standalone L-BFGS configuration shared by optimize, Pathfinder, and Laplace.
+struct LbfgsOptions {
+  size_t history_size = 5;
+  double init_alpha = 0.001;
+  double tol_obj = 1e-12;
+  double tol_rel_obj = 1e4;
+  double tol_grad = 1e-8;
+  double tol_rel_grad = 1e7;
+  double tol_param = 1e-8;
+  size_t max_iters = 10000;
+};
+
+// Independent log-density objective interface matching ExecutorAdaptor<M>.
+// Decouples optimize from PathfinderHooks so BFGSMinimizer is instantiated once
+// across optimize and Pathfinder.
+struct LbfgsObjective {
+  std::function<double(const Eigen::VectorXd& q)> log_prob_fn;
+  std::function<void(const Eigen::VectorXd& q, double& lp,
+                     Eigen::VectorXd& grad)>
+      value_and_grad_fn;
+
+  double log_prob_value(const Eigen::VectorXd& q) const {
+    return log_prob_fn(q);
+  }
+  void value_and_grad(const Eigen::VectorXd& q, double& lp,
+                      Eigen::VectorXd& grad) const {
+    value_and_grad_fn(q, lp, grad);
+  }
+};
+
+template <typename Optimizer>
+inline void configure_lbfgs(Optimizer& opt, const LbfgsOptions& opts) {
+  opt.get_qnupdate().set_history_size(opts.history_size);
+  opt._ls_opts.alpha0 = opts.init_alpha;
+  opt._conv_opts.tolAbsF = opts.tol_obj;
+  opt._conv_opts.tolRelF = opts.tol_rel_obj;
+  opt._conv_opts.tolAbsGrad = opts.tol_grad;
+  opt._conv_opts.tolRelGrad = opts.tol_rel_grad;
+  opt._conv_opts.tolAbsX = opts.tol_param;
+  opt._conv_opts.maxIts = opts.max_iters;
+}
 
 }  // namespace pure_opt
 }  // namespace stanli

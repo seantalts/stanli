@@ -3,7 +3,6 @@
 #include <stanli/rng_draw.hpp>
 
 #include "initialize.hpp"
-#include "pathfinder_single.hpp"
 #include "pure_bfgs.hpp"
 #include "pure_executor_model.hpp"
 #include "service_poll.hpp"
@@ -19,27 +18,27 @@ namespace {
 int run_lbfgs(PureExecutorModel& model, std::vector<double>& cont,
               const OptimizeConfig& cfg, detail::ThrottledPoll& poll,
               double* lp_out, std::string* msg) {
-  // Reuse Pathfinder's ExecutorAdaptor<const PathfinderHooks> instantiation so
-  // BFGSMinimizer/WolfeLineSearch/LBFGSUpdate are compiled once in the runtime.
-  detail::PathfinderHooks hooks;
-  hooks.value_and_grad = [&](const Eigen::VectorXd& q, double& lp,
-                             Eigen::VectorXd& grad) {
+  pure_opt::LbfgsObjective obj;
+  obj.value_and_grad_fn = [&](const Eigen::VectorXd& q, double& lp,
+                              Eigen::VectorXd& grad) {
     model.value_and_grad(q, lp, grad);
   };
-  using Adaptor = pure_opt::ExecutorAdaptor<const detail::PathfinderHooks>;
+  std::stringstream ss;
+  pure_opt::LbfgsOptions opts;
+  opts.history_size = cfg.history_size;
+  opts.init_alpha = cfg.init_alpha;
+  opts.tol_obj = cfg.tol_obj;
+  opts.tol_rel_obj = cfg.tol_rel_obj;
+  opts.tol_grad = cfg.tol_grad;
+  opts.tol_rel_grad = cfg.tol_rel_grad;
+  opts.tol_param = cfg.tol_param;
+  opts.max_iters = cfg.iter;
+  using Adaptor = pure_opt::ExecutorAdaptor<const pure_opt::LbfgsObjective>;
   using Optimizer =
       pure_opt::BFGSMinimizer<Adaptor, stan::optimization::LBFGSUpdate<>,
                               double, Eigen::Dynamic>;
-  std::stringstream ss;
-  Optimizer opt(Adaptor(hooks, &ss));
-  opt.get_qnupdate().set_history_size(cfg.history_size);
-  opt._ls_opts.alpha0 = cfg.init_alpha;
-  opt._conv_opts.tolAbsF = cfg.tol_obj;
-  opt._conv_opts.tolRelF = cfg.tol_rel_obj;
-  opt._conv_opts.tolAbsGrad = cfg.tol_grad;
-  opt._conv_opts.tolRelGrad = cfg.tol_rel_grad;
-  opt._conv_opts.tolAbsX = cfg.tol_param;
-  opt._conv_opts.maxIts = cfg.iter;
+  Optimizer opt(Adaptor(obj, &ss));
+  pure_opt::configure_lbfgs(opt, opts);
   opt.initialize(cont);
 
   int ret = 0;

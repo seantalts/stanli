@@ -327,14 +327,13 @@ AlgorithmResult run_pathfinder_paths(Executor& ex, const AlgorithmHost& host,
         cur.best_iter = sel_iter;
         cur.best_elbo = sel_elbo;
       };
-      detail::RowCollector path_rows(3);
-      path_rows.set_columns(ncols);
+      const auto raw_cp = raw_rows.checkpoint();
       if (!do_psis) {
         ph.on_draw = [&](double lp_approx, double lp, double path_id,
                          const double* row) {
           if (host.poll && host.poll()) throw detail::Interrupted{};
           const double lead[3] = {lp_approx, lp, path_id};
-          path_rows.push(lead, row, ncols);
+          raw_rows.push(lead, row, ncols);
         };
       }
       const int rc = detail::run_pathfinder_single(
@@ -344,18 +343,12 @@ AlgorithmResult run_pathfinder_paths(Executor& ex, const AlgorithmHost& host,
           cfg.num_elbo_draws, cfg.num_draws, /*save_iterations=*/false, logger,
           cfg.calculate_lp, cfg.refresh, do_psis ? &cur.est : nullptr);
       if (rc != stan::services::error_codes::OK) {
+        if (!do_psis) raw_rows.rollback(raw_cp);
         logger.error("Pathfinder iteration: " + std::to_string(iter) +
                      " failed.");
         continue;
       }
       if (!do_psis) {
-        for (size_t i = 0; i < path_rows.rows(); ++i) {
-          const double lead[3] = {path_rows.lead(i, 0), path_rows.lead(i, 1),
-                                  path_rows.lead(i, 2)};
-          const double* row =
-              ncols > 0 ? path_rows.values().data() + i * ncols : nullptr;
-          raw_rows.push(lead, row, ncols);
-        }
         if (best_iter < 0 || cur.best_elbo > best_elbo) {
           best_iter = cur.best_iter;
           best_elbo = cur.best_elbo;
