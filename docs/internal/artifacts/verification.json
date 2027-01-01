@@ -1791,6 +1791,13 @@
   "point": 0,
   "status": "VERIFIED"
  },
+ "complex_circulant_gp_fft": {
+  "max_rel": 4.506145840064017e-15,
+  "max_ulp": 24,
+  "n_values": 8,
+  "point": 0,
+  "status": "VERIFIED"
+ },
  "covid19imperial_v2": {
   "max_rel": 1.5543122344752192e-15,
   "max_ulp": 14,
@@ -1865,6 +1872,20 @@
   "max_rel": 5.73971938016115e-16,
   "max_ulp": 3,
   "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "dyn_ragged_mmrm_subset": {
+  "max_rel": 5.5126782147294284e-15,
+  "max_ulp": 32,
+  "n_values": 56,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "dyn_segmented_threshold_reg": {
+  "max_rel": 1.4617907041008805e-15,
+  "max_ulp": 11,
+  "n_values": 9,
   "point": 0,
   "status": "VERIFIED"
  },
@@ -2344,6 +2365,13 @@
   "point": 0,
   "status": "MISMATCH"
  },
+ "laplace_gp_poisson": {
+  "max_rel": 6.540391373171009e-12,
+  "max_ulp": 40756,
+  "n_values": 4,
+  "point": 0,
+  "status": "VERIFIED"
+ },
  "ldaK2": {
   "max_rel": 6.10272344990938e-13,
   "max_ulp": 4073,
@@ -2719,6 +2747,13 @@
   "max_rel": 4.348713939422527e-16,
   "max_ulp": 2,
   "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "rec_free_knot_bspline": {
+  "max_rel": 1.6979885807840929e-15,
+  "max_ulp": 14,
+  "n_values": 9,
   "point": 0,
   "status": "VERIFIED"
  },
