@@ -125,11 +125,6 @@ EXCEPTIONS: dict[str, ModelException] = {
             "CmdStan agree to <= 3.84e-14 at all three reference points."),
     ),
     "rbioacc_odetk": ModelException(
-        bench_gate=Gate(3e-8, lp_only=False, reason=(
-            "kinked linear-interpolation RHS under ARKODE ode_rk45 "
-            "(stan-dev/math PR #3453): adaptive step-control differences across "
-            "the piecewise-linear forcing kink shift gradients by up to ~7.6e-9 "
-            "while lp agrees to ~1.5e-11 (matching the 4x mismatch floor)")),
         mismatch=Mismatch(
             (1, 2),
             "kinked linear-interpolation RHS under ARKODE ode_rk45 "

@@ -626,7 +626,6 @@ between the engines. The table is in
 | `examplemodels_gp_fit_multi_output` | log density | 3e-7 | it factors a covariance with condition number 5.6e10: after a 1-ULP nudge of the inputs, CmdStan's gradient moves by up to 3.9e-5 and its log density by up to 1.6e-8, and stanli's log density moves by up to 7.2e-8; stanli and CmdStan differ by up to 2.3e-5 in the gradient and 7.7e-8 in the log density |
 | `kronecker_gp` | log density | 1e-9 | eigenvectors_sym of a covariance with eigenvalue gaps near 1e-17: against a 160-digit reference CmdStan's d/d var1 is -27.2 where the truth is -11.44 |
 | `nn_rbm1bJ100` | log density and gradient | 1e-8 | at the fixed points each gradient entry is a sum over 60,000 rows that cancel: after a 1-ULP nudge of the inputs, CmdStan's gradient moves by up to 2.1e-9, and stanli and CmdStan differ by up to 2.2e-9 |
-| `rbioacc_odetk` | log density and gradient | 3e-8 | kinked linear-interpolation RHS under ARKODE ode_rk45 (stan-dev/math PR #3453): adaptive step-control differences across the piecewise-linear forcing kink shift gradients by up to ~7.6e-9 while lp agrees to ~1.5e-11 (matching the 4x mismatch floor) |
 <!--/gen-->
 
 If a point is non-finite in both engines, the harness drops the point and
