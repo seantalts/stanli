@@ -272,8 +272,9 @@ bool prod_vec_bwd_in_range(const double* x, int64_t n, double dout,
   if (n >= 2 && n <= 4) {
     const double x0 = x[0];
     const double x1 = x[1];
-    bool ok = ((prod_abs_bits(x0) - kLo64) <= kRange64) &
-              ((prod_abs_bits(x1) - kLo64) <= kRange64);
+    uint32_t ok =
+        static_cast<uint32_t>((prod_abs_bits(x0) - kLo64) <= kRange64) &
+        static_cast<uint32_t>((prod_abs_bits(x1) - kLo64) <= kRange64);
     if (n == 2) {
       if (!ok) return false;
       adj[1] += x0 * dout;

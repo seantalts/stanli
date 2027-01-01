@@ -1143,28 +1143,33 @@ template <int OP>
 
 using AdjUnaryBlockFn = void (*)(const double*, double*, int) noexcept;
 
-constexpr AdjUnaryBlockFn adj_unary_block_fn(UnaryOp uop) noexcept {
+struct AdjUnaryBlock {
+  AdjUnaryBlockFn fn = nullptr;
+  bool ok = false;
+};
+
+constexpr AdjUnaryBlock adj_unary_block_fn(UnaryOp uop) noexcept {
   switch (uop) {
     case UnaryOp::Log1pExp:
-      return block_math::block_inv_logit;
+      return {block_math::block_inv_logit, true};
     case UnaryOp::Lgamma:
-      return block_math::block_digamma;
+      return {block_math::block_digamma, true};
     case UnaryOp::Erfc:
-      return block_math::block_erfc_slope;
+      return {block_math::block_erfc_slope, true};
     case UnaryOp::Erf:
-      return block_math::block_erf_slope;
+      return {block_math::block_erf_slope, true};
     case UnaryOp::Sin:
-      return block_math::block_cos;
+      return {block_math::block_cos, true};
     case UnaryOp::Cos:
-      return block_math::block_cos_slope;
+      return {block_math::block_cos_slope, true};
     case UnaryOp::Sinh:
-      return block_math::block_cosh;
+      return {block_math::block_cosh, true};
     case UnaryOp::Cosh:
-      return block_math::block_sinh;
+      return {block_math::block_sinh, true};
     case UnaryOp::Tanh:
-      return block_math::block_tanh_slope;
+      return {block_math::block_tanh_slope, true};
     default:
-      return nullptr;
+      return {};
   }
 }
 
@@ -1178,7 +1183,7 @@ template <int OP>
   const double* const sv = vals + r.vseed;
   const UnaryOp uop =
       OP == kAnyOp ? (UnaryOp)(r.op_aux & 0xFFFFu) : (UnaryOp)OP;
-  const AdjUnaryBlockFn block_fn =
+  const AdjUnaryBlock block =
       OP == kAnyOp ? adj_unary_block_fn(uop) : adj_unary_block_fn((UnaryOp)OP);
   if (uop == UnaryOp::Lgamma && (r.op_aux >> 16) == kLgammaSortedRec &&
       lgamma_sorted_rec_start(xv, r.len)) {
@@ -1210,14 +1215,14 @@ template <int OP>
     }
     return;
   }
-  if (block_fn != nullptr && (uop == UnaryOp::Log1pExp || r.len >= 16)) {
+  if (block.ok && (uop == UnaryOp::Log1pExp || r.len >= 16)) {
     // Log1pExp uses block_inv_logit unconditionally (matching the scalar
     // inv_logit_lane bits); the other transcendental slopes dispatch for
     // r.len >= 16 to amortize block_math preamble cost.
     double g[64];
     for (size_t n0 = 0; n0 < r.len; n0 += 64) {
       const uint32_t k = (uint32_t)(r.len - n0 < 64 ? r.len - n0 : 64);
-      block_fn(xv + n0, g, (int)k);
+      block.fn(xv + n0, g, (int)k);
       if (r.ow) {
         for (uint32_t i = 0; i < k; ++i) {
           double acc = 0.0;
