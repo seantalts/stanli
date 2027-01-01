@@ -90,7 +90,7 @@ bool is_expected_domain_error(const std::string& msg) {
       "square",     "empty",     "invalid",     "domain",   "reject",
       "non-finite", "finite",    "upper",       "lower",    "exceed",
       "capacity",   "length",    "row",         "col",      "order",
-      "argument",
+      "argument",   "simplex",
   };
   std::string lower;
   lower.reserve(msg.size());

@@ -4,10 +4,12 @@
 #define STANLI_STANLIR_LOWER_MIR_INTERNAL_HPP
 
 #include <stanli/function_ref.hpp>
+#include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir_core.hpp>
 
 #include <cstdint>
+#include <limits>
 #include <string_view>
 #include <utility>
 
@@ -59,45 +61,87 @@ inline bool is_unary_reduction(ReductionKind k) {
   return k != ReductionKind::None && !is_binary_reduction(k);
 }
 
-// Single source of truth mapping a reduction kind to its native kernel opcode
-// (and variant) for both static ranged and dynamic CallKernel paths.
-inline bool reduction_kernel_op(ReductionKind kind, uint16_t* op_out,
-                                uint8_t* variant_out = nullptr) {
-  uint16_t op = 0;
+// Resolved semantic plan for a Stan reduction, shared across static,
+// runtime-ranged, and dynamic (kDyn) emitters so grouping, dot/variance
+// variants, NaN propagation, and empty-input rules never diverge by storage.
+struct ReductionPlan {
+  ReductionKind kind = ReductionKind::None;
+  uint16_t kernel_op = 0;
   uint8_t variant = 0;
+  uint8_t ad_mask = 0;
+  SumGrouping sum_grouping = SumGrouping::InOrder;
+  bool propagate_nan = false;
+  bool empty_is_error = false;
+  double empty_value = 0.0;
+};
+
+inline ReductionPlan resolve_reduction_plan(ReductionKind kind, uint8_t ad_mask,
+                                            bool is_1d_array = false,
+                                            bool is_eigen_leaf = false) {
+  ReductionPlan p;
+  p.kind = kind;
+  p.ad_mask = ad_mask;
+  const bool any_ad = ad_mask != 0;
+  p.sum_grouping = any_ad ? SumGrouping::InOrder : SumGrouping::Compensated;
+  p.propagate_nan = !any_ad;
   switch (kind) {
     case ReductionKind::Sum:
-      op = OP_SUM_VEC;
-      break;
-    case ReductionKind::Prod:
-      op = OP_PROD_VEC;
-      break;
-    case ReductionKind::LogSumExp:
-      op = OP_LOG_SUM_EXP;
+      p.kernel_op = OP_SUM_VEC;
+      p.variant = static_cast<uint8_t>(p.sum_grouping);
+      p.empty_value = 0.0;
       break;
     case ReductionKind::Mean:
-      op = OP_MEAN;
+      p.kernel_op = OP_MEAN;
+      p.variant = static_cast<uint8_t>(p.sum_grouping);
+      p.empty_is_error = true;
       break;
     case ReductionKind::Sd:
-      op = OP_SD;
+      p.kernel_op = OP_SD;
+      p.empty_is_error = true;
       break;
     case ReductionKind::Variance:
-      op = OP_VARIANCE;
+      p.kernel_op = OP_VARIANCE;
+      p.variant = (is_1d_array && any_ad) ? kVarianceOfVarArray : 0;
+      p.empty_is_error = true;
+      break;
+    case ReductionKind::Prod:
+      p.kernel_op = OP_PROD_VEC;
+      p.empty_value = 1.0;
+      break;
+    case ReductionKind::LogSumExp:
+      p.kernel_op = OP_LOG_SUM_EXP;
+      p.empty_value = -std::numeric_limits<double>::infinity();
+      break;
+    case ReductionKind::Min:
+      p.empty_value = std::numeric_limits<double>::infinity();
+      break;
+    case ReductionKind::Max:
+      p.empty_value = -std::numeric_limits<double>::infinity();
       break;
     case ReductionKind::DotSelf:
-      op = OP_DOT;
-      variant = 1;
+      // The Matrix<var> dot_self overload sums squares in source order and
+      // contributes (2 * seed) * x once (variant 1, 1 input). Other cases
+      // lower as a two-input dot(x, x) with variant 0.
+      p.kernel_op = OP_DOT;
+      p.variant = (any_ad && is_eigen_leaf) ? 1 : 0;
+      p.ad_mask =
+          p.variant == 1 ? static_cast<uint8_t>(ad_mask & 0x1u) : ad_mask;
+      p.empty_value = 0.0;
       break;
     case ReductionKind::Dot:
-      op = OP_DOT;
-      variant = 0;
+      // A double dot_product uses Eigen's dot() (kDotEigen).
+      p.kernel_op = OP_DOT;
+      p.variant = any_ad ? 0 : kDotEigen;
+      p.empty_value = 0.0;
       break;
-    default:
-      return false;
+    case ReductionKind::SqDist:
+    case ReductionKind::Dist:
+      p.empty_value = 0.0;
+      break;
+    case ReductionKind::None:
+      break;
   }
-  *op_out = op;
-  if (variant_out) *variant_out = variant;
-  return true;
+  return p;
 }
 
 // Non-allocating 0-, 1-, and 2-result Builder helpers that avoid constructing,

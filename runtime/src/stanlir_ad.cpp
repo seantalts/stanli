@@ -34,6 +34,7 @@
 // share one cell; the reverse sweep zeroes it where one version's adjoint
 // ends and the next one's begins, and a transfer between versions in one
 // cell is skipped.
+#include <stanli/builtin_registry.hpp>
 #include <stanli/message_sink.hpp>
 #include <stanli/packet_unary.hpp>
 #include <stanli/stanlir.hpp>
@@ -263,6 +264,209 @@ bool bind_kernel_site(uint16_t opcode, uint8_t variant,
   }
   if (s.scratch_len < 0) return false;
   *site = std::move(s);
+  return true;
+}
+
+namespace {
+
+bool dk_dot_shape(const DynKernelShape* ins, int n_in, uint8_t variant,
+                  DynKernelShape* out) {
+  if (variant == 1) {
+    if (n_in != 1 || ins[0].len < 0) return false;
+  } else {
+    if (n_in != 2 || ins[0].len != ins[1].len || ins[0].len < 0) return false;
+  }
+  *out = DynKernelShape{0, {1, 1, 1, 1}, 1};
+  return true;
+}
+bool dk_red1_shape(const DynKernelShape* ins, int n_in, uint8_t,
+                   DynKernelShape* out) {
+  if (n_in != 1 || ins[0].len < 0) return false;
+  *out = DynKernelShape{0, {1, 1, 1, 1}, 1};
+  return true;
+}
+bool dk_chol_shape(const DynKernelShape* ins, int n_in, uint8_t,
+                   DynKernelShape* out) {
+  if (n_in != 1 || ins[0].rank != 2 || ins[0].dims[0] != ins[0].dims[1] ||
+      ins[0].dims[0] < 0)
+    return false;
+  *out = ins[0];
+  return true;
+}
+bool dk_det_shape(const DynKernelShape* ins, int n_in, uint8_t,
+                  DynKernelShape* out) {
+  if (n_in != 1 || ins[0].rank != 2 || ins[0].dims[0] != ins[0].dims[1] ||
+      ins[0].dims[0] < 0)
+    return false;
+  *out = DynKernelShape{0, {1, 1, 1, 1}, 1};
+  return true;
+}
+bool dk_mvn_chol_shape(const DynKernelShape* ins, int n_in, uint8_t,
+                       DynKernelShape* out) {
+  if (n_in != 3 || ins[0].rank != 1 || ins[1].rank != 1 || ins[2].rank != 2)
+    return false;
+  const int32_t n = ins[0].dims[0];
+  if (n < 0 || ins[1].dims[0] != n || ins[2].dims[0] != n ||
+      ins[2].dims[1] != n)
+    return false;
+  *out = DynKernelShape{0, {1, 1, 1, 1}, 1};
+  return true;
+}
+bool dk_tri_low_shape(const DynKernelShape* ins, int n_in, uint8_t,
+                      DynKernelShape* out) {
+  if (n_in != 2 || ins[0].rank != 2 || ins[0].dims[0] != ins[0].dims[1] ||
+      ins[0].dims[0] < 0)
+    return false;
+  const int32_t n = ins[0].dims[0];
+  if (ins[1].rank == 1) {
+    if (ins[1].dims[0] != n) return false;
+    *out = ins[1];
+    return true;
+  }
+  if (ins[1].rank == 2 && ins[1].dims[0] == n) {
+    *out = ins[1];
+    return true;
+  }
+  return false;
+}
+bool dk_ordering_shape(const DynKernelShape* ins, int n_in, uint8_t variant,
+                       DynKernelShape* out) {
+  const auto kind = static_cast<BuiltinOrdering>(variant);
+  switch (kind) {
+    case BuiltinOrdering::SortAsc:
+    case BuiltinOrdering::SortDesc:
+    case BuiltinOrdering::IndicesAsc:
+    case BuiltinOrdering::IndicesDesc:
+      if (n_in != 1 || ins[0].rank != 1 || ins[0].len < 0) return false;
+      *out = ins[0];
+      return true;
+    case BuiltinOrdering::Rank:
+      if (n_in != 2 || ins[0].rank != 1 || ins[0].len < 0 || ins[1].rank != 0)
+        return false;
+      *out = DynKernelShape{0, {1, 1, 1, 1}, 1};
+      return true;
+    default:
+      return false;
+  }
+}
+bool dk_qf_shape(const DynKernelShape* ins, int n_in, uint8_t variant,
+                 DynKernelShape* out) {
+  if (n_in != 2 || ins[0].rank != 2 || ins[0].dims[0] != ins[0].dims[1] ||
+      ins[0].dims[0] < 0)
+    return false;
+  const int32_t n = ins[0].dims[0];
+  if (variant & 1u) {
+    if (ins[1].len != n) return false;
+    *out = DynKernelShape{0, {1, 1, 1, 1}, 1};
+    return true;
+  }
+  if (ins[1].rank != 2 || ins[1].dims[0] != n) return false;
+  const int32_t m = ins[1].dims[1];
+  if (m < 0) return false;
+  *out = DynKernelShape{2, {m, m, 1, 1}, static_cast<int64_t>(m) * m};
+  return true;
+}
+int64_t dk_zero_scratch(const DynKernelShape*, int, uint8_t, bool) { return 0; }
+int64_t dk_lse_scratch(const DynKernelShape* ins, int, uint8_t, bool) {
+  return ins[0].len;
+}
+int64_t dk_mvn_scratch(const DynKernelShape* ins, int n_in, uint8_t, bool) {
+  int64_t total = 0;
+  for (int k = 0; k < n_in; ++k) total += ins[k].len;
+  return total;
+}
+int64_t dk_no_idata(const DynKernelShape*, int, uint8_t, int32_t*, int64_t) {
+  return 0;
+}
+int64_t dk_chol_idata(const DynKernelShape* ins, int, uint8_t, int32_t* dst,
+                      int64_t cap) {
+  if (cap < 1) throw std::logic_error("dyn_kernel_spec: idata overflow");
+  dst[0] = ins[0].dims[0];
+  return 1;
+}
+int64_t dk_mvn_idata(const DynKernelShape* ins, int, uint8_t, int32_t* dst,
+                     int64_t cap) {
+  if (cap < 4) throw std::logic_error("dyn_kernel_spec: idata overflow");
+  dst[0] = ins[0].dims[0];
+  dst[1] = 1;
+  dst[2] = 1;
+  dst[3] = 0;
+  return 4;
+}
+int64_t dk_tri_low_idata(const DynKernelShape* ins, int, uint8_t, int32_t* dst,
+                         int64_t cap) {
+  if (cap < 2) throw std::logic_error("dyn_kernel_spec: idata overflow");
+  dst[0] = ins[0].dims[0];
+  dst[1] = ins[1].rank == 2 ? ins[1].dims[1] : 1;
+  return 2;
+}
+int64_t dk_qf_idata(const DynKernelShape* ins, int, uint8_t variant,
+                    int32_t* dst, int64_t cap) {
+  if (cap < 2) throw std::logic_error("dyn_kernel_spec: idata overflow");
+  dst[0] = ins[0].dims[0];
+  dst[1] = (variant & 1u) ? 1 : ins[1].dims[1];
+  return 2;
+}
+
+}  // namespace
+
+const DynKernelSpec* dyn_kernel_spec(uint16_t opcode) noexcept {
+  static const DynKernelSpec kSpecs[] = {
+      {OP_DOT, dk_dot_shape, dk_zero_scratch, dk_no_idata, false},
+      {OP_SUM_VEC, dk_red1_shape, dk_zero_scratch, dk_no_idata, false},
+      {OP_PROD_VEC, dk_red1_shape, dk_zero_scratch, dk_no_idata, false},
+      {OP_LOG_SUM_EXP, dk_red1_shape, dk_lse_scratch, dk_no_idata, true},
+      {OP_MEAN, dk_red1_shape, dk_zero_scratch, dk_no_idata, false},
+      {OP_SD, dk_red1_shape, dk_lse_scratch, dk_no_idata, true},
+      {OP_VARIANCE, dk_red1_shape, dk_lse_scratch, dk_no_idata, true},
+      {OP_CHOLESKY, dk_chol_shape, dk_zero_scratch, dk_chol_idata, false, false,
+       0u, false, 1u, true},
+      {OP_DETERMINANT, dk_det_shape, dk_zero_scratch, dk_chol_idata, false,
+       false, 0u, false, 1u, false},
+      {OP_NORM2, dk_red1_shape, dk_zero_scratch, dk_no_idata, false},
+      {OP_MULTI_NORMAL_CHOL_LPDF, dk_mvn_chol_shape, dk_mvn_scratch,
+       dk_mvn_idata, true, false, 0u, false, 4u, false},
+      {OP_MDIVIDE_LEFT_TRI_LOW, dk_tri_low_shape, dk_zero_scratch,
+       dk_tri_low_idata, false, false, 0u, false, 3u, true},
+      {OP_QUAD_FORM, dk_qf_shape, dk_zero_scratch, dk_qf_idata, false, false,
+       0u, false, 3u, true},
+      {OP_QUAD_FORM_SYM, dk_qf_shape, dk_zero_scratch, dk_qf_idata, false,
+       false, 0u, false, 3u, true},
+      {OP_ORDERING, dk_ordering_shape, dk_zero_scratch, dk_no_idata, false,
+       false, 3u, true, 0u, false},
+  };
+  for (const DynKernelSpec& s : kSpecs)
+    if (s.opcode == opcode) return &s;
+  return nullptr;
+}
+
+bool bind_dyn_kernel_site(uint16_t opcode, uint8_t variant, int n_in,
+                          uint8_t adjoint_mask, KernelSite* site) {
+  const DynKernelSpec* spec = dyn_kernel_spec(opcode);
+  if (!spec || n_in < 1 || n_in > 6) return false;
+  DynKernelShape unit_shapes[6]{};
+  for (int k = 0; k < n_in; ++k) {
+    const uint32_t rk =
+        (opcode == OP_ORDERING &&
+         variant == static_cast<uint8_t>(BuiltinOrdering::Rank) && k == 1)
+            ? 0u
+            : (((spec->req_matrix_leaf_mask >> k) & 1u) ? 2u : 1u);
+    unit_shapes[k] = DynKernelShape{rk, {1, 1, 1, 1}, 1};
+  }
+  DynKernelShape out_shape{};
+  if (!spec->validate_and_shape(unit_shapes, n_in, variant, &out_shape))
+    return false;
+  int32_t idata_buf[16]{};
+  const int64_t n_idata =
+      spec->fill_idata(unit_shapes, n_in, variant, idata_buf, 16);
+  std::vector<int64_t> lens((size_t)n_in, 1);
+  std::vector<int32_t> idata(idata_buf, idata_buf + n_idata);
+  if (!bind_kernel_site(opcode, variant, lens, 1, std::move(idata), nullptr,
+                        site))
+    return false;
+  if ((site->stateful || site->make_state) && !spec->allow_stateful)
+    return false;
+  site->adjoint_mask = adjoint_mask;
   return true;
 }
 
@@ -1973,6 +2177,9 @@ void ReverseAd::plan_in_place() {
       if (bk != OpKind::DynAlloc && bk != OpKind::DynMaterialize &&
           bk != OpKind::DynStore && bk != OpKind::DynGather &&
           bk != OpKind::DynScatterAdd && bk != OpKind::DynScatterAssign)
+        continue;
+      if (bk == OpKind::DynMaterialize &&
+          (m_.op(info_.def_op[x.v]).law & kDynMaterializeBorrow))
         continue;
       if (m_.type(x).rank != m_.type(y).rank) continue;
     }

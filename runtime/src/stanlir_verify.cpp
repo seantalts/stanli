@@ -1969,6 +1969,8 @@ struct Verifier {
           if (op.n_in != 1 || op.n_out != 1)
             return fail("DynMaterialize requires 1 input and 1 output", fn_id,
                         r, oi);
+          if ((op.law & ~kDynMaterializeBorrow) != 0)
+            return fail("DynMaterialize has unknown law bits", fn_id, r, oi);
           const Type& st = m.type(m.in(op, 0));
           const Type& dt = m.type(m.out(op, 0));
           if (st.is_dyn() || st.rank < 1 || !dt.is_dyn() ||
@@ -2268,6 +2270,8 @@ struct Verifier {
                        f.role == FunctionRole::Bwd ? &bwd_defs : nullptr))
       return false;
 
+    if (!verify_dyn_materialize_borrow(fn_id, f)) return false;
+
     if (stage != IrStage::High && !verify_dyn_store_inplace(fn_id, f))
       return false;
 
@@ -2275,6 +2279,52 @@ struct Verifier {
         (f.role == FunctionRole::Bwd || f.role == FunctionRole::FwdBwd) &&
         f.n_adj_entry >= 0 && f.n_adj_cells > 0) {
       if (!verify_adj_definite_init(fn_id, f)) return false;
+    }
+    return true;
+  }
+
+  // Verify that every DynMaterialize carrying kDynMaterializeBorrow reads from
+  // an immutable OpKind::Arg or OpKind::Const definition (never a mutable
+  // temporary, Reshape, or loop-carried region argument).
+  bool verify_dyn_materialize_borrow(FuncId fn_id, const Function& f) {
+    std::vector<OpId> def_op(m.types.size(), OpId{});
+    std::vector<std::pair<RegionId, OpId>> borrows;
+    std::vector<RegionId> stack;
+    if (f.body.valid() && f.body.v < m.regions.size()) stack.push_back(f.body);
+    while (!stack.empty()) {
+      const RegionId rid = stack.back();
+      stack.pop_back();
+      for (OpId oi : m.regions[rid.v].ops) {
+        const Op op = m.op(oi);
+        for (int k = 0; k < op.n_out; ++k) {
+          const ValueId ov = m.out(op, k);
+          if (ov.valid() && ov.v < def_op.size()) def_op[ov.v] = oi;
+        }
+        if (op.kind == OpKind::DynMaterialize &&
+            (op.law & kDynMaterializeBorrow) != 0)
+          borrows.push_back({rid, oi});
+        for (int k = 0; k < op.n_regions; ++k) {
+          const RegionId cr = op.region_id(k);
+          if (cr.valid() && cr.v < m.regions.size()) stack.push_back(cr);
+        }
+      }
+    }
+    for (const auto& [rid, oi] : borrows) {
+      const ValueId src = m.in(m.op(oi), 0);
+      const bool is_entry_param =
+          std::find(f.params.begin(), f.params.end(), src) != f.params.end();
+      if (is_entry_param) continue;
+      const OpId doi =
+          src.valid() && src.v < def_op.size() ? def_op[src.v] : OpId{};
+      if (!doi.valid())
+        return fail(
+            "DynMaterialize kDynMaterializeBorrow source must be Arg or Const",
+            fn_id, rid, oi);
+      const OpKind dk = m.op(doi).kind;
+      if (dk != OpKind::Arg && dk != OpKind::Const)
+        return fail(
+            "DynMaterialize kDynMaterializeBorrow source must be Arg or Const",
+            fn_id, rid, oi);
     }
     return true;
   }

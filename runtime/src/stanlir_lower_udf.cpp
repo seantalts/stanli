@@ -85,8 +85,7 @@ optional<Val> Lowerer::try_recursive_udf_call(const Expr& e,
 
   if (whole_model_ && !any_dyn && any_known && runtime_ifs_ == 0 &&
       !rec_udfs_->solver_fns.count(&f)) {
-    OpenSnapshot open{*this, std::make_unique<LoopSnapshot>(take_snapshot())};
-    ++open_snapshots_;
+    LoweringTransaction tx(*this);
     const size_t start_ops = m_.num_ops();
     spec_inline_ = RecInlineBudget{1, 32,  start_ops,    512,
                                    1, 512, runtime_ifs_, runtime_loops_};
@@ -96,11 +95,12 @@ optional<Val> Lowerer::try_recursive_udf_call(const Expr& e,
           m_.num_ops() - start_ops > spec_inline_->max_ops)
         throw SpecInlineBail{};
       spec_inline_.reset();
+      tx.commit();
       if (void_call) return known_scalar(0, true);
       if (!out) refuse_cat(f.name, " returned no value");
       return *out;
     } catch (const SpecInlineBail&) {
-      restore_snapshot(*open.at);
+      tx.rollback();
       spec_inline_.reset();
     } catch (...) {
       spec_inline_.reset();
@@ -280,22 +280,16 @@ Val Lowerer::user_call(const Expr& e, const mir::FunDef& f, bool void_call) {
         // native JIT-compiled; fall back cleanly to CallUdf on deeper
         // recursion or refusal.
         {
-          const size_t saved_frames = frames_.size();
-          const size_t saved_scopes = scopes_.size();
-          OpenSnapshot open{*this,
-                            std::make_unique<LoopSnapshot>(take_snapshot())};
-          ++open_snapshots_;
+          LoweringTransaction tx(*this);
           try {
             const DepthGuard dg(speculative_solver_rec_depth_, true);
-            return inline_call();
+            Val res = inline_call();
+            tx.commit();
+            return res;
           } catch (const SpeculativeSolverRecFallback&) {
           } catch (const Refuse&) {
           }
-          frames_.resize(saved_frames);
-          scopes_.resize(saved_scopes);
-          trim_scope_decls(saved_scopes);
-          pending_formal_exprs_.clear();
-          restore_snapshot(*open.at);
+          tx.rollback();
         }
         if (optional<Val> rec = try_recursive_udf_call(e, f, void_call))
           return *rec;
@@ -528,8 +522,7 @@ optional<Val> Lowerer::custom_vjp_call(const mir::FunDef& f,
 }
 
 void Lowerer::lower_body_with_seeding(const mir::FunDef& f, size_t scope_base) {
-  OpenSnapshot snap{*this, std::make_unique<LoopSnapshot>(take_snapshot())};
-  ++open_snapshots_;
+  LoweringTransaction tx(*this);
   vector<optional<Val>> seeded(f.results.size());
   while (true) {
     for (size_t k = 0; k < seeded.size(); ++k)
@@ -539,9 +532,10 @@ void Lowerer::lower_body_with_seeding(const mir::FunDef& f, size_t scope_base) {
              false);
     try {
       stmts(f.body);
+      tx.commit();
       break;
     } catch (const SeedResult& sr) {
-      if (!snap.at || sr.scope_base != scope_base) throw;
+      if (!tx || sr.scope_base != scope_base) throw;
       bool progressed = false;
       for (const auto& [slot, shape] : sr.seeds) {
         if (slot >= seeded.size() || seeded[slot].has_value())
@@ -551,7 +545,7 @@ void Lowerer::lower_body_with_seeding(const mir::FunDef& f, size_t scope_base) {
       }
       if (!progressed)
         refuse_cat("could not determine return shape of ", f.name);
-      restore_snapshot(*snap.at);
+      tx.rewind();
     }
   }
 }

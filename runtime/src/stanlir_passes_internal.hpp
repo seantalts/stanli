@@ -979,6 +979,23 @@ bool match_twosum_carried_loop(const Module& m, const FnInfo& I, const Op& loop,
                                RegionId body_r, ValueId* sum_arg,
                                ValueId* comp_arg, ValueId* term_out,
                                ValueId* y_sum_out, ValueId* y_comp_out);
+// Read-only plan produced by plan_vectorizable_loops without cloning the
+// module or rewriting any regions.
+struct LoopPlan {
+  std::vector<uint8_t> vectorized;
+  // 0 = not evaluated, 1 = false, 2 = true (loop_runs_better_in_blocks cache).
+  std::vector<uint8_t> runs_in_blocks;
+
+  bool takes(OpId oi) const {
+    return oi.v < vectorized.size() && vectorized[oi.v] != 0;
+  }
+  uint8_t block_state(OpId oi) const {
+    return oi.v < runs_in_blocks.size() ? runs_in_blocks[oi.v] : 0;
+  }
+};
+
+LoopPlan plan_vectorizable_loops(const Module& m, uint32_t fn_idx,
+                                 bool block_loops = true);
 int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
                     bool block_loops = true);
 // Whether the block engines run the For `li` of a log density faster than

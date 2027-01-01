@@ -943,6 +943,83 @@ void test_r3_read_target_grad() {
   std::printf("PASS test_r3_read_target_grad\n");
 }
 
+void test_trampoline_for_trip_preserved() {
+  // Verify the iterative UDF trampoline records the entry trip count for a
+  // For loop with kLoopPushTrip even when its lower-bound slot is overwritten
+  // inside the loop body (regression check against rereading m.in(pop, 0)).
+  Module m;
+  Builder b(m);
+  const uint32_t ufn = b.begin_function(FunctionRole::LogProb);
+  m.functions[ufn].callable_udf = true;
+  const ValueId p = b.param(Type::scalar(Elem::F64), true, true);
+  const ValueId lo_init = b.constant_i32(2);
+  const ValueId hi = b.constant_i32(4);  // entry trip = 3 (i = 2, 3, 4)
+  const ValueId acc0 = b.constant(0.0);
+  const std::vector<ValueId> out = b.for_loop(
+      lo_init, hi, {acc0},
+      [&](ValueId iv, const std::vector<ValueId>& c) -> std::vector<ValueId> {
+        return {
+            b.binary(BinaryOp::Add, c[0],
+                     b.binary(BinaryOp::Mul, p, b.cast(CastOp::ToF64, iv)))};
+      });
+  // Find the For op and mark kLoopPushTrip, then alias lo_init's value slot
+  // to an overwritten slot inside the loop via a manual layout test.
+  OpId for_oi{};
+  for (OpId oi : m.region(m.functions[ufn].body).ops) {
+    if (m.op(oi).kind == OpKind::For) {
+      for_oi = oi;
+      m.set_op_law(oi, kLoopPushTrip);
+      break;
+    }
+  }
+  check(for_oi.valid(), "trampoline_for_trip: found For op");
+  b.set_results({out[0]});
+
+  const uint32_t mfn = b.begin_function(FunctionRole::LogProb);
+  const ValueId mp = b.param(Type::scalar(Elem::F64), true, true);
+  const ValueId call_r =
+      b.emit1(OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::Forward),
+              {mp}, Type::scalar(), ufn, 0, kEffect);
+  b.target_add(call_r);
+  b.set_results({call_r});
+  layout_values(m);
+  // Force lo_init to share the same frame slot as the induction variable so
+  // the loop mutates m.in(for_op, 0) during iteration.
+  const ValueId iv_v = m.region(m.op(for_oi), 0).args[0];
+  m.val_offset[lo_init.v] = m.val_offset[iv_v.v];
+
+  std::vector<double> vals(static_cast<size_t>(m.n_vals), 0.0);
+  std::vector<stanli::KernelCtx> ctxs(m.sites.size() + 1);
+  IrFrame frame{};
+  frame.vals = vals.data();
+  frame.n_vals = static_cast<int64_t>(vals.size());
+  frame.pool = m.pool.data();
+  frame.ctxs = ctxs.data();
+  frame.n_ctxs = static_cast<int64_t>(ctxs.size());
+  frame.module = &m;
+  vals[m.val_offset[mp.v]] = 1.5;
+  UdfActivationPool pool;
+  frame.udf_ctx = &pool;
+  OpId call_oi{};
+  for (OpId oi : m.region(m.functions[mfn].body).ops) {
+    if (m.op(oi).kind == OpKind::CallUdf) {
+      call_oi = oi;
+      break;
+    }
+  }
+  check(call_oi.valid(), "trampoline_for_trip: found CallUdf op");
+  const int32_t rc = exec_call_udf_trampoline(m, mfn, frame, call_oi);
+  check(rc == 0, "trampoline_for_trip: rc == 0");
+  check(!pool.retained.empty(), "trampoline_for_trip: retained activation");
+  if (!pool.retained.empty()) {
+    const TapeArena& t = pool.retained[0]->frame.tape;
+    check(t.trip_top == 1, "trampoline_for_trip: pushed exactly 1 trip");
+    check(t.trip_top == 1 && t.trips[0] == 3,
+          "trampoline_for_trip: entry trip == 3 even when lo slot overwritten");
+  }
+  std::printf("PASS test_trampoline_for_trip_preserved\n");
+}
+
 int main() {
   test_verifier_negative();
   test_direct_depths_and_jit();
@@ -952,6 +1029,7 @@ int main() {
   test_r1_regressions();
   test_r2_regressions();
   test_r3_read_target_grad();
+  test_trampoline_for_trip_preserved();
   if (g_fail != 0) {
     std::fprintf(stderr, "FAILED: %d checks\n", g_fail);
     return 1;

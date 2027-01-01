@@ -4421,15 +4421,71 @@ struct DirectEval : ColdCtx {
     }
   }
 
+  struct ForFwdPlan {
+    int64_t lo = 0;
+    int64_t trip = 0;
+    size_t n_carried = 0;
+    const ValueId* carried = nullptr;
+    bool push_trip = false;
+  };
+
+  ForFwdPlan decode_for_fwd(const Op& op, const Region& body) const {
+    const int64_t lo = (int64_t)V(in(op, 0))[0];
+    const int64_t hi = (int64_t)V(in(op, 1))[0];
+    const size_t n_carried = body.args.size() - 1;
+    return ForFwdPlan{
+        lo,
+        std::max<int64_t>(0, hi - lo + 1),
+        n_carried,
+        n_carried ? body.args.data() + 1 : nullptr,
+        (op.law & kLoopPushTrip) != 0,
+    };
+  }
+
+  void finish_if_branch(const Op& op, OpId y, bool cond) {
+    if (op.n_out > 0)
+      exec_yield(y, 0, m_.operands.data() + op.first_out, op.n_out, false);
+    if (op.law & kIfPushBit) f_.tape.push_bit(cond);
+  }
+
+  void enter_for_carried(const Op& op, const ForFwdPlan& plan) {
+    if (plan.n_carried > 0)
+      assign_values(m_.operands.data() + op.first_in + 2, plan.carried,
+                    plan.n_carried, false);
+  }
+
+  void finish_for_fwd(const Op& op, const ValueId* carried, size_t n_carried,
+                      bool push_trip, int64_t trip) {
+    if (n_carried > 0)
+      assign_values(carried, m_.operands.data() + op.first_out, n_carried,
+                    false);
+    if (push_trip) f_.tape.push_trip(trip);
+  }
+
+  void enter_while_before(const Op& op, const Region& before) {
+    if (!before.args.empty())
+      assign_values(m_.operands.data() + op.first_in, before.args.data(),
+                    before.args.size(), false);
+  }
+
+  bool decode_while_cond(OpId yb) const {
+    if (!yb.valid() || m_.op(yb).n_in < 1) [[unlikely]]
+      throw std::logic_error("StanLIR: while condition");
+    return V(in(m_.op(yb), 0))[0] != 0.0;
+  }
+
+  void finish_while_exit(const Op& op, OpId yb, bool push_trip, int64_t trips) {
+    if (op.n_out > 0)
+      exec_yield(yb, 1, m_.operands.data() + op.first_out, op.n_out, false);
+    if (push_trip) f_.tape.push_trip(trips);
+  }
+
   int32_t exec_if(const Op& op) {
     const bool cond = V(in(op, 0))[0] != 0.0;
-    const ValueId* outs =
-        op.n_out ? m_.operands.data() + op.first_out : nullptr;
     const Region& r = m_.region(op, cond ? 0 : 1);
     OpId y;
     if (exec_region(r, y) != 0) return 1;
-    if (op.n_out > 0) exec_yield(y, 0, outs, op.n_out, false);
-    if (op.law & kIfPushBit) f_.tape.push_bit(cond);
+    finish_if_branch(op, y, cond);
     return 0;
   }
 
@@ -4443,56 +4499,41 @@ struct DirectEval : ColdCtx {
       }
       return 0;
     }
-    const int64_t lo = (int64_t)V(in(op, 0))[0];
-    const int64_t hi = (int64_t)V(in(op, 1))[0];
-    const int64_t trip = std::max<int64_t>(0, hi - lo + 1);
-    const size_t n_carried = body.args.size() - 1;
-    const ValueId* carried = n_carried ? body.args.data() + 1 : nullptr;
-    const bool push_trip = (op.law & kLoopPushTrip) != 0;
-    if ((op.law & kForBlock) && !push_trip && op.n_out == 0 &&
-        op.n_regions == 1 && n_carried == 0 && trip >= kMinTileTrips) {
+    const ForFwdPlan plan = decode_for_fwd(op, body);
+    if ((op.law & kForBlock) && !plan.push_trip && op.n_out == 0 &&
+        op.n_regions == 1 && plan.n_carried == 0 &&
+        plan.trip >= kMinTileTrips) {
       VmScratch local_sc;
       VmScratch& use_sc = sc_ ? *sc_ : local_sc;
       const int32_t brc = vm_run_block_for(m_, fn_idx_, f_, skips_, use_sc, oi,
-                                           lo, trip, block_plans_);
+                                           plan.lo, plan.trip, block_plans_);
       if (brc > 0) return 1;
       if (brc == 0) return 0;
     }
-    if (n_carried > 0)
-      assign_values(m_.operands.data() + op.first_in + 2, carried, n_carried,
-                    false);
+    enter_for_carried(op, plan);
     double* const iv = V(body.args[0]);
-    for (int64_t i = lo; i < lo + trip; ++i) {
+    for (int64_t i = plan.lo; i < plan.lo + plan.trip; ++i) {
       *iv = (double)i;
       OpId y;
       if (exec_region(body, y) != 0) return 1;
-      if (n_carried > 0) exec_yield(y, 0, carried, n_carried, true);
+      if (plan.n_carried > 0)
+        exec_yield(y, 0, plan.carried, plan.n_carried, true);
     }
-    if (n_carried > 0)
-      assign_values(carried, m_.operands.data() + op.first_out, n_carried,
-                    false);
-    if (push_trip) f_.tape.push_trip(trip);
+    finish_for_fwd(op, plan.carried, plan.n_carried, plan.push_trip, plan.trip);
     return 0;
   }
 
   int32_t exec_while(const Op& op) {
     const Region& before = m_.region(op, 0);
     const Region& after = m_.region(op, 1);
-    if (!before.args.empty())
-      assign_values(m_.operands.data() + op.first_in, before.args.data(),
-                    before.args.size(), false);
+    enter_while_before(op, before);
     const bool push_trip = (op.law & kLoopPushTrip) != 0;
     int64_t trips = 0;
     for (;;) {
       OpId yb;
       if (exec_region(before, yb) != 0) return 1;
-      if (!yb.valid() || m_.op(yb).n_in < 1) [[unlikely]]
-        throw std::logic_error("StanLIR: while condition");
-      const Op& ybo = m_.op(yb);
-      if (V(in(ybo, 0))[0] == 0.0) {
-        if (op.n_out > 0)
-          exec_yield(yb, 1, m_.operands.data() + op.first_out, op.n_out, false);
-        if (push_trip) f_.tape.push_trip(trips);
+      if (!decode_while_cond(yb)) {
+        finish_while_exit(op, yb, push_trip, trips);
         return 0;
       }
       if (!after.args.empty())
@@ -5321,6 +5362,11 @@ struct DirectEval : ColdCtx {
         int32_t dims[4] = {1, 1, 1, 1};
         for (int k = 0; k < st.rank; ++k) dims[k] = st.dims[(size_t)k];
         const int64_t n = st.size();
+        if (op.law & kDynMaterializeBorrow) {
+          store_dyn_buf(V(d), n == 0 ? DynBuf::empty(st.rank, dims)
+                                     : DynBuf::view(K(s), st.rank, dims));
+          return 0;
+        }
         const HomeId h = primal_home(d);
         double* p = dyn_pool().resize(h.id, n);
         if (n > 0) std::memcpy(p, K(s), (size_t)n * sizeof(double));
@@ -5584,6 +5630,26 @@ int32_t run_direct_function(const Module& m, uint32_t fn_idx, IrFrame& frame,
 
 }  // namespace
 
+static void init_kernel_site_storage(
+    const Module& m, std::vector<KernelCtx>& ctxs,
+    std::vector<std::unique_ptr<KernelState>>& states,
+    std::vector<KernelState*>& state_ptrs,
+    std::vector<KernelStateStack>& state_stacks) {
+  ctxs.resize(m.sites.size() + kernel_call_ops(m));
+  states.resize(m.sites.size());
+  state_ptrs.assign(m.sites.size(), nullptr);
+  bool any_state_stack = false;
+  for (size_t k = 0; k < m.sites.size(); ++k) {
+    const KernelSite& s = m.sites[k];
+    if (s.make_state) {
+      states[k].reset(s.make_state(kernel_shape(s)));
+      state_ptrs[k] = states[k].get();
+      if (s.state_stack) any_state_stack = true;
+    }
+  }
+  if (any_state_stack) state_stacks.resize(m.sites.size());
+}
+
 #include "stanlir_interp_udf.cpp"  // NOLINT(bugprone-suspicious-include)
 
 struct InterpRunner::VmCache {
@@ -5595,192 +5661,7 @@ struct InterpRunner::VmCache {
 // InterpRunner
 
 SiteStorage::SiteStorage(const Module& m) {
-  ctxs_.resize(m.sites.size() + kernel_call_ops(m));
-  states_.resize(m.sites.size());
-  state_ptrs_.assign(m.sites.size(), nullptr);
-  bool any_state_stack = false;
-  for (size_t k = 0; k < m.sites.size(); ++k) {
-    const KernelSite& s = m.sites[k];
-    if (s.make_state) {
-      states_[k].reset(s.make_state(kernel_shape(s)));
-      state_ptrs_[k] = states_[k].get();
-      if (s.state_stack) any_state_stack = true;
-    }
-  }
-  if (any_state_stack) state_stacks_.resize(m.sites.size());
-}
-
-namespace {
-
-bool dk_dot_shape(const DynKernelShape* ins, int n_in, uint8_t variant,
-                  DynKernelShape* out) {
-  if (variant == 1) {
-    if (n_in != 1 || ins[0].len < 0) return false;
-  } else {
-    if (n_in != 2 || ins[0].len != ins[1].len || ins[0].len < 0) return false;
-  }
-  *out = DynKernelShape{0, {1, 1, 1, 1}, 1};
-  return true;
-}
-bool dk_red1_shape(const DynKernelShape* ins, int n_in, uint8_t,
-                   DynKernelShape* out) {
-  if (n_in != 1 || ins[0].len < 0) return false;
-  *out = DynKernelShape{0, {1, 1, 1, 1}, 1};
-  return true;
-}
-bool dk_chol_shape(const DynKernelShape* ins, int n_in, uint8_t,
-                   DynKernelShape* out) {
-  if (n_in != 1 || ins[0].rank != 2 || ins[0].dims[0] != ins[0].dims[1] ||
-      ins[0].dims[0] < 0)
-    return false;
-  *out = ins[0];
-  return true;
-}
-bool dk_det_shape(const DynKernelShape* ins, int n_in, uint8_t,
-                  DynKernelShape* out) {
-  if (n_in != 1 || ins[0].rank != 2 || ins[0].dims[0] != ins[0].dims[1] ||
-      ins[0].dims[0] < 0)
-    return false;
-  *out = DynKernelShape{0, {1, 1, 1, 1}, 1};
-  return true;
-}
-bool dk_mvn_chol_shape(const DynKernelShape* ins, int n_in, uint8_t,
-                       DynKernelShape* out) {
-  if (n_in != 3 || ins[0].rank != 1 || ins[1].rank != 1 || ins[2].rank != 2)
-    return false;
-  const int32_t n = ins[0].dims[0];
-  if (n < 0 || ins[1].dims[0] != n || ins[2].dims[0] != n ||
-      ins[2].dims[1] != n)
-    return false;
-  *out = DynKernelShape{0, {1, 1, 1, 1}, 1};
-  return true;
-}
-bool dk_tri_low_shape(const DynKernelShape* ins, int n_in, uint8_t,
-                      DynKernelShape* out) {
-  if (n_in != 2 || ins[0].rank != 2 || ins[0].dims[0] != ins[0].dims[1] ||
-      ins[0].dims[0] < 0)
-    return false;
-  const int32_t n = ins[0].dims[0];
-  if (ins[1].rank == 1) {
-    if (ins[1].dims[0] != n) return false;
-    *out = ins[1];
-    return true;
-  }
-  if (ins[1].rank == 2 && ins[1].dims[0] == n) {
-    *out = ins[1];
-    return true;
-  }
-  return false;
-}
-bool dk_ordering_shape(const DynKernelShape* ins, int n_in, uint8_t variant,
-                       DynKernelShape* out) {
-  const auto kind = static_cast<BuiltinOrdering>(variant);
-  switch (kind) {
-    case BuiltinOrdering::SortAsc:
-    case BuiltinOrdering::SortDesc:
-    case BuiltinOrdering::IndicesAsc:
-    case BuiltinOrdering::IndicesDesc:
-      if (n_in != 1 || ins[0].rank != 1 || ins[0].len < 0) return false;
-      *out = ins[0];
-      return true;
-    case BuiltinOrdering::Rank:
-      if (n_in != 2 || ins[0].rank != 1 || ins[0].len < 0 || ins[1].rank != 0)
-        return false;
-      *out = DynKernelShape{0, {1, 1, 1, 1}, 1};
-      return true;
-    default:
-      return false;
-  }
-}
-bool dk_qf_shape(const DynKernelShape* ins, int n_in, uint8_t variant,
-                 DynKernelShape* out) {
-  if (n_in != 2 || ins[0].rank != 2 || ins[0].dims[0] != ins[0].dims[1] ||
-      ins[0].dims[0] < 0)
-    return false;
-  const int32_t n = ins[0].dims[0];
-  if (variant & 1u) {
-    if (ins[1].len != n) return false;
-    *out = DynKernelShape{0, {1, 1, 1, 1}, 1};
-    return true;
-  }
-  if (ins[1].rank != 2 || ins[1].dims[0] != n) return false;
-  const int32_t m = ins[1].dims[1];
-  if (m < 0) return false;
-  *out = DynKernelShape{2, {m, m, 1, 1}, static_cast<int64_t>(m) * m};
-  return true;
-}
-int64_t dk_zero_scratch(const DynKernelShape*, int, uint8_t, bool) { return 0; }
-int64_t dk_lse_scratch(const DynKernelShape* ins, int, uint8_t, bool) {
-  return ins[0].len;
-}
-int64_t dk_mvn_scratch(const DynKernelShape* ins, int n_in, uint8_t, bool) {
-  int64_t total = 0;
-  for (int k = 0; k < n_in; ++k) total += ins[k].len;
-  return total;
-}
-int64_t dk_no_idata(const DynKernelShape*, int, uint8_t, int32_t*, int64_t) {
-  return 0;
-}
-int64_t dk_chol_idata(const DynKernelShape* ins, int, uint8_t, int32_t* dst,
-                      int64_t cap) {
-  if (cap < 1) throw std::logic_error("dyn_kernel_spec: idata overflow");
-  dst[0] = ins[0].dims[0];
-  return 1;
-}
-int64_t dk_mvn_idata(const DynKernelShape* ins, int, uint8_t, int32_t* dst,
-                     int64_t cap) {
-  if (cap < 4) throw std::logic_error("dyn_kernel_spec: idata overflow");
-  dst[0] = ins[0].dims[0];
-  dst[1] = 1;
-  dst[2] = 1;
-  dst[3] = 0;
-  return 4;
-}
-int64_t dk_tri_low_idata(const DynKernelShape* ins, int, uint8_t, int32_t* dst,
-                         int64_t cap) {
-  if (cap < 2) throw std::logic_error("dyn_kernel_spec: idata overflow");
-  dst[0] = ins[0].dims[0];
-  dst[1] = ins[1].rank == 2 ? ins[1].dims[1] : 1;
-  return 2;
-}
-int64_t dk_qf_idata(const DynKernelShape* ins, int, uint8_t variant,
-                    int32_t* dst, int64_t cap) {
-  if (cap < 2) throw std::logic_error("dyn_kernel_spec: idata overflow");
-  dst[0] = ins[0].dims[0];
-  dst[1] = (variant & 1u) ? 1 : ins[1].dims[1];
-  return 2;
-}
-
-}  // namespace
-
-const DynKernelSpec* dyn_kernel_spec(uint16_t opcode) noexcept {
-  static const DynKernelSpec kSpecs[] = {
-      {OP_DOT, dk_dot_shape, dk_zero_scratch, dk_no_idata, false},
-      {OP_SUM_VEC, dk_red1_shape, dk_zero_scratch, dk_no_idata, false},
-      {OP_PROD_VEC, dk_red1_shape, dk_zero_scratch, dk_no_idata, false},
-      {OP_LOG_SUM_EXP, dk_red1_shape, dk_lse_scratch, dk_no_idata, true},
-      {OP_MEAN, dk_red1_shape, dk_zero_scratch, dk_no_idata, false},
-      {OP_SD, dk_red1_shape, dk_lse_scratch, dk_no_idata, true},
-      {OP_VARIANCE, dk_red1_shape, dk_lse_scratch, dk_no_idata, true},
-      {OP_CHOLESKY, dk_chol_shape, dk_zero_scratch, dk_chol_idata, false, false,
-       0u, false, 1u, true},
-      {OP_DETERMINANT, dk_det_shape, dk_zero_scratch, dk_chol_idata, false,
-       false, 0u, false, 1u, false},
-      {OP_NORM2, dk_red1_shape, dk_zero_scratch, dk_no_idata, false},
-      {OP_MULTI_NORMAL_CHOL_LPDF, dk_mvn_chol_shape, dk_mvn_scratch,
-       dk_mvn_idata, true, false, 0u, false, 4u, false},
-      {OP_MDIVIDE_LEFT_TRI_LOW, dk_tri_low_shape, dk_zero_scratch,
-       dk_tri_low_idata, false, false, 0u, false, 3u, true},
-      {OP_QUAD_FORM, dk_qf_shape, dk_zero_scratch, dk_qf_idata, false, false,
-       0u, false, 3u, true},
-      {OP_QUAD_FORM_SYM, dk_qf_shape, dk_zero_scratch, dk_qf_idata, false,
-       false, 0u, false, 3u, true},
-      {OP_ORDERING, dk_ordering_shape, dk_zero_scratch, dk_no_idata, false,
-       false, 3u, true, 0u, false},
-  };
-  for (const DynKernelSpec& s : kSpecs)
-    if (s.opcode == opcode) return &s;
-  return nullptr;
+  init_kernel_site_storage(m, ctxs_, states_, state_ptrs_, state_stacks_);
 }
 
 void SiteStorage::bind(const Module& m, IrFrame& frame, EvalState& eval) {

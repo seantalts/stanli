@@ -1595,6 +1595,58 @@ void suite_ops_and_ad(EvidenceReporter& rep) {
     check_fd_grad(rep, r, pt, "ranks 5..6 reverse AD vs FD", 1e-6, 1e-6);
   }
   rep.end_case();
+
+  rep.begin_case("p1.ops.dyn_materialize_borrow_cow", "interp");
+  {
+    // Borrowing an immutable Const static vector via DynMaterialize with
+    // kDynMaterializeBorrow must copy-on-write on a subsequent DynStore (never
+    // mutating the source Const buffer and never marked kDynStoreInPlace).
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar());
+    const ValueId src = b.constant_vec({10.0, 20.0, 30.0});
+    const ValueId dv = b.dyn_materialize(src, Elem::F64);
+    const OpId mat_oi{static_cast<uint32_t>(m.num_ops() - 1)};
+    m.set_op_law(mat_oi, kDynMaterializeBorrow);
+    const ValueId dw = b.dyn_store(dv, {b.constant_i32(1)},
+                                   b.binary(BinaryOp::Add, x, b.constant(5.0)));
+    const OpId store_oi{static_cast<uint32_t>(m.num_ops() - 1)};
+    const ValueId orig = b.dyn_load(dv, {b.constant_i32(1)});
+    const ValueId updated = b.dyn_load(dw, {b.constant_i32(1)});
+    b.target_add(b.binary(BinaryOp::Add, orig, updated));
+    const AdResult ad = prepare_ad(rep, m, fn);
+    rep.record_check((m.op(store_oi).law & kDynStoreInPlace) == 0,
+                     "DynStore over borrowed DynMaterialize is not in-place");
+    InterpRunner r(m, ad, fn);
+    const std::vector<double> pt = {2.5};
+    double grad[1] = {};
+    const double lp = r.gradient(pt.data(), 1.0, grad);
+    rep.check_near(lp, 20.0 + 7.5, 1e-12,
+                   "borrowed source unmutated after CoW");
+    rep.check_near(grad[0], 1.0, 1e-12, "gradient == 1.0");
+    // Re-evaluate at a second point to confirm constant pool remained intact.
+    const double pt2[1] = {-1.0};
+    const double lp2 = r.gradient(pt2, 1.0, grad);
+    rep.check_near(lp2, 20.0 + 4.0, 1e-12, "second eval sees intact Const");
+  }
+  {
+    // Borrowing a zero-length static Const must produce DynBuf::empty (null
+    // ptr), preserving the DynBuf invariant.
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId src = b.emit1(OpKind::Const, 0, {}, Type::vec(0), 0, 0);
+    const ValueId dv = b.dyn_materialize(src, Elem::F64);
+    const OpId mat_oi{static_cast<uint32_t>(m.num_ops() - 1)};
+    m.set_op_law(mat_oi, kDynMaterializeBorrow);
+    b.target_add(b.cast(CastOp::ToF64, b.dyn_dim(dv, 0)));
+    const AdResult ad = prepare_ad(rep, m, fn);
+    InterpRunner r(m, ad, fn);
+    const double lp = r.gradient(nullptr, 1.0, nullptr);
+    rep.check_near(lp, 0.0, 1e-12, "zero-length borrowed DynMaterialize");
+  }
+  rep.end_case();
 }
 
 // ---------------------------------------------------------------------------
@@ -2214,6 +2266,36 @@ void suite_kernels(EvidenceReporter& rep) {
                          cl.dyn_args[0].rank == 3 &&
                          cl.dyn_args[0].matrix_leaf && cl.dyn_args[0].active,
                      "P3-B CallbackArgLayout fields");
+  }
+  // T2 #11: bind_dyn_kernel_site validates whitelist & derives placeholders.
+  {
+    KernelSite bad;
+    rep.record_check(!bind_dyn_kernel_site(stanli::OP_LDLT_D, 0, 1, 0, &bad),
+                     "bind_dyn_kernel_site rejects non-whitelisted opcode");
+    rep.record_check(!bind_dyn_kernel_site(stanli::OP_CHOLESKY, 0, 2, 1, &bad),
+                     "bind_dyn_kernel_site rejects wrong n_in");
+    KernelSite chol, tri, dot, mean_s;
+    rep.record_check(
+        bind_dyn_kernel_site(stanli::OP_CHOLESKY, 0, 1, 1, &chol) &&
+            chol.opcode == stanli::OP_CHOLESKY && chol.n_in == 1 &&
+            chol.idata.size() == 1 && chol.adjoint_mask == 1 &&
+            chol.forward != nullptr,
+        "bind_dyn_kernel_site binds OP_CHOLESKY");
+    rep.record_check(
+        bind_dyn_kernel_site(stanli::OP_MDIVIDE_LEFT_TRI_LOW, 0, 2, 3, &tri) &&
+            tri.opcode == stanli::OP_MDIVIDE_LEFT_TRI_LOW && tri.n_in == 2 &&
+            tri.idata.size() == 2 && tri.adjoint_mask == 3 &&
+            tri.forward != nullptr,
+        "bind_dyn_kernel_site binds OP_MDIVIDE_LEFT_TRI_LOW");
+    rep.record_check(bind_dyn_kernel_site(stanli::OP_DOT, 2, 2, 1, &dot) &&
+                         dot.opcode == stanli::OP_DOT && dot.n_in == 2 &&
+                         dot.variant == 2 && dot.adjoint_mask == 1 &&
+                         dot.forward != nullptr,
+                     "bind_dyn_kernel_site binds OP_DOT(kDotEigen)");
+    rep.record_check(bind_dyn_kernel_site(stanli::OP_MEAN, 0, 1, 0, &mean_s) &&
+                         mean_s.opcode == stanli::OP_MEAN && mean_s.n_in == 1 &&
+                         mean_s.forward != nullptr,
+                     "bind_dyn_kernel_site binds OP_MEAN");
   }
   rep.end_case();
 }

@@ -47,6 +47,15 @@
       "min_dyn_ops_executed": 1
     },
     {
+      "id": "p1.ops.dyn_materialize_borrow_cow",
+      "phase": 1,
+      "backends": [
+        "interp"
+      ],
+      "min_oracle_checks": 5,
+      "min_dyn_ops_executed": 1
+    },
+    {
       "id": "p1.ops.scatter_canary_and_gather",
       "phase": 1,
       "backends": [

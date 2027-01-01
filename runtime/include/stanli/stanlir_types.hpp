@@ -77,13 +77,14 @@ struct HomeId {
   constexpr bool operator!=(HomeId o) const noexcept { return id != o.id; }
 };
 
+inline constexpr int64_t kMaxDynElems = static_cast<int64_t>(
+    (sizeof(size_t) < sizeof(int64_t)
+         ? static_cast<uint64_t>(std::numeric_limits<size_t>::max())
+         : static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) /
+    sizeof(double));
+
 inline int64_t checked_dyn_product(uint32_t rank, const int32_t* dims) {
-  constexpr uint64_t kMaxBytes =
-      sizeof(size_t) < sizeof(int64_t)
-          ? static_cast<uint64_t>(std::numeric_limits<size_t>::max())
-          : static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
-  constexpr int64_t kMaxElems =
-      static_cast<int64_t>(kMaxBytes / sizeof(double));
+  constexpr int64_t kMaxElems = kMaxDynElems;
   if (rank == 1) [[likely]] {
     const int32_t d0 = dims[0];
     if (d0 < 0) [[unlikely]]
