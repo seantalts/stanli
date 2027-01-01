@@ -104,6 +104,9 @@ inline std::string base64_decode(const std::string& text, const char* field) {
       }
       word = word << 6 | (uint32_t)v;
     }
+    if ((pad == 1 && (word & 0xFFu) != 0) ||
+        (pad == 2 && (word & 0xFFFFu) != 0))
+      throw std::runtime_error(bad);
     out.push_back(static_cast<char>(word >> 16));
     if (pad < 2) out.push_back(static_cast<char>(word >> 8));
     if (pad < 1) out.push_back(static_cast<char>(word));

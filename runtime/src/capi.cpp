@@ -417,8 +417,15 @@ bool read_sized_opts_guarded(const T* src, T* dst, void (*init_fn)(T*),
 
 bool read_callbacks(const stanli_run_callbacks* src, stanli_run_callbacks* dst,
                     char* err, size_t err_len) noexcept {
-  if (!read_sized_opts(src, dst, stanli_run_callbacks_init,
-                       "stanli_run_callbacks", err, err_len))
+  if (!read_sized_opts_guarded(
+          src, dst, stanli_run_callbacks_init, "stanli_run_callbacks", err,
+          err_len, &stanli_run_callbacks::poll,
+          &stanli_run_callbacks::poll_user, &stanli_run_callbacks::progress,
+          &stanli_run_callbacks::progress_user, &stanli_run_callbacks::log,
+          &stanli_run_callbacks::log_user, &stanli_run_callbacks::draw,
+          &stanli_run_callbacks::draw_user, &stanli_run_callbacks::step,
+          &stanli_run_callbacks::step_user, &stanli_run_callbacks::path,
+          &stanli_run_callbacks::path_user, &stanli_run_callbacks::interrupted))
     return false;
   if (dst->interrupted != nullptr) *dst->interrupted = 0;
   return true;
@@ -1943,7 +1950,7 @@ stanli_whitening* stanli_laplace_whiten(stanli_model* m, const double* q_start,
               copy_doubles(ex.params_data(), q.data(), n);
               try {
                 return ex.gradient(g.data());
-              } catch (const std::domain_error& e) {
+              } catch (const std::exception& e) {
                 throw stanli::laplace::EvalError(e.what());
               }
             });
@@ -2468,8 +2475,9 @@ int stanli_sample_walnuts_ex(stanli_model* m, const stanli_walnuts_opts* opts,
   stanli_walnuts_opts o;
   stanli_walnuts_outputs out_opts;
   stanli_run_callbacks cb;
-  if (!read_sized_opts(opts, &o, stanli_walnuts_opts_init,
-                       "stanli_walnuts_opts", err, err_len) ||
+  if (!read_sized_opts_guarded(opts, &o, stanli_walnuts_opts_init,
+                               "stanli_walnuts_opts", err, err_len,
+                               &stanli_walnuts_opts::init) ||
       !read_sized_opts_guarded(outputs, &out_opts, stanli_walnuts_outputs_init,
                                "stanli_walnuts_outputs", err, err_len,
                                &stanli_walnuts_outputs::inv_metric,

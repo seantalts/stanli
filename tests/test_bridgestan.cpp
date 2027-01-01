@@ -16,6 +16,7 @@
 #include "test_helpers.hpp"
 #include "categorical_check_mir.hpp"
 
+#include "../runtime/src/bs_manifest_codec.hpp"
 #include "../runtime/src/build_id.hpp"
 #include "../tools/json_value.hpp"
 
@@ -983,6 +984,26 @@ void test_manifest() {
     fail("a manifest with no mir was accepted");
   else if (err.empty())
     fail("a manifest with no mir was rejected without a message");
+
+  // Canonical base64 padding bits must be zero for both '=' and '=='.
+  auto rejects_b64 = [](const char* s) {
+    try {
+      (void)stanli::bs_manifest::base64_decode(s, "test");
+      return false;
+    } catch (const std::runtime_error&) {
+      return true;
+    }
+  };
+  if (stanli::bs_manifest::base64_decode("AQ==", "test") !=
+      std::string(1, '\1'))
+    fail("canonical == base64 rejected");
+  if (stanli::bs_manifest::base64_decode("AAE=", "test") !=
+      std::string("\0\1", 2))
+    fail("canonical = base64 rejected");
+  if (!rejects_b64("AB=="))
+    fail("non-canonical == base64 padding bits accepted");
+  if (!rejects_b64("AAB="))
+    fail("non-canonical = base64 padding bits accepted");
 }
 
 // The manifest transport: the data JSON carries the model under

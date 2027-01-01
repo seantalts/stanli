@@ -1189,6 +1189,45 @@ void test_pathfinder(stanli_model* m) {
     s_trunc.struct_size = offsetof(stanli_sample_opts, resume_in) + 1;
     expect("truncated sample_opts ignores partial resume_in pointer",
            stanli_n_stored_draws(&s_trunc) == 6);
+
+    // Truncated run_callbacks ending inside interrupted / poll must zero
+    // incomplete pointer fields rather than dereferencing garbage bytes.
+    stanli_run_callbacks cb_trunc;
+    stanli_run_callbacks_init(&cb_trunc);
+    std::memset(&cb_trunc.interrupted, 0xFF, sizeof(cb_trunc.interrupted));
+    cb_trunc.struct_size = offsetof(stanli_run_callbacks, interrupted) + 1;
+    int64_t tn_cb = -1;
+    std::vector<double> cb_buf((size_t)cap * kWidth);
+    expect(
+        "truncated run_callbacks safe in pathfinder",
+        stanli_pathfinder(m, &trunc, cb_buf.data(), nullptr, nullptr, nullptr,
+                          &tn_cb, nullptr, &cb_trunc, err, sizeof err) == 0 &&
+            tn_cb == cap);
+    stanli_run_callbacks cb_poll_trunc;
+    stanli_run_callbacks_init(&cb_poll_trunc);
+    std::memset(&cb_poll_trunc.poll, 0xFF, sizeof(cb_poll_trunc.poll));
+    cb_poll_trunc.struct_size = offsetof(stanli_run_callbacks, poll) + 1;
+    tn_cb = -1;
+    expect("truncated run_callbacks ignores partial poll pointer",
+           stanli_pathfinder(m, &trunc, cb_buf.data(), nullptr, nullptr,
+                             nullptr, &tn_cb, nullptr, &cb_poll_trunc, err,
+                             sizeof err) == 0 &&
+               tn_cb == cap);
+
+    // Truncated walnuts_opts ending inside init must not dereference partial
+    // init pointer.
+    stanli_walnuts_opts w_trunc;
+    stanli_walnuts_opts_init(&w_trunc);
+    w_trunc.chains = 1;
+    w_trunc.warmup = 2;
+    w_trunc.samples = 2;
+    std::memset(&w_trunc.init, 0xFF, sizeof(w_trunc.init));
+    w_trunc.struct_size = offsetof(stanli_walnuts_opts, init) + 1;
+    std::vector<double> w_draws(2 * (size_t)stanli_n_unconstrained(m));
+    expect("truncated walnuts_opts ignores partial init pointer",
+           stanli_sample_walnuts_ex(m, &w_trunc, w_draws.data(), nullptr,
+                                    nullptr, nullptr, nullptr, &cb_trunc, err,
+                                    sizeof err) == 0);
   }
   o.num_psis_draws = o.num_draws;
 
