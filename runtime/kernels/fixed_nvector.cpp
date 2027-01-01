@@ -67,6 +67,10 @@ inline void store_v2d(realtype* p, V2d v) noexcept {
 }
 
 inline V2d splat_v2d(realtype x) noexcept { return V2d{x, x}; }
+#else
+using V2d = realtype;
+
+inline V2d splat_v2d(realtype x) noexcept { return x; }
 #endif
 
 // Per-length VectorArray ops matching SUNDIALS' exact arithmetic without
@@ -156,6 +160,49 @@ struct FixedVaOps {
       }
       return 0;
     }
+    if (a == 1.0 && b == 1.0) {
+      for (int i = 0; i < nvec; ++i)
+        binop(
+            NV_DATA_S(Z[i]), NV_DATA_S(X[i]), NV_DATA_S(Y[i]),
+            [](auto x, auto y) { return x + y; },
+            [](realtype x, realtype y) { return x + y; });
+      return 0;
+    }
+    if ((a == 1.0 && b == -1.0) || (a == -1.0 && b == 1.0)) {
+      const bool test = (a == 1.0 && b == -1.0);
+      N_Vector* V1 = test ? Y : X;
+      N_Vector* V2 = test ? X : Y;
+      for (int i = 0; i < nvec; ++i)
+        binop(
+            NV_DATA_S(Z[i]), NV_DATA_S(V2[i]), NV_DATA_S(V1[i]),
+            [](auto v2, auto v1) { return v2 - v1; },
+            [](realtype v2, realtype v1) { return v2 - v1; });
+      return 0;
+    }
+    if (a == 1.0 || b == 1.0) {
+      const bool test = (a == 1.0);
+      const realtype c = test ? b : a;
+      N_Vector* V1 = test ? Y : X;
+      N_Vector* V2 = test ? X : Y;
+      for (int i = 0; i < nvec; ++i)
+        binop(
+            NV_DATA_S(Z[i]), NV_DATA_S(V1[i]), NV_DATA_S(V2[i]),
+            [c](auto v1, auto v2) { return v2 + splat_v2d(c) * v1; },
+            [c](realtype v1, realtype v2) { return v2 + c * v1; });
+      return 0;
+    }
+    if (a == -1.0 || b == -1.0) {
+      const bool test = (a == -1.0);
+      const realtype c = test ? b : a;
+      N_Vector* V1 = test ? Y : X;
+      N_Vector* V2 = test ? X : Y;
+      for (int i = 0; i < nvec; ++i)
+        binop(
+            NV_DATA_S(Z[i]), NV_DATA_S(V1[i]), NV_DATA_S(V2[i]),
+            [c](auto v1, auto v2) { return splat_v2d(c) * v1 - v2; },
+            [c](realtype v1, realtype v2) { return c * v1 - v2; });
+      return 0;
+    }
     if (a == b) {
       for (int i = 0; i < nvec; ++i)
         binop(
@@ -214,6 +261,7 @@ struct FixedVaOps {
   static int linearcomb_va(int nvec, int nsum, realtype* c, N_Vector** X,
                            N_Vector* Z) {
     if (nvec < 1 || nsum < 1) return -1;
+    if (nsum == 2) return linearsum_va(nvec, c[0], X[0], c[1], X[1], Z);
     const realtype c0 = c[0];
     if (X[0] == Z) {
       if (c0 == 1.0) {
