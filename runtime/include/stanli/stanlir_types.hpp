@@ -78,10 +78,18 @@ struct HomeId {
 };
 
 inline int64_t checked_dyn_product(uint32_t rank, const int32_t* dims) {
+  constexpr uint64_t kMaxBytes =
+      sizeof(size_t) < sizeof(int64_t)
+          ? static_cast<uint64_t>(std::numeric_limits<size_t>::max())
+          : static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+  constexpr int64_t kMaxElems =
+      static_cast<int64_t>(kMaxBytes / sizeof(double));
   if (rank == 1) [[likely]] {
     const int32_t d0 = dims[0];
     if (d0 < 0) [[unlikely]]
       throw std::domain_error("DynBuf: negative extent");
+    if (static_cast<int64_t>(d0) > kMaxElems) [[unlikely]]
+      throw std::length_error("DynBuf: element count overflow");
     return static_cast<int64_t>(d0);
   }
   if (rank == 2) {
@@ -89,16 +97,8 @@ inline int64_t checked_dyn_product(uint32_t rank, const int32_t* dims) {
     if (d0 < 0 || d1 < 0) [[unlikely]]
       throw std::domain_error("DynBuf: negative extent");
     const int64_t p = static_cast<int64_t>(d0) * static_cast<int64_t>(d1);
-    if constexpr (sizeof(size_t) < sizeof(int64_t)) {
-      if (static_cast<uint64_t>(p) >
-          static_cast<uint64_t>(std::numeric_limits<size_t>::max()) /
-              sizeof(double))
-        throw std::length_error("DynBuf: element count overflow");
-    } else if (static_cast<uint64_t>(p) >
-               static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) /
-                   sizeof(double)) {
+    if (p > kMaxElems) [[unlikely]]
       throw std::length_error("DynBuf: element count overflow");
-    }
     return p;
   }
   if (rank < 1 || rank > kMaxDynRank)
@@ -268,11 +268,8 @@ struct DynBuf {
     return dim_unchecked(k);
   }
   int64_t len() const {
-    if (rank_ == 1) [[likely]] {
-      if (dims_[0] < 0) [[unlikely]]
-        throw std::domain_error("DynBuf: negative extent");
-      return static_cast<int64_t>(dims_[0]);
-    }
+    if (rank_ == 1) [[likely]]
+      return checked_dyn_product(1, dims_);
     if (rank_ == 2) return checked_dyn_product(2, dims_);
     int32_t d[kMaxDynRank];
     copy_dims(d);

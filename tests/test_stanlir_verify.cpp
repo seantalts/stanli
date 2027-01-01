@@ -4072,6 +4072,93 @@ void test_core_contracts() {
   }
 }
 
+void test_dyn_store_pull_from_cell_contracts() {
+  // 1. decode_adj_op_effects records operand-1 cell read for
+  //    kDynStorePullFromCell so zero-optimization preserves live AdjZero.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::Bwd);
+    const ValueId val = b.new_value(Type::scalar(Elem::F64));
+    const ValueId buf = b.new_value(Type::dyn_vec(Elem::F64));
+    m.functions[fn].val_to_adj_cell.assign(m.types.size(), kNone);
+    m.functions[fn].adj_cell_offset = {0, 1};
+    m.functions[fn].val_to_adj_cell[val.v] = 0;
+    m.functions[fn].val_to_adj_cell[buf.v] = 1;
+    m.functions[fn].n_adj_cells = 2;
+    m.functions[fn].n_adj = 1 + Type::dyn_vec(Elem::F64).storage_doubles();
+    m.functions[fn].comp_cell.assign(2, kNone);
+    b.emit(OpKind::AdjAccum, static_cast<uint16_t>(AdjMode::DynStorePull),
+           {val, buf, b.constant_i32(0)}, {}, 0, kDynStorePullFromCell,
+           kEffect);
+    const OpId pull_oi = m.region(m.functions[fn].body).ops.back();
+    const std::vector<int64_t> cell_len = {
+        1, Type::dyn_vec(Elem::F64).storage_doubles()};
+    const AdjOpEffects eff =
+        decode_adj_op_effects(m, m.functions[fn], cell_len, m.op(pull_oi));
+    bool reads_buf = false;
+    for (uint32_t c : eff.reads)
+      if (c == 1) reads_buf = true;
+    expect(reads_buf,
+           "decode_adj_op_effects records operand-1 read for "
+           "kDynStorePullFromCell");
+    // Same op without kDynStorePullFromCell reads an AdjRead snapshot, not
+    // operand-1's adjoint cell.
+    m.set_op_law(pull_oi, 0);
+    const AdjOpEffects eff_snap =
+        decode_adj_op_effects(m, m.functions[fn], cell_len, m.op(pull_oi));
+    bool reads_buf_snap = false;
+    for (uint32_t c : eff_snap.reads)
+      if (c == 1) reads_buf_snap = true;
+    expect(!reads_buf_snap,
+           "decode_adj_op_effects omits operand-1 cell read without "
+           "kDynStorePullFromCell");
+  }
+
+  // 2. Negative verifier checks: invalid law bit and missing operand-1 cell
+  //    in both FwdBwd and Bwd.
+  {
+    auto make_pull = [](FunctionRole role, uint8_t law, bool give_buf_cell) {
+      Module m;
+      Builder b(m);
+      const uint32_t fn = b.begin_function(role);
+      const ValueId val = b.param(Type::scalar(Elem::F64));
+      const ValueId buf =
+          b.dyn_alloc({b.constant_i32(2)}, Elem::F64, DynInitKind::Zero);
+      m.functions[fn].val_to_adj_cell.assign(m.types.size(), kNone);
+      m.functions[fn].val_to_adj_cell[val.v] = 0;
+      m.functions[fn].adj_cell_offset = {0};
+      m.functions[fn].n_adj_cells = 1;
+      m.functions[fn].n_adj = 1;
+      if (give_buf_cell) {
+        m.functions[fn].val_to_adj_cell[buf.v] = 1;
+        m.functions[fn].adj_cell_offset.push_back(1);
+        m.functions[fn].n_adj_cells = 2;
+        m.functions[fn].n_adj = 1 + Type::dyn_vec(Elem::F64).storage_doubles();
+      }
+      m.functions[fn].comp_cell.assign(m.functions[fn].n_adj_cells, kNone);
+      b.emit(OpKind::AdjZero, 0, {val}, {}, 0, 0, kEffect);
+      if (give_buf_cell) b.emit(OpKind::AdjZero, 0, {buf}, {}, 0, 0, kEffect);
+      b.emit(OpKind::AdjAccum, static_cast<uint16_t>(AdjMode::DynStorePull),
+             {val, buf, b.constant_i32(0)}, {}, 0, law, kEffect);
+      return m;
+    };
+    expect_invalid(make_pull(FunctionRole::FwdBwd, 0x2, true), IrStage::PostAD,
+                   "DynStorePull invalid law bit", "invalid law flags");
+    expect_invalid(
+        make_pull(FunctionRole::FwdBwd, kDynStorePullFromCell, false),
+        IrStage::PostAD, "DynStorePull(FromCell) missing cell in FwdBwd",
+        "no valid adjoint cell");
+    expect_invalid(make_pull(FunctionRole::Bwd, kDynStorePullFromCell, false),
+                   IrStage::PostAD,
+                   "DynStorePull(FromCell) missing cell in Bwd",
+                   "operand-1 adjoint cell");
+    expect_valid(make_pull(FunctionRole::FwdBwd, kDynStorePullFromCell, true),
+                 IrStage::PostAD,
+                 "DynStorePull(FromCell) valid with operand-1 cell");
+  }
+}
+
 int main() {
   test_structural_bounds();
   test_stage_and_arity();
@@ -4103,6 +4190,7 @@ int main() {
   test_poison_scratch_catches_uninit_and_passes_clean();
   test_op_effects_and_callee_effects();
   test_core_contracts();
+  test_dyn_store_pull_from_cell_contracts();
   if (g_failed == 0) {
     std::printf("test_stanlir_verify: PASS\n");
     return 0;

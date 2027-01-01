@@ -1161,6 +1161,64 @@ void suite_ops_and_ad(EvidenceReporter& rep) {
     check_fd_grad(rep, r, x, "scatter_add canary FD");
   }
   {
+    // Regression: DynScatterAdd with active DynAlloc base and constant RHS
+    // must not share an adjoint cell between base and output (direct or via
+    // an enclosing For loop), otherwise release_defs() zeroes grad(p).
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::scalar());
+    const ValueId x =
+        b.dyn_alloc({b.constant_i32(3)}, Elem::F64, DynInitKind::ScalarFill, p);
+    const ValueId y = b.dyn_scatter_add(x, b.constant_ivec({0, 2}),
+                                        b.constant_vec({1.0, 2.0}));
+    const ValueId ny = b.dyn_narrow_to_static(y, Type::vec(3));
+    b.target_add(
+        b.binary(BinaryOp::Add,
+                 b.binary(BinaryOp::Add, b.extract(ny, {b.constant_i32(0)}),
+                          b.extract(ny, {b.constant_i32(1)})),
+                 b.extract(ny, {b.constant_i32(2)})));
+    const AdResult ad = prepare_ad(rep, m, fn);
+    InterpRunner r(m, ad, fn);
+    double g[1] = {};
+    const double lp = r.gradient((const double[]){4.0}, 1.0, g);
+    rep.check_near(lp, 15.0, 1e-12, "scatter_add active base lp");
+    rep.check_near(g[0], 3.0, 1e-12, "scatter_add active base d/dp == 3");
+    check_fd_grad(rep, r, {4.0}, "scatter_add active base FD");
+  }
+  {
+    // Same regression inside a rolled For loop and with DynScatterAssign.
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::scalar());
+    const ValueId q = b.param(Type::scalar());
+    const ValueId x0 =
+        b.dyn_alloc({b.constant_i32(3)}, Elem::F64, DynInitKind::ScalarFill, p);
+    const ValueId xf = b.for_loop(
+        b.constant_i32(0), b.constant_i32(1), {x0},
+        [&](ValueId, const std::vector<ValueId>& acc) {
+          return std::vector<ValueId>{b.dyn_scatter_add(
+              acc[0], b.constant_ivec({0, 2}), b.constant_vec({1.0, 2.0}))};
+        })[0];
+    const ValueId qv = b.emit1(OpKind::Broadcast, 0, {q}, Type::vec(1));
+    const ValueId xa = b.dyn_scatter_assign(xf, b.constant_ivec({1}), qv);
+    const ValueId na = b.dyn_narrow_to_static(xa, Type::vec(3));
+    b.target_add(
+        b.binary(BinaryOp::Add,
+                 b.binary(BinaryOp::Add, b.extract(na, {b.constant_i32(0)}),
+                          b.extract(na, {b.constant_i32(1)})),
+                 b.extract(na, {b.constant_i32(2)})));
+    const AdResult ad = prepare_ad(rep, m, fn);
+    InterpRunner r(m, ad, fn);
+    double g[2] = {};
+    const double lp = r.gradient((const double[]){4.0, 7.0}, 1.0, g);
+    rep.check_near(lp, 21.0, 1e-12, "scatter_add loop + assign lp");
+    rep.check_near(g[0], 2.0, 1e-12, "scatter_add loop + assign d/dp == 2");
+    rep.check_near(g[1], 1.0, 1e-12, "scatter_add loop + assign d/dq == 1");
+    check_fd_grad(rep, r, {4.0, 7.0}, "scatter_add loop + assign FD");
+  }
+  {
     // Overlapping RHS in both directions + 3-way dup + gather.
     Module m;
     Builder b(m);

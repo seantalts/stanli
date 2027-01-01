@@ -802,15 +802,19 @@ class VersionCoalescer {
     copy_groups();
     // Inserts, DynStores/scatters, and in-place linear updates
     // (OP_ADD/OP_SUB, Binary Add/Sub) first: they are the copies inside a trip.
+    // DynScatterAdd/DynScatterAssign pull back through an AdjRead snapshot and
+    // must never share an adjoint cell with their base input.
     for (OpId oi : info_.ops) {
       const Op op = m_.op(oi);
       if (op.kind == OpKind::Insert || op.kind == OpKind::DynStore ||
           op.kind == OpKind::DynScatterAdd ||
           op.kind == OpKind::DynScatterAssign) {
         const ValueId x = m_.in(op, 0);
+        const bool allow_cell =
+            op.kind == OpKind::Insert || op.kind == OpKind::DynStore;
         bool once = true;
         for (int k = 1; k < op.n_in; ++k) once = once && m_.in(op, k).v != x.v;
-        if (once) merge(x, m_.out(op), true, cell_ok);
+        if (once) merge(x, m_.out(op), allow_cell, cell_ok);
       } else if (is_inplace_linear_op(m_, op)) {
         merge(m_.in(op, 0), m_.out(op), true, cell_ok);
       }
@@ -2037,6 +2041,16 @@ void ReverseAd::plan_versions() {
     const ValueId x{(uint32_t)v};
     cell_ok[v] = active(m_, x) && class_size[cell_class(x)] == 1 && !va_[v] &&
                  !fused_outer_[v];
+  }
+  // DynScatterAdd/DynScatterAssign pull back through an AdjRead snapshot;
+  // sharing an adjoint cell with their base input would zero the accumulated
+  // gradient in release_defs() (directly or via an enclosing For/If merge).
+  for (OpId oi : info_.ops) {
+    const Op op = m_.op(oi);
+    if (op.kind != OpKind::DynScatterAdd && op.kind != OpKind::DynScatterAssign)
+      continue;
+    if (op.n_in >= 1) cell_ok[m_.in(op, 0).v] = 0;
+    for (int k = 0; k < op.n_out; ++k) cell_ok[m_.out(op, k).v] = 0;
   }
   VersionCoalescer c(m_, fn_idx_, info_, excluded);
   if (c.empty()) return;

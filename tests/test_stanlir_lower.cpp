@@ -6045,10 +6045,38 @@ model {
     }
   }
   const std::vector<std::vector<double>> filter_pts = {
-      {0.1, 0.2, -0.3, 0.4, 0.05, 0.1},   // interior split
-      {0.1, 0.2, -0.3, 0.4, -0.95, 0.1},  // nlo == 0 (all hi)
-      {0.1, 0.2, -0.3, 0.4, 0.95, 0.1},   // nk == 0 (all lo)
+      {0.1, 0.2, -0.3, 0.4, 0.05, 0.1},  // interior split
+      {0.1, 0.2, -0.3, 0.4, -3.0,
+       0.1},                            // tanh(-3) ~= -0.995 < -0.8 -> nlo == 0
+      {0.1, 0.2, -0.3, 0.4, 3.0, 0.1},  // tanh(+3) ~= +0.995 > +0.8 -> nk == 0
   };
+  // Verify the empty-branch sentinel directly via a companion model so the
+  // test cannot silently stay on the interior branch.
+  const std::string filter_flag_src =
+      filter_src.substr(0, filter_src.rfind('}')) +
+      "  if (nlo == 0) target += 1000.0;\n"
+      "  if (nk == 0) target += 2000.0;\n"
+      "}\n";
+  {
+    const SourceRun r_int = run_source("dyn_filter_flag_int", filter_flag_src,
+                                       filter_json, filter_pts[0], false);
+    const SourceRun r_int_base = run_source("dyn_filter_base_int", filter_src,
+                                            filter_json, filter_pts[0], false);
+    close("dyn_filter interior hits neither empty branch",
+          r_int.lp - r_int_base.lp, 0.0, 1e-12);
+    const SourceRun r_nlo0 = run_source("dyn_filter_flag_nlo0", filter_flag_src,
+                                        filter_json, filter_pts[1], false);
+    const SourceRun r_nlo0_base = run_source("dyn_filter_base_nlo0", filter_src,
+                                             filter_json, filter_pts[1], false);
+    close("dyn_filter tau=-3 truly hits nlo==0", r_nlo0.lp - r_nlo0_base.lp,
+          1000.0, 1e-12);
+    const SourceRun r_nk0 = run_source("dyn_filter_flag_nk0", filter_flag_src,
+                                       filter_json, filter_pts[2], false);
+    const SourceRun r_nk0_base = run_source("dyn_filter_base_nk0", filter_src,
+                                            filter_json, filter_pts[2], false);
+    close("dyn_filter tau=+3 truly hits nk==0", r_nk0.lp - r_nk0_base.lp,
+          2000.0, 1e-12);
+  }
   for (size_t pi = 0; pi < filter_pts.size(); ++pi) {
     const std::string tag = "dyn_filter_pt" + std::to_string(pi);
     const SourceRun ri =
@@ -6076,6 +6104,40 @@ model {
       expect_true(tag + " fd ok", rp.error.empty() && rm.error.empty());
       const double fd = (rp.lp - rm.lp) / (2.0 * eps);
       close(tag + " fd grad[" + std::to_string(j) + "]", ri.grad[j], fd, 1e-5);
+    }
+  }
+
+  // 3. value_if() where the `then` arm always rejects and the `else` arm has
+  //    a dynamic vector shape (regression: original Yield must be popped
+  //    BEFORE emitting dyn_filler so the filler stays live in rt).
+  {
+    const std::string throw_then_dyn_src = R"(
+parameters {
+  vector[4] u;
+  real c;
+}
+model {
+  int k = c > 0.0 ? 2 : 3;
+  vector[k] v = c < -10.0 ? u[1:10] : u[1:k];
+  target += sum(v);
+}
+)";
+    const std::vector<double> q_ok = {1.0, 2.0, 4.0, 8.0, 1.0};
+    for (int native = 0; native < 2; ++native) {
+      if (native && !jit_available()) break;
+      const std::string tag = std::string("value_if_then_reject_dyn") +
+                              (native ? " (native)" : " (interp)");
+      const SourceRun r =
+          run_source(tag.c_str(), throw_then_dyn_src, "{}", q_ok, native != 0);
+      expect_true(tag + " ok: " + r.error, r.error.empty());
+      close(tag + " lp", r.lp, 3.0, 1e-12);
+      close(tag + " grad[0]", r.grad[0], 1.0, 1e-12);
+      close(tag + " grad[1]", r.grad[1], 1.0, 1e-12);
+      close(tag + " grad[2]", r.grad[2], 0.0, 1e-12);
+      const SourceRun rej =
+          run_source(tag.c_str(), throw_then_dyn_src, "{}",
+                     {1.0, 2.0, 4.0, 8.0, -20.0}, native != 0);
+      expect_true(tag + " rejects when c < -10", !rej.error.empty());
     }
   }
 }

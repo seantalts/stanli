@@ -3464,6 +3464,7 @@ Val Lowerer::value_if(ValueId c, FunctionRef<Val()> then_value,
     scopes_.front()[kTargetDelta].val = td_pre;
   const bool else_always = rejects_ != else_rejects && reject_region_ == re;
   bool re_emit_rt = false;
+  bool popped_rt = false;
   // An arm that always throws yields nothing that a run reads, so it takes
   // the other arm's shape (a structured transform's refused size gives an
   // empty placeholder): the program then rejects only when that arm runs.
@@ -3473,6 +3474,10 @@ Val Lowerer::value_if(ValueId c, FunctionRef<Val()> then_value,
       if (e.is_dyn()) {
         const RegionId saved = b_.current_region();
         b_.set_region(rt);
+        // Pop the original Yield BEFORE emitting dyn_filler so the filler
+        // stays live in rt and is yielded by the replacement Yield below.
+        m_.region(rt).ops.pop_back();
+        popped_rt = true;
         a = dyn_filler(e);
         b_.set_region(saved);
       } else {
@@ -3495,7 +3500,7 @@ Val Lowerer::value_if(ValueId c, FunctionRef<Val()> then_value,
   const RegionPackSpec spec = make_region_pack(a, e);
   if (re_emit_rt || carry_td || spec.carry_dyn != a.is_dyn()) {
     b_.set_region(rt);
-    m_.region(rt).ops.pop_back();  // the Yield
+    if (!popped_rt) m_.region(rt).ops.pop_back();  // the Yield
     y1.clear();
     append_region_pack_vals(*this, spec, a, &y1);
     if (carry_td) y1.push_back(materialize(td_then));
