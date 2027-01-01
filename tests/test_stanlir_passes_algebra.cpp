@@ -5541,7 +5541,10 @@ void test_fold_dyn_views_chained_and_effects() {
     assert_function_valid(ok_p.m, FuncId{ok_p.fn}, IrStage::High,
                           "wide f64 DynView offset valid");
     for (bool native : {false, true}) {
-      auto c = compile(ok_p, native);
+      bool ran = false;
+      auto c = compile(ok_p, native, &ran);
+      if (native && jit_available())
+        expect_true("wide f64 DynView jit ran", ran);
       const Outcome o = evaluate(*c, {1.0, 2.0, 3.0, 4.0});
       expect_true(
           native ? "wide f64 DynView jit ok" : "wide f64 DynView interp ok",
@@ -5563,11 +5566,39 @@ void test_fold_dyn_views_chained_and_effects() {
     assert_function_valid(wrap_p.m, FuncId{wrap_p.fn}, IrStage::High,
                           "wide f64 2^32 DynView offset valid");
     for (bool native : {false, true}) {
-      auto c = compile(wrap_p, native);
+      bool ran = false;
+      auto c = compile(wrap_p, native, &ran);
+      if (native && jit_available())
+        expect_true("wide f64 2^32 DynView jit ran", ran);
       const Outcome o = evaluate(*c, {1.0, 2.0, 3.0, 4.0});
       expect_true(native ? "wide f64 2^32 jit throws OOB (no wrap)"
                          : "wide f64 2^32 interp throws OOB (no wrap)",
                   o.threw && o.error.find("DynView range out of bounds") !=
+                                 std::string::npos);
+    }
+
+    // Exact 2^53 + 1 rounds down to 2^53 in F64; strict < 2^53 rejects it.
+    Prog edge53_p = build([&](Builder& b) {
+      const ValueId th = b.param(Type::vec(4));
+      const ValueId prod =
+          b.binary(BinaryOp::Mul, b.cast(CastOp::ToF64, i32(b, 8388608)),
+                   b.cast(CastOp::ToF64, i32(b, 1073741824)));
+      const ValueId off =
+          b.binary(BinaryOp::Add, prod, b.cast(CastOp::ToF64, i32(b, 1)));
+      const ValueId v = b.dyn_view(th, off, i32(b, 1), Elem::F64);
+      b.target_add(b.dyn_load(v, {i32(b, 0)}));
+    });
+    assert_function_valid(edge53_p.m, FuncId{edge53_p.fn}, IrStage::High,
+                          "wide f64 2^53+1 DynView offset valid");
+    for (bool native : {false, true}) {
+      bool ran = false;
+      auto c = compile(edge53_p, native, &ran);
+      if (native && jit_available())
+        expect_true("wide f64 2^53+1 DynView jit ran", ran);
+      const Outcome o = evaluate(*c, {1.0, 2.0, 3.0, 4.0});
+      expect_true(native ? "wide f64 2^53+1 jit rejects non-exact offset"
+                         : "wide f64 2^53+1 interp rejects non-exact offset",
+                  o.threw && o.error.find("not a finite exact integer") !=
                                  std::string::npos);
     }
   }

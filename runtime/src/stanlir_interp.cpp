@@ -1863,9 +1863,11 @@ struct ColdCtx {
   }
   int64_t checked_flat_offset_scalar(double raw, Elem elem) const {
     if (elem == Elem::I32) return checked_i32_scalar(raw);
+    // Strict < 2^53 guarantees monotonicity of IEEE-754 rounding never lets
+    // any exact offset >= 2^53 (such as 2^53 + 1 rounding down to 2^53) pass.
     constexpr double kMaxExactInt = 9007199254740992.0;  // 2^53
     if (!std::isfinite(raw) || raw != std::trunc(raw) || raw < 0.0 ||
-        raw > kMaxExactInt)
+        raw >= kMaxExactInt)
       throw std::domain_error(
           "StanLIR: dynamic flat offset is not a finite exact integer");
     return static_cast<int64_t>(raw);

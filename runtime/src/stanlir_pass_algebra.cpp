@@ -2357,9 +2357,7 @@ int fold_dyn_dims_and_views(Module& m, uint32_t fn_idx, AnalysisCache& C) {
     const Op& kop = m.op(k);
     if (kop.n_regions > 0) return true;
     if ((kop.flags & (kMayThrow | kEffect)) != 0) return true;
-    return kop.kind == OpKind::Reject || kop.kind == OpKind::FatalError ||
-           kop.kind == OpKind::Print || kop.kind == OpKind::Rng ||
-           kop.kind == OpKind::TargetAdd;
+    return op_effects(m, k) != kEffNone;
   };
   // Process inner-view drops in reverse order so chained views (a -> b -> c)
   // resolve to the final kept subsuming DynView in the same region without
