@@ -1146,6 +1146,14 @@ Val empty_unsized_val(const mir::UnsizedView& unsized, bool is_int,
 
 template <typename LowererT>
 void unroll_for_scoped(LowererT& L, const Stmt& s, long first, long last) {
+  const int64_t trips = last >= first ? (int64_t)last - first + 1 : 0;
+  ScopeRestore<int64_t> save_prod(L.unroll_trip_product_);
+  if (trips > 0) {
+    if (L.unroll_trip_product_ <= (1 << 20) / trips)
+      L.unroll_trip_product_ *= trips;
+    else
+      L.unroll_trip_product_ = 1 << 20;
+  }
   L.push_scope();
   L.bind(kBreak, known_scalar(0, true), false);
   L.bind(kContinue, known_scalar(0, true), false);
@@ -4045,11 +4053,6 @@ void Lowerer::for_stmt(const Stmt& s) {
       const int64_t most_exits = must_unroll ? kUnrollMax : kUnrollFlagsMax;
       if ((!roll && trips <= most && (!exits || trips <= most_exits)) ||
           (roll && small_callback_unroll(trips))) {
-        ScopeRestore<int64_t> save_prod(unroll_trip_product_);
-        if (trips > 0 && unroll_trip_product_ <= (1 << 20) / trips)
-          unroll_trip_product_ *= trips;
-        else
-          unroll_trip_product_ = 1 << 20;
         unroll_for_scoped(*this, s, first, last);
         return;
       }

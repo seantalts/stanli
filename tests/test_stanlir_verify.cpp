@@ -4426,40 +4426,61 @@ void test_stage3_ssot_invariants() {
     };
     const auto rev_prog = mk_rev();
     expect_valid(*rev_prog->module, IrStage::Core, "reverse InvPhi valid");
-    StanLirRunner interp_rev(rev_prog, /*use_jit=*/false);
+    auto bits_eq = [](double a, double b) {
+      return std::memcmp(&a, &b, sizeof(double)) == 0;
+    };
+    InterpRunner interp_rev(*rev_prog->module, rev_prog->ad,
+                            rev_prog->plain_fn);
     double out_i = 0.0, grad_i = 0.0;
-    interp_rev.forward(&p_tiny, &out_i);
-    interp_rev.reverse(&p_tiny, 0.0, &grad_i);
+    interp_rev.callback_forward(&p_tiny, &out_i);
+    interp_rev.callback_backward(&p_tiny, &grad_i);
     const double rel_rev =
         std::fabs(grad_i - want_tiny) / std::max(1.0, std::fabs(want_tiny));
-    expect(std::isfinite(grad_i) && rel_rev < 1e-12 && grad_i == res_tiny,
-           "reverse InvPhi p=1e-310 d=1e-310 matches tangent bitwise");
+    expect(
+        std::isfinite(grad_i) && rel_rev < 1e-12 && bits_eq(grad_i, res_tiny),
+        "reverse InvPhi p=1e-310 d=1e-310 matches tangent bitwise");
     double zero_seed = 0.0, grad_zero_i = 1.0;
-    interp_rev.reverse(&zero_seed, 0.0, &grad_zero_i);
-    expect(grad_zero_i == 0.0,
-           "reverse InvPhi p=1e-310 d=0.0 returns 0.0 without NaN");
+    interp_rev.callback_backward(&zero_seed, &grad_zero_i);
+    expect(bits_eq(grad_zero_i, 0.0),
+           "reverse InvPhi p=1e-310 d=0.0 returns +0.0 without NaN");
     const double p_under = 1e-311;
     double out_u = 0.0, grad_u_i = 0.0, one_seed = 1.0;
-    interp_rev.forward(&p_under, &out_u);
-    interp_rev.reverse(&one_seed, 0.0, &grad_u_i);
+    interp_rev.callback_forward(&p_under, &out_u);
+    interp_rev.callback_backward(&one_seed, &grad_u_i);
     expect(std::isinf(out_u) && out_u < 0.0 && std::isinf(grad_u_i) &&
                grad_u_i > 0.0,
            "reverse InvPhi p=1e-311 (<8e-311) clamps to -inf with +inf grad");
     if (jit_available()) {
-      StanLirRunner jit_rev(rev_prog, /*use_jit=*/true);
+      JitPolicy jp;
+      jp.mode = JitMode::Force;
+      jp.min_ops = 1;
+      jp.loop_min_ops = 1;
+      jp.compile = JitCompile::Inline;
+      jp.count_runs = true;
+      JitEntries entries;
+      entries.fwd = rev_prog->ad.fwd_fn;
+      entries.bwd = rev_prog->ad.bwd_fn;
+      auto jit = JitRunner::compile(*rev_prog->module, entries, jp,
+                                    "inv_phi_rev_extreme_tail");
+      expect(jit && jit->compiled(), "reverse InvPhi forced JIT compiled");
+      InterpRunner jit_rev(*rev_prog->module, rev_prog->ad, rev_prog->plain_fn);
+      jit_rev.set_jit(jit);
+      const int64_t before = jit->jit_runs();
       double out_j = 0.0, grad_j = 0.0, grad_zero_j = 1.0, out_uj = 0.0,
              grad_u_j = 0.0;
-      jit_rev.forward(&p_tiny, &out_j);
-      jit_rev.reverse(&p_tiny, 0.0, &grad_j);
-      expect(out_j == out_i && grad_j == grad_i,
+      jit_rev.callback_forward(&p_tiny, &out_j);
+      jit_rev.callback_backward(&p_tiny, &grad_j);
+      expect(bits_eq(out_j, out_i) && bits_eq(grad_j, grad_i),
              "reverse InvPhi JIT matches interp bitwise at p=1e-310 d=1e-310");
-      jit_rev.reverse(&zero_seed, 0.0, &grad_zero_j);
-      expect(grad_zero_j == 0.0,
-             "reverse InvPhi JIT p=1e-310 d=0.0 returns 0.0 without NaN");
-      jit_rev.forward(&p_under, &out_uj);
-      jit_rev.reverse(&one_seed, 0.0, &grad_u_j);
-      expect(out_uj == out_u && grad_u_j == grad_u_i,
-             "reverse InvPhi JIT matches interp at p=1e-311 (<8e-311)");
+      jit_rev.callback_backward(&zero_seed, &grad_zero_j);
+      expect(bits_eq(grad_zero_j, grad_zero_i),
+             "reverse InvPhi JIT p=1e-310 d=0.0 returns +0.0 without NaN");
+      jit_rev.callback_forward(&p_under, &out_uj);
+      jit_rev.callback_backward(&one_seed, &grad_u_j);
+      expect(bits_eq(out_uj, out_u) && bits_eq(grad_u_j, grad_u_i),
+             "reverse InvPhi JIT matches interp bitwise at p=1e-311 (<8e-311)");
+      expect(jit->jit_runs() >= before + 5,
+             "reverse InvPhi JIT executed natively on forward and backward");
     }
   }
 

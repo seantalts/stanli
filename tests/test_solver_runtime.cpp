@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -1079,8 +1080,68 @@ model {
 }
 
 void test_direct_callback_matvec_and_callback_loop_roll() {
+  auto bits_eq = [](double a, double b) {
+    return std::memcmp(&a, &b, sizeof(double)) == 0;
+  };
+  auto check_ode_cb_jac_parity = [&](const std::string& label,
+                                     const OdeSpec& spec,
+                                     const std::vector<double>& y,
+                                     const std::vector<double>& theta) {
+    const ir::StanLirProgram& cb = *spec.prog;
+    const size_t n_y = y.size();
+    const size_t n_th = theta.size();
+    double t = 0.35;
+    const double* inputs[4] = {&t, y.data(), nullptr, nullptr};
+    size_t nin = 2;
+    if (n_th > 0) inputs[nin++] = theta.data();
+    if (!spec.x_r.empty()) inputs[nin++] = spec.x_r.data();
+
+    std::vector<double> f_i(n_y, 0.0), jy_i(n_y * n_y, 0.0),
+        jth_i(n_y * std::max<size_t>(1, n_th), 0.0);
+    double* cols_i[4] = {nullptr, jy_i.data(), n_th ? jth_i.data() : nullptr,
+                         nullptr};
+    int64_t stride[4] = {0, (int64_t)n_y, (int64_t)n_th, 0};
+    ir::JacobianIo io_i{inputs, f_i.data(), cols_i, stride};
+    ir::InterpRunner interp_cb(*cb.module, cb.ad, cb.plain_fn);
+    expect_true(label + " cb interp engine",
+                interp_cb.gradient_jit() == nullptr);
+    interp_cb.callback_jacobian(io_i);
+
+    if (ir::jit_available()) {
+      ir::JitPolicy jp;
+      jp.mode = ir::JitMode::Force;
+      jp.min_ops = 1;
+      jp.loop_min_ops = 1;
+      jp.compile = ir::JitCompile::Inline;
+      ir::JitEntries entries;
+      entries.fwd = cb.ad.fwd_fn;
+      entries.bwd = cb.ad.bwd_fn;
+      entries.jacobian = true;
+      auto jit = ir::JitRunner::compile(*cb.module, entries, jp, label);
+      expect_true(label + " cb forced JIT compiled", jit && jit->compiled());
+      ir::InterpRunner jit_cb(*cb.module, cb.ad, cb.plain_fn);
+      jit_cb.set_jit(jit);
+      expect_true(label + " cb native jacobian entry",
+                  jit_cb.gradient_jit() == jit.get() &&
+                      jit_cb.fast_callback().has_jac());
+      std::vector<double> f_j(n_y, 0.0), jy_j(n_y * n_y, 0.0),
+          jth_j(n_y * std::max<size_t>(1, n_th), 0.0);
+      double* cols_j[4] = {nullptr, jy_j.data(), n_th ? jth_j.data() : nullptr,
+                           nullptr};
+      ir::JacobianIo io_j{inputs, f_j.data(), cols_j, stride};
+      jit_cb.callback_jacobian(io_j);
+      for (size_t k = 0; k < n_y; ++k)
+        expect_true(label + " cb jac f bitwise", bits_eq(f_i[k], f_j[k]));
+      for (size_t k = 0; k < jy_i.size(); ++k)
+        expect_true(label + " cb jac jy bitwise", bits_eq(jy_i[k], jy_j[k]));
+      for (size_t k = 0; k < n_y * n_th; ++k)
+        expect_true(label + " cb jac jth bitwise", bits_eq(jth_i[k], jth_j[k]));
+    }
+  };
+
   // 1. OP_MATVEC (data matrix * active vector) qualifies for direct_rk,
-  //    matches central FD, and agrees bitwise between interpreter and JIT.
+  //    matches central FD, and agrees bitwise between pure-interpreter and
+  //    forced-JIT native callback Jacobian execution.
   {
     const CompiledModel cm = compile_source(
         "ode_direct_matvec", R"(
@@ -1101,14 +1162,16 @@ model {
 })",
         R"({"C":[[0.4,0.1,0.0,0.0],[0.1,0.3,0.1,0.0],[0.0,0.1,0.2,0.1],[0.0,0.0,0.1,0.3]]})");
     const ir::StanLirProgram& prog = *cm.program.program;
-    bool saw_direct_rk = false;
+    const OdeSpec* ode_spec = nullptr;
     for (const ir::KernelSite& site : prog.module->sites) {
-      if (site.opcode == OP_ODE && site.udata) {
-        const auto* sp = static_cast<const OdeSpec*>(site.udata.get());
-        if (sp && sp->direct_rk_enabled) saw_direct_rk = true;
-      }
+      if (site.opcode == OP_ODE && site.udata)
+        ode_spec = static_cast<const OdeSpec*>(site.udata.get());
     }
-    expect_true("OP_MATVEC ODE enables direct_rk", saw_direct_rk);
+    expect_true("OP_MATVEC ODE enables direct_rk",
+                ode_spec && ode_spec->direct_rk_enabled && ode_spec->prog);
+    if (ode_spec && ode_spec->prog)
+      check_ode_cb_jac_parity("OP_MATVEC", *ode_spec, {1.0, 0.5, 0.25, 0.1},
+                              {0.7});
     const std::vector<double> p{0.1};
     const Eval interp = eval_interp(prog, p);
     const std::vector<double> fd = central_fd(prog, p);
@@ -1120,9 +1183,10 @@ model {
                                       1e-5 * std::max(1.0, std::fabs(fd[0])));
     if (ir::jit_available()) {
       const Eval jit = eval_jit(prog, p, "ode_direct_matvec");
-      expect_true("OP_MATVEC direct_rk jit==interp lp", interp.lp == jit.lp);
+      expect_true("OP_MATVEC direct_rk jit==interp lp",
+                  bits_eq(interp.lp, jit.lp));
       expect_true("OP_MATVEC direct_rk jit==interp grad",
-                  jit.grad.size() == 1 && interp.grad[0] == jit.grad[0]);
+                  jit.grad.size() == 1 && bits_eq(interp.grad[0], jit.grad[0]));
     }
   }
 
@@ -1143,14 +1207,15 @@ model {
   target += sum(sol[2]);
 })");
     const ir::StanLirProgram& prog = *cm.program.program;
-    bool saw_direct_rk = false;
+    const OdeSpec* ode_spec = nullptr;
     for (const ir::KernelSite& site : prog.module->sites) {
-      if (site.opcode == OP_ODE && site.udata) {
-        const auto* sp = static_cast<const OdeSpec*>(site.udata.get());
-        if (sp && sp->direct_rk_enabled) saw_direct_rk = true;
-      }
+      if (site.opcode == OP_ODE && site.udata)
+        ode_spec = static_cast<const OdeSpec*>(site.udata.get());
     }
-    expect_true("1-column OP_GEMM ODE enables direct_rk", saw_direct_rk);
+    expect_true("1-column OP_GEMM ODE enables direct_rk",
+                ode_spec && ode_spec->direct_rk_enabled && ode_spec->prog);
+    if (ode_spec && ode_spec->prog)
+      check_ode_cb_jac_parity("1-col OP_GEMM", *ode_spec, {1.0, 0.5}, {0.8});
     const std::vector<double> p{0.2};
     const Eval interp = eval_interp(prog, p);
     const std::vector<double> fd = central_fd(prog, p);
@@ -1160,8 +1225,8 @@ model {
     if (ir::jit_available()) {
       const Eval jit = eval_jit(prog, p, "ode_direct_gemv_active");
       expect_true("1-column OP_GEMM direct_rk jit==interp",
-                  interp.lp == jit.lp && jit.grad.size() == 1 &&
-                      interp.grad[0] == jit.grad[0]);
+                  bits_eq(interp.lp, jit.lp) && jit.grad.size() == 1 &&
+                      bits_eq(interp.grad[0], jit.grad[0]));
     }
   }
   {
@@ -1193,7 +1258,7 @@ model {
 
   // 3. Nested covariance callback loops (18x18x2x2 Kronecker assembly) stay
   //    rolled instead of exploding to ~15,000 ops, while staying accurate and
-  //    bitwise identical between interpreter and JIT.
+  //    bitwise identical between pure-interpreter and forced-JIT execution.
   {
     const CompiledModel cm = compile_source(
         "laplace_cov_nested_loop_compact", R"(
@@ -1239,17 +1304,57 @@ model {
 })",
         R"({"N":18,"x":[0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0,1.1,1.2,1.3,1.4,1.5,1.6,1.7,1.8],"y":[1,2,1,0,2,1,3,1,0,2,1,2,1,1,0,2,1,3,2,1,0,1,2,1,1,0,2,1,2,1,1,2,0,1,2,1]})");
     const ir::StanLirProgram& prog = *cm.program.program;
-    size_t cov_ops = 0;
+    const LaplaceMarginalSpec* lap_spec = nullptr;
     for (const ir::KernelSite& site : prog.module->sites) {
-      if (site.opcode == OP_LAPLACE_MARGINAL && site.udata) {
-        const auto* sp =
-            static_cast<const LaplaceMarginalSpec*>(site.udata.get());
-        if (sp && sp->prog) cov_ops = sp->prog->module->num_ops();
-      }
+      if (site.opcode == OP_LAPLACE_MARGINAL && site.udata)
+        lap_spec = static_cast<const LaplaceMarginalSpec*>(site.udata.get());
     }
+    const size_t cov_ops =
+        (lap_spec && lap_spec->prog) ? lap_spec->prog->module->num_ops() : 0;
     expect_true(
         "nested 18x18x2x2 covariance callback stays compact (<1000 ops)",
         cov_ops > 0 && cov_ops < 1000);
+    if (lap_spec && lap_spec->prog) {
+      const ir::StanLirProgram& cb = *lap_spec->prog;
+      // CallbackFamily::Covariance packs two dummy lead slots (t, y) before
+      // theta and x_r.
+      std::vector<double> cb_in{0.0, 0.0, 1.1, 0.9, 0.15};
+      cb_in.insert(cb_in.end(), lap_spec->x_r.begin(), lap_spec->x_r.end());
+      const size_t n_out = (size_t)cb.n_outputs();
+      std::vector<double> out_i(n_out, 0.0), seed(n_out, 0.0),
+          grad_i(cb_in.size(), 0.0);
+      for (size_t k = 0; k < n_out; ++k) seed[k] = 0.01 * (double)((k % 7) + 1);
+      ir::InterpRunner interp_cb(*cb.module, cb.ad, cb.plain_fn);
+      expect_true("K_kron cb interp engine",
+                  interp_cb.gradient_jit() == nullptr);
+      interp_cb.callback_forward(cb_in.data(), out_i.data());
+      interp_cb.callback_backward(seed.data(), grad_i.data());
+      if (ir::jit_available()) {
+        ir::JitPolicy jp;
+        jp.mode = ir::JitMode::Force;
+        jp.min_ops = 1;
+        jp.loop_min_ops = 1;
+        jp.compile = ir::JitCompile::Inline;
+        jp.count_runs = true;
+        ir::JitEntries entries;
+        entries.fwd = cb.ad.fwd_fn;
+        entries.bwd = cb.ad.bwd_fn;
+        auto jit = ir::JitRunner::compile(*cb.module, entries, jp, "K_kron_cb");
+        expect_true("K_kron cb forced JIT compiled", jit && jit->compiled());
+        ir::InterpRunner jit_cb(*cb.module, cb.ad, cb.plain_fn);
+        jit_cb.set_jit(jit);
+        const int64_t before = jit->jit_runs();
+        std::vector<double> out_j(n_out, 0.0), grad_j(cb_in.size(), 0.0);
+        jit_cb.callback_forward(cb_in.data(), out_j.data());
+        jit_cb.callback_backward(seed.data(), grad_j.data());
+        expect_true("K_kron cb JIT ran natively",
+                    jit->jit_runs() >= before + 2);
+        for (size_t k = 0; k < n_out; ++k)
+          expect_true("K_kron cb out bitwise", bits_eq(out_i[k], out_j[k]));
+        for (size_t k = 2; k < 5; ++k)
+          expect_true("K_kron cb grad bitwise", bits_eq(grad_i[k], grad_j[k]));
+      }
+    }
     const std::vector<double> p{0.0, 0.0, 0.1};
     const Eval interp = eval_interp(prog, p);
     const std::vector<double> fd = central_fd(prog, p);
@@ -1263,11 +1368,63 @@ model {
     if (ir::jit_available()) {
       const Eval jit = eval_jit(prog, p, "laplace_cov_nested_loop_compact");
       expect_true("compact covariance callback jit==interp lp",
-                  interp.lp == jit.lp);
+                  bits_eq(interp.lp, jit.lp));
       for (size_t i = 0; i < 3; ++i)
         expect_true("compact covariance callback jit==interp grad[" +
                         std::to_string(i) + "]",
-                    interp.grad[i] == jit.grad[i]);
+                    bits_eq(interp.grad[i], jit.grad[i]));
+    }
+  }
+
+  // 4. Local LoopSnapshot retry in a callback still updates
+  //    unroll_trip_product_, preventing inner loops from unrolling past the
+  //    cumulative trip budget.
+  {
+    const CompiledModel cm = compile_source("ode_cb_local_retry_unroll_cap", R"(
+functions {
+  vector rhs(real t, vector y, real a) {
+    real acc = 0.0;
+    for (i in 1:5) {
+      real s = sum(head(y, i));
+      for (j in 1:6) {
+        acc += a * s * (0.01 * j);
+      }
+    }
+    return [-acc, -0.1 * y[2], -0.1 * y[3], -0.1 * y[4], -0.1 * y[5]]';
+  }
+}
+parameters { real<lower=0.05, upper=3.0> a; }
+model {
+  array[2] vector[5] sol = ode_rk45_tol(rhs, [1.0, 0.8, 0.6, 0.4, 0.2]', 0.0,
+                                        {0.2, 0.5}, 1e-10, 1e-10, 10000, a);
+  target += sol[2, 1];
+})");
+    const ir::StanLirProgram& prog = *cm.program.program;
+    const OdeSpec* ode_spec = nullptr;
+    for (const ir::KernelSite& site : prog.module->sites) {
+      if (site.opcode == OP_ODE && site.udata)
+        ode_spec = static_cast<const OdeSpec*>(site.udata.get());
+    }
+    expect_true("local-retry callback compiled", ode_spec && ode_spec->prog);
+    if (ode_spec && ode_spec->prog) {
+      const ir::Module& m = *ode_spec->prog->module;
+      int for_ops = 0;
+      std::vector<ir::RegionId> st{m.functions[ode_spec->prog->plain_fn].body};
+      while (!st.empty()) {
+        const ir::Region& r = m.region(st.back());
+        st.pop_back();
+        for (ir::OpId oi : r.ops) {
+          const ir::Op op = m.op(oi);
+          if (op.kind == ir::OpKind::For) ++for_ops;
+          for (int k = 0; k < op.n_regions; ++k) st.push_back(op.region_id(k));
+        }
+      }
+      expect_true(
+          "local-retry outer loop bounds unroll_trip_product_ (for_ops=" +
+              std::to_string(for_ops) + ")",
+          for_ops == 5);
+      check_ode_cb_jac_parity("local-retry-cap", *ode_spec,
+                              {1.0, 0.8, 0.6, 0.4, 0.2}, {0.7});
     }
   }
 }
