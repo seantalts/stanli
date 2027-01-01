@@ -28,18 +28,17 @@ limits and test methodology, see [TESTING.md](../TESTING.md).
 The checked-in conformance baseline
 ([`conformance-baseline.json.gz`](internal/artifacts/conformance-baseline.json.gz))
 contains 24,306 Stan Math signatures and 31 language-construct cases (24,337
-items total). Every applicable item is verified against CmdStan: **19,748
+items total). Every applicable item is verified against CmdStan: **20,662
 verified**, **0 `unexpected_unsupported`**, **0 `expected_unsupported`**,
-**0 `mismatch`**, **0 `crashed`**, and **0 `harness_error`** (with 3,665
-`inapplicable` and 924 `generator_gap` in the checked-in baseline; structured
-probe generation closes the remaining signature `generator_gap` entries). A
-separate generated replay covers 7,487 builtin and 12,155 density signatures in
-66,891 cases across 74 models, including mixed data/parameter argument splits.
+**0 `generator_gap`**, **0 `mismatch`**, **0 `crashed`**, and **0
+`harness_error`** (with 3,675 `inapplicable`). A separate generated replay
+covers 7,487 builtin and 12,155 density signatures in 66,891 cases across 74
+models, including mixed data/parameter argument splits.
 
 | family | name metric | verified | unexpected unsupported | generator gaps | inapplicable |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| densities (`_lpdf`, `_lpmf`) | 73 / 73 | 3,858 | 0 | 188 | 9 |
-| distribution functions (`_cdf`, `_lcdf`, `_lccdf`) | 108 / 108 | 8,068 | 0 | 18 | 24 |
+| densities (`_lpdf`, `_lpmf`) | 73 / 73 | 4,046 | 0 | 0 | 9 |
+| distribution functions (`_cdf`, `_lcdf`, `_lccdf`) | 108 / 108 | 8,086 | 0 | 0 | 24 |
 | scalar math | 100 / 100 | 95 | 0 | 0 | 5 |
 
 The name metric counts function names with zero `unexpected_unsupported`
