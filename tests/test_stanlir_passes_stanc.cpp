@@ -1929,13 +1929,13 @@ functions {
   }
 }
 transformed data {
-  array[2, 1] real xr = {{0.1}, {0.2}};
-  array[2, 1] int xi = {{1}, {2}};
+  array[3, 1] real xr = {{0.1}, {0.2}, {0.3}};
+  array[3, 1] int xi = {{1}, {2}, {3}};
 }
 parameters { vector[1] phi; real a; }
 model {
-  array[2] vector[1] theta;
-  for (s in 1:2) theta[s] = [a + 0.5 * s]';
+  array[3] vector[1] theta;
+  for (s in 1:3) theta[s] = [a + 0.5 * s]';
   target += sum(square(map_rect(shard_rg, phi, theta, xr, xi)));
 }
 )";
@@ -1944,56 +1944,100 @@ model {
       expect_true("mr_rag_guard: stanc3 ok", sr_rg.mir.has_value());
       CompiledModel cm_rg = compile_model(*sr_rg.mir, DataMap{}, 1);
       const Module& rm = *cm_rg.program.program->module;
-      // Track every DynDim shard length and require a fresh "output size
-      // exceeds dynamic" Reject guard emitted after the latest DynDim before
-      // every length-accumulation IAdd (so an earlier shard's guard whose
-      // `0 + len_0` folded away cannot satisfy a later shard's IAdd).
-      std::set<uint32_t> shard_lens;
-      int guards_seen = 0;
-      bool guard_ready = false;
-      int guarded_len_iadds = 0;
-      int unguarded_len_iadds = 0;
+      // Walk the IAdd chain feeding the map_rect output DynAlloc (robust even
+      // when DynDim(DynAlloc({k}), 0) folds directly to k) and require each
+      // IAdd to have its own fresh "output size exceeds dynamic" Reject guard
+      // emitted after both operand definitions and any prior IAdd.
       const auto& ops =
           rm.region(rm.functions[cm_rg.program.program->plain_fn].body).ops;
+      std::unordered_map<uint32_t, size_t> def_idx;
+      std::unordered_map<uint32_t, Op> def_op;
+      std::vector<size_t> guard_idxs;
+      std::vector<size_t> alloc_size_iadds;
       for (size_t idx = 0; idx < ops.size(); ++idx) {
         const Op op = rm.op(ops[idx]);
-        if (op.kind == OpKind::DynDim && op.n_out == 1) {
-          shard_lens.insert(rm.out(op, 0).v);
-          guard_ready = false;
-        } else if (op.kind == OpKind::If) {
-          bool is_limit_guard = false;
-          for (int r = 0; r < op.n_regions && !is_limit_guard; ++r) {
+        for (int k = 0; k < op.n_out; ++k) {
+          def_idx[rm.out(op, k).v] = idx;
+          def_op[rm.out(op, k).v] = op;
+        }
+        if (op.kind == OpKind::If) {
+          for (int r = 0; r < op.n_regions; ++r) {
+            bool found = false;
             for (OpId sub_oi : rm.region(op.region_id(r)).ops) {
               const Op sub = rm.op(sub_oi);
               if (sub.kind == OpKind::Reject && sub.aux < rm.messages.size() &&
                   rm.messages[sub.aux].find("output size exceeds dynamic") !=
                       std::string::npos) {
-                is_limit_guard = true;
+                guard_idxs.push_back(idx);
+                found = true;
                 break;
               }
             }
-          }
-          if (is_limit_guard) {
-            ++guards_seen;
-            guard_ready = true;
-          }
-        } else if (op.kind == OpKind::Binary &&
-                   (BinaryOp)op.sub == BinaryOp::IAdd && op.n_in == 2) {
-          const bool uses_shard_len = shard_lens.count(rm.in(op, 0).v) ||
-                                      shard_lens.count(rm.in(op, 1).v);
-          if (uses_shard_len) {
-            if (guard_ready) {
-              ++guarded_len_iadds;
-              guard_ready = false;
-            } else {
-              ++unguarded_len_iadds;
-            }
+            if (found) break;
           }
         }
       }
-      expect_true("mr_static_rag emits limit Reject before every len i32_add",
-                  guards_seen >= 2 && guarded_len_iadds >= 1 &&
-                      unguarded_len_iadds == 0);
+      std::set<uint32_t> prior_alloc_sizes;
+      for (size_t idx = 0; idx < ops.size(); ++idx) {
+        const Op op = rm.op(ops[idx]);
+        if (op.kind != OpKind::DynAlloc || op.n_in < 1) continue;
+        std::vector<uint32_t> work = {rm.in(op, 0).v};
+        std::vector<size_t> chain;
+        std::set<uint32_t> seen;
+        while (!work.empty()) {
+          const uint32_t v = work.back();
+          work.pop_back();
+          if (!seen.insert(v).second || prior_alloc_sizes.count(v)) continue;
+          auto it = def_op.find(v);
+          if (it == def_op.end()) continue;
+          const Op& dop = it->second;
+          if (dop.kind == OpKind::Binary &&
+              (BinaryOp)dop.sub == BinaryOp::IAdd && dop.n_in == 2) {
+            chain.push_back(def_idx[v]);
+            work.push_back(rm.in(dop, 0).v);
+            work.push_back(rm.in(dop, 1).v);
+          }
+        }
+        prior_alloc_sizes.insert(rm.in(op, 0).v);
+        if (chain.size() >= 2) {
+          alloc_size_iadds = std::move(chain);
+          break;
+        }
+      }
+      std::sort(alloc_size_iadds.begin(), alloc_size_iadds.end());
+      size_t prev_iadd = 0;
+      bool has_prev_iadd = false;
+      int guarded_len_iadds = 0;
+      int unguarded_len_iadds = 0;
+      std::set<size_t> used_guards;
+      for (size_t iadd_idx : alloc_size_iadds) {
+        const Op iadd_op = rm.op(ops[iadd_idx]);
+        size_t after = has_prev_iadd ? prev_iadd + 1 : 0;
+        for (int k = 0; k < iadd_op.n_in; ++k) {
+          auto it = def_idx.find(rm.in(iadd_op, k).v);
+          if (it != def_idx.end() && it->second + 1 > after)
+            after = it->second + 1;
+        }
+        bool matched = false;
+        for (size_t gidx : guard_idxs) {
+          if (gidx >= after && gidx < iadd_idx && !used_guards.count(gidx)) {
+            used_guards.insert(gidx);
+            matched = true;
+            break;
+          }
+        }
+        if (matched)
+          ++guarded_len_iadds;
+        else
+          ++unguarded_len_iadds;
+        prev_iadd = iadd_idx;
+        has_prev_iadd = true;
+      }
+      expect_true(
+          "mr_static_rag emits limit Reject before every len i32_add",
+          alloc_size_iadds.size() >= 2 &&
+              guarded_len_iadds == static_cast<int>(alloc_size_iadds.size()) &&
+              unguarded_len_iadds == 0);
     }
     Executor ex(std::move(cm_r.program));
     ex.params_data()[0] = q[0];
