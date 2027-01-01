@@ -301,7 +301,7 @@ def check_pair(pair, gate=numerical_gates.DEFAULT):
     for k, av, bv in finite_pairs:
         lp_err = _scaled_diff(av[0], bv[0])
         if gate.lp_only:
-            g_err = 0.0
+            g_err = None
             err = lp_err
         else:
             g_err = 0.0
@@ -321,7 +321,8 @@ def check_pair(pair, gate=numerical_gates.DEFAULT):
 
     if first_direct_failure is None:
         return dict(kept_points=kept, dropped_points=dropped, scaled_errors=direct_errors,
-                    max_scaled_error=max(direct_errors), width=width, lp_comparison="direct")
+                    max_scaled_error=max(direct_errors), width=width, lp_comparison="direct",
+                    gradients_checked=not gate.lp_only, grad_errors=grad_errors)
 
     # Automatic Stage::Data propto pruning can drop data-only normalizing
     # constants (e.g. -0.5*log(2*pi) in lognormal) that Stan Math retains,
@@ -361,7 +362,8 @@ def check_pair(pair, gate=numerical_gates.DEFAULT):
             ]
             return dict(kept_points=kept, dropped_points=dropped, scaled_errors=diff_errors,
                         max_scaled_error=max(diff_errors), width=width,
-                        lp_comparison="pairwise_differences")
+                        lp_comparison="pairwise_differences",
+                        gradients_checked=not gate.lp_only, grad_errors=grad_errors)
 
     fk, ferr = first_direct_failure
     if not math.isfinite(ferr):

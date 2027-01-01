@@ -196,7 +196,8 @@ class TimingTests(unittest.TestCase):
         checked = check_pair(self.pair())
         self.assertEqual(checked, dict(kept_points=[0, 1, 2], dropped_points=[], width=2,
                                        scaled_errors=[0, 0, 0], max_scaled_error=0,
-                                       lp_comparison="direct"))
+                                       lp_comparison="direct", gradients_checked=True,
+                                       grad_errors=[0.0, 0.0, 0.0]))
         off = check_pair(self.pair(cmdstan=driver_output(
             values=lambda k: [-3.0 - k, 2.0 + k + (1e-10 if k == 1 else 0)])))
         self.assertEqual((off["scaled_errors"][0], off["scaled_errors"][2]), (0, 0))
@@ -206,13 +207,17 @@ class TimingTests(unittest.TestCase):
     def test_lp_only_pair_ignores_the_gradient_but_not_lp(self):
         lp_only = Gate(limit=1e-9, lp_only=True, reason="test")
         noisy_gradient = driver_output(values=lambda k: [-3.0 - k, 9.0])
-        self.assertEqual(check_pair(self.pair(cmdstan=noisy_gradient), lp_only)["kept_points"],
-                         [0, 1, 2])
+        lp_checked = check_pair(self.pair(cmdstan=noisy_gradient), lp_only)
+        self.assertEqual(lp_checked["kept_points"], [0, 1, 2])
+        self.assertFalse(lp_checked["gradients_checked"])
+        self.assertEqual(lp_checked["grad_errors"], [None, None, None])
         # Constant propto offset across >= 2 points with distinct reference LPs passes.
         shifted = driver_output(values=lambda k: [-2.0 - k, 2.0 + k])
         shifted_checked = check_pair(self.pair(cmdstan=shifted), lp_only)
         self.assertEqual(shifted_checked["kept_points"], [0, 1, 2])
         self.assertEqual(shifted_checked["lp_comparison"], "pairwise_differences")
+        self.assertFalse(shifted_checked["gradients_checked"])
+        self.assertEqual(shifted_checked["grad_errors"], [None, None, None])
         # Non-constant lp mismatch still fails.
         with self.assertRaisesRegex(PhaseFailure, r"^point 1: density mismatch: scaled error 0\.25 > 1e-09$"):
             check_pair(self.pair(cmdstan=driver_output(
