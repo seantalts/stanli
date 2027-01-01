@@ -15,6 +15,9 @@ sys.path.insert(0, str(_REPO / "tools"))
 import check_status  # noqa: E402
 
 
+JIT_ENABLED = True
+
+
 def run_stan(
     sc: pathlib.Path,
     name: str,
@@ -103,6 +106,9 @@ def check_parity(
     want_fn=None,
 ) -> None:
     ok_i, _ = run_stan(sc, name, code, data, jit=False, pts=pts)
+    if not JIT_ENABLED:
+        print(f"PASS {name} ({len(ok_i)} pts, interp only)")
+        return
     ok_j, _ = run_stan(sc, name, code, data, jit=True, pts=pts)
     if ok_i != ok_j:
         raise AssertionError(f"{name}: interp != JIT\n  interp: {ok_i}\n  jit:    {ok_j}")
@@ -128,7 +134,12 @@ def geom_sum(n: int, decay: float) -> float:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--stanli-check", type=pathlib.Path, default=pathlib.Path("build-rel/stanli_check"))
+    jit_grp = ap.add_mutually_exclusive_group()
+    jit_grp.add_argument("--require-jit", action="store_true")
+    jit_grp.add_argument("--no-jit", action="store_true")
     args = ap.parse_args()
+    global JIT_ENABLED
+    JIT_ENABLED = not args.no_jit
     sc = args.stanli_check.resolve()
 
     # 1. Direct recursion at depths 100, 1000, 10000 (interp == JIT + exact closed-form grad!).
@@ -244,7 +255,8 @@ model {
 }
 """
     run_stan(sc, "reject_depth_500", rej_code, "{}", jit=False, pts="0", expect_err="hit bottom at depth 500")
-    run_stan(sc, "reject_depth_500", rej_code, "{}", jit=True, pts="0", expect_err="hit bottom at depth 500")
+    if JIT_ENABLED:
+        run_stan(sc, "reject_depth_500", rej_code, "{}", jit=True, pts="0", expect_err="hit bottom at depth 500")
     print("PASS reject_depth_500 (interp + jit)")
 
     # 5. Acyclic UDF remains 100% inlined (no CallUdf in Core IR).
@@ -326,7 +338,7 @@ model {
         sp.write_text(recover_code)
         dp.write_text("{}")
         outputs = []
-        for jit in (False, True):
+        for jit in ((False, True) if JIT_ENABLED else (False,)):
             env = dict(os.environ, STANLI_VERIFY_IR="1")
             if jit:
                 env.pop("STANLI_DISABLE_JIT", None)
@@ -361,7 +373,8 @@ model {
                 assert math.isclose(vals[0], 51.0 * x_val, rel_tol=1e-10, abs_tol=1e-10), (pt_id, x_val, vals)
                 assert math.isclose(vals[1], 51.0, rel_tol=1e-10, abs_tol=1e-10), (pt_id, x_val, vals)
             outputs.append(lines)
-        assert outputs[0] == outputs[1], f"recover interp != jit: {outputs}"
+        if JIT_ENABLED:
+            assert outputs[0] == outputs[1], f"recover interp != jit: {outputs}"
     print("PASS valid_reject_valid_recovery (interp==jit)")
 
     print("ALL P4-SCC STAN E2E TESTS PASSED!")

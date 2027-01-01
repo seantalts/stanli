@@ -432,5 +432,22 @@ class WasmCheckDriver(unittest.TestCase):
         self.assert_released(log)
 
 
+    def test_verify_refs_rejects_internal_error_even_when_class_matches(self):
+        import verify_refs
+        pt = {"error": "runtime_error", "message": "domain failure"}
+        ran = (
+            subprocess.CompletedProcess([], 0, "", ""),
+            check_status.CheckStatus(
+                compile={"record": "compile", "ok": True},
+                points={0: {"record": "point", "point": 0, "ok": False,
+                            "error": "runtime_error",
+                            "message": "internal error: invariant violated"}},
+            ),
+        )
+        verdict, *_ = verify_refs.check_point(
+            ["true"], 0, pt, 1e-9, 1e-9, 30.0, ran=ran)
+        self.assertEqual(verdict, "REJECT_CLASS_MISMATCH")
+
+
 if __name__ == "__main__":
     unittest.main()

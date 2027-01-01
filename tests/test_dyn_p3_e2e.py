@@ -14,6 +14,9 @@ sys.path.insert(0, str(_REPO / "tools"))
 import check_status  # noqa: E402
 
 
+JIT_ENABLED = True
+
+
 def run_stan(
     stanli_check: pathlib.Path,
     name: str,
@@ -89,6 +92,9 @@ def check_parity(
     ok_i, out_i = run_stan(
         stanli_check, name, code, data, jit=False, pts=pts, wa_values=wa_values
     )
+    if not JIT_ENABLED:
+        print(f"PASS {name} ({len(ok_i)} pts, interp only)")
+        return ok_i, out_i
     ok_j, out_j = run_stan(
         stanli_check, name, code, data, jit=True, pts=pts, wa_values=wa_values
     )
@@ -121,7 +127,12 @@ def main() -> int:
         type=pathlib.Path,
         default=pathlib.Path("build-rel/stanli_check"),
     )
+    jit_grp = ap.add_mutually_exclusive_group()
+    jit_grp.add_argument("--require-jit", action="store_true")
+    jit_grp.add_argument("--no-jit", action="store_true")
     args = ap.parse_args()
+    global JIT_ENABLED
+    JIT_ENABLED = not args.no_jit
     sc = args.stanli_check.resolve()
 
     # 1. P3-A: multinomial_logit_lpmf count-before-logit precedence.

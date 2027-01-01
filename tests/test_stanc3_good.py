@@ -939,7 +939,9 @@ class RecordWriteTest(unittest.TestCase):
         stale = g.stale if real_stale else (lambda m, c: True)
         with tempfile.TemporaryDirectory() as tmp:
             work = pathlib.Path(tmp)
-            (work / f"ref_driver-{self.NEW[:16]}.o").touch()
+            drv_o = work / f"ref_driver-{self.NEW[:16]}.o"
+            drv_o.touch()
+            cmdstan_ref.compile_driver_object.return_value = drv_o
             args = mock.Mock(cmdstan=work, stanc=work / "stanc",
                              ref_objs=work / "objs", work=work, jobs=1,
                              all=False, build_objects=False, filter="",
