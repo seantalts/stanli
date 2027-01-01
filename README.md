@@ -219,3 +219,31 @@ Browse the full map in [docs/README.md](docs/README.md).
   [Optimization passes](docs/optimizations.md),
   [Lowering walkthrough](docs/lowering-walkthrough.md),
   [Hacking on stanli](docs/hacking.md), [Releasing](RELEASING.md)
+
+## Courses & tutorials using stanli
+
+- **[Applied Modelling in Drug Development (BAMDD) — Browser Workshop](https://bamdd.lukaswidmer.dev/)**
+  ([source](https://github.com/luwidmer/bamdd-webr)) — Lukas Widmer & Sebastian
+  Weber (Novartis, Bayes 2026 Leiden). Runs all seven pharma case studies and
+  workshop exercises (`brms`, `RBesT`, `OncoBayes2`, `rbmi`, and direct Stan)
+  offline in the browser via webR and stanli.
+- **[Hierarchical Linear Models foR Psychologists](https://github.com/mattansb/Hierarchical-Linear-Models-foR-Psychologists)**
+  — Mattan S. Ben-Shachar (Ben-Gurion University of the Negev & Tel-Aviv
+  University). Open-licensed graduate multilevel modeling course using `brms`
+  with `backend = "stanli"`.
+- **[Statistical Rethinking (`rethinking`, `Experimental` branch)](https://github.com/rmcelreath/rethinking/tree/Experimental)**
+  — Richard McElreath (MPI for Evolutionary Anthropology). Adds experimental
+  `ulam(..., stanli = TRUE)` support for the *Statistical Rethinking* book and
+  course package.
+- **[UCSB PSTAT 215 (Bayesian Inference) Course Environment](https://github.com/UCSB-PSTAT/pstat215-container-image)**
+  — UC Santa Barbara Dept. of Statistics & Applied Probability. Course container
+  image preinstalling `stanli` alongside `cmdstanr` and `rstan`.
+- **Walkthroughs:**
+  [Nonlinear modeling workflow for the ChickWeight dataset](https://benjamin-rosenbaum.github.io/posts/nonlinear-workflow/index.html)
+  (Benjamin Rosenbaum, `brms` + `stanli`) and
+  [A Review of the Heat Equation](https://dpananos.github.io/posts/2026-12-13-heat/)
+  (Demetri Pananos, direct `stanli` PDE fit).
+
+Using stanli in a public course or workshop? See
+[docs/teaching.md](docs/teaching.md) for classroom setup notes, or open a PR to
+add your course here.
