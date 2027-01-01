@@ -1313,7 +1313,7 @@ int main() {
       pb.target_add(pb.call_kernel(sid, {px, pscale}, {Type::scalar()})[0]);
       const AdResult pad = build_reverse_ad(pm, pfn);
       InterpRunner runner(pm, pad, pfn);
-      ReduceExecutionContext ctx(4);
+      ReduceExecutionContext ctx(stanli::thread_safe_build() ? 4 : 1);
       runner.set_reduce_context(&ctx);
       double xv[9] = {1.0, 2.0, -1.0, 0.5, 3.0, -2.0, 0.25, 4.0, 1.75};
       double gv[9] = {};
@@ -1428,7 +1428,7 @@ int main() {
       pb.target_add(pb.call_kernel(sid, {px, pshared}, {Type::scalar()})[0]);
       const AdResult pad = build_reverse_ad(pm, pfn);
       InterpRunner runner(pm, pad, pfn);
-      ReduceExecutionContext ctx(4);
+      ReduceExecutionContext ctx(stanli::thread_safe_build() ? 4 : 1);
       runner.set_reduce_context(&ctx);
 
       const double x_ok[19] = {0.5,  -0.4, 0.8, 1.1,  -0.7, 0.3, 0.9,

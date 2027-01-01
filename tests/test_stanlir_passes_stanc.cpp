@@ -1944,31 +1944,48 @@ model {
       expect_true("mr_rag_guard: stanc3 ok", sr_rg.mir.has_value());
       CompiledModel cm_rg = compile_model(*sr_rg.mir, DataMap{}, 1);
       const Module& rm = *cm_rg.program.program->module;
-      int reject_pos = -1, iadd_pos = -1;
+      // Track every DynDim shard length and verify every length-accumulation
+      // IAdd consuming a shard length is preceded by its own "output size
+      // exceeds dynamic" Reject guard (zero unguarded accumulator IAdds).
+      std::set<uint32_t> shard_lens;
+      int guards_seen = 0;
+      int guarded_len_iadds = 0;
+      int unguarded_len_iadds = 0;
       const auto& ops =
           rm.region(rm.functions[cm_rg.program.program->plain_fn].body).ops;
       for (size_t idx = 0; idx < ops.size(); ++idx) {
         const Op op = rm.op(ops[idx]);
-        if (op.kind == OpKind::If && reject_pos < 0) {
-          for (int r = 0; r < op.n_regions; ++r) {
+        if (op.kind == OpKind::DynDim && op.n_out == 1) {
+          shard_lens.insert(rm.out(op, 0).v);
+        } else if (op.kind == OpKind::If) {
+          bool is_limit_guard = false;
+          for (int r = 0; r < op.n_regions && !is_limit_guard; ++r) {
             for (OpId sub_oi : rm.region(op.region_id(r)).ops) {
               const Op sub = rm.op(sub_oi);
               if (sub.kind == OpKind::Reject && sub.aux < rm.messages.size() &&
                   rm.messages[sub.aux].find("output size exceeds dynamic") !=
                       std::string::npos) {
-                reject_pos = (int)idx;
+                is_limit_guard = true;
                 break;
               }
             }
           }
-        }
-        if (reject_pos >= 0 && op.kind == OpKind::Binary &&
-            (BinaryOp)op.sub == BinaryOp::IAdd && iadd_pos < 0) {
-          iadd_pos = (int)idx;
+          if (is_limit_guard) ++guards_seen;
+        } else if (op.kind == OpKind::Binary &&
+                   (BinaryOp)op.sub == BinaryOp::IAdd && op.n_in == 2) {
+          const bool uses_shard_len = shard_lens.count(rm.in(op, 0).v) ||
+                                      shard_lens.count(rm.in(op, 1).v);
+          if (uses_shard_len) {
+            if (guards_seen > guarded_len_iadds)
+              ++guarded_len_iadds;
+            else
+              ++unguarded_len_iadds;
+          }
         }
       }
-      expect_true("mr_static_rag emits limit Reject before i32_add",
-                  reject_pos >= 0 && iadd_pos > reject_pos);
+      expect_true("mr_static_rag emits limit Reject before every len i32_add",
+                  guards_seen >= 1 && guarded_len_iadds >= 1 &&
+                      unguarded_len_iadds == 0);
     }
     Executor ex(std::move(cm_r.program));
     ex.params_data()[0] = q[0];
