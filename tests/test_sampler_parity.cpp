@@ -704,6 +704,10 @@ int main() {
   for (bool schools : {false, true})
     for (const auto& k : metric_cases) {
 #ifdef _WIN32
+      // Kept skipped until validated on Windows: test_sampler_parity is built
+      // without the MinGW-w64 GCC -O1 workaround used by
+      // test_sampler_extreme_parity (see CMakeLists.txt for the upstream
+      // deps/stan hmc_nuts_* template miscompilation note).
       if (k.metric == Metric::Diag && !k.adapt) {
         std::printf("SKIP %s on Windows: hmc_nuts_diag_e crashes there\n",
                     k.label);
