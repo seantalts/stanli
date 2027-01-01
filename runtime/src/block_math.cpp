@@ -511,7 +511,8 @@ const double* stan_lgamma_int_table() noexcept {
 STANLI_BLOCK_NOINLINE void block_log(const double* in, double* out,
                                      int nb) noexcept {
   if (unary_preamble(in, out, nb, jit_tier1::Op::block_log, block_log)) return;
-  if constexpr (BlockMathPolicy::use_poly(BlockMathOp::Log)) {
+  if constexpr (BlockMathPolicy::describe(BlockMathOp::Log).eval ==
+                BlockMathEval::Poly) {
     run_unary_checked(
         in, out, nb,
         [](double x) {
@@ -526,7 +527,8 @@ STANLI_BLOCK_NOINLINE void block_log(const double* in, double* out,
 STANLI_BLOCK_NOINLINE void block_exp(const double* in, double* out,
                                      int nb) noexcept {
   if (unary_preamble(in, out, nb, jit_tier1::Op::block_exp, block_exp)) return;
-  if constexpr (BlockMathPolicy::use_poly(BlockMathOp::Exp)) {
+  if constexpr (BlockMathPolicy::describe(BlockMathOp::Exp).eval ==
+                BlockMathEval::Poly) {
     run_unary_checked(
         in, out, nb, [](double x) { return std::fabs(x) <= 700.0; },
         exp_tab_no_tail, [](double x) { return std::exp(x); });
@@ -540,7 +542,8 @@ STANLI_BLOCK_NOINLINE void block_log1p_unchecked(const double* in, double* out,
   if (unary_preamble(in, out, nb, jit_tier1::Op::block_log1p_unchecked,
                      block_log1p_unchecked))
     return;
-  if constexpr (BlockMathPolicy::use_poly(BlockMathOp::Log1p)) {
+  if constexpr (BlockMathPolicy::describe(BlockMathOp::Log1p).eval ==
+                BlockMathEval::Poly) {
     int special = 0;
     for (int i = 0; i < nb; ++i) {
       const double u = in[i];
@@ -589,7 +592,8 @@ STANLI_BLOCK_NOINLINE void block_log1m_unchecked(const double* in, double* out,
     }
   }
 #else
-  if constexpr (BlockMathPolicy::use_poly(BlockMathOp::Log1m)) {
+  if constexpr (BlockMathPolicy::describe(BlockMathOp::Log1m).eval ==
+                BlockMathEval::ScalarLibm) {
     for (int i = 0; i < nb; ++i) {
       const double x = in[i];
       out[i] = std::isnan(x) ? -x : std::log1p(-x);

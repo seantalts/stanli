@@ -225,14 +225,39 @@ enum class BlockMathOp : uint8_t {
   Other,
 };
 
-// Single source of truth for whether block_math.cpp and veclift JIT share
-// branch-free polynomial formulas vs Eigen packet functions, and whether they
-// emit fused multiply-add instructions.
+// Concrete evaluator selected by BlockMathPolicy::describe().
+enum class BlockMathEval : uint8_t {
+  Eigen,
+  Poly,
+  WasmPoly,
+  ScalarLibm,
+};
+
+// Domain/exception contract paired with a block-math evaluator.
+enum class BlockMathSpecial : uint8_t {
+  NormalRange,
+  UnitLog1p,
+  Log1m,
+};
+
+struct BlockMathDescriptor {
+  BlockMathEval eval;
+  bool use_fma;
+  BlockMathSpecial special;
+};
+
+// Single source of truth for concrete block-math evaluator selection, FMA
+// usage, and special-value handling across block_math.cpp and veclift JIT.
 struct BlockMathPolicy {
 #if defined(__aarch64__) || defined(_M_ARM64) || defined(__FMA__)
   static constexpr bool kUseFma = true;
 #else
   static constexpr bool kUseFma = false;
+#endif
+#if defined(__wasm_simd128__)
+  static constexpr bool kIsWasm = true;
+#else
+  static constexpr bool kIsWasm = false;
 #endif
 #if defined(__wasm_simd128__) || (defined(__x86_64__) && !defined(__AVX2__))
   static constexpr bool kUsePolyAll = true;
@@ -245,42 +270,56 @@ struct BlockMathPolicy {
   static constexpr bool kIsArm64 = false;
 #endif
 
-  static constexpr bool use_fma(BlockMathOp = BlockMathOp::Other) noexcept {
-    return kUseFma;
+  static constexpr BlockMathDescriptor describe(BlockMathOp op) noexcept {
+    switch (op) {
+      case BlockMathOp::Exp:
+        return {(kUsePolyAll || kIsArm64) ? BlockMathEval::Poly
+                                          : BlockMathEval::Eigen,
+                kUseFma, BlockMathSpecial::NormalRange};
+      case BlockMathOp::Log1p:
+        return {(kUsePolyAll || kIsArm64) ? BlockMathEval::Poly
+                                          : BlockMathEval::Eigen,
+                kUseFma, BlockMathSpecial::UnitLog1p};
+      case BlockMathOp::Log1m:
+        return {kIsWasm ? BlockMathEval::WasmPoly
+                        : (kUsePolyAll ? BlockMathEval::ScalarLibm
+                                       : BlockMathEval::Eigen),
+                kUseFma, BlockMathSpecial::Log1m};
+      case BlockMathOp::Log:
+      case BlockMathOp::Other:
+        return {kUsePolyAll ? BlockMathEval::Poly : BlockMathEval::Eigen,
+                kUseFma, BlockMathSpecial::NormalRange};
+    }
+    return {kUsePolyAll ? BlockMathEval::Poly : BlockMathEval::Eigen, kUseFma,
+            BlockMathSpecial::NormalRange};
+  }
+
+  static constexpr bool use_fma(BlockMathOp op = BlockMathOp::Other) noexcept {
+    return describe(op).use_fma;
   }
 
   static constexpr bool use_poly_all() noexcept { return kUsePolyAll; }
 
   static constexpr bool use_poly(BlockMathOp op) noexcept {
-    switch (op) {
-      case BlockMathOp::Exp:
-      case BlockMathOp::Log1p:
-        return kUsePolyAll || kIsArm64;
-      case BlockMathOp::Log:
-      case BlockMathOp::Log1m:
-      case BlockMathOp::Other:
-        return kUsePolyAll;
-    }
-    return kUsePolyAll;
+    const BlockMathEval ev = describe(op).eval;
+    return ev != BlockMathEval::Eigen;
   }
 };
 
 // A fused multiply-add where the hardware has one. Baseline x86-64 has none,
 // and std::fma is then a library call; the unfused form costs at most about
 // one more rounding in the polynomials.
-#if defined(__aarch64__) || defined(_M_ARM64) || defined(__FMA__)
 STANLI_BLOCK_ALWAYS_INLINE double madd(double a, double b, double c) noexcept {
+  if constexpr (BlockMathPolicy::kUseFma) {
 #if defined(__clang__) && __has_builtin(__builtin_elementwise_fma)
-  return __builtin_elementwise_fma(a, b, c);
+    return __builtin_elementwise_fma(a, b, c);
 #else
-  return std::fma(a, b, c);
+    return std::fma(a, b, c);
 #endif
+  } else {
+    return a * b + c;
+  }
 }
-#else
-STANLI_BLOCK_ALWAYS_INLINE double madd(double a, double b, double c) noexcept {
-  return a * b + c;
-}
-#endif
 
 // ---------------------------------------------------------------------------
 // Double-double (Dd) arithmetic built on TwoSum and

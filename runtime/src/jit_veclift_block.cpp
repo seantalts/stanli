@@ -344,11 +344,13 @@ struct BlockGen {
   static bool inline_poly_unary(UnaryOp u) noexcept {
     switch (u) {
       case UnaryOp::Exp:
-        return block_math::BlockMathPolicy::use_poly(
-            block_math::BlockMathOp::Exp);
+        return block_math::BlockMathPolicy::describe(
+                   block_math::BlockMathOp::Exp)
+                   .eval == block_math::BlockMathEval::Poly;
       case UnaryOp::Log1p:
-        return block_math::BlockMathPolicy::use_poly(
-            block_math::BlockMathOp::Log1p);
+        return block_math::BlockMathPolicy::describe(
+                   block_math::BlockMathOp::Log1p)
+                   .eval == block_math::BlockMathEval::Poly;
       default:
         return false;
     }

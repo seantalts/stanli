@@ -1,0 +1,25 @@
+// Standardized Student-t CDF (is_upper == 0) or CCDF (is_upper != 0) for finite t,
+// handling the t == 0 derivative and large-nu asymptotic expansion without
+// branch-induced tape discontinuities.
+real student_t_std_prob(real t, real nu, real is_upper) {
+  real t_zero = t == 0.0 ? 1.0 : 0.0;
+  real t_safe = t_zero != 0.0 ? 1.0 : t;
+  real q = nu / (t_safe * t_safe);
+  real r = 1.0 / (1.0 + q);
+  real small_q = q < 2.0 ? 1.0 : 0.0;
+  real z = small_q != 0.0 ? inc_beta(0.5 * nu, 0.5, 1.0 - r)
+                          : (1.0 - inc_beta(0.5, 0.5 * nu, r));
+  real p_lo = t_safe > 0.0 ? (1.0 - 0.5 * z) : (0.5 * z);
+  real p_hi = t_safe > 0.0 ? (0.5 * z) : (1.0 - 0.5 * z);
+  real p = is_upper != 0.0 ? p_hi : p_lo;
+  real big_nu = nu > 1e4 ? 1.0 : 0.0;
+  real nu_safe = big_nu != 0.0 ? 1.0 : nu;
+  real f_small = exp(lgamma(0.5 * (nu_safe + 1.0)) - lgamma(0.5 * nu_safe) -
+                     0.5 * log(nu_safe * pi()));
+  real inv_nu = 1.0 / nu;
+  real f_big = (1.0 / sqrt(2.0 * pi())) *
+               (1.0 - 0.25 * inv_nu + (1.0 / 32.0) * inv_nu * inv_nu);
+  real f_std = big_nu != 0.0 ? f_big : f_small;
+  real p_mid = is_upper != 0.0 ? (0.5 - t * f_std) : (0.5 + t * f_std);
+  return t_zero != 0.0 ? p_mid : p;
+}

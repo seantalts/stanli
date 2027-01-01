@@ -929,8 +929,9 @@ Value ok_logit(Builder& b, Value x) {
 
 bool build_block_exp(const Target& t, mj::OwnedExecMem& m) {
   return build_unary_simple(
-      t, m, bm::BlockMathPolicy::use_fma(bm::BlockMathOp::Exp), false, 0.0,
-      ok_exp_abs, [](VecKit& v, Value x) { return v.exp_tab_no_tail_v(x); },
+      t, m, bm::BlockMathPolicy::describe(bm::BlockMathOp::Exp).use_fma, false,
+      0.0, ok_exp_abs,
+      [](VecKit& v, Value x) { return v.exp_tab_no_tail_v(x); },
       reinterpret_cast<const void*>(&cold_exp));
 }
 bool build_block_log(const Target& t, mj::OwnedExecMem& m) {
@@ -953,8 +954,8 @@ bool build_block_log1p_exp(const Target& t, mj::OwnedExecMem& m) {
 }
 bool build_block_log1m_unchecked(const Target& t, mj::OwnedExecMem& m) {
   return build_unary_simple(
-      t, m, bm::BlockMathPolicy::use_fma(bm::BlockMathOp::Log1m), false, 0.0,
-      ok_log1m,
+      t, m, bm::BlockMathPolicy::describe(bm::BlockMathOp::Log1m).use_fma,
+      false, 0.0, ok_log1m,
       [](VecKit& v, Value x) { return bm::formulas::log1m_fast(v, x); },
       reinterpret_cast<const void*>(&cold_log1m));
 }
@@ -997,8 +998,9 @@ bool build_block_log1p_unchecked(const Target& target, mj::OwnedExecMem& mem) {
   // Use loop-level ok_acc (build_unary_simple) so the hot vector loop has zero
   // per-vector branches, matching build_block_exp / build_block_log.
   return build_unary_simple(
-      target, mem, bm::BlockMathPolicy::use_fma(bm::BlockMathOp::Log1p), false,
-      0.0, ok_log1p_unit,
+      target, mem,
+      bm::BlockMathPolicy::describe(bm::BlockMathOp::Log1p).use_fma, false, 0.0,
+      ok_log1p_unit,
       [](VecKit& vk, Value x) {
         const Value r = vk.log1p_unit_v(x);
         return vk.b.vselect(vk.b.cmp(Cond::Eq, x, vk.vf(0.0)), x, r);

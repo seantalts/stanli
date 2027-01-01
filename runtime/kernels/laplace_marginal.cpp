@@ -679,56 +679,89 @@ class BuiltinLikelihood final : public LikelihoodPrimal,
     }
   }
 
+  struct GroupTerms {
+    double ll = 0.0;
+    double g = 0.0;
+    double w = 0.0;
+    double l3 = 0.0;
+    double w_phi = 0.0;
+  };
+
+  // Single per-group scalar primitive across value/grad (Order=1),
+  // negative Hessian diagonal (Order=2), and third derivative (Order=3).
+  // Compile-time Order eliminates unused derivative terms.
+  template <int Order>
+  GroupTerms eval_group(double ni, double ci, double u) const {
+    GroupTerms out;
+    if (kind_ == mir::LaplaceLikelihood::BernoulliLogit) {
+      const double p = inv_logit_safe(u);
+      if constexpr (Order == 1) {
+        out.ll = ci * u - ni * log1p_exp_safe(u);
+        out.g = ci - ni * p;
+      } else {
+        const double q = inv_logit_safe(-u);
+        if constexpr (Order == 2) {
+          out.w = ni * p * q;
+        } else {
+          out.l3 = -ni * p * q * (1.0 - 2.0 * p);
+        }
+      }
+      return out;
+    }
+    if (kind_ == mir::LaplaceLikelihood::PoissonLog) {
+      const double mu = std::exp(u);
+      if constexpr (Order == 1) {
+        out.ll = ci * u - ni * mu;
+        out.g = ci - ni * mu;
+      } else if constexpr (Order == 2) {
+        out.w = ni * mu;
+      } else {
+        out.l3 = -ni * mu;
+      }
+      return out;
+    }
+    // NegBinomial2Log (overflow- and cancellation-safe formulation).
+    const double d = u - log_phi_;
+    const double r = inv_logit_safe(d);
+    const double ni_phi = ni * phi_;
+    const bool phi_huge = !std::isfinite(ni_phi);
+    const double mu = phi_huge ? std::exp(u) : 0.0;
+    const double ni_phi_r =
+        phi_huge ? (ni * mu / (1.0 + mu / phi_)) : (ni_phi * r);
+    if constexpr (Order == 1) {
+      const double neg_l1pe_d = -log1p_exp_safe(d);
+      const double ni_phi_neg_l1pe =
+          (phi_huge && d < -37.0) ? (-ni * mu) : (ni_phi * neg_l1pe_d);
+      out.ll = ci * (u + neg_l1pe_d) + ni_phi_neg_l1pe;
+      out.g = ci - (ci * r + ni_phi_r);
+    } else {
+      const double q = inv_logit_safe(-d);
+      if constexpr (Order == 2) {
+        out.w = (ci * r + ni_phi_r) * q;
+      } else {
+        const double one_m_2r = 1.0 - 2.0 * r;
+        out.l3 = -(ci * r + ni_phi_r) * q * one_m_2r;
+        out.w_phi = 2.0 * ni * r * r * q - ci * r * q * one_m_2r / phi_;
+      }
+    }
+    return out;
+  }
+
   double value_and_grad(const Eigen::VectorXd& theta,
                         Eigen::VectorXd& g_theta) override {
     g_theta.setZero((Eigen::Index)n_theta_);
-    double ll = 0.0;
-    if (kind_ == mir::LaplaceLikelihood::BernoulliLogit) {
-      for (size_t i = 0; i < n_theta_; ++i) {
-        const double ni = n_per_grp_[i];
-        if (ni == 0.0) continue;
-        const double ci = c_per_grp_[i];
-        const double u = theta[(Eigen::Index)i] + mean_[(Eigen::Index)i];
-        const double p = inv_logit_safe(u);
-        ll += ci * u - ni * log1p_exp_safe(u);
-        g_theta[(Eigen::Index)i] = ci - ni * p;
-      }
-      return ll;
-    }
-    if (kind_ == mir::LaplaceLikelihood::PoissonLog) {
-      ll = poisson_const_;
-      for (size_t i = 0; i < n_theta_; ++i) {
-        const double ni = n_per_grp_[i];
-        if (ni == 0.0) continue;
-        const double ci = c_per_grp_[i];
-        const double u = theta[(Eigen::Index)i] + mean_[(Eigen::Index)i];
-        const double mu = std::exp(u);
-        ll += ci * u - ni * mu;
-        g_theta[(Eigen::Index)i] = ci - ni * mu;
-      }
-      return ll;
-    }
-    // NegBinomial2Log (overflow- and cancellation-safe formulation).
-    // Uses nb_const_ shifted by -sum_j y_j * log(phi), and writes
-    // log_phi - lse = -log1p_exp(d) directly so large phi does not cancel.
-    ll = nb_const_;
+    double ll =
+        (kind_ == mir::LaplaceLikelihood::PoissonLog)
+            ? poisson_const_
+            : (kind_ == mir::LaplaceLikelihood::NegBinomial2Log ? nb_const_
+                                                                : 0.0);
     for (size_t i = 0; i < n_theta_; ++i) {
       const double ni = n_per_grp_[i];
       if (ni == 0.0) continue;
-      const double ci = c_per_grp_[i];
       const double u = theta[(Eigen::Index)i] + mean_[(Eigen::Index)i];
-      const double d = u - log_phi_;
-      const double r = inv_logit_safe(d);
-      const double neg_l1pe_d = -log1p_exp_safe(d);
-      const double ni_phi = ni * phi_;
-      const bool phi_huge = !std::isfinite(ni_phi);
-      const double mu = phi_huge ? std::exp(u) : 0.0;
-      const double ni_phi_r =
-          phi_huge ? (ni * mu / (1.0 + mu / phi_)) : (ni_phi * r);
-      const double ni_phi_neg_l1pe =
-          (phi_huge && d < -37.0) ? (-ni * mu) : (ni_phi * neg_l1pe_d);
-      ll += ci * (u + neg_l1pe_d) + ni_phi_neg_l1pe;
-      g_theta[(Eigen::Index)i] = ci - (ci * r + ni_phi_r);
+      const GroupTerms t = eval_group<1>(ni, c_per_grp_[i], u);
+      ll += t.ll;
+      g_theta[(Eigen::Index)i] = t.g;
     }
     return ll;
   }
@@ -736,40 +769,11 @@ class BuiltinLikelihood final : public LikelihoodPrimal,
   void neg_hessian_diag(const Eigen::VectorXd& theta,
                         Eigen::VectorXd& W_diag) override {
     W_diag.setZero((Eigen::Index)n_theta_);
-    if (kind_ == mir::LaplaceLikelihood::BernoulliLogit) {
-      for (size_t i = 0; i < n_theta_; ++i) {
-        const double ni = n_per_grp_[i];
-        if (ni == 0.0) continue;
-        const double u = theta[(Eigen::Index)i] + mean_[(Eigen::Index)i];
-        const double p = inv_logit_safe(u);
-        const double q = inv_logit_safe(-u);
-        W_diag[(Eigen::Index)i] = ni * p * q;
-      }
-      return;
-    }
-    if (kind_ == mir::LaplaceLikelihood::PoissonLog) {
-      for (size_t i = 0; i < n_theta_; ++i) {
-        const double ni = n_per_grp_[i];
-        if (ni == 0.0) continue;
-        const double u = theta[(Eigen::Index)i] + mean_[(Eigen::Index)i];
-        W_diag[(Eigen::Index)i] = ni * std::exp(u);
-      }
-      return;
-    }
     for (size_t i = 0; i < n_theta_; ++i) {
       const double ni = n_per_grp_[i];
       if (ni == 0.0) continue;
-      const double ci = c_per_grp_[i];
       const double u = theta[(Eigen::Index)i] + mean_[(Eigen::Index)i];
-      const double d = u - log_phi_;
-      const double r = inv_logit_safe(d);
-      const double q = inv_logit_safe(-d);
-      const double ni_phi = ni * phi_;
-      const bool phi_huge = !std::isfinite(ni_phi);
-      const double mu = phi_huge ? std::exp(u) : 0.0;
-      const double ni_phi_r =
-          phi_huge ? (ni * mu / (1.0 + mu / phi_)) : (ni_phi * r);
-      W_diag[(Eigen::Index)i] = (ci * r + ni_phi_r) * q;
+      W_diag[(Eigen::Index)i] = eval_group<2>(ni, c_per_grp_[i], u).w;
     }
   }
 
@@ -799,29 +803,12 @@ class BuiltinLikelihood final : public LikelihoodPrimal,
       const double ci = c_per_grp_[i];
       const double u = theta[(Eigen::Index)i] + mean_[(Eigen::Index)i];
       const double aii = A((Eigen::Index)i, (Eigen::Index)i);
-      double l3 = 0.0;
-      if (kind_ == mir::LaplaceLikelihood::BernoulliLogit) {
-        const double p = inv_logit_safe(u);
-        const double q = inv_logit_safe(-u);
-        l3 = -ni * p * q * (1.0 - 2.0 * p);
-      } else if (kind_ == mir::LaplaceLikelihood::PoissonLog) {
-        l3 = -ni * std::exp(u);
-      } else {
-        const double d = u - log_phi_;
-        const double r = inv_logit_safe(d);
-        const double q = inv_logit_safe(-d);
-        const double ni_phi = ni * phi_;
-        const bool phi_huge = !std::isfinite(ni_phi);
-        const double mu = phi_huge ? std::exp(u) : 0.0;
-        const double ni_phi_r =
-            phi_huge ? (ni * mu / (1.0 + mu / phi_)) : (ni_phi * r);
-        l3 = -(ci * r + ni_phi_r) * q * (1.0 - 2.0 * r);
-        const double W_phi =
-            2.0 * ni * r * r * q - ci * r * q * (1.0 - 2.0 * r) / phi_;
-        phi_w_term += -0.5 * aii * W_phi;
+      const GroupTerms t = eval_group<3>(ni, ci, u);
+      if (kind_ == mir::LaplaceLikelihood::NegBinomial2Log) {
+        phi_w_term += -0.5 * aii * t.w_phi;
       }
       // dW/dtheta_i = -l3 -> s2[i] = -0.5 * A_ii * (-l3) = 0.5 * A_ii * l3.
-      s2[(Eigen::Index)i] = 0.5 * aii * l3;
+      s2[(Eigen::Index)i] = 0.5 * aii * t.l3;
     }
     // For mean shift symmetry: dW/dmean_i = dW/dtheta_i, so mean_adj gets
     // out_adj * s2[i] here.
