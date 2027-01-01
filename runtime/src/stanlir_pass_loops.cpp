@@ -6833,10 +6833,11 @@ int fuse_dyn_1d_loops_impl(Module& m, uint32_t fn_idx) {
     const OpId ddoi = I.def(dv);
     if (!ddoi.valid()) return false;
     const Op dop = m.op(ddoi);
-    if (dop.kind == OpKind::DynDim) return true;
-    // On 64-bit size_t, any nonnegative int32_t fits within kMaxDynElems;
-    // on 32-bit/wasm32, nonnegativity alone does not prove d <= 536870911.
+    // On 64-bit size_t, any nonnegative int32_t fits within kMaxDynElems; on
+    // 32-bit/wasm32, neither a nonnegative guard nor DynDim(empty_2d, axis)
+    // (e.g. [0, 536870912]) proves d <= 536870911.
     if constexpr (sizeof(size_t) < sizeof(int64_t)) return false;
+    if (dop.kind == OpKind::DynDim) return true;
     if (dop.kind == OpKind::If && dop.n_in == 1 && dop.n_out == 1) {
       const Region& rr0 = m.region(dop, 0);
       const Region& rr1 = m.region(dop, 1);

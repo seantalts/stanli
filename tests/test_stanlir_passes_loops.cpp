@@ -6879,6 +6879,23 @@ void test_fuse_dyn_1d_loops_soundness() {
     expect_eq("wasm32_boundary_dynalloc", count_kind(m, fn, OpKind::DynAlloc),
               expected_allocs);
   }
+  {
+    // Valid empty 2D buffer [0, 536870912] has product 0, so DynDim(buf, 1)
+    // does not prove a 1D allocation fits within kMaxDynElems on 32-bit.
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId m2 =
+        b.dyn_alloc({b.constant_i32(0), b.constant_i32(536870912)}, Elem::F64,
+                    DynInitKind::Zero);
+    const ValueId d1 = b.dyn_dim(m2, 1);
+    const ValueId a1 = b.dyn_alloc({d1}, Elem::F64, DynInitKind::Zero);
+    b.target_add(b.cast(CastOp::ToF64, b.dyn_dim(a1, 0)));
+    pass_fuse_loops(m, fn, opt, kFuseElementwise);
+    const int expected_allocs = sizeof(size_t) < sizeof(int64_t) ? 2 : 1;
+    expect_eq("wasm32_empty_2d_dyndim_dynalloc",
+              count_kind(m, fn, OpKind::DynAlloc), expected_allocs);
+  }
 }
 
 int main() {
