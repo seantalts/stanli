@@ -39,13 +39,28 @@ void populate_fused_glm_decoded(FusedGlmOutcomeData& od, const int* idata,
   d.rows = glm.rows;
   d.cols = glm.cols;
   d.outcomes_offset = glm.outcomes - idata;
+  d.glm_flags = glm.flags;
   for (int r = 0; r < kFusedGlmRoles; ++r) d.role[r] = L.role[r];
   od.decoded = d;
 }
 
-FusedGlmOutcomeData fused_glm_outcome_data(GlmFamily f, const int* y,
-                                           int64_t N) {
+FusedGlmOutcomeData fused_glm_outcome_data(GlmFamily f, const int* y, int64_t N,
+                                           const int* trials) {
   FusedGlmOutcomeData out;
+  if (f == GlmFamily::BinomialLogit) {
+    if (trials != nullptr) {
+      for (int64_t n = 0; n < N; ++n) {
+        if (y[n] < 0 || trials[n] < y[n]) {
+          out.lchoose_sum = 0.0;
+          return out;
+        }
+        const double v = stanli::cold_binomial_coefficient_log(
+            static_cast<double>(trials[n]), static_cast<double>(y[n]));
+        out.lchoose_sum = n == 0 ? v : out.lchoose_sum + v;
+      }
+    }
+    return out;
+  }
   // Match glm_kernels.cpp (block_math::lgamma_factorial), which sums
   // lgamma(y + 1) row by row using the integer factorial table /
   // lgamma_reentrant so fused and unfused paths agree bit-for-bit on MinGW
@@ -81,16 +96,17 @@ FusedGlmGroupIndex build_fused_glm_group_index(const int* J, int64_t N,
 
 const char* glm_family_name(GlmFamily f) {
   static constexpr const char* kNames[] = {"bernoulli_logit", "normal_id",
-                                           "poisson_log"};
+                                           "poisson_log", "binomial_logit"};
   const int idx = static_cast<int>(f);
-  return (idx >= 0 && idx < 3) ? kNames[idx] : "unknown";
+  return (idx >= 0 && idx < 4) ? kNames[idx] : "unknown";
 }
 
 const char* glm_function_name(GlmFamily f) {
   static constexpr const char* kNames[] = {
-      "bernoulli_logit_glm_lpmf", "normal_id_glm_lpdf", "poisson_log_glm_lpmf"};
+      "bernoulli_logit_glm_lpmf", "normal_id_glm_lpdf", "poisson_log_glm_lpmf",
+      "binomial_logit_glm_lpmf"};
   const int idx = static_cast<int>(f);
-  return (idx >= 0 && idx < 3) ? kNames[idx] : "unknown";
+  return (idx >= 0 && idx < 4) ? kNames[idx] : "unknown";
 }
 
 FusedGlmLayout fused_glm_layout(const int* idata, int64_t n_idata) {
@@ -98,7 +114,7 @@ FusedGlmLayout fused_glm_layout(const int* idata, int64_t n_idata) {
     throw std::logic_error("fused GLM op has no layout");
   const int* h = idata + n_idata - kFusedGlmTrailer;
   FusedGlmLayout L;
-  if (h[0] < 0 || h[0] > 2 || h[1] < 0 || h[1] > 2 ||
+  if (h[0] < 0 || h[0] > 3 || h[1] < 0 || h[1] > 2 ||
       (h[2] & ~kFusedGlmFlagsAll) != 0 || h[3] < kGlmHeader || h[4] < 0 ||
       h[4] > 0xff)
     throw std::logic_error("malformed fused GLM layout");
@@ -1024,25 +1040,42 @@ bool IrGlmFuser::fuse_one(OpId oi) {
 
   GlmFamily family;
   if (!family_of(site.opcode, &family)) {
-    // Lift vectorized bernoulli_logit_lpmf over an additive linear predictor
-    // containing one OP_MATVEC(X, beta) into OP_FUSED_GLM_GATHER so offset and
-    // unit-weight Bernoulli GLMs stay fused.
+    // Lift vectorized bernoulli_logit_lpmf or binomial_logit_lpmf over an
+    // additive linear predictor containing one OP_MATVEC(X, beta) into
+    // OP_FUSED_GLM_GATHER so offset, unit-weight Bernoulli, and Binomial-logit
+    // GLMs stay fused.
     //
     // Guard against replacing native inline block loops + small-GEMV where the
-    // fused kernel call overhead loses: small Bernoulli models stay unfused,
-    // and normal_lpdf is never lifted (its inline block loops beat the fused
+    // fused kernel call overhead loses: small models stay unfused, and
+    // normal_lpdf is never lifted (its inline block loops beat the fused
     // kernel across small and medium shapes).
     constexpr int64_t kMinLiftBernoulliRows = 128;
-    if (site.opcode != OP_BERNOULLI_LOGIT_LPMF || glm.n_in != 1 ||
-        !mode.is_active(0))
+    const bool is_bern = site.opcode == OP_BERNOULLI_LOGIT_LPMF;
+    const bool is_binom = site.opcode == OP_BINOMIAL_LOGIT_LPMF;
+    if ((!is_bern && !is_binom) || glm.n_in != 1 || !mode.is_active(0))
       return false;
-    family = GlmFamily::BernoulliLogit;
+    family = is_binom ? GlmFamily::BinomialLogit : GlmFamily::BernoulliLogit;
     const ValueId eta = m_.in(glm, 0);
     const ValueId y_val, aux_val;
     const int64_t N = len(eta);
-    if (m_.type(eta).elem != Elem::F64 || N < kMinLiftBernoulliRows ||
-        site.idata.size() != (size_t)N)
+    if (m_.type(eta).elem != Elem::F64 || N < kMinLiftBernoulliRows)
       return false;
+    std::vector<int32_t> glm_idata;
+    int glm_flags = 0;
+    if (is_bern) {
+      if (site.idata.size() != (size_t)N) return false;
+      glm_idata = site.idata;
+    } else {
+      IntGroups g;
+      if (!try_int_groups(site.idata.data(), (int64_t)site.idata.size(), 2, &g))
+        return false;
+      if (g.group[0].scalar || g.group[0].count != N) return false;
+      if (!g.group[1].scalar && g.group[1].count != N) return false;
+      glm_idata.reserve((size_t)(2 * N + kGlmHeader));
+      for (int64_t n = 0; n < N; ++n) glm_idata.push_back(g.group[0].at(n));
+      for (int64_t n = 0; n < N; ++n) glm_idata.push_back(g.group[1].at(n));
+      if (g.group[1].scalar) glm_flags |= kGlmScalarSecondOutcome;
+    }
     ValueId X, beta, mv_out;
     OpId mv_op;
     int64_t K = 0;
@@ -1084,8 +1117,7 @@ bool IrGlmFuser::fuse_one(OpId oi) {
     if (!x_var && !alpha_var && !b_var) return false;
     const uint8_t mask = (uint8_t)((x_var ? 1u : 0u) | (alpha_var ? 2u : 0u) |
                                    (b_var ? 4u : 0u));
-    std::vector<int32_t> glm_idata = site.idata;
-    append_glm_layout(glm_idata, (int)N, (int)K, 0);
+    append_glm_layout(glm_idata, (int)N, (int)K, glm_flags);
     GlmLayout layout;
     if (!try_glm_layout(glm_idata, &layout)) return false;
     dead_ops.push_back(mv_op);
@@ -1243,7 +1275,9 @@ bool IrGlmFuser::emit_fused(OpId oi, GlmFamily family, const GlmLayout& layout,
     flags |= fused_glm_sorted_flag(P.J[k].data(), (int64_t)P.J[k].size(),
                                    k ? kFusedGlmSortedJ2 : kFusedGlmSortedJ1);
   if (P.base_const || is_data_value(P.base)) flags |= kFusedGlmBaseData;
-  flags |= fused_glm_outcome_flag(family, layout.outcomes, N);
+  const int* trials_ptr =
+      family == GlmFamily::BinomialLogit ? layout.outcomes + N : nullptr;
+  flags |= fused_glm_outcome_flag(family, layout.outcomes, N, trials_ptr);
   for (int k = 0; k < P.n_gathers; ++k) {
     const int rz = k ? kRoleZ2 : kRoleZ1;
     if (role[rz].v != ir::kNone && is_data_value(role[rz]))
@@ -1270,8 +1304,8 @@ bool IrGlmFuser::emit_fused(OpId oi, GlmFamily family, const GlmLayout& layout,
     }
   }
   auto outcome_data = std::make_shared<FusedGlmOutcomeData>(
-      (family == GlmFamily::PoissonLog)
-          ? fused_glm_outcome_data(family, layout.outcomes, N)
+      (family == GlmFamily::PoissonLog || family == GlmFamily::BinomialLogit)
+          ? fused_glm_outcome_data(family, layout.outcomes, N, trials_ptr)
           : FusedGlmOutcomeData{});
   for (int k = 0; k < P.n_gathers && k < 2; ++k) {
     const int sorted_bit = k ? kFusedGlmSortedJ2 : kFusedGlmSortedJ1;

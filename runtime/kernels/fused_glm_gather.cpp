@@ -47,6 +47,7 @@
 #include <stan/math/prim/fun/as_value_column_array_or_scalar.hpp>
 #include <stan/math/prim/prob/bernoulli_logit_glm_lpmf.hpp>
 #include <stan/math/prim/prob/bernoulli_logit_lpmf.hpp>
+#include <stan/math/prim/prob/binomial_logit_lpmf.hpp>
 #include <stan/math/prim/prob/normal_id_glm_lpdf.hpp>
 #include <stan/math/prim/prob/poisson_log_glm_lpmf.hpp>
 
@@ -137,6 +138,8 @@ struct Site {
   bool aux_vec = false;
   const double* y_real = nullptr;
   const int* y_int = nullptr;
+  const int* trials_int = nullptr;
+  bool scalar_trials = false;
   const FusedGlmOutcomeData* outcome = nullptr;  // count families
 
   bool active(int bit) const { return bit >= 0 && mode.is_active(bit); }
@@ -172,7 +175,13 @@ double* role_adj(const KernelCtx& ctx, const FusedGlmRoleRef& r) {
   s.J2 = fallback.J2;
   s.roles = fallback.role;
   R = fallback.role;
-  if (s.family != GlmFamily::NormalId) s.y_int = glm.outcomes;
+  if (s.family != GlmFamily::NormalId) {
+    s.y_int = glm.outcomes;
+    if (s.family == GlmFamily::BinomialLogit) {
+      s.trials_int = glm.outcomes + glm.rows;
+      s.scalar_trials = glm.scalar_outcome(1);
+    }
+  }
 }
 
 [[gnu::always_inline]] inline Site site_of(const KernelCtx& ctx,
@@ -194,8 +203,13 @@ double* role_adj(const KernelCtx& ctx, const FusedGlmRoleRef& r) {
     s.J2 = d.n_gathers >= 2 ? ctx.idata + d.rows : nullptr;
     s.roles = d.role;
     R = d.role;
-    if (s.family != GlmFamily::NormalId)
+    if (s.family != GlmFamily::NormalId) {
       s.y_int = ctx.idata + d.outcomes_offset;
+      if (s.family == GlmFamily::BinomialLogit) {
+        s.trials_int = s.y_int + d.rows;
+        s.scalar_trials = (d.glm_flags & kGlmScalarSecondOutcome) != 0;
+      }
+    }
   } else {
     site_of_fallback(ctx, fallback, s, R);
   }
@@ -1007,6 +1021,13 @@ double stan_reference(const Site& s) {
       const Map<const Eigen::VectorXi> y(s.y_int, s.N);
       return stan::math::bernoulli_logit_lpmf<false>(y, eta);
     }
+    if (s.family == GlmFamily::BinomialLogit) {
+      const Map<const Eigen::VectorXi> y(s.y_int, s.N);
+      if (s.scalar_trials)
+        return stan::math::binomial_logit_lpmf<false>(y, s.trials_int[0], eta);
+      const Map<const Eigen::VectorXi> trials(s.trials_int, s.N);
+      return stan::math::binomial_logit_lpmf<false>(y, trials, eta);
+    }
   }
   switch (s.family) {
     case GlmFamily::BernoulliLogit: {
@@ -1014,6 +1035,14 @@ double stan_reference(const Site& s) {
       return with_alpha([&](const auto& al) {
         return stan::math::bernoulli_logit_glm_lpmf<false>(y, X, al, beta);
       });
+    }
+    case GlmFamily::BinomialLogit: {
+      const Map<const Eigen::VectorXi> y(s.y_int, s.N);
+      Eigen::VectorXd eta = X * beta + alpha;
+      if (s.scalar_trials)
+        return stan::math::binomial_logit_lpmf<false>(y, s.trials_int[0], eta);
+      const Map<const Eigen::VectorXi> trials(s.trials_int, s.N);
+      return stan::math::binomial_logit_lpmf<false>(y, trials, eta);
     }
     case GlmFamily::PoissonLog: {
       const Map<const Eigen::VectorXi> y(s.y_int, s.N);
@@ -1093,6 +1122,23 @@ bool early_checks(const Site& s) {
       }
       return false;
     }
+    case GlmFamily::BinomialLogit: {
+      bool bad = false;
+      if (!(s.flags & kFusedGlmOutcomesValid))
+        for (int64_t n = 0; n < N; ++n)
+          bad |= s.y_int[n] < 0 || s.trials_int[n] < s.y_int[n];
+      if (bad) expect_throw(s);
+      if (propto && !s.active(s.bits.x) && !s.active(s.bits.alpha) &&
+          !s.active(s.bits.beta)) {
+        bool nf = false;
+        for (int64_t k = 0; k < s.K; ++k) nf |= !std::isfinite(s.beta[k]);
+        for (int64_t n = 0; n < N; ++n) nf |= !std::isfinite(alpha_at(s, n));
+        for (int64_t i = 0; i < N * s.K; ++i) nf |= !std::isfinite(s.X[i]);
+        if (nf) expect_throw(s);
+        return true;
+      }
+      return false;
+    }
     case GlmFamily::PoissonLog: {
       bool bad = false;
       if (!(s.flags & kFusedGlmOutcomesValid))
@@ -1156,6 +1202,9 @@ RowCost glm_row_cost(GlmFamily family, int64_t rows, int64_t cols,
   switch (family) {
     case GlmFamily::BernoulliLogit:
       base = 3.0;
+      break;
+    case GlmFamily::BinomialLogit:
+      base = 3.2;
       break;
     case GlmFamily::PoissonLog:
       base = 2.2;
@@ -1459,6 +1508,87 @@ void fused_glm_fwd(KernelCtx& ctx) {
               fglm::stan_element(eta[i], sign[i], lp[i], d[i]);
           break;
         }
+        case GlmFamily::BinomialLogit: {
+          const int* y = s.y_int + b;
+          const int* tr = s.trials_int + b;
+          const bool eta_a_first = (s.flags & kFusedGlmEtaPlusAFirst) != 0;
+          int64_t i = 0;
+#ifdef STANLI_FGLM_NEON
+          {
+            const float64x2_t zero = vdupq_n_f64(0.0);
+            const float64x2_t one = vdupq_n_f64(1.0);
+            const float64x2_t cut = vdupq_n_f64(fglm::kCutoff);
+            const float64x2_t av = vdupq_n_f64(s.a);
+            for (; i + 2 <= m; i += 2) {
+              float64x2_t ev = vld1q_f64(eta + i);
+              if (eta_a_first) ev = vaddq_f64(ev, av);
+              const float64x2_t th = vaddq_f64(ev, vld1q_f64(al + i));
+              const float64x2_t at = vabsq_f64(th);
+              const uint64x2_t in = vcleq_f64(at, cut);
+              const uint64x2_t neg = vcltq_f64(th, zero);
+              const float64x2_t u =
+                  fglm::exp_neg_upto_20_neon(vbslq_f64(in, at, cut));
+              const float64x2_t u1 = vaddq_f64(one, u);
+              const float64x2_t l = fglm::log1p_unit_u1_neon(u, u1);
+              const float64x2_t yd = vcvtq_f64_s64(vmovl_s32(vld1_s32(y + i)));
+              const float64x2_t nd = vcvtq_f64_s64(vmovl_s32(vld1_s32(tr + i)));
+              const float64x2_t c = vbslq_f64(neg, yd, vsubq_f64(yd, nd));
+              const float64x2_t num = vbslq_f64(neg, u, one);
+              const float64x2_t lv =
+                  vsubq_f64(vmulq_f64(c, th), vmulq_f64(nd, l));
+              const float64x2_t dv =
+                  vsubq_f64(yd, vdivq_f64(vmulq_f64(nd, num), u1));
+              vst1q_f64(lp + i, lv);
+              vst1q_f64(d + i, dv);
+              vst1q_f64(eta + i, th);
+            }
+          }
+#endif
+          for (; i < m; ++i) {
+            const double ev = eta_a_first ? eta[i] + s.a : eta[i];
+            const double th = ev + al[i];
+            eta[i] = th;
+            const double yd = static_cast<double>(y[i]);
+            const double nd = static_cast<double>(tr[i]);
+            const double at = std::fabs(th);
+            if (at <= fglm::kCutoff) {
+#ifdef STANLI_FGLM_TABLES
+              const double u = fglm::exp_neg_upto_20_tab(at);
+#else
+              const double u = fglm::exp_neg_upto_20(at);
+#endif
+              const double u1 = 1.0 + u;
+              const double l = fglm::log1p_unit(u);
+              const bool neg = th < 0.0;
+              const double c = neg ? yd : (yd - nd);
+              const double num = neg ? u : 1.0;
+              lp[i] = c * th - nd * l;
+              d[i] = yd - (nd * num) / u1;
+            }
+          }
+          for (int64_t j = 0; j < m; ++j) {
+            const double th = eta[j];
+            if (!(std::fabs(th) <= fglm::kCutoff)) {
+              const double yd = static_cast<double>(y[j]);
+              const double nd = static_cast<double>(tr[j]);
+              if (th > fglm::kCutoff) {
+                const double em = std::exp(-th);
+                const double l = std::log1p(em);
+                lp[j] = (yd - nd) * th - nd * l;
+                d[j] = yd - nd / (1.0 + em);
+              } else if (th < -fglm::kCutoff) {
+                const double em = std::exp(th);
+                const double l = std::log1p(em);
+                lp[j] = yd * th - nd * l;
+                d[j] = yd - (nd * em) / (1.0 + em);
+              } else {
+                lp[j] = std::numeric_limits<double>::quiet_NaN();
+                d[j] = std::numeric_limits<double>::quiet_NaN();
+              }
+            }
+          }
+          break;
+        }
         case GlmFamily::PoissonLog: {
           const int* y = s.y_int + b;
 #if !defined(STANLI_FGLM_NEON)
@@ -1649,6 +1779,11 @@ void fused_glm_fwd(KernelCtx& ctx) {
     case GlmFamily::BernoulliLogit:
       fallback = !std::isfinite(S);
       logp = S;
+      break;
+    case GlmFamily::BinomialLogit:
+      fallback = !std::isfinite(S);
+      if (!propto && s.outcome != nullptr) logp += s.outcome->lchoose_sum;
+      logp += S;
       break;
     case GlmFamily::PoissonLog:
       fallback = !std::isfinite(dsum_v);

@@ -29,6 +29,7 @@ enum class GlmFamily : int {
   BernoulliLogit = 0,
   NormalId = 1,
   PoissonLog = 2,
+  BinomialLogit = 3,
 };
 
 const char* glm_family_name(GlmFamily f);
@@ -87,10 +88,18 @@ enum FusedGlmFlag : int {
   kFusedGlmFlagsAll = (1 << 10) - 1,
 };
 
-// kFusedGlmOutcomesValid when the integer outcomes y[0, n) of `family` are
-// all in its support, else 0. Normal has real outcomes: 0.
-inline int fused_glm_outcome_flag(GlmFamily family, const int* y, int64_t n) {
+// kFusedGlmOutcomesValid when the integer outcomes y[0, n) (and trials[0, n)
+// for BinomialLogit) of `family` are all in its support, else 0. Normal has
+// real outcomes: 0.
+inline int fused_glm_outcome_flag(GlmFamily family, const int* y, int64_t n,
+                                  const int* trials = nullptr) {
   if (family == GlmFamily::NormalId || y == nullptr) return 0;
+  if (family == GlmFamily::BinomialLogit) {
+    if (trials == nullptr) return 0;
+    for (int64_t i = 0; i < n; ++i)
+      if (y[i] < 0 || trials[i] < y[i]) return 0;
+    return kFusedGlmOutcomesValid;
+  }
   for (int64_t i = 0; i < n; ++i)
     if (y[i] < 0 || (family == GlmFamily::BernoulliLogit && y[i] > 1)) return 0;
   return kFusedGlmOutcomesValid;
@@ -153,6 +162,7 @@ struct FusedGlmDecodedLayout {
   int64_t rows = 0;
   int64_t cols = 0;
   int64_t outcomes_offset = 0;
+  int glm_flags = 0;
   FusedGlmRoleRef role[kFusedGlmRoles];
 };
 
@@ -160,8 +170,11 @@ struct FusedGlmDecodedLayout {
 // indices, worked out once when the op is built.
 struct FusedGlmOutcomeData {
   // sum(lgamma(y + 1)), added in Stan Math's order (row by row). Used
-  // without propto.
+  // without propto (PoissonLog).
   double lgamma_y_sum = 0.0;
+  // sum(lchoose(trials, y)), added in Stan Math's order (row by row). Used
+  // without propto (BinomialLogit).
+  double lchoose_sum = 0.0;
   // Pre-grouped CSR row indices for unsorted gather terms (empty when unused).
   FusedGlmGroupIndex groups[2];
   // Pre-decoded layout metadata so fused_glm_fwd/bwd avoid re-validating
@@ -174,9 +187,10 @@ struct FusedGlmOutcomeData {
 void populate_fused_glm_decoded(FusedGlmOutcomeData& od, const int* idata,
                                 int64_t n_idata);
 
-// Builds FusedGlmOutcomeData for N outcomes y.
-FusedGlmOutcomeData fused_glm_outcome_data(GlmFamily f, const int* y,
-                                           int64_t N);
+// Builds FusedGlmOutcomeData for N outcomes y (and optional trials for
+// BinomialLogit).
+FusedGlmOutcomeData fused_glm_outcome_data(GlmFamily f, const int* y, int64_t N,
+                                           const int* trials = nullptr);
 
 // Builds CSR row indices for group vector J[0, N) with values in [0, G).
 FusedGlmGroupIndex build_fused_glm_group_index(const int* J, int64_t N,

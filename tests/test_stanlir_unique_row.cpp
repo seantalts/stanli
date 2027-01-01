@@ -876,6 +876,64 @@ void test_mixed_static_and_dyn() {
 
 }  // namespace
 
+void test_gather_intercept_collapse() {
+  const std::string src =
+      "data { int N; int K; int G; matrix[N, K] X; array[N] int grp; "
+      "array[N] int trials; array[N] int y; }\n"
+      "parameters { real alpha; vector[K] beta; vector[G] r; }\n"
+      "model { target += binomial_logit_lpmf(y | trials, X * beta + alpha + "
+      "r[grp]); }\n";
+  const std::string mir = stanc(src);
+  const int N = 200, K = 3, G = 4, U = 8;
+  std::vector<double> base;
+  for (int i = 0; i < U * K; ++i) base.push_back(std::sin(0.37 * i));
+  std::string Xs = "[";
+  std::vector<int> grp(N), trials(N), y(N);
+  for (int n = 0; n < N; ++n) {
+    const int u = n % U;
+    std::vector<double> row(base.begin() + u * K, base.begin() + (u + 1) * K);
+    Xs += (n ? "," : "") + json_reals(row);
+    grp[n] = (n % G) + 1;
+    trials[n] = 5 + (n % 7);
+    y[n] = n % (trials[n] + 1);
+  }
+  Xs += "]";
+  const std::string data =
+      "{\"N\":" + std::to_string(N) + ",\"K\":" + std::to_string(K) +
+      ",\"G\":" + std::to_string(G) + ",\"X\":" + Xs +
+      ",\"grp\":" + json_ints(grp) + ",\"trials\":" + json_ints(trials) +
+      ",\"y\":" + json_ints(y) + "}";
+  Compiled off = compile(mir, data, false, JitEnv::Interp);
+  Compiled on = compile(mir, data, true, JitEnv::Interp);
+  Compiled on_j = compile(mir, data, true, JitEnv::Jit);
+  expect_true("gather intercept: collapsed == 1",
+              on.collapsed == 1 && on.deduplicated == 0);
+  const std::vector<double> q = {0.2, 0.3, -0.4, 0.1, -0.2, 0.5, -0.1, 0.3};
+  const Eval want = eval(*off.ex, q), got = eval(*on.ex, q);
+  agree("gather intercept parity", got, want);
+  expect_true("gather intercept JIT bit-exact",
+              same_bits(got, eval(*on_j.ex, q)));
+  // Non-finite parameter triggers fallback arm with exact parity.
+  std::vector<double> q_nan = q;
+  q_nan[4] = std::numeric_limits<double>::quiet_NaN();
+  const Eval w_nan = eval(*off.ex, q_nan), g_nan = eval(*on.ex, q_nan);
+  expect_true("gather intercept NaN fallback matches",
+              !g_nan.error.empty() == !w_nan.error.empty());
+
+  // Too many distinct (X, grp) combinations (U=16 x G=4 = 64 > 200/4 = 50): no
+  // collapse.
+  const int G_big = 16;
+  std::vector<int> grp_big(N);
+  for (int n = 0; n < N; ++n) grp_big[n] = (n / U) % G_big + 1;
+  const std::string data_big =
+      "{\"N\":" + std::to_string(N) + ",\"K\":" + std::to_string(K) +
+      ",\"G\":" + std::to_string(G_big) + ",\"X\":" + Xs +
+      ",\"grp\":" + json_ints(grp_big) + ",\"trials\":" + json_ints(trials) +
+      ",\"y\":" + json_ints(y) + "}";
+  Compiled big = compile(mir, data_big, true, JitEnv::Interp);
+  expect_true("gather intercept U > N/4: not collapsed", big.collapsed == 0);
+}
+
 int main() {
   std::optional<stan::math::ChainableStack> stack;
   if (stan::math::ChainableStack::instance_ == nullptr) stack.emplace();
@@ -889,6 +947,7 @@ int main() {
   test_product_range();
   test_product_cancellation();
   test_mixed_static_and_dyn();
+  test_gather_intercept_collapse();
   std::printf("worst relative difference: lp %.3g, gradient %.3g\n", worst_lp,
               worst_grad);
   return finish("test_stanlir_unique_row");

@@ -30,6 +30,23 @@ using libdbl::MatD;
 using MapM = Eigen::Map<MatD>;
 using CMapM = Eigen::Map<const MatD>;
 
+constexpr int64_t kExpMulPadeMax = 32;
+
+int64_t exp_mul_scratch(const KernelShape& shape) {
+  if (shape.n_idata < 4 || shape.idata == nullptr) return 0;
+  const int64_t n = shape.idata[0];
+  if (n <= 0 || n > kExpMulPadeMax || shape.idata[1] != n ||
+      shape.idata[2] != n || shape.idata[3] <= 0)
+    return 0;
+  // [valid_flag, exp(tA) (n x n column-major)]
+  return 1 + n * n;
+}
+
+inline void reset_exp_mul_scratch(KernelCtx& ctx, int64_t n) {
+  if (ctx.scratch != nullptr && n > 0 && n <= kExpMulPadeMax)
+    ctx.scratch[0] = 0.0;
+}
+
 // Adds the adjoints of exp(tA) B to A, B and t. a_adj, b_adj and t_adj may
 // each be null. idata = {A rows, A cols, B rows, B cols}.
 void exp_multiply_bwd(KernelCtx& ctx, double t, int a_slot, int b_slot,
@@ -47,16 +64,24 @@ void exp_multiply_bwd(KernelCtx& ctx, double t, int a_slot, int b_slot,
   const size_t nc = static_cast<size_t>(n) * static_cast<size_t>(cols);
   Eigen::Map<MatD> tA(arena->alloc<double>(n2), n, n);
   tA.noalias() = t * A;
-  // Compute Bbar = exp(tA)^T Ybar directly via matrix_exp_eval so overflow or
-  // underflow in E = Ybar B^T can never contaminate Bbar.
+  // Compute Bbar = exp(tA)^T Ybar directly from the forward scratch cache when
+  // available, avoiding a redundant dense exp(tA^T) evaluation. Otherwise fall
+  // back to matrix_exp_eval(tA^T) so overflow or underflow in E = Ybar B^T
+  // never contaminates Bbar.
   if (b_adj) {
-    MapM tAt(arena->alloc<double>(n2), n, n);
-    tAt.noalias() = tA.transpose();
-    MapM exp_tAt(arena->alloc<double>(n2), n, n);
-    matrix_exp_eval(arena, CMapM(tAt.data(), n, n), exp_tAt);
     MapM b_tmp(arena->alloc<double>(nc), n, cols);
-    eigen_dgemm_into(b_tmp.data(), n, cols, n, exp_tAt.data(), n, false,
-                     Y_adj.data(), n, false, 1.0, 0.0);
+    if (ctx.scratch != nullptr && n <= kExpMulPadeMax &&
+        ctx.scratch[0] == 1.0) {
+      eigen_dgemm_into(b_tmp.data(), n, cols, n, ctx.scratch + 1, n, true,
+                       Y_adj.data(), n, false, 1.0, 0.0);
+    } else {
+      MapM tAt(arena->alloc<double>(n2), n, n);
+      tAt.noalias() = tA.transpose();
+      MapM exp_tAt(arena->alloc<double>(n2), n, n);
+      matrix_exp_eval(arena, CMapM(tAt.data(), n, n), exp_tAt);
+      eigen_dgemm_into(b_tmp.data(), n, cols, n, exp_tAt.data(), n, false,
+                       Y_adj.data(), n, false, 1.0, 0.0);
+    }
     libdbl::adj_mat(ctx, b_slot, n, cols) += b_tmp;
   }
   if ((!a_adj && !t_adj) || cols == 0) return;
@@ -138,6 +163,7 @@ inline bool exp_norm_safe(const CMapM& m) {
 void matrix_exp_multiply_fwd(KernelCtx& ctx) {
   const int* d = ctx.idata;
   const int64_t n = d[0], cols = d[3];
+  reset_exp_mul_scratch(ctx, n);
   if (n > 0 && d[0] == d[1] && d[2] == n && cols > 0) {
     const CMapM A(ctx.in[0].data, n, n);
     // Stan Math's matrix_exp_action_handler::set_approx_order converts NaN or
@@ -147,17 +173,24 @@ void matrix_exp_multiply_fwd(KernelCtx& ctx) {
                   std::numeric_limits<double>::quiet_NaN());
       return;
     }
-    if (n <= 16 && exp_norm_safe(A)) {
+    if (n <= kExpMulPadeMax && exp_norm_safe(A)) {
       ScratchMark scratch(ctx_scratch(ctx));
       ScratchArena* arena = scratch.arena();
       const CMapM B(ctx.in[1].data, n, cols);
-      MapM expA(arena->alloc<double>(static_cast<size_t>(n * n)), n, n);
+      const bool save_exp = ctx.scratch != nullptr && !values_only(ctx);
+      double* exp_buf = save_exp
+                            ? (ctx.scratch + 1)
+                            : arena->alloc<double>(static_cast<size_t>(n * n));
+      MapM expA(exp_buf, n, n);
       matrix_exp_eval(arena, A, expA);
       if (expA.allFinite()) {
         MapM out(ctx.out.data, n, cols);
         eigen_dgemm_into(ctx.out.data, n, cols, n, expA.data(), n, false,
                          B.data(), n, false, 1.0, 0.0);
-        if (out.allFinite()) return;
+        if (out.allFinite()) {
+          if (save_exp) ctx.scratch[0] = 1.0;
+          return;
+        }
       }
     }
   }
@@ -174,6 +207,7 @@ void scale_matrix_exp_multiply_fwd(KernelCtx& ctx) {
   const int* d = ctx.idata;
   const double t = ctx.in[0].data[0];
   const int64_t n = d[0], cols = d[3];
+  reset_exp_mul_scratch(ctx, n);
   if (n > 0 && d[0] == d[1] && d[2] == n && cols > 0) {
     const CMapM A(ctx.in[1].data, n, n);
     // Keep t == 0 and infinite scalar t delegating to Stan Math (both bypass
@@ -184,7 +218,7 @@ void scale_matrix_exp_multiply_fwd(KernelCtx& ctx) {
                   std::numeric_limits<double>::quiet_NaN());
       return;
     }
-    if (std::isfinite(t) && n <= 16) {
+    if (std::isfinite(t) && n <= kExpMulPadeMax) {
       ScratchMark scratch(ctx_scratch(ctx));
       ScratchArena* arena = scratch.arena();
       const size_t n2 = static_cast<size_t>(n * n);
@@ -192,13 +226,19 @@ void scale_matrix_exp_multiply_fwd(KernelCtx& ctx) {
       tA.noalias() = t * A;
       const CMapM tA_c(tA.data(), n, n);
       if (exp_norm_safe(tA_c)) {
-        MapM exptA(arena->alloc<double>(n2), n, n);
+        const bool save_exp = ctx.scratch != nullptr && !values_only(ctx);
+        double* exp_buf =
+            save_exp ? (ctx.scratch + 1) : arena->alloc<double>(n2);
+        MapM exptA(exp_buf, n, n);
         matrix_exp_eval(arena, tA_c, exptA);
         if (exptA.allFinite()) {
           MapM out(ctx.out.data, n, cols);
           eigen_dgemm_into(ctx.out.data, n, cols, n, exptA.data(), n, false,
                            ctx.in[2].data, n, false, 1.0, 0.0);
-          if (out.allFinite()) return;
+          if (out.allFinite()) {
+            if (save_exp) ctx.scratch[0] = 1.0;
+            return;
+          }
         }
       }
     }
@@ -215,12 +255,12 @@ void scale_matrix_exp_multiply_bwd(KernelCtx& ctx) {
 }  // namespace
 
 void register_library_matrix_exp_kernels() {
-  register_kernel(
-      OP_MATRIX_EXP_MULTIPLY,
-      Kernel{matrix_exp_multiply_fwd, matrix_exp_multiply_bwd, nullptr});
+  register_kernel(OP_MATRIX_EXP_MULTIPLY,
+                  Kernel{matrix_exp_multiply_fwd, matrix_exp_multiply_bwd,
+                         exp_mul_scratch});
   register_kernel(OP_SCALE_MATRIX_EXP_MULTIPLY,
                   Kernel{scale_matrix_exp_multiply_fwd,
-                         scale_matrix_exp_multiply_bwd, nullptr});
+                         scale_matrix_exp_multiply_bwd, exp_mul_scratch});
 }
 
 }  // namespace stanli

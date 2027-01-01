@@ -26,9 +26,29 @@ matrix gp_periodic_cov(array[] real x, real sigma, real l, real p) {
     }
     return cov;
   }
-  matrix[n, n] cov =
-      sigma_sq * exp(square(sin(pi_div_p * dist)) * neg_two_inv_l_sq);
-  for (i in 1:n) cov[i, i] = sigma_sq;
+  int m = (n * (n - 1)) %/% 2;
+  vector[m] d_tri;
+  int idx = 1;
+  for (j in 1:(n - 1)) {
+    for (i in (j + 1):n) {
+      d_tri[idx] = dist[i, j];
+      idx += 1;
+    }
+  }
+  vector[m] k_tri =
+      sigma_sq * exp(square(sin(pi_div_p * d_tri)) * neg_two_inv_l_sq);
+  matrix[n, n] cov;
+  idx = 1;
+  for (j in 1:(n - 1)) {
+    cov[j, j] = sigma_sq;
+    for (i in (j + 1):n) {
+      real kij = k_tri[idx];
+      cov[i, j] = kij;
+      cov[j, i] = kij;
+      idx += 1;
+    }
+  }
+  cov[n, n] = sigma_sq;
   return cov;
 }
 
@@ -57,9 +77,29 @@ matrix gp_periodic_cov(array[] vector x, real sigma, real l, real p) {
     return cov;
   }
   matrix[n, n] dist = sqrt(gp_sq_dist_vec_self(x));
-  matrix[n, n] cov =
-      sigma_sq * exp(square(sin(pi_div_p * dist)) * neg_two_inv_l_sq);
-  for (i in 1:n) cov[i, i] = sigma_sq;
+  int m = (n * (n - 1)) %/% 2;
+  vector[m] d_tri;
+  int idx = 1;
+  for (j in 1:(n - 1)) {
+    for (i in (j + 1):n) {
+      d_tri[idx] = dist[i, j];
+      idx += 1;
+    }
+  }
+  vector[m] k_tri =
+      sigma_sq * exp(square(sin(pi_div_p * d_tri)) * neg_two_inv_l_sq);
+  matrix[n, n] cov;
+  idx = 1;
+  for (j in 1:(n - 1)) {
+    cov[j, j] = sigma_sq;
+    for (i in (j + 1):n) {
+      real kij = k_tri[idx];
+      cov[i, j] = kij;
+      cov[j, i] = kij;
+      idx += 1;
+    }
+  }
+  cov[n, n] = sigma_sq;
   return cov;
 }
 

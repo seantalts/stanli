@@ -218,11 +218,15 @@ static void gp_per_dimension(int n, int d, int active, stanli::GpCov family,
       for (int q = 0; q < d; ++q)
         check(xadj[i * d + q], 0.125 + points[i][q].adj(),
               ("ARD point" + context).c_str());
+  // Fixed-location ARD uses the vectorized analytic pullback (same summation
+  // tolerance as isotropic GP); active-x calls still replay Stan Math verbatim.
+  const bool exact_ard = (active & 1) != 0;
   if (active & 2)
-    check(sadj, 0.125 + a.adj(), ("ARD sigma" + context).c_str(), true);
+    check(sadj, 0.125 + a.adj(), ("ARD sigma" + context).c_str(), exact_ard);
   if (active & 4)
     for (int q = 0; q < d; ++q)
-      check(radj[q], 0.125 + r[q].adj(), ("ARD rho" + context).c_str(), true);
+      check(radj[q], 0.125 + r[q].adj(), ("ARD rho" + context).c_str(),
+            exact_ard);
   if (diagonal_update && (active & 8))
     check(jadj, 0.125 + j.adj(), ("ARD jitter" + context).c_str(), true);
 }
@@ -2512,11 +2516,12 @@ static void test_midsize_linalg_parity() {
       check(adj[i], Av.data()[i].adj(), "mid chol bwd");
   }
 
-  // matrix_exp_multiply & scale_matrix_exp_multiply for n = 2, 4, 8, 12, 16.
-  for (int n : {2, 4, 8, 12, 16}) {
-    const int cols = (n <= 4) ? 2 : 3;
+  // matrix_exp_multiply & scale_matrix_exp_multiply for n = 2..32 with scratch
+  // cache populated (matching StanLIR forward->backward contract).
+  for (int n : {2, 4, 8, 12, 16, 20, 24, 32}) {
+    const int cols = (n <= 4) ? 2 : (n >= 20 ? 1 : 3);
     Mat A(n, n), B(n, cols), G(n, cols);
-    for (int i = 0; i < n * n; ++i) A.data()[i] = 0.25 * nd(rng);
+    for (int i = 0; i < n * n; ++i) A.data()[i] = 0.20 * nd(rng);
     for (int i = 0; i < n * cols; ++i) {
       B.data()[i] = nd(rng);
       G.data()[i] = nd(rng);
@@ -2526,6 +2531,17 @@ static void test_midsize_linalg_parity() {
         b_adj((size_t)(n * cols), 0.0);
     double t_adj = 0.0;
     int dims[] = {n, n, n, cols};
+    KernelShape kshape;
+    kshape.n_in = 2;
+    kshape.in_len[0] = n * n;
+    kshape.in_len[1] = n * cols;
+    kshape.out_len = n * cols;
+    kshape.idata = dims;
+    kshape.n_idata = 4;
+    std::vector<double> expm_scratch((size_t)std::max<int64_t>(
+        0, expm_k.scratch_size ? expm_k.scratch_size(kshape) : 0));
+    std::vector<double> sexpm_scratch((size_t)std::max<int64_t>(
+        0, sexpm_k.scratch_size ? sexpm_k.scratch_size(kshape) : 0));
 
     // Unscaled matrix_exp_multiply
     {
@@ -2534,6 +2550,7 @@ static void test_midsize_linalg_parity() {
       ctx.idata = dims;
       ctx.n_idata = 4;
       ctx.eval_state = &es;
+      ctx.scratch = expm_scratch.empty() ? nullptr : expm_scratch.data();
       ctx.in[0] = {A.data(), n * n};
       ctx.in[1] = {B.data(), n * cols};
       ctx.in_adj[0] = {a_adj.data(), n * n};
@@ -2541,6 +2558,8 @@ static void test_midsize_linalg_parity() {
       ctx.out = {out.data(), n * cols};
       ctx.out_adj_vec = {G.data(), n * cols};
       expm_k.forward(ctx);
+      expect_true("mid expm scratch valid",
+                  !expm_scratch.empty() && expm_scratch[0] == 1.0);
       expm_k.backward(ctx);
       const Mat ref = stan::math::matrix_exp_multiply(A, B);
       for (int i = 0; i < n * cols; ++i)
@@ -2568,6 +2587,7 @@ static void test_midsize_linalg_parity() {
       ctx.idata = dims;
       ctx.n_idata = 4;
       ctx.eval_state = &es;
+      ctx.scratch = sexpm_scratch.empty() ? nullptr : sexpm_scratch.data();
       ctx.in[0] = {const_cast<double*>(&t), 1};
       ctx.in[1] = {A.data(), n * n};
       ctx.in[2] = {B.data(), n * cols};
@@ -2577,6 +2597,8 @@ static void test_midsize_linalg_parity() {
       ctx.out = {out.data(), n * cols};
       ctx.out_adj_vec = {G.data(), n * cols};
       sexpm_k.forward(ctx);
+      expect_true("mid sexpm scratch valid",
+                  !sexpm_scratch.empty() && sexpm_scratch[0] == 1.0);
       sexpm_k.backward(ctx);
       const Mat ref = stan::math::scale_matrix_exp_multiply(t, A, B);
       for (int i = 0; i < n * cols; ++i)
@@ -3405,6 +3427,138 @@ int main(int argc, char** argv) {
         Eigen::Map<const Mat>(a, 2, 2), Eigen::Map<const Mat>(b, 2, 1))(0, 0);
     expect_true("quad_form matrix (B'*A)*B finite", std::isfinite(out[0]));
     check(out[0], want, "quad_form matrix (B'*A)*B association", true);
+  }
+
+  // Vectorized ARD GP pullback parity across all 4 families, shapes, jitter,
+  // duplicate points, and non-finite adjoint fallback.
+  {
+    using namespace stanli;
+    const Kernel& gp_k = *find_kernel(OP_GP_COV);
+    std::mt19937_64 rng(20270101);
+    std::normal_distribution<double> nd(0.0, 1.0);
+    ScratchArena arena;
+    EvalState es;
+    es.work = &arena;
+    for (GpCov fam : {kGpExpQuad, kGpExponential, kGpMatern32, kGpMatern52}) {
+      for (int d : {1, 4, 8}) {
+        for (int n : {1, 2, 16, 40}) {
+          for (bool has_jitter : {false, true}) {
+            std::vector<double> x((size_t)(n * d));
+            for (double& v : x) v = nd(rng);
+            if (n >= 4) {
+              // Force an exact zero-distance off-diagonal pair.
+              for (int k = 0; k < d; ++k) x[(size_t)(2 * d + k)] = x[(size_t)k];
+            }
+            const double sigma = 1.3;
+            const double jitter = 0.05;
+            std::vector<double> rho((size_t)d);
+            for (int k = 0; k < d; ++k) rho[(size_t)k] = 0.6 + 0.25 * k;
+            std::vector<double> out((size_t)(n * n)), seed((size_t)(n * n));
+            for (double& v : seed) v = nd(rng);
+            double sigma_adj = 0.0, jitter_adj = 0.0;
+            std::vector<double> rho_adj((size_t)d, 0.0);
+            int dims[] = {n, d};
+            KernelCtx ctx;
+            ctx.n_in = has_jitter ? 4 : 3;
+            ctx.idata = dims;
+            ctx.n_idata = 2;
+            ctx.variant = GpCovMode{fam, true, false}.byte();
+            ctx.eval_state = &es;
+            ctx.in[0] = {x.data(), n * d};
+            ctx.in[1] = {const_cast<double*>(&sigma), 1};
+            ctx.in[2] = {rho.data(), d};
+            ctx.in_adj[0] = {nullptr, n * d};
+            ctx.in_adj[1] = {&sigma_adj, 1};
+            ctx.in_adj[2] = {rho_adj.data(), d};
+            if (has_jitter) {
+              ctx.in[3] = {const_cast<double*>(&jitter), 1};
+              ctx.in_adj[3] = {&jitter_adj, 1};
+            }
+            ctx.out = {out.data(), n * n};
+            ctx.out_adj_vec = {seed.data(), n * n};
+            gp_k.forward(ctx);
+            gp_k.backward(ctx);
+
+            stan::math::nested_rev_autodiff scope;
+            std::vector<Eigen::VectorXd> xv((size_t)n);
+            for (int i = 0; i < n; ++i) {
+              xv[(size_t)i].resize(d);
+              for (int k = 0; k < d; ++k)
+                xv[(size_t)i][k] = x[(size_t)(i * d + k)];
+            }
+            Var sv = sigma, jv = jitter;
+            std::vector<Var> rv((size_t)d);
+            for (int k = 0; k < d; ++k) rv[(size_t)k] = rho[(size_t)k];
+            Eigen::Matrix<Var, -1, -1> K;
+            if (fam == kGpExpQuad)
+              K = stan::math::gp_exp_quad_cov(xv, sv, rv);
+            else if (fam == kGpExponential)
+              K = stan::math::gp_exponential_cov(xv, sv, rv);
+            else if (fam == kGpMatern32)
+              K = stan::math::gp_matern32_cov(xv, sv, rv);
+            else
+              K = stan::math::gp_matern52_cov(xv, sv, rv);
+            if (has_jitter)
+              for (int i = 0; i < n; ++i) K(i, i) += jv;
+            Var obj = stan::math::sum(stan::math::elt_multiply(
+                K, Eigen::Map<Mat>(seed.data(), n, n)));
+            stan::math::grad(obj.vi_);
+            check(sigma_adj, sv.adj(), "ard gp sigma adj");
+            for (int k = 0; k < d; ++k)
+              check(rho_adj[(size_t)k], rv[(size_t)k].adj(), "ard gp rho adj");
+            if (has_jitter) check(jitter_adj, jv.adj(), "ard gp jitter adj");
+          }
+        }
+      }
+    }
+    // 20-state birth-death CTMC at dt=16 (||dt*Q||_1 ~ 304) stays accurate
+    // against matrix_exp(dt * Q) * p0.
+    {
+      const int n = 20;
+      const double dt = 16.0;
+      const double lam = 1.6, mu_d = 0.25, sat = 0.08;
+      Mat Q = Mat::Zero(n, n);
+      for (int i = 0; i < n; ++i) {
+        if (i + 1 < n) {
+          const double b = lam / (1.0 + sat * i);
+          Q(i + 1, i) = b;
+          Q(i, i) -= b;
+        }
+        if (i > 0) {
+          const double d = mu_d * i;
+          Q(i - 1, i) = d;
+          Q(i, i) -= d;
+        }
+      }
+      Mat p0 = Mat::Zero(n, 1);
+      p0(0, 0) = 1.0;
+      std::vector<double> out((size_t)n);
+      int dims[] = {n, n, n, 1};
+      KernelShape kshape;
+      kshape.n_in = 3;
+      kshape.in_len[0] = 1;
+      kshape.in_len[1] = n * n;
+      kshape.in_len[2] = n;
+      kshape.out_len = n;
+      kshape.idata = dims;
+      kshape.n_idata = 4;
+      const Kernel& sexpm_k = *find_kernel(OP_SCALE_MATRIX_EXP_MULTIPLY);
+      std::vector<double> sc((size_t)sexpm_k.scratch_size(kshape));
+      KernelCtx ctx;
+      ctx.n_in = 3;
+      ctx.idata = dims;
+      ctx.n_idata = 4;
+      ctx.eval_state = &es;
+      ctx.scratch = sc.data();
+      ctx.in[0] = {const_cast<double*>(&dt), 1};
+      ctx.in[1] = {Q.data(), n * n};
+      ctx.in[2] = {p0.data(), n};
+      ctx.out = {out.data(), n};
+      sexpm_k.forward(ctx);
+      const Mat ref = stan::math::matrix_exp(dt * Q) * p0;
+      for (int i = 0; i < n; ++i)
+        check(out[(size_t)i], ref(i, 0), "ctmc dt=16 vs matrix_exp");
+    }
   }
 
   test_add_diag_scalar_reverse_order();
