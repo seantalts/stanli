@@ -281,6 +281,8 @@ class Emitter {
                : nullptr;
   }
   BlockPlanCache block_plans_;
+  // Cumulative stack bytes reserved by this function's block-loop tile banks.
+  int64_t stack_bank_used_ = 0;
   // AdjRead(v) -> y elided when every use of y in fn_ is a contiguous run of
   // non-overlapping AdjAccum::{Slice,Whole,Assign} ops reading y directly
   // after the AdjRead, before any write to v's cell.

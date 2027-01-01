@@ -56,9 +56,13 @@ extern "C" void h_bump_block_count(uint64_t* p) noexcept {
 
 namespace {
 constexpr int64_t kTileBytes = blk::kTile * 8;
-// Banks up to this size live on the machine stack; larger ones in a
-// per-frame heap buffer (h_block_bank).
+// Banks up to kStackBankBytes live on the machine stack, capped per function
+// at kMaxFnStackBankBytes because each Alloca reserves a permanent frame slot;
+// models with hundreds of block loops would otherwise overflow Windows' 1 MiB
+// default thread stack. Larger or excess banks use the per-frame heap buffer
+// (h_block_bank).
 constexpr int64_t kStackBankBytes = 32 * 1024;
+constexpr int64_t kMaxFnStackBankBytes = 128 * 1024;
 constexpr double kInf = std::numeric_limits<double>::infinity();
 
 // Compact flat map for tiny key sets (e.g. vconst with 4 keys, per-run PtrKey).
@@ -3273,9 +3277,12 @@ struct BlockGen {
       b().store(xv, base, (int32_t)(l * 8), bank_tag);
   }
   void emit_setup(int64_t bank_bytes) {
-    if (bank_bytes <= kStackBankBytes) {
+    const int64_t aligned = (bank_bytes + 15) & ~int64_t{15};
+    if (bank_bytes <= kStackBankBytes &&
+        e.stack_bank_used_ <= kMaxFnStackBankBytes - aligned) {
       bank = b().alloca_((uint32_t)bank_bytes, 16);
       bank_tag = mj::MemTag{kAliasBlockBank, false, false};
+      e.stack_bank_used_ += aligned;
     } else {
       bank_tag = mj::MemTag{};
       bank = b().call((const void*)&h_block_bank, mj::sig_of(&h_block_bank),

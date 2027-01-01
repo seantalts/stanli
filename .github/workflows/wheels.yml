@@ -2803,7 +2803,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [core-cpp, core-models, signatures]
+        shard: [core-cpp, core-models, stanc3-good-even, stanc3-good-odd, signatures]
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -2863,13 +2863,23 @@ jobs:
         run: |
           static_re='^(test_ci_policy|test_review_surface|test_python_abi|test_std_normal_lcdf_gen|test_stanc3_good_harness|test_signature_manifests|test_update_stanc3|test_dev_setup|test_windows_exports|test_isa_baseline|test_prune_caches|test_ccache_delta|test_signature_seed|test_hillclimb)'
           models_re='^(test_blas_chains|test_blas_determinism|test_stdlib_density|test_stdlib_matrix|test_novar_p2_matrix|test_novar_p3|test_write_array|test_cross_path|test_lower|test_verify_refs|test_wa_parallel|test_mir_decode|test_laplace|test_density_signature_model_generation|test_cmdstan_replay|test_corpus_sampling|test_function_models|test_stanli_cli|test_stanc3_good_|test_stan_source|lit_)'
+          stanc3_good_re='^test_stanc3_good_'
+          stanc3_good_odd_re='^test_stanc3_good_[0-9]*[13579]$'
           if [ "${{ matrix.shard }}" = signatures ]; then
             ctest --test-dir build-asan --timeout 900 --parallel "$(nproc)" \
               --output-on-failure --no-tests=error -L '^signature_refs$'
+          elif [ "${{ matrix.shard }}" = stanc3-good-even ]; then
+            ctest --test-dir build-asan --timeout 1200 --parallel "$(nproc)" \
+              --output-on-failure --no-tests=error -LE '^signature_refs$' \
+              -R "$stanc3_good_re" -E "${stanc3_good_odd_re}|${static_re}"
+          elif [ "${{ matrix.shard }}" = stanc3-good-odd ]; then
+            ctest --test-dir build-asan --timeout 1200 --parallel "$(nproc)" \
+              --output-on-failure --no-tests=error -LE '^signature_refs$' \
+              -R "$stanc3_good_odd_re" -E "$static_re"
           elif [ "${{ matrix.shard }}" = core-models ]; then
             ctest --test-dir build-asan --timeout 1200 --parallel "$(nproc)" \
               --output-on-failure --no-tests=error -LE '^signature_refs$' \
-              -R "$models_re" -E "$static_re"
+              -R "$models_re" -E "${static_re}|${stanc3_good_re}"
           else
             ctest --test-dir build-asan --timeout 900 --parallel "$(nproc)" \
               --output-on-failure --no-tests=error -LE '^signature_refs$' \
@@ -3866,6 +3876,8 @@ jobs:
                   "win_amd64",
                   "ctest under AddressSanitizer and UBSan signed overflow (core-cpp)",
                   "ctest under AddressSanitizer and UBSan signed overflow (core-models)",
+                  "ctest under AddressSanitizer and UBSan signed overflow (stanc3-good-even)",
+                  "ctest under AddressSanitizer and UBSan signed overflow (stanc3-good-odd)",
                   "ctest under AddressSanitizer and UBSan signed overflow (signatures)",
                   "threaded tests under ThreadSanitizer",
                   "runtime without stdio",

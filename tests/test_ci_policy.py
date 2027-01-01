@@ -1751,6 +1751,8 @@ class ReleasePromotionTest(unittest.TestCase):
         "win_amd64",
         "ctest under AddressSanitizer and UBSan signed overflow (core-cpp)",
         "ctest under AddressSanitizer and UBSan signed overflow (core-models)",
+        "ctest under AddressSanitizer and UBSan signed overflow (stanc3-good-even)",
+        "ctest under AddressSanitizer and UBSan signed overflow (stanc3-good-odd)",
         "ctest under AddressSanitizer and UBSan signed overflow (signatures)",
         "threaded tests under ThreadSanitizer",
         "runtime without stdio",
