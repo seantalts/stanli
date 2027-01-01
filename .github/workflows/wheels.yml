@@ -237,6 +237,7 @@ jobs:
           node-version: '24'
       - run: python3 -m pip install --disable-pip-version-check 'readme_renderer[md]' PyYAML mpmath==1.3.0
       - run: python3 tools/gen_docs.py --check
+      - run: python3 tools/stdlib_emit/gen_glm_stdlib.py --check
       - name: Check the Human Review Surface manifest and generated files
         run: |
           python3 tools/check_review_surface.py --check

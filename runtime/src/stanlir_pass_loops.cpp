@@ -5322,9 +5322,9 @@ bool unswitch_cost_eligible(const UnswitchCost& cost,
   if (cost.net_growth_bytes > max_bytes) return false;
   if (cost.net_growth_bytes > byte_budget) return false;
   if (cost.est_cloned_ops > clone_budget) return false;
-  if (cost.folds_nontrivial_if) return true;
-  // Select-only unswitching requires both minimum savings and a duplication
-  // ratio guard (preventing bloated clones for tiny saved work).
+  if (cost.is_trivial_peel) return true;
+  // Require minimum savings before duplicating a loop body for non-peel If or
+  // Select-only splits (preventing bloated clones for tiny saved work).
   const bool min_saved =
       cost.max_saved_heavy >= 1 ||
       cost.max_saved_ops >= kLoopCost.unswitch_min_saved_ops ||
@@ -5332,6 +5332,7 @@ bool unswitch_cost_eligible(const UnswitchCost& cost,
        cost.max_saved_ops * 100 >=
            cost.body_nonconst_ops * kLoopCost.unswitch_min_saved_pct);
   if (!min_saved) return false;
+  if (cost.folds_nontrivial_if) return true;
   if (cost.net_growth_bytes > 0 &&
       cost.max_saved_bytes * 100 <
           cost.net_growth_bytes * kLoopCost.unswitch_select_min_saved_ratio_pct)

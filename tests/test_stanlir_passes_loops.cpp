@@ -6565,6 +6565,39 @@ void test_unswitch_bounds() {
                  1e-12, true);
   }
 
+  // 6e. Non-peel If that saves only a few light ops inside a larger loop must
+  //     not duplicate the whole loop body (min_saved gate applies to non-peel
+  //     If as well as Select-only splits).
+  const Prog tiny_if_bloat = build([](Builder& b) {
+    const ValueId x = b.param(Type::scalar());
+    const ValueId flag = b.param(Type::scalar());
+    const ValueId c = b.cmp(CmpOp::Gt, flag, b.constant(0.0));
+    b.for_loop(i32(b, 0), i32(b, 4), {},
+               [&](ValueId i, const std::vector<ValueId>&) {
+                 ValueId acc = add(b, x, b.cast(CastOp::ToF64, i));
+                 for (int k = 0; k < 20; ++k) acc = add(b, acc, acc);
+                 b.if_else(
+                     c,
+                     [&] {
+                       b.target_add(add(b, acc, b.constant(1.0)));
+                       return std::vector<ValueId>{};
+                     },
+                     [&] {
+                       b.target_add(add(b, acc, b.constant(2.0)));
+                       return std::vector<ValueId>{};
+                     });
+                 return std::vector<ValueId>{};
+               });
+  });
+  {
+    Prog after = tiny_if_bloat;
+    PassOptions opt;
+    const int n = pass_unswitch_loops(after.m, after.fn, opt);
+    expect_count("non-peel tiny-savings If does not unswitch", n, 0);
+    expect_count("non-peel tiny-savings If keeps single For",
+                 count_kind(after, OpKind::For), 1);
+  }
+
   // 7. Nested For carries and external captures survive specialization intact.
   const Prog nested_carry = build([](Builder& b) {
     const ValueId x = b.param(Type::scalar());
