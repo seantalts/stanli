@@ -8,6 +8,7 @@
 // grad() with every output's adjoint set leaves are one reverse sweep of the
 // program seeded with those adjoints. test_novar_p3 checks the op against
 // Stan Math's own solver.
+#include "../runtime/kernels/solver_common.hpp"
 #include "callback_var_oracle.hpp"
 #include "env_helpers.hpp"
 #include "expect.hpp"
@@ -945,6 +946,94 @@ void check_direct_rk_fast_edges() {
   }
 }
 
+void check_fast_dense_linsol_edges() {
+  SUNContext ctx = nullptr;
+  expect_eq("fast_dense ctx", SUNContext_Create(nullptr, &ctx), 0);
+  auto same_bits_val = [](double a, double b) {
+    if (std::isnan(a) && std::isnan(b)) return true;
+    uint64_t ua = 0, ub = 0;
+    std::memcpy(&ua, &a, sizeof(double));
+    std::memcpy(&ub, &b, sizeof(double));
+    return ua == ub;
+  };
+  auto check_case = [&](const std::string& name,
+                        const std::vector<double>& col_major,
+                        const std::vector<double>& rhs, sunindextype n,
+                        bool in_place, bool exact_bits) {
+    SUNMatrix A_ref = SUNDenseMatrix(n, n, ctx);
+    SUNMatrix A_fast = SUNDenseMatrix(n, n, ctx);
+    std::memcpy(SM_DATA_D(A_ref), col_major.data(),
+                col_major.size() * sizeof(double));
+    std::memcpy(SM_DATA_D(A_fast), col_major.data(),
+                col_major.size() * sizeof(double));
+    N_Vector b_ref = N_VNew_Serial(n, ctx);
+    N_Vector x_ref = in_place ? b_ref : N_VNew_Serial(n, ctx);
+    N_Vector b_fast = N_VNew_Serial(n, ctx);
+    N_Vector x_fast = in_place ? b_fast : N_VNew_Serial(n, ctx);
+    std::memcpy(NV_DATA_S(b_ref), rhs.data(), rhs.size() * sizeof(double));
+    std::memcpy(NV_DATA_S(b_fast), rhs.data(), rhs.size() * sizeof(double));
+    SUNLinearSolver ls_ref = SUNLinSol_Dense(b_ref, A_ref, ctx);
+    SUNLinearSolver ls_fast =
+        stanli::make_fast_dense_linsol(b_fast, A_fast, ctx, n);
+    expect_eq(name + " setup ref", SUNLinSolSetup(ls_ref, A_ref),
+              SUNLS_SUCCESS);
+    expect_eq(name + " setup fast", SUNLinSolSetup(ls_fast, A_fast),
+              SUNLS_SUCCESS);
+    long int lr_ref = 0, li_ref = 0, lr_fast = 0, li_fast = 0;
+    expect_eq(name + " space ref", SUNLinSolSpace(ls_ref, &lr_ref, &li_ref),
+              SUNLS_SUCCESS);
+    expect_eq(name + " space fast", SUNLinSolSpace(ls_fast, &lr_fast, &li_fast),
+              SUNLS_SUCCESS);
+    expect_true(name + " space reports wrapper storage",
+                lr_fast > lr_ref && li_fast > li_ref);
+    expect_eq(name + " solve ref",
+              SUNLinSolSolve(ls_ref, A_ref, x_ref, b_ref, 0.0), SUNLS_SUCCESS);
+    expect_eq(name + " solve fast",
+              SUNLinSolSolve(ls_fast, A_fast, x_fast, b_fast, 0.0),
+              SUNLS_SUCCESS);
+    for (sunindextype i = 0; i < n; ++i) {
+      const double got = NV_Ith_S(x_fast, i);
+      const double want = NV_Ith_S(x_ref, i);
+      if (exact_bits) {
+        expect_true(name + " x[" + std::to_string(i) + "] matches GETRS bits",
+                    same_bits_val(got, want));
+      } else {
+        const double tol = 8.0 * std::numeric_limits<double>::epsilon() *
+                           std::max(1.0, std::abs(want));
+        expect_true(name + " x[" + std::to_string(i) + "] within 8 eps",
+                    std::abs(got - want) <= tol);
+      }
+    }
+    SUNLinSolFree(ls_fast);
+    SUNLinSolFree(ls_ref);
+    if (!in_place) {
+      N_VDestroy_Serial(x_fast);
+      N_VDestroy_Serial(x_ref);
+    }
+    N_VDestroy_Serial(b_fast);
+    N_VDestroy_Serial(b_ref);
+    SUNMatDestroy(A_fast);
+    SUNMatDestroy(A_ref);
+  };
+  const double dmax = std::numeric_limits<double>::max();
+  const double inf = std::numeric_limits<double>::infinity();
+  // Non-finite output from finite RHS: diag(1, 1, 0.5) * x = (1, 1, DBL_MAX).
+  const std::vector<double> diag_half{1, 0, 0, 0, 1, 0, 0, 0, 0.5};
+  check_case("diag_half_dblmax_oop", diag_half, {1.0, 1.0, dmax}, 3, false,
+             true);
+  check_case("diag_half_dblmax_ip", diag_half, {1.0, 1.0, dmax}, 3, true, true);
+  // Non-finite RHS: diag(1, 1, 1) * x = (1, 1, Inf).
+  const std::vector<double> eye3{1, 0, 0, 0, 1, 0, 0, 0, 1};
+  check_case("eye3_inf_oop", eye3, {1.0, 1.0, inf}, 3, false, true);
+  check_case("eye3_inf_ip", eye3, {1.0, 1.0, inf}, 3, true, true);
+  // Pivoted 3x3 matrix (b == x and b != x; reciprocal pivot allows few-ULP
+  // gap).
+  const std::vector<double> piv3{0, 2, 1, 3, -1, 4, 1, 2, -2};
+  check_case("piv3_oop", piv3, {1.0, -2.0, 3.0}, 3, false, false);
+  check_case("piv3_ip", piv3, {1.0, -2.0, 3.0}, 3, true, false);
+  SUNContext_Free(&ctx);
+}
+
 }  // namespace
 
 int main() {
@@ -966,5 +1055,6 @@ int main() {
   check_print_effect_parity(s);
   check_cvodes_empty_theta();
   check_direct_rk_fast_edges();
+  check_fast_dense_linsol_edges();
   return finish("test_ode_adjoint_direct");
 }

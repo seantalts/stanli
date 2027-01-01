@@ -469,17 +469,19 @@ class DirectRkDerivative {
           if (n_th) inputs[n_in++] = theta;
           if (L.n_xr) inputs[n_in++] = x_r;
           const size_t grad_len = 1 + n_y + n_th + static_cast<size_t>(L.n_xr);
-          if (workspace_.jac_seed.size() != n_y)
-            workspace_.jac_seed.assign(n_y, 0.0);
+          workspace_.jac_seed.assign(n_y, 0.0);
           if (workspace_.jac_grad.size() != grad_len)
             workspace_.jac_grad.resize(grad_len);
           bool all_ok = true;
           for (size_t r = 0; r < n_y; ++r) {
+            struct SeedGuard {
+              double& s;
+              ~SeedGuard() { s = 0.0; }
+            } seed_guard{workspace_.jac_seed[r]};
             workspace_.jac_seed[r] = 1.0;
             const bool ok = CallbackRunner::call_vjp_flat(
                 fast_cb_, inputs, workspace_.jac_seed.data(),
                 workspace_.jac_grad.data(), /*reuse_fwd=*/r > 0);
-            workspace_.jac_seed[r] = 0.0;
             if (!ok) {
               all_ok = false;
               break;

@@ -1027,6 +1027,54 @@ model {
             jit.grad[i] == interp.grad[i]);
     }
   }
+
+  // Throw-then-retry regression: if a callback throws mid-Jacobian, seed[r]
+  // must be reset so a subsequent same-sized solve on a reused runner is exact.
+  {
+    const CompiledModel cm = compile_source("ode_bdf_throw_retry", R"(
+functions {
+  vector rhs_throw(real t, vector y, real k1, real k2) {
+    if (k1 > 1.0 && t > 0.25) reject("boom");
+    vector[3] dydt;
+    real f = k1 * (1.0 + 0.1 * cos(t));
+    dydt[1] = -f * y[1];
+    dydt[2] = k2 * y[1] - 0.5 * y[2];
+    dydt[3] = 0.5 * y[2];
+    return dydt;
+  }
+}
+parameters {
+  real<lower=0.05, upper=3.0> k1;
+  real<lower=0.05, upper=3.0> k2;
+}
+model {
+  vector[3] y0 = [1.0, 0.2, 0.0]';
+  array[2] real ts = {0.5, 1.0};
+  array[2] vector[3] sol =
+      ode_bdf_tol(rhs_throw, y0, 0.0, ts, 1e-10, 1e-10, 10000, k1, k2);
+  target += sum(sol[2]);
+})");
+    const ir::StanLirProgram& prog = *cm.program.program;
+    const std::vector<double> bad{std::log(2.0), std::log(0.5)};
+    const std::vector<double> good{std::log(0.4), std::log(0.5)};
+    const Eval fresh = eval_interp(prog, good);
+    ir::InterpRunner reused(*prog.module, prog.ad, prog.plain_fn);
+    std::vector<double> g(good.size(), 0.0);
+    bool threw = false;
+    try {
+      (void)reused.gradient(bad.data(), 1.0, g.data());
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    expect_true("ode_bdf_throw_retry threw on bad point", threw);
+    g.assign(good.size(), 0.0);
+    const double lp = reused.gradient(good.data(), 1.0, g.data());
+    expect_true("ode_bdf_throw_retry retry lp == fresh", lp == fresh.lp);
+    for (size_t i = 0; i < good.size(); ++i)
+      expect_true(
+          "ode_bdf_throw_retry retry grad == fresh[" + std::to_string(i) + "]",
+          g[i] == fresh.grad[i]);
+  }
 }
 
 }  // namespace

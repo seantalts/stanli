@@ -578,16 +578,18 @@ class DirectAdjoint {
     if (L.n_theta) cols[2] = jac_Jth_.data();
     if (L.dyn_args.empty() && !fast_cb_.has_jac() && fast_cb_.has_vjp()) {
       const size_t grad_len = static_cast<size_t>(1 + S_ + L.n_theta + L.n_xr);
-      if (cb_.seed.size() != static_cast<size_t>(S_))
-        cb_.seed.assign(static_cast<size_t>(S_), 0.0);
+      cb_.seed.assign(static_cast<size_t>(S_), 0.0);
       if (cb_.grad.size() != grad_len) cb_.grad.resize(grad_len);
       bool all_ok = true;
       for (int64_t r = 0; r < S_; ++r) {
+        struct SeedGuard {
+          double& s;
+          ~SeedGuard() { s = 0.0; }
+        } seed_guard{cb_.seed[static_cast<size_t>(r)]};
         cb_.seed[static_cast<size_t>(r)] = 1.0;
         const bool ok = CallbackRunner::call_vjp_flat(
             fast_cb_, inputs, cb_.seed.data(), cb_.grad.data(),
             /*reuse_fwd=*/r > 0);
-        cb_.seed[static_cast<size_t>(r)] = 0.0;
         if (!ok) {
           all_ok = false;
           break;

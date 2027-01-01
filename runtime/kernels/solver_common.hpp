@@ -244,48 +244,18 @@ inline void use_fixed_dense_linsol(SUNLinearSolver ls, sunindextype n) {
 
 namespace solver_detail {
 
-// Contiguous column-major LU triangular solve matching SUNDlsMat_denseGETRS
-// with __restrict pointers and hoisted pivot/multiplier registers.
-inline int fast_dense_solve_contig(SUNLinearSolverContent_Dense inner,
-                                   SUNMatrix A, N_Vector x, N_Vector b) {
-  const size_t n = static_cast<size_t>(SM_ROWS_D(A));
-  const double* __restrict d = SM_DATA_D(A);
-  const sunindextype* __restrict p = inner->pivots;
-  const double* __restrict bv = NV_DATA_S(b);
-  double* __restrict xv = NV_DATA_S(x);
-  if (!d || !p || !bv || !xv) {
-    inner->last_flag = SUNLS_MEM_FAIL;
-    return SUNLS_MEM_FAIL;
-  }
-  if (xv != bv) std::memcpy(xv, bv, n * sizeof(double));
-  for (size_t k = 0; k < n; ++k) {
-    const size_t pk = static_cast<size_t>(p[k]);
-    if (pk != k) std::swap(xv[k], xv[pk]);
-  }
-  for (size_t k = 0; k + 1 < n; ++k) {
-    const double bk = xv[k];
-    if (bk != 0.0) {
-      const double* __restrict col_k = d + k * n;
-      for (size_t i = k + 1; i < n; ++i) xv[i] -= col_k[i] * bk;
-    }
-  }
-  for (size_t k = n - 1; k > 0; --k) {
-    const double* __restrict col_k = d + k * n;
-    const double bk = xv[k] / col_k[k];
-    xv[k] = bk;
-    if (bk != 0.0) {
-      for (size_t i = 0; i < k; ++i) xv[i] -= col_k[i] * bk;
-    }
-  }
-  xv[0] /= d[0];
-  inner->last_flag = SUNLS_SUCCESS;
-  return SUNLS_SUCCESS;
+inline bool fast_dense_all_finite(const double* v, size_t n) {
+  double sum = 0.0;
+  for (size_t i = 0; i < n; ++i) sum += v[i];
+  return std::isfinite(sum);
 }
 
 // ABI-clean wrapper around SUNLinSol_Dense for 3 <= n <= 64. On setup, keeps
 // SUNDIALS' exact LU factorization (GETRF) and precomputes reciprocal pivots
 // plus compact nonzero column lists for L and U so repeated sensitivity solves
-// avoid serial fdiv stalls and zero-entry multiply-adds.
+// avoid serial fdiv stalls and zero-entry multiply-adds. Any non-finite factor,
+// right-hand side, or intermediate result falls back directly to inner GETRS
+// so IEEE-754 NaN/Inf propagation matches SUNDIALS bit-for-bit.
 struct FastDenseContent {
   SUNLinearSolver inner = nullptr;
   size_t n = 0;
@@ -314,8 +284,21 @@ inline sunindextype fast_dense_lastflag(SUNLinearSolver S) {
   return SUNLinSolLastFlag(static_cast<FastDenseContent*>(S->content)->inner);
 }
 inline int fast_dense_space(SUNLinearSolver S, long int* lr, long int* li) {
-  return SUNLinSolSpace(static_cast<FastDenseContent*>(S->content)->inner, lr,
-                        li);
+  auto* fc = static_cast<FastDenseContent*>(S->content);
+  const int rc = SUNLinSolSpace(fc->inner, lr, li);
+  if (rc != SUNLS_SUCCESS) return rc;
+  const size_t extra_reals =
+      fc->inv_diag.capacity() + fc->l_val.capacity() + fc->u_val.capacity();
+  const size_t extra_int_bytes =
+      (fc->l_off.capacity() + fc->u_off.capacity()) * sizeof(size_t) +
+      (fc->l_row.capacity() + fc->u_row.capacity() + fc->perm_from.capacity() +
+       fc->perm_to.capacity()) *
+          sizeof(uint8_t);
+  const size_t extra_ints =
+      (extra_int_bytes + sizeof(sunindextype) - 1) / sizeof(sunindextype);
+  if (lr) *lr += static_cast<long int>(extra_reals);
+  if (li) *li += static_cast<long int>(extra_ints);
+  return rc;
 }
 inline int fast_dense_setup(SUNLinearSolver S, SUNMatrix A) {
   if (!S || !A) return SUNLS_MEM_NULL;
@@ -381,21 +364,22 @@ inline int fast_dense_setup(SUNLinearSolver S, SUNMatrix A) {
   return rc;
 }
 inline int fast_dense_solve(SUNLinearSolver S, SUNMatrix A, N_Vector x,
-                            N_Vector b, realtype) {
+                            N_Vector b, realtype tol) {
   if (!A || !S || !x || !b) return SUNLS_MEM_NULL;
   auto* fc = static_cast<FastDenseContent*>(S->content);
   auto* ic = static_cast<SUNLinearSolverContent_Dense>(fc->inner->content);
-  if (!fc->fast_ok) return fast_dense_solve_contig(ic, A, x, b);
+  if (!fc->fast_ok) return SUNLinSolSolve(fc->inner, A, x, b, tol);
   const size_t n = fc->n;
-  const double* __restrict bv = NV_DATA_S(b);
-  double* __restrict xv = NV_DATA_S(x);
+  const double* bv = NV_DATA_S(b);
+  double* xv = NV_DATA_S(x);
   if (!bv || !xv) {
     ic->last_flag = SUNLS_MEM_FAIL;
     return SUNLS_MEM_FAIL;
   }
-  double buf[64];
-  double* __restrict w = (n <= 64) ? buf : xv;
-  if (w != bv) std::memcpy(w, bv, n * sizeof(double));
+  if (!fast_dense_all_finite(bv, n))
+    return SUNLinSolSolve(fc->inner, A, x, b, tol);
+  double w[64];
+  std::memcpy(w, bv, n * sizeof(double));
   const size_t n_perm = fc->perm_from.size();
   const uint8_t* __restrict pf = fc->perm_from.data();
   const uint8_t* __restrict pt = fc->perm_to.data();
@@ -422,7 +406,9 @@ inline int fast_dense_solve(SUNLinearSolver S, SUNMatrix A, N_Vector x,
     for (size_t e = lo; e < hi; ++e) w[u_row[e]] -= u_val[e] * bk;
   }
   w[0] *= inv_d[0];
-  if (w != xv) std::memcpy(xv, w, n * sizeof(double));
+  if (!fast_dense_all_finite(w, n))
+    return SUNLinSolSolve(fc->inner, A, x, b, tol);
+  std::memcpy(xv, w, n * sizeof(double));
   ic->last_flag = SUNLS_SUCCESS;
   return SUNLS_SUCCESS;
 }
@@ -451,7 +437,13 @@ inline SUNLinearSolver make_fast_dense_linsol(N_Vector y, SUNMatrix A,
   if (n > 64) return inner;
   SUNLinearSolver wrapper = SUNLinSolNewEmpty(ctx);
   if (!wrapper) return inner;
-  auto* fc = new solver_detail::FastDenseContent();
+  solver_detail::FastDenseContent* fc = nullptr;
+  try {
+    fc = new solver_detail::FastDenseContent();
+  } catch (...) {
+    SUNLinSolFreeEmpty(wrapper);
+    return inner;
+  }
   fc->inner = inner;
   fc->n = static_cast<size_t>(n);
   wrapper->content = fc;
