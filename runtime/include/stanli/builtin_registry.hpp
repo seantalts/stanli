@@ -266,6 +266,9 @@ struct BuiltinSpec {
   bool solve_left = false;
   BuiltinSolveKind solve = BuiltinSolveKind::None;
   BuiltinOrdering ordering = BuiltinOrdering::None;
+  // True for stdlib-migrated builtins (lowered from runtime/stdlib/ MIR rather
+  // than a C++ kernel opcode; opcode stays OP_NONE_).
+  bool is_stdlib = false;
 };
 
 inline bool builtin_argument_is_integer(const BuiltinSpec& spec, size_t i) {

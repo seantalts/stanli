@@ -33,11 +33,52 @@ void require_arity(const Expr& e, size_t first, size_t second) {
               std::to_string(e.args.size()));
 }
 
-bool named(const Expr& e, std::initializer_list<const char*> names) {
-  for (const char* name : names)
-    if (e.name == name) return true;
-  return false;
-}
+struct ArityRule {
+  std::string_view name;
+  uint8_t min_arity;
+  uint8_t max_arity;  // 0xFF = unbounded variadic (at least min_arity)
+};
+
+constexpr uint8_t kVariadic = 0xFF;
+
+// Supplementary structural arities for functions handled outside the
+// FunctionSpec table (nullary constants, composites, higher-order calls,
+// and densities whose arity exceeds the fixed op limit).
+constexpr ArityRule kExtraArities[] = {
+    {"pi", 0, 0},
+    {"e", 0, 0},
+    {"sqrt2", 0, 0},
+    {"machine_precision", 0, 0},
+    {"negative_infinity", 0, 0},
+    {"positive_infinity", 0, 0},
+    {"not_a_number", 0, 0},
+    {"PPlus__", 1, 1},
+    {"plus", 1, 1},
+    {"prod", 1, 1},
+    {"categorical_rng", 1, 1},
+    {"tcrossprod", 1, 1},
+    {"min", 1, 2},
+    {"max", 1, 2},
+    {"Modulo__", 2, 2},
+    {"modulus", 2, 2},
+    {"diag_pre_multiply", 2, 2},
+    {"diag_post_multiply", 2, 2},
+    {"quad_form_diag", 2, 2},
+    {"multi_normal_rng", 2, 2},
+    {"log_mix", 2, 3},
+    {"zip_index", 3, 3},
+    {"fma", 3, 3},
+    {"gp_exp_quad_cov", 3, 4},
+    {"gp_matern32_cov", 3, 4},
+    {"gp_matern52_cov", 3, 4},
+    {"gp_exponential_cov", 3, 4},
+    {"gp_periodic_cov", 4, 5},
+    {"map_rect", 5, 5},
+    {"gaussian_dlm_obs_lpdf", 7, 7},
+    {"wiener_lpdf", 5, 9},
+    {"reduce_sum", 3, kVariadic},
+    {"reduce_sum_static", 3, kVariadic},
+};
 
 // Validate the arities that the lowering and interpreters use as structural
 // dispatch. Unknown functions are intentionally left to their normal
@@ -54,8 +95,8 @@ void validate_funapp_arity(const Expr& e) {
   // A registered name at another arity is not rejected here: some names have
   // legitimate arities outside the registry (one-argument log_sum_exp's
   // reduction, seven-argument wiener_lpdf's extension), so those fall
-  // through to the per-name rules below; a registered name matching no rule
-  // at all is rejected at the end of this function.
+  // through to the rules below; a registered name matching no rule at all is
+  // rejected at the end of this function.
   if (function_arity_registered(e.name, e.args.size())) return;
 
   if (e.fn_lib == Expr::Lib::Internal &&
@@ -64,83 +105,26 @@ void validate_funapp_arity(const Expr& e) {
     return;
   }
 
-  if (named(e, {"pi", "e", "sqrt2", "machine_precision", "negative_infinity",
-                "positive_infinity", "not_a_number"})) {
-    require_arity(e, 0);
+  for (const ArityRule& rule : kExtraArities) {
+    if (e.name != rule.name) continue;
+    if (rule.max_arity == kVariadic) {
+      if (e.args.size() < rule.min_arity)
+        malformed(e.name + " call: expected at least " +
+                  std::to_string(rule.min_arity) + " argument(s), got " +
+                  std::to_string(e.args.size()));
+    } else if (rule.min_arity == rule.max_arity) {
+      require_arity(e, rule.min_arity);
+    } else if (rule.max_arity == rule.min_arity + 1) {
+      require_arity(e, rule.min_arity, rule.max_arity);
+    } else if (e.args.size() < rule.min_arity ||
+               e.args.size() > rule.max_arity) {
+      malformed(e.name + " call: expected " + std::to_string(rule.min_arity) +
+                " to " + std::to_string(rule.max_arity) +
+                " argument(s), got " + std::to_string(e.args.size()));
+    }
     return;
   }
 
-  if (named(e, {"Modulo__", "modulus", "diag_pre_multiply",
-                "diag_post_multiply", "quad_form_diag"})) {
-    require_arity(e, 2);
-    return;
-  }
-  if (e.name == "zip_index") {
-    require_arity(e, 3);
-    return;
-  }
-  if (named(e, {"PPlus__", "plus", "prod", "categorical_rng", "tcrossprod"})) {
-    require_arity(e, 1);
-    return;
-  }
-  if (named(e, {"min", "max"})) {
-    require_arity(e, 1, 2);
-    return;
-  }
-  if (e.name == "fma") {
-    require_arity(e, 3);
-    return;
-  }
-  if (e.name == "log_mix") {
-    require_arity(e, 2, 3);
-    return;
-  }
-  if (named(e, {"gp_exp_quad_cov", "gp_matern32_cov", "gp_matern52_cov",
-                "gp_exponential_cov"})) {
-    require_arity(e, 3, 4);
-    return;
-  }
-  if (e.name == "gp_periodic_cov") {
-    require_arity(e, 4, 5);
-    return;
-  }
-  if (e.name == "map_rect") {
-    require_arity(e, 5);
-    return;
-  }
-  if (e.name == "reduce_sum" || e.name == "reduce_sum_static") {
-    // A partial-sum function, the sliced argument, and a grainsize, then any
-    // number of shared arguments.
-    if (e.args.size() < 3)
-      malformed("reduce_sum call: expected at least 3 arguments, got " +
-                std::to_string(e.args.size()));
-    return;
-  }
-  if (e.name == "algebra_solver") {
-    require_arity(e, 5, 8);
-    return;
-  }
-  if (named(e, {"multi_normal_rng"})) {
-    require_arity(e, 2);
-    return;
-  }
-
-  // Registered probability functions are validated through the registry
-  // above; gaussian_dlm_obs is the one density with a fixed arity that stays
-  // outside it (an op holds six inputs and it takes seven).
-  if (e.name == "gaussian_dlm_obs_lpdf") {
-    require_arity(e, 7);
-    return;
-  }
-
-  // The original four-parameter Wiener density, and the five- and
-  // seven-parameter forms, each with an optional precision argument.
-  if (e.name == "wiener_lpdf") {
-    if (e.args.size() < 5 || e.args.size() > 9)
-      malformed(e.name + " call: expected 5 to 9 argument(s), got " +
-                std::to_string(e.args.size()));
-    return;
-  }
   if (e.name == "wiener_lcdf_unnorm" || e.name == "wiener_lccdf_unnorm") {
     if (!wiener_form(e.name, e.args.size()))
       malformed(e.name + " call: expected 5, 6, 8 or 9 argument(s), got " +
@@ -154,26 +138,26 @@ void validate_funapp_arity(const Expr& e) {
     return;
   }
 
-  std::string ode_name = e.name;
-  bool ode_tolerance = false;
-  if (ode_name.size() > 4 &&
-      ode_name.compare(ode_name.size() - 4, 4, "_tol") == 0) {
-    ode_tolerance = true;
-    ode_name.erase(ode_name.size() - 4);
-  }
-  const bool modern_ode = ode_name == "ode_bdf" || ode_name == "ode_adams" ||
-                          ode_name == "ode_rk45" || ode_name == "ode_ckrk";
-  if (modern_ode) {
-    const size_t minimum = ode_tolerance ? 7 : 4;
-    if (e.args.size() < minimum)
-      malformed(e.name + " call: expected at least " + std::to_string(minimum) +
+  if (const auto alg = algebra_call(e.name)) {
+    if (alg->legacy) {
+      require_arity(e, 5, 8);
+    } else if (e.args.size() < alg->callback_args_begin) {
+      malformed(e.name + " call: expected at least " +
+                std::to_string(alg->callback_args_begin) +
                 " argument(s), got " + std::to_string(e.args.size()));
+    }
     return;
   }
-  if (e.name.rfind("integrate_ode_", 0) == 0) {
-    if (e.args.size() != 7 && e.args.size() != 10)
-      malformed(e.name + " call: expected 7 or 10 argument(s), got " +
-                std::to_string(e.args.size()));
+
+  if (const auto ode = ode_call(e.name)) {
+    if (ode->legacy) {
+      require_arity(e, 7, 10);
+    } else if (e.args.size() < ode->callback_args_begin) {
+      malformed(e.name + " call: expected at least " +
+                std::to_string(ode->callback_args_begin) +
+                " argument(s), got " + std::to_string(e.args.size()));
+    }
+    return;
   }
 
   // A registered name that matched neither a registry arity nor any per-name

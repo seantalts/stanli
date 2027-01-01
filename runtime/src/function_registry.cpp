@@ -128,6 +128,18 @@ constexpr BuiltinSpec matrix_builtin(BM op, uint16_t opcode, uint8_t arity) {
   return spec;
 }
 
+constexpr BuiltinSpec stdlib_matrix_builtin(uint8_t arity) {
+  BuiltinSpec spec = matrix_builtin(BM::None, OP_NONE_, arity);
+  spec.is_stdlib = true;
+  return spec;
+}
+
+constexpr DensitySpec stdlib_density_spec(int arity, int integer_args) {
+  DensitySpec spec{OP_NONE_, arity, integer_args};
+  spec.evaluation = DensityEvaluationPolicy::Stdlib;
+  return spec;
+}
+
 constexpr BuiltinSpec matrix_power_builtin() {
   BuiltinSpec spec = matrix_builtin(BM::MatrixPower, OP_MATRIX_POWER, 2);
   spec.arguments[1] = kInt;
@@ -458,10 +470,11 @@ constexpr BuiltinRow kBuiltinRowsBeforeRng[] = {
     FR_MAT("qr_thin_R", BM::QrThinR, OP_QR_THIN_R, 1),
     {"matrix_power", matrix_power_builtin()},
     {"quantile", quantile_builtin()},
-    // Stdlib-migrated matrix functions (no C++ kernel opcode; retained here for
-    // mir_reader arity validation and dump_function_specs signature coverage).
-    FR_MAT("trace_quad_form", BM::None, OP_COUNT_, 2),
-    FR_MAT("trace_gen_quad_form", BM::None, OP_COUNT_, 3),
+    // Stdlib-migrated matrix functions (lowered from runtime/stdlib/; no C++
+    // kernel opcode; retained here for mir_reader arity validation and
+    // dump_function_specs signature coverage).
+    {"trace_quad_form", stdlib_matrix_builtin(2)},
+    {"trace_gen_quad_form", stdlib_matrix_builtin(3)},
     FR_MAT("matrix_exp_multiply", BM::MatrixExpMultiply, OP_MATRIX_EXP_MULTIPLY,
            2),
     FR_MAT("scale_matrix_exp_multiply", BM::ScaleMatrixExpMultiply,
@@ -478,7 +491,7 @@ constexpr BuiltinRow kBuiltinRowsBeforeRng[] = {
     FR_MAT("hypergeometric_3F2", BM::Hypergeometric3F2, OP_HYPERGEOMETRIC_3F2,
            3),
     FR_MAT("log_mix", BM::LogMix, OP_LOG_MIX_VEC, 2),
-    FR_MAT("hmm_marginal", BM::None, OP_COUNT_, 3),
+    {"hmm_marginal", stdlib_matrix_builtin(3)},
     FR_MAT("hmm_hidden_state_prob", BM::HmmHiddenStateProb,
            OP_HMM_HIDDEN_STATE_PROB, 3),
     FR_MAT("hypergeometric_pFq", BM::HypergeometricPFq, OP_HYPERGEOMETRIC_PFQ,
@@ -667,28 +680,28 @@ constexpr DensityRow kDensityRows[] = {
     // Stdlib-migrated densities (inlined from runtime/stdlib/matrix/; no C++
     // kernel opcode; retained here for mir_reader arity validation and
     // dump_function_specs signature coverage).
-    {"poisson_binomial_lpmf", {OP_COUNT_, 2, 1}},
-    {"poisson_binomial_cdf", {OP_COUNT_, 2, 1}},
-    {"poisson_binomial_lcdf", {OP_COUNT_, 2, 1}},
-    {"poisson_binomial_lccdf", {OP_COUNT_, 2, 1}},
-    {"binomial_logit_glm_lpmf", {OP_COUNT_, 5, 2}},
-    {"neg_binomial_2_log_glm_lpmf", {OP_COUNT_, 5, 1}},
-    {"dirichlet_lpdf", {OP_COUNT_, 2, 0}},
-    {"multi_normal_prec_lpdf", {OP_COUNT_, 3, 0}},
-    {"lkj_corr_cholesky_lpdf", {OP_COUNT_, 2, 0}},
-    {"lkj_corr_lpdf", {OP_COUNT_, 2, 0}},
-    {"lkj_cov_lpdf", {OP_COUNT_, 4, 0}},
-    {"multi_gp_lpdf", {OP_COUNT_, 3, 0}},
-    {"multi_gp_cholesky_lpdf", {OP_COUNT_, 3, 0}},
-    {"multi_student_t_lpdf", {OP_COUNT_, 4, 0}},
-    {"multi_student_t_cholesky_lpdf", {OP_COUNT_, 4, 0}},
-    {"multinomial_lpmf", {OP_COUNT_, 2, 1}},
-    {"multinomial_logit_lpmf", {OP_COUNT_, 2, 1}},
-    {"dirichlet_multinomial_lpmf", {OP_COUNT_, 2, 1}},
-    {"wishart_lpdf", {OP_COUNT_, 3, 0}},
-    {"inv_wishart_lpdf", {OP_COUNT_, 3, 0}},
-    {"wishart_cholesky_lpdf", {OP_COUNT_, 3, 0}},
-    {"inv_wishart_cholesky_lpdf", {OP_COUNT_, 3, 0}},
+    {"poisson_binomial_lpmf", stdlib_density_spec(2, 1)},
+    {"poisson_binomial_cdf", stdlib_density_spec(2, 1)},
+    {"poisson_binomial_lcdf", stdlib_density_spec(2, 1)},
+    {"poisson_binomial_lccdf", stdlib_density_spec(2, 1)},
+    {"binomial_logit_glm_lpmf", stdlib_density_spec(5, 2)},
+    {"neg_binomial_2_log_glm_lpmf", stdlib_density_spec(5, 1)},
+    {"dirichlet_lpdf", stdlib_density_spec(2, 0)},
+    {"multi_normal_prec_lpdf", stdlib_density_spec(3, 0)},
+    {"lkj_corr_cholesky_lpdf", stdlib_density_spec(2, 0)},
+    {"lkj_corr_lpdf", stdlib_density_spec(2, 0)},
+    {"lkj_cov_lpdf", stdlib_density_spec(4, 0)},
+    {"multi_gp_lpdf", stdlib_density_spec(3, 0)},
+    {"multi_gp_cholesky_lpdf", stdlib_density_spec(3, 0)},
+    {"multi_student_t_lpdf", stdlib_density_spec(4, 0)},
+    {"multi_student_t_cholesky_lpdf", stdlib_density_spec(4, 0)},
+    {"multinomial_lpmf", stdlib_density_spec(2, 1)},
+    {"multinomial_logit_lpmf", stdlib_density_spec(2, 1)},
+    {"dirichlet_multinomial_lpmf", stdlib_density_spec(2, 1)},
+    {"wishart_lpdf", stdlib_density_spec(3, 0)},
+    {"inv_wishart_lpdf", stdlib_density_spec(3, 0)},
+    {"wishart_cholesky_lpdf", stdlib_density_spec(3, 0)},
+    {"inv_wishart_cholesky_lpdf", stdlib_density_spec(3, 0)},
 };
 
 #undef FR_AI
@@ -704,6 +717,20 @@ constexpr DensityRow kDensityRows[] = {
 FunctionFamily FunctionSpec::family() const {
   return std::holds_alternative<BuiltinSpec>(payload) ? FunctionFamily::Builtin
                                                       : FunctionFamily::Density;
+}
+
+FunctionImplKind FunctionSpec::impl_kind() const {
+  if (const BuiltinSpec* spec = builtin()) {
+    if (spec->is_stdlib) return FunctionImplKind::Stdlib;
+    return spec->opcode == OP_NONE_ ? FunctionImplKind::Composite
+                                    : FunctionImplKind::Kernel;
+  }
+  const DensitySpec* spec = density();
+  if (spec->evaluation == DensityEvaluationPolicy::AllInteger)
+    return FunctionImplKind::AllInteger;
+  if (spec->evaluation == DensityEvaluationPolicy::Stdlib)
+    return FunctionImplKind::Stdlib;
+  return FunctionImplKind::Kernel;
 }
 
 const BuiltinSpec* FunctionSpec::builtin() const {

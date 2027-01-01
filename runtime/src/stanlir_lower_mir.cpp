@@ -8655,6 +8655,8 @@ Val Lowerer::builtin_kernel(const Expr& e, const BuiltinSpec& spec,
 
 Val Lowerer::density(const Expr& e, const DensitySpec& spec) {
   if ((int)e.args.size() != spec.arity) refuse_cat(e.name, ": wrong arity");
+  if (spec.evaluation == DensityEvaluationPolicy::Stdlib)
+    refuse_cat(e.name, ": stdlib density has no direct kernel");
   // Fast zero-effect check: if any argument may contain a dynamic container,
   // evaluate all arguments left-to-right first so a kDyn Val never hits
   // static density_call_plan.

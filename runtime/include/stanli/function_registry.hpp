@@ -23,6 +23,16 @@ struct Expr;
 
 enum class FunctionFamily : uint8_t { Builtin, Density };
 
+// How a registered source signature is implemented at lowering time, kept
+// distinct from the signature itself so stdlib-migrated and composite entries
+// never overload OP_COUNT_ as a fake kernel opcode.
+enum class FunctionImplKind : uint8_t {
+  Kernel,
+  Stdlib,
+  Composite,
+  AllInteger,
+};
+
 struct FunctionSpec {
   std::string_view name;
   std::variant<BuiltinSpec, DensitySpec> payload;
@@ -33,6 +43,7 @@ struct FunctionSpec {
       : name(name), payload(std::move(density)) {}
 
   FunctionFamily family() const;
+  FunctionImplKind impl_kind() const;
   uint16_t opcode() const;
   size_t arity() const;
   FunctionArgumentKind result() const;
