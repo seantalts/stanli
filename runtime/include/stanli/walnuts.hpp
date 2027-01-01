@@ -20,22 +20,22 @@ namespace stanli {
 // funnel-like geometry tractable without cranking delta.
 struct WalnutsConfig {
   uint32_t seed = 0;
-  int chain_id = 1;
-  int warmup = 1000;
-  int samples = 1000;
+  int chain_id = defaults::kChainId;
+  int warmup = defaults::kWarmup;
+  int samples = defaults::kSamples;
   // Trajectory doublings cap, the analogue of NUTS max_depth.
-  int max_depth = 10;
+  int max_depth = defaults::kMaxDepth;
   // Within-trajectory step control: a macro step may be cut in half up
   // to this many times, and the joint density may drift at most
   // max_error nats across a macro step before halving kicks in.
-  int max_step_halvings = 5;
-  double max_error = 2.0;
+  int max_step_halvings = defaults::kWalnutsMaxStepHalvings;
+  double max_error = defaults::kWalnutsMaxError;
   // Initial macro step size; warmup's Adam optimizer adapts it.
-  double init_step_size = 1.0;
+  double init_step_size = defaults::kWalnutsInitStepSize;
   // Initialization on the unconstrained scale, same contract as
   // NutsConfig: uniform(-init_radius, init_radius) with finite lp and
   // gradient required, or an explicit point.
-  double init_radius = 2.0;
+  double init_radius = defaults::kInitRadius;
   const double* init = nullptr;
   // Optional cooperative interruption, matching NutsConfig: `stop` is read
   // across chains and `poll` is asked periodically; setting `stop` or
@@ -61,7 +61,7 @@ struct WalnutsConfig {
 // {rev_fail__, max_halvings__}, and split warmup/sampling wall times.
 struct WalnutsExtraStats {
   std::vector<double> inv_metric;
-  std::vector<std::array<double, 2>> extra_rows;
+  std::vector<WalnutsExtraRow> extra_rows;
   double warmup_seconds = 0.0;
   double sampling_seconds = 0.0;
 };

@@ -1,327 +1,98 @@
 #!/usr/bin/env python3
-"""Generate python/stanli/_abi.py, the ctypes view of stanli's C ABI.
+"""Generate stanli's cross-language C ABI bindings and layout tables.
 
-The Python package talks to libstanli through ctypes. Before this tool, each
-struct, callback type, constant and function prototype was copied by hand from
-the C headers, and a copy that drifted was a silent misread. This tool reads
-the headers and writes all of them into one module:
+Reads the public C ABI headers via tools/capi_parser.py and keeps every
+language binding synchronized with them:
 
-  * a ctypes.Structure for each C struct, field for field;
-  * a ctypes.CFUNCTYPE for each callback typedef;
-  * a constant for each enum member and each integer #define;
-  * PROTOTYPES, the restype and argtypes of each exported function, and
-    bind(lib), which sets them on a loaded library.
+  * python/stanli/_abi.py                (ctypes structs, callbacks, prototypes)
+  * runtime/src/capi_field_layouts.inc   (runtime offsetof/sizeof layout table)
+  * r/src/bridge_layouts.inc             (R bridge layout verification tables)
+  * js/worker.js                         (generated ABI meta block: field-layout
+                                          stride, sampler/Pathfinder constants,
+                                          and wasm32 struct field types)
+  * js/index.mjs                         (generated ABI meta block: constants)
 
 Run it after changing a header. With --check it changes nothing and exits 1
-when the module on disk differs from what the headers give.
-
-It reads only the subset of C that the ABI headers use, and it stops with an
-error on a declaration or a type that it does not recognise, rather than
-guessing a ctypes type for it.
+when any generated output on disk differs from what the headers give.
 """
 import argparse
 import difflib
+import json
 import pathlib
-import re
 import sys
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+_TOOLS_DIR = str(pathlib.Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+from capi_parser import (  # noqa: E402
+    AbiError,
+    HEADERS,
+    Header,
+    OPAQUE_CXX,
+    ROOT,
+    SCALARS,
+    c_int,
+    collect_struct_names,
+    ctype,
+    defines,
+    extern_c_block,
+    parse,
+    parse_enum,
+    parse_statement,
+    parse_struct,
+    split_decl,
+    split_params,
+    statements,
+    strip_comments,
+    wasm32_field_kind,
+)
+
 OUTPUT = "python/stanli/_abi.py"
-# Each header, and whether to read only its extern "C" block (function.hpp
-# is C++ beyond that block).
-HEADERS = [
-    ("runtime/include/stanli/capi.h", False),
-    ("runtime/include/stanli/function.hpp", True),
-    ("runtime/include/stanli/cli.h", False),
-]
+CAPI_LAYOUTS_OUTPUT = "runtime/src/capi_field_layouts.inc"
+R_LAYOUTS_OUTPUT = "r/src/bridge_layouts.inc"
+JS_WORKER_OUTPUT = "js/worker.js"
+JS_INDEX_OUTPUT = "js/index.mjs"
+OUTPUTS = (
+    OUTPUT,
+    CAPI_LAYOUTS_OUTPUT,
+    R_LAYOUTS_OUTPUT,
+    JS_WORKER_OUTPUT,
+    JS_INDEX_OUTPUT,
+)
 
-SCALARS = {
-    "char": "ctypes.c_char",
-    "int": "ctypes.c_int",
-    "int32_t": "ctypes.c_int32",
-    "int64_t": "ctypes.c_int64",
-    "uint32_t": "ctypes.c_uint32",
-    "size_t": "ctypes.c_size_t",
-    "double": "ctypes.c_double",
-}
-# Types that reach Python only behind a pointer, as an address.
-OPAQUE_CXX = {"stanli::DataMap"}
+# Structs verified unconditionally by r/src/bridge.c when loading an external
+# runtime, plus optional struct groups gated on optional entry points.
+R_REQUIRED_STRUCTS = (
+    "stanli_sample_opts",
+    "stanli_sample_report",
+    "stanli_metric_opts",
+    "stanli_run_callbacks",
+    "stanli_walnuts_opts",
+    "stanli_optimize_opts",
+    "stanli_fixed_param_opts",
+    "stanli_laplace_opts",
+    "stanli_pathfinder_opts",
+    "stanli_variational_opts",
+    "stanli_pathfinder_init_opts",
+    "stanli_model_opts",
+)
+R_WALNUTS_OUT_STRUCTS = ("stanli_walnuts_outputs",)
+R_WHITEN_STRUCTS = ("stanli_laplace_whiten_opts", "stanli_whitening_report")
 
+# Structs written or read directly by js/worker.js via structLayout().
+JS_WORKER_STRUCTS = (
+    "stanli_model_opts",
+    "stanli_run_callbacks",
+    "stanli_sample_opts",
+    "stanli_metric_opts",
+    "stanli_walnuts_opts",
+    "stanli_pathfinder_init_opts",
+    "stanli_pathfinder_opts",
+)
 
-class AbiError(Exception):
-    pass
-
-
-class Header:
-    """What one pass over the headers found, in declaration order."""
-
-    def __init__(self):
-        self.constants = []   # (name, value, header)
-        self.opaque = set()   # struct names only ever used by pointer
-        self.enums = set()    # enum typedef names, passed as int
-        self.structs = []     # (name, [(field, ctype)], header)
-        self.callbacks = []   # (name, restype, [argtypes], header)
-        self.functions = []   # (name, restype, [argtypes], header)
-        self.struct_names = set()
-        self.callback_names = set()
-
-
-def strip_comments(text):
-    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
-    return re.sub(r"//[^\n]*", " ", text)
-
-
-def extern_c_block(text, path):
-    m = re.search(r'extern\s+"C"\s*\{', text)
-    if not m:
-        raise AbiError(f"{path}: no extern \"C\" block")
-    depth, i = 1, m.end()
-    while depth:
-        if i >= len(text):
-            raise AbiError(f"{path}: unterminated extern \"C\" block")
-        depth += {"{": 1, "}": -1}.get(text[i], 0)
-        i += 1
-    return text[m.end():i - 1]
-
-
-def c_int(literal, where):
-    """The value of a C integer literal: decimal, 0x hex, 0b binary or 0
-    octal, with an optional leading minus. Suffixes are not supported.
-
-    Python's int() would read '010' as ten, where C reads eight, so the base
-    comes from the prefix, and a malformed literal such as '09' is an error.
-    """
-    m = re.fullmatch(r"(-?)(?:0[xX]([0-9a-fA-F]+)|0[bB]([01]+)|(0[0-7]*)"
-                     r"|([1-9][0-9]*))", literal.strip())
-    if not m:
-        raise AbiError(f"{where}: cannot read the integer literal "
-                       f"{literal.strip()!r}")
-    sign, hexa, binary, octal, decimal = m.groups()
-    if hexa is not None:
-        value = int(hexa, 16)
-    elif binary is not None:
-        value = int(binary, 2)
-    elif octal is not None:
-        value = int(octal, 8)
-    else:
-        value = int(decimal)
-    return -value if sign else value
-
-
-def defines(text, header, out):
-    for name, value in re.findall(
-            r"^[ \t]*#[ \t]*define[ \t]+(STANLI_\w+)[ \t]+(-?[0-9]\w*)"
-            r"[ \t]*$",
-            text, flags=re.M):
-        out.constants.append((name, c_int(value, f"{header}: {name}"), header))
-
-
-def statements(text):
-    """Top-level declarations, each without its closing semicolon."""
-    text = re.sub(r"^[ \t]*#[^\n]*(\\\n[^\n]*)*", " ", text, flags=re.M)
-    text = re.sub(r'extern\s+"C"\s*\{', " ", text)
-    depth, start, out = 0, 0, []
-    for i, ch in enumerate(text):
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            if depth == 0:  # the close of an extern "C" block
-                text = text[:i] + " " + text[i + 1:]
-                continue
-            depth -= 1
-        elif ch == ";" and depth == 0:
-            stmt = " ".join(text[start:i].split())
-            if stmt:
-                out.append(stmt)
-            start = i + 1
-    if text[start:].strip():
-        raise AbiError(f"declaration without a semicolon: {text[start:]!r}")
-    return out
-
-
-def split_params(params):
-    params = params.strip()
-    if params in ("", "void"):
-        return []
-    return [p.strip() for p in params.split(",")]
-
-
-def split_decl(decl):
-    """'const char* const* names' -> ('const char* const*', 'names')."""
-    m = re.fullmatch(r"(.*?[\s*])(\w+)", decl.strip())
-    if not m:
-        raise AbiError(f"cannot read the declaration {decl!r}")
-    return m.group(1).strip(), m.group(2)
-
-
-def ctype(spec, h, role):
-    """The ctypes expression for the C type spec.
-
-    role is 'arg', 'field', 'return' or 'freed'. It matters for char*: a
-    returned non-const char* is memory that the caller frees with
-    stanli_string_free, so it is kept as an address (c_void_p) rather than
-    copied to bytes, and the argument of a *_free function ('freed') is that
-    address. Every other pointer is the same in each role.
-    """
-    if role == "freed" and "*" in spec:
-        return "ctypes.c_void_p"
-    stars = spec.count("*")
-    words = spec.replace("*", " ").split()
-    # The pointee is const when 'const' comes before the first '*', as in
-    # both 'const char*' and 'char const*'.
-    base_const = "const" in spec.split("*", 1)[0].split()
-    words = [w for w in words if w not in ("const", "struct")]
-    if len(words) != 1:
-        raise AbiError(f"unsupported C type {spec!r}")
-    base = words[0]
-    if base == "void":
-        if stars == 0:
-            if role != "return":
-                raise AbiError(f"void used as a value type in {spec!r}")
-            return "None"
-        if stars == 1:
-            return "ctypes.c_void_p"
-    elif base == "char":
-        if stars == 1:
-            if role == "return" and not base_const:
-                return "ctypes.c_void_p"
-            return "ctypes.c_char_p"
-        if stars == 2:
-            return "ctypes.POINTER(ctypes.c_char_p)"
-    elif base == "uint8_t":
-        # Bytes the runtime reads or writes: passed as an address.
-        if stars == 1:
-            return "ctypes.c_void_p"
-        if stars == 2:
-            return "ctypes.POINTER(ctypes.c_void_p)"
-    elif base in h.struct_names:
-        if stars == 1:
-            return f"ctypes.POINTER({base})"
-    elif base in h.opaque or base in OPAQUE_CXX:
-        if stars == 1:
-            return "ctypes.c_void_p"
-    elif base in h.enums:
-        if stars == 0:
-            return "ctypes.c_int"
-    elif base in h.callback_names:
-        if stars == 0:
-            return base
-    elif base in SCALARS and base != "char":
-        if stars == 0:
-            return SCALARS[base]
-        if stars == 1:
-            return f"ctypes.POINTER({SCALARS[base]})"
-    raise AbiError(f"unsupported C type {spec!r}")
-
-
-def parse_enum(body, header, h):
-    value = -1
-    for item in body.split(","):
-        item = item.strip()
-        if not item:
-            continue
-        m = re.fullmatch(r"(STANLI_\w+)(?:\s*=\s*(-?[0-9]\w*))?", item)
-        if not m:
-            raise AbiError(f"{header}: cannot read the enum member {item!r}")
-        value = (c_int(m.group(2), f"{header}: {m.group(1)}")
-                 if m.group(2) is not None else value + 1)
-        h.constants.append((m.group(1), value, header))
-
-
-def parse_struct(name, body, header, h):
-    fields = []
-    for decl in body.split(";"):
-        decl = " ".join(decl.split())
-        if not decl:
-            continue
-        spec, field = split_decl(decl)
-        fields.append((field, ctype(spec, h, "field")))
-    h.structs.append((name, fields, header))
-    h.struct_names.add(name)
-
-
-def parse_statement(stmt, header, h):
-    m = re.fullmatch(r"typedef struct (\w+) (\w+)", stmt)
-    if m:
-        h.opaque.add(m.group(2))
-        return
-    m = re.fullmatch(r"struct (\w+)", stmt)
-    if m:
-        h.opaque.add(m.group(1))
-        return
-    m = re.fullmatch(r"typedef enum \{(.*)\} (\w+)", stmt)
-    if m:
-        parse_enum(m.group(1), header, h)
-        h.enums.add(m.group(2))
-        return
-    m = re.fullmatch(r"enum \{(.*)\}", stmt)
-    if m:
-        parse_enum(m.group(1), header, h)
-        return
-    m = (re.fullmatch(r"typedef struct \{(.*)\} (\w+)", stmt)
-         or re.fullmatch(r"struct (\w+) \{(.*)\}", stmt))
-    if m:
-        name, body = ((m.group(2), m.group(1)) if stmt.startswith("typedef")
-                      else (m.group(1), m.group(2)))
-        h.opaque.discard(name)
-        parse_struct(name, body, header, h)
-        return
-    m = re.fullmatch(r"typedef (.+?)\(\s*\*\s*(\w+)\s*\)\s*\((.*)\)", stmt)
-    if m:
-        name = m.group(2)
-        res = ctype(m.group(1).strip(), h, "return")
-        args = [ctype(split_decl(p)[0], h, "arg")
-                for p in split_params(m.group(3))]
-        h.callbacks.append((name, res, args, header))
-        h.callback_names.add(name)
-        return
-    m = re.fullmatch(r"(.+?[\s*])(stanli_\w+)\s*\((.*)\)", stmt)
-    if m:
-        res = ctype(m.group(1).strip(), h, "return")
-        # A *_free function takes back what the runtime handed out, which
-        # Python holds as an address.
-        role = "freed" if m.group(2).endswith("_free") else "arg"
-        args = [ctype(split_decl(p)[0], h, role)
-                for p in split_params(m.group(3))]
-        h.functions.append((m.group(2), res, args, header))
-        return
-    raise AbiError(f"{header}: cannot read the declaration {stmt!r}")
-
-
-def collect_struct_names(stmts, h):
-    """Record every concrete struct name before resolving signatures, so a
-    forward declaration ahead of a callback still produces POINTER(struct)."""
-    for stmt in stmts:
-        m = (re.fullmatch(r"typedef struct \{(.*)\} (\w+)", stmt)
-             or re.fullmatch(r"struct (\w+) \{(.*)\}", stmt))
-        if m:
-            name = m.group(2) if stmt.startswith("typedef") else m.group(1)
-            h.struct_names.add(name)
-
-
-def parse(root=ROOT):
-    h = Header()
-    parsed_headers = []
-    for header, extern_only in HEADERS:
-        raw = (root / header).read_text(encoding="utf-8")
-        text = strip_comments(raw)
-        defines(text, header, h)
-        if extern_only:
-            # The block uses handle types declared ahead of it.
-            h.opaque.update(re.findall(r"^struct (stanli_\w+);", text,
-                                       flags=re.M))
-            text = extern_c_block(text, header)
-        stmts = statements(text)
-        collect_struct_names(stmts, h)
-        parsed_headers.append((header, stmts))
-    for header, stmts in parsed_headers:
-        for stmt in stmts:
-            parse_statement(stmt, header, h)
-    names = [n for n, *_ in h.constants]
-    dupes = sorted({n for n in names if names.count(n) > 1})
-    if dupes:
-        raise AbiError(f"constants defined twice: {dupes}")
-    return h
+JS_BEGIN_MARKER = "// BEGIN GENERATED ABI META (tools/gen_python_abi.py)"
+JS_END_MARKER = "// END GENERATED ABI META"
 
 
 def wrap(head, items, tail, indent):
@@ -351,6 +122,7 @@ def short(header):
 
 
 def render(h):
+    """Render python/stanli/_abi.py."""
     out = [
         '"""The C ABI of libstanli for ctypes: structs, callbacks, constants',
         "and function prototypes.",
@@ -453,35 +225,187 @@ def render(h):
     return "\n".join(out)
 
 
+def render_capi_field_layouts(h):
+    """Render runtime/src/capi_field_layouts.inc for kFieldLayouts[]."""
+    out = [
+        "// GENERATED by tools/gen_python_abi.py from the stanli C headers.",
+        "// Do not edit; change the header and run tools/gen_python_abi.py.",
+    ]
+    for name, fields, _ in h.structs:
+        if name == "stanli_field_layout":
+            continue
+        for field, _ in fields:
+            out.append(f"    STANLI_FIELD({name}, {field}),")
+    out.append("")
+    return "\n".join(out)
+
+
+def _render_r_table(var_name, struct_names, by_name):
+    lines = [f"static const stanli_field_layout {var_name}[] = {{"]
+    for name in struct_names:
+        if name not in by_name:
+            raise AbiError(f"R layout table references unknown struct {name!r}")
+        for field, _ in by_name[name]:
+            lines.append(f"    LAYOUT({name}, {field}),")
+    lines.append("};")
+    return lines
+
+
+def render_r_bridge_layouts(h):
+    """Render r/src/bridge_layouts.inc for r/src/bridge.c."""
+    by_name = {name: fields for name, fields, _ in h.structs}
+    out = [
+        "/* GENERATED by tools/gen_python_abi.py from the stanli C headers.",
+        " * Do not edit; change the header and run tools/gen_python_abi.py. */",
+    ]
+    out += _render_r_table("k_layouts", R_REQUIRED_STRUCTS, by_name)
+    out += _render_r_table("k_walnuts_out_layouts", R_WALNUTS_OUT_STRUCTS,
+                           by_name)
+    out += _render_r_table("k_whiten_layouts", R_WHITEN_STRUCTS, by_name)
+    out.append("")
+    return "\n".join(out)
+
+
+def _require_const(consts, name):
+    if name not in consts:
+        raise AbiError(f"missing expected C ABI constant {name!r}")
+    return consts[name]
+
+
+def render_js_worker_meta(h):
+    """Render the delimited ABI metadata block inside js/worker.js."""
+    consts = h.constant_map()
+    raw_by_name = h.raw_struct_map()
+    if "stanli_field_layout" not in raw_by_name:
+        raise AbiError("missing struct stanli_field_layout in C ABI headers")
+    layout_fields = raw_by_name["stanli_field_layout"]
+    layout_kinds = [wasm32_field_kind(spec, h) for _, spec in layout_fields]
+    if any(k != "u32" for k in layout_kinds):
+        raise AbiError(
+            "js/worker.js expects stanli_field_layout fields to be 32-bit "
+            f"words on wasm32, got {layout_kinds!r}"
+        )
+    layout_words = len(layout_fields)
+    layout_stride = layout_words * 4
+
+    n_sampler_cols = _require_const(consts, "STANLI_N_SAMPLER_COLS")
+    pf_khat = _require_const(consts, "STANLI_PATHFINDER_KHAT")
+    pf_iter = _require_const(consts, "STANLI_PATHFINDER_SELECTED_ITER")
+    pf_elbo = _require_const(consts, "STANLI_PATHFINDER_SELECTED_ELBO")
+    pf_ms = _require_const(consts, "STANLI_PATHFINDER_ELAPSED_MS")
+    n_pf_summary = _require_const(consts, "STANLI_N_PATHFINDER_SUMMARY")
+
+    out = [
+        JS_BEGIN_MARKER,
+        f"const FIELD_LAYOUT_WORDS = {layout_words};",
+        f"const FIELD_LAYOUT_STRIDE = {layout_stride};",
+        f"const N_SAMPLER_COLS = {n_sampler_cols};",
+        f"const N_PATHFINDER_SUMMARY = {n_pf_summary};",
+        "const PATHFINDER_SUMMARY = Object.freeze({",
+        f"  khat: {pf_khat},",
+        f"  selectedIter: {pf_iter},",
+        f"  selectedElbo: {pf_elbo},",
+        f"  elapsedMs: {pf_ms},",
+        "});",
+        "const ABI_FIELD_TYPES = Object.freeze({",
+    ]
+    for sname in JS_WORKER_STRUCTS:
+        if sname not in raw_by_name:
+            raise AbiError(f"js/worker.js references unknown struct {sname!r}")
+        kinds = {
+            fname: wasm32_field_kind(spec, h)
+            for fname, spec in raw_by_name[sname]
+        }
+        items = [f"{json.dumps(k)}: {json.dumps(v)}" for k, v in kinds.items()]
+        out += wrap(f"{sname}: Object.freeze({{", items, "}),", 2)
+    out += [
+        "});",
+        JS_END_MARKER,
+    ]
+    return "\n".join(out)
+
+
+def render_js_index_meta(h):
+    """Render the delimited ABI metadata block inside js/index.mjs."""
+    consts = h.constant_map()
+    n_sampler_cols = _require_const(consts, "STANLI_N_SAMPLER_COLS")
+    return "\n".join([
+        JS_BEGIN_MARKER,
+        f"const STANLI_N_SAMPLER_COLS = {n_sampler_cols};",
+        JS_END_MARKER,
+    ])
+
+
+def replace_js_generated_block(current, block, rel_path):
+    """Replace the JS_BEGIN_MARKER..JS_END_MARKER block inside `current`."""
+    start = current.find(JS_BEGIN_MARKER)
+    if start < 0:
+        raise AbiError(f"{rel_path}: missing marker {JS_BEGIN_MARKER!r}")
+    end = current.find(JS_END_MARKER, start)
+    if end < 0:
+        raise AbiError(f"{rel_path}: missing marker {JS_END_MARKER!r}")
+    end += len(JS_END_MARKER)
+    return current[:start] + block + current[end:]
+
+
+def generate_targets(root, h):
+    """Return [(rel_path, expected_text), ...] for all generated ABI targets."""
+    worker_path = root / JS_WORKER_OUTPUT
+    index_path = root / JS_INDEX_OUTPUT
+    targets = [
+        (OUTPUT, render(h)),
+        (CAPI_LAYOUTS_OUTPUT, render_capi_field_layouts(h)),
+        (R_LAYOUTS_OUTPUT, render_r_bridge_layouts(h)),
+    ]
+    for rel, block in (
+        (JS_WORKER_OUTPUT, render_js_worker_meta(h)),
+        (JS_INDEX_OUTPUT, render_js_index_meta(h)),
+    ):
+        p = root / rel
+        if not p.exists():
+            raise AbiError(f"{rel}: file not found")
+        current = p.read_text(encoding="utf-8")
+        targets.append((rel, replace_js_generated_block(current, block, rel)))
+    return targets
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--check", action="store_true",
-                    help="exit 1 if the module on disk is out of date")
+                    help="exit 1 if any generated output on disk is out of date")
     ap.add_argument("--root", type=pathlib.Path, default=ROOT,
                     help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
     try:
-        text = render(parse(args.root))
+        h = parse(args.root)
+        targets = generate_targets(args.root, h)
     except AbiError as e:
         print(f"gen_python_abi: {e}", file=sys.stderr)
         return 2
-    path = args.root / OUTPUT
-    current = path.read_text(encoding="utf-8") if path.exists() else ""
-    if args.check:
+
+    out_of_date = []
+    for rel, text in targets:
+        path = args.root / rel
+        current = path.read_text(encoding="utf-8") if path.exists() else ""
         if current == text:
-            return 0
-        diff = difflib.unified_diff(
-            current.splitlines(keepends=True), text.splitlines(keepends=True),
-            f"{OUTPUT} (on disk)", f"{OUTPUT} (from the headers)", n=2)
-        sys.stderr.writelines(list(diff)[:200])
-        print(f"\n{OUTPUT} is out of date with the C headers; run "
+            continue
+        if args.check:
+            diff = difflib.unified_diff(
+                current.splitlines(keepends=True), text.splitlines(keepends=True),
+                f"{rel} (on disk)", f"{rel} (from the headers)", n=2)
+            sys.stderr.writelines(list(diff)[:200])
+            out_of_date.append(rel)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+            print(f"wrote {rel}")
+
+    if out_of_date:
+        print(f"\n{', '.join(out_of_date)} out of date with the C headers; run "
               "python3 tools/gen_python_abi.py and commit the result.",
               file=sys.stderr)
         return 1
-    if current != text:
-        with open(path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(text)
-        print(f"wrote {OUTPUT}")
     return 0
 
 

@@ -73,8 +73,18 @@ async function main() {
   assert.equal(dec1.code, eightSchoolsCode);
   assert.equal(dec1.data, eightSchoolsData);
   assert.equal(dec1.name, "eight_schools");
+  assert.equal(Share.DEFAULT_OPTS.maxerr, 2);
   assert.deepEqual(dec1.opts, Share.DEFAULT_OPTS);
   assert.equal(dec1.focus, null);
+
+  // Explicit legacy maxerr=0.5 is preserved as a non-default option.
+  const encHalf = await Share.encodeSharePayload({
+    code: eightSchoolsCode,
+    data: eightSchoolsData,
+    opts: { ...Share.DEFAULT_OPTS, maxerr: 0.5 },
+  });
+  const decHalf = await Share.decodeShareParam(encHalf.param);
+  assert.equal(decHalf.opts.maxerr, 0.5);
 
   // 2. Non-default options, Unicode comments/data, and reserved focus field.
   const unicodeCode = "// μ prior — café αβγ\nparameters { real mu; }\nmodel { mu ~ normal(0, 1); }\n";
@@ -233,7 +243,7 @@ async function main() {
   els.samples.value = "1000";
   els.seed.value = "1";
   els.delta.value = "0.8";
-  els.maxerr.value = "0.5";
+  els.maxerr.value = "2";
   els.initmethod.value = "random";
   els.pfiterations.value = "1000";
   els.pfelbodraws.value = "25";

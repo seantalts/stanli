@@ -44,7 +44,7 @@ export const DEFAULT_OPTS = Object.freeze({
   samples: 1000,
   seed: 1,
   delta: 0.8,
-  maxerr: 0.5,
+  maxerr: 2,
   initmethod: "random",
   pfiterations: 1000,
   pfelbodraws: 25,

@@ -1073,13 +1073,15 @@ typedef struct {
   int chain_id; /* id of the first chain; chain c uses chain_id + c */
   int warmup;
   int samples;
-  double max_error;   /* 0 uses the runtime default (2.0) */
+  double max_error; /* 0 uses the runtime default (2.0); negative values fail */
   double init_radius; /* uniform(-r, r) on the unconstrained scale */
   const double* init; /* chains * n_unconstrained, or null for random starts */
   int num_threads;    /* honoured only when stanli_thread_safe(); default 1 */
   int refresh;        /* progress interval; 0 disables progress callbacks */
 } stanli_walnuts_opts;
 void stanli_walnuts_opts_init(stanli_walnuts_opts* o);
+int stanli_walnuts_opts_check(const stanli_walnuts_opts* o, char* err,
+                              size_t err_len);
 int stanli_sample_walnuts(stanli_model* m, const stanli_walnuts_opts* opts,
                           double* draws, double* stats, double* values,
                           double* chain_seconds,

@@ -712,6 +712,9 @@ PROTOTYPES = {
         ctypes.POINTER(ctypes.c_double),
     ]),
     "stanli_walnuts_opts_init": (None, [ctypes.POINTER(stanli_walnuts_opts)]),
+    "stanli_walnuts_opts_check": (ctypes.c_int, [
+        ctypes.POINTER(stanli_walnuts_opts), ctypes.c_char_p, ctypes.c_size_t,
+    ]),
     "stanli_sample_walnuts": (ctypes.c_int, [
         ctypes.c_void_p, ctypes.POINTER(stanli_walnuts_opts),
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),

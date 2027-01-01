@@ -23,6 +23,10 @@
 // which delegate to a lazy default runtime.
 
 const COMPILE_CACHE_MAX = 4;
+
+// BEGIN GENERATED ABI META (tools/gen_python_abi.py)
+const STANLI_N_SAMPLER_COLS = 7;
+// END GENERATED ABI META
 const defaultMaxWorkers = () => Math.max(
     2, Math.min(8, ((typeof navigator !== "undefined" &&
                      navigator.hardwareConcurrency) || 4)));
@@ -748,7 +752,7 @@ export function createRuntime(opts) {
           fit.names.length !== first.names.length ||
           fit.names.some((name, j) => name !== first.names[j]) ||
           !(fit.samplerStats instanceof Float64Array) ||
-          fit.samplerStats.length !== first.samples * 7 ||
+          fit.samplerStats.length !== first.samples * STANLI_N_SAMPLER_COLS ||
           !fit.columns || first.names.some((name) =>
             !(fit.columns[name] instanceof Float64Array) ||
             fit.columns[name].length !== first.samples))

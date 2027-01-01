@@ -71,8 +71,9 @@ class GeneratedModuleTest(unittest.TestCase):
             for path, _ in gen.HEADERS:
                 (tmp / path).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy(ROOT / path, tmp / path)
-            (tmp / gen.OUTPUT).parent.mkdir(parents=True)
-            shutil.copy(ROOT / gen.OUTPUT, tmp / gen.OUTPUT)
+            for out_rel in gen.OUTPUTS:
+                (tmp / out_rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(ROOT / out_rel, tmp / out_rel)
             self.assertEqual(gen.main(["--check", "--root", str(tmp)]), 0)
             capi = tmp / "runtime/include/stanli/capi.h"
             text = capi.read_text(encoding="utf-8")
@@ -83,10 +84,48 @@ class GeneratedModuleTest(unittest.TestCase):
             with contextlib.redirect_stderr(err):
                 self.assertEqual(gen.main(["--check", "--root", str(tmp)]), 1)
             self.assertIn("out of date", err.getvalue())
+            self.assertIn(gen.OUTPUT, err.getvalue())
+            self.assertIn(gen.JS_WORKER_OUTPUT, err.getvalue())
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(gen.main(["--root", str(tmp)]), 0)
             self.assertIn('("parallel_blas", ctypes.c_double)',
                           (tmp / gen.OUTPUT).read_text(encoding="utf-8"))
+            self.assertIn('"parallel_blas": "f64"',
+                          (tmp / gen.JS_WORKER_OUTPUT).read_text(
+                              encoding="utf-8"))
+            self.assertEqual(gen.main(["--check", "--root", str(tmp)]), 0)
+
+    def test_generated_c_and_r_layout_tables_cover_expected_structs(self):
+        h = gen.parse()
+        capi_inc = (ROOT / gen.CAPI_LAYOUTS_OUTPUT).read_text(encoding="utf-8")
+        r_inc = (ROOT / gen.R_LAYOUTS_OUTPUT).read_text(encoding="utf-8")
+        for name, fields, _ in h.structs:
+            if name == "stanli_field_layout":
+                continue
+            for field, _ in fields:
+                self.assertIn(f"STANLI_FIELD({name}, {field}),", capi_inc)
+        for name in (gen.R_REQUIRED_STRUCTS + gen.R_WALNUTS_OUT_STRUCTS
+                     + gen.R_WHITEN_STRUCTS):
+            fields = dict(h.raw_struct_map()[name])
+            for field in fields:
+                self.assertIn(f"LAYOUT({name}, {field}),", r_inc)
+        self.assertIn("k_whiten_layouts[]", r_inc)
+        self.assertIn("LAYOUT(stanli_laplace_whiten_opts, struct_size),", r_inc)
+        self.assertIn("LAYOUT(stanli_whitening_report, struct_size),", r_inc)
+
+    def test_generated_js_meta_blocks_match_headers(self):
+        worker_js = (ROOT / gen.JS_WORKER_OUTPUT).read_text(encoding="utf-8")
+        index_mjs = (ROOT / gen.JS_INDEX_OUTPUT).read_text(encoding="utf-8")
+        self.assertIn("const FIELD_LAYOUT_WORDS = 5;", worker_js)
+        self.assertIn("const FIELD_LAYOUT_STRIDE = 20;", worker_js)
+        self.assertIn(f"const N_SAMPLER_COLS = {abi.STANLI_N_SAMPLER_COLS};",
+                      worker_js)
+        self.assertIn(
+            f"const N_PATHFINDER_SUMMARY = {abi.STANLI_N_PATHFINDER_SUMMARY};",
+            worker_js)
+        self.assertIn(
+            f"const STANLI_N_SAMPLER_COLS = {abi.STANLI_N_SAMPLER_COLS};",
+            index_mjs)
 
     def test_an_unknown_type_is_an_error_not_a_guess(self):
         h = gen.Header()

@@ -23,8 +23,8 @@
 namespace stanli {
 
 struct OptimizeConfig {
-  uint32_t seed = 1;
-  int chain_id = 1;
+  uint32_t seed = defaults::kSeed;
+  int chain_id = defaults::kChainId;
   int iter = 2000;
   // CmdStan's jacobian flag. True maximizes the posterior density of the
   // unconstrained parameters (the mode that laplace and pathfinder use);
@@ -33,14 +33,14 @@ struct OptimizeConfig {
   // The executor's program must match (ModelProgram::has_jacobian_setting;
   // the C API picks it), and run_optimize refuses one that does not.
   bool jacobian = true;
-  double init_alpha = 0.001;
-  double tol_obj = 1e-12;
-  double tol_rel_obj = 1e4;
-  double tol_grad = 1e-8;
-  double tol_rel_grad = 1e7;
-  double tol_param = 1e-8;
-  int history_size = 5;
-  double init_radius = 2.0;
+  double init_alpha = defaults::kLbfgsInitAlpha;
+  double tol_obj = defaults::kLbfgsTolObj;
+  double tol_rel_obj = defaults::kLbfgsTolRelObj;
+  double tol_grad = defaults::kLbfgsTolGrad;
+  double tol_rel_grad = defaults::kLbfgsTolRelGrad;
+  double tol_param = defaults::kLbfgsTolParam;
+  int history_size = defaults::kLbfgsHistorySize;
+  double init_radius = defaults::kInitRadius;
   const double* init = nullptr;  // unconstrained, or null for random
 };
 
@@ -74,22 +74,22 @@ std::string jacobian_mismatch(const char* algorithm, bool jacobian);
 // there, for the reason given in pathfinder_service.cpp.
 
 struct PathfinderConfig {
-  uint32_t seed = 1;
+  uint32_t seed = defaults::kSeed;
   // Pathfinder's `stride_id`, which is CmdStan's chain id: it selects the
   // rng stream, so a matched (seed, chain_id) puts Pathfinder on the same
   // starting point run_nuts and run_walnuts use.
-  int chain_id = 1;
-  int num_draws = 1000;
-  int num_elbo_draws = 25;
-  int num_iterations = 1000;
-  int history_size = 5;
-  double init_alpha = 0.001;
-  double tol_obj = 1e-12;
-  double tol_rel_obj = 1e4;
-  double tol_grad = 1e-8;
-  double tol_rel_grad = 1e7;
-  double tol_param = 1e-8;
-  double init_radius = 2.0;
+  int chain_id = defaults::kChainId;
+  int num_draws = defaults::kPathfinderNumDraws;
+  int num_elbo_draws = defaults::kPathfinderNumElboDraws;
+  int num_iterations = defaults::kPathfinderMaxLbfgsIters;
+  int history_size = defaults::kLbfgsHistorySize;
+  double init_alpha = defaults::kLbfgsInitAlpha;
+  double tol_obj = defaults::kLbfgsTolObj;
+  double tol_rel_obj = defaults::kLbfgsTolRelObj;
+  double tol_grad = defaults::kLbfgsTolGrad;
+  double tol_rel_grad = defaults::kLbfgsTolRelGrad;
+  double tol_param = defaults::kLbfgsTolParam;
+  double init_radius = defaults::kInitRadius;
   const double* init = nullptr;  // unconstrained, or null for random
   // Asked between L-BFGS iterations about every 100 ms; true abandons the
   // run, which then reports `interrupted`.
