@@ -9770,7 +9770,18 @@ Val Lowerer::stdlib_intrinsic_call(const Expr& e) {
   if (e.name == "fixed6" && e.args.size() == 1) return to_real(expr(e.args[0]));
   if (e.name == "ldlt_d" && e.args.size() == 1) {
     const Val a = to_real(expr(e.args[0]));
-    if (a.kind != ViewKind::Matrix || a.static_rows() != a.static_cols())
+    if (a.kind != ViewKind::Matrix)
+      refuse("ldlt_d of a matrix that is not square");
+    if (a.is_dyn()) {
+      const ValueId r = b_.dyn_dim(a.v, 0);
+      const ValueId c = b_.dyn_dim(a.v, 1);
+      reject_if_args(b_, b_.cmp(CmpOp::Ne, r, c), MessageError::InvalidArgument,
+                     {"ldlt_d: matrix must be square"});
+      return make_dyn_val(emit_dyn_kernel(OP_LDLT_D, 0, {a.v}, 0,
+                                          Type::dyn_vec(Elem::F64), e.name),
+                          ViewKind::Vector, ViewKind::Flat, 1, false);
+    }
+    if (a.static_rows() != a.static_cols())
       refuse("ldlt_d of a matrix that is not square");
     Val out = make_vec_val(ViewKind::Vector, a.static_rows());
     if (a.known) {

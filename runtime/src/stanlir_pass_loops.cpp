@@ -4253,20 +4253,11 @@ int mark_block_loops(Module& m, uint32_t fn_idx) {
   walk_region(m, m.functions[fn_idx].body, [&](OpId li, RegionId) {
     const Op loop = m.op(li);
     if (loop.kind != OpKind::For) return;
-    bool ok =
-        !(loop.law & kForReverse) && loop.n_out == 0 && loop.n_regions == 1 &&
-        m.region(loop, 0).args.size() == 1 &&
-        (!op_tree_has_dyn(m, loop, reg_dyn) || for_only_1d_dyn_loads(m, loop));
-    if (ok) {
-      walk_region(m, loop.region_id(0), [&](OpId oi, RegionId) {
-        const Op op = m.op(oi);
-        if (is_loop(op.kind) || op.kind == OpKind::Print ||
-            op.kind == OpKind::Rng || op.kind == OpKind::FatalError ||
-            (op.kind == OpKind::CallKernel && stateful_kernel(m, op)))
-          ok = false;
-        for (int k = 0; k < op.n_out; ++k) ok = ok && len(m, m.out(op, k)) == 1;
-      });
-    }
+    const bool ok = !(loop.law & kForReverse) && loop.n_out == 0 &&
+                    loop.n_regions == 1 && m.region(loop, 0).args.size() == 1 &&
+                    (!op_tree_has_dyn(m, loop, reg_dyn) ||
+                     for_only_1d_dyn_loads(m, loop)) &&
+                    check_block_body_legality(m, loop.region_id(0));
     if (!ok) {
       if (loop.law & kForBlock)
         m.set_op_law(li, (uint8_t)(loop.law & ~kForBlock));

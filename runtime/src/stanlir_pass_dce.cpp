@@ -342,15 +342,6 @@ class RegionLive {
   vector<ValueId> set_;
 };
 
-template <typename T>
-vector<T> keep_mask(const vector<T>& v, const vector<uint8_t>& keep,
-                    size_t first = 0) {
-  vector<T> out(v.begin(), v.begin() + (std::ptrdiff_t)first);
-  for (size_t k = first; k < v.size(); ++k)
-    if (keep[k - first]) out.push_back(v[k]);
-  return out;
-}
-
 // Drops the results of the Ifs in `ops` (a loop body's subtree) that `live`
 // says nothing live reads. A dropped carried value may still be a Yield
 // operand of such an If, at any depth; this removes those reads at once,
@@ -362,22 +353,12 @@ int drop_dead_if_results(Module& m, const vector<OpId>& ops,
   for (OpId oi : ops) {
     const Op op = m.op(oi);
     if (op.kind != OpKind::If || op.n_regions != 2 || op.n_out == 0) continue;
-    const RegionId rt = op.region_id(0), re = op.region_id(1);
-    if (m.region(rt).ops.empty() || m.region(re).ops.empty()) continue;
-    const OpId yt = m.region(rt).ops.back(), ye = m.region(re).ops.back();
-    const Op ytop = m.op(yt), yeop = m.op(ye);
     const size_t n = op.n_out;
-    if (ytop.kind != OpKind::Yield || yeop.kind != OpKind::Yield ||
-        ytop.n_in != n || yeop.n_in != n)
-      continue;
     vector<uint8_t> need(n, 0);
     for (size_t k = 0; k < n; ++k) need[k] = live[m.out(op, (int)k).v];
     const int dead = (int)std::count(need.begin(), need.end(), 0);
     if (dead == 0) continue;
-    set_outs(m, oi, keep_mask(outs_of(m, op), need));
-    set_ins(m, yt, keep_mask(ins_of(m, ytop), need));
-    set_ins(m, ye, keep_mask(ins_of(m, yeop), need));
-    dropped += dead;
+    if (filter_if_results(m, oi, need)) dropped += dead;
   }
   return dropped;
 }
@@ -413,11 +394,8 @@ int prune_carried(Module& m, uint32_t fn_idx, AnalysisCache& C) {
       }
       const int dead = (int)std::count(need.begin(), need.end(), 0);
       if (dead == 0) continue;
-      set_ins(m, oi, keep_mask(ins_of(m, op), need, 2));
-      set_outs(m, oi, keep_mask(outs_of(m, op), need));
-      m.region(rb).args = keep_mask(m.region(rb).args, need, 1);
-      set_ins(m, yi, keep_mask(ins_of(m, m.op(yi)), need));
-      pruned += dead + drop_dead_if_results(m, subtree_ops(m, rb), *live);
+      if (filter_for_carries(m, oi, need))
+        pruned += dead + drop_dead_if_results(m, subtree_ops(m, rb), *live);
     } else if (op.kind == OpKind::While && op.n_regions == 2) {
       const RegionId rb = op.region_id(0), ra = op.region_id(1);
       if (m.region(rb).ops.empty() || m.region(ra).ops.empty()) continue;
@@ -457,31 +435,18 @@ int prune_carried(Module& m, uint32_t fn_idx, AnalysisCache& C) {
       const int dead = (int)std::count(need_c.begin(), need_c.end(), 0) +
                        (int)std::count(need_f.begin(), need_f.end(), 0);
       if (dead == 0) continue;
-      set_ins(m, oi, keep_mask(ins_of(m, op), need_c));
-      set_outs(m, oi, keep_mask(outs_of(m, op), need_f));
-      m.region(rb).args = keep_mask(m.region(rb).args, need_c);
-      m.region(ra).args = keep_mask(m.region(ra).args, need_f);
-      set_ins(m, yb, keep_mask(ins_of(m, ybop), need_f, 1));
-      set_ins(m, ya, keep_mask(ins_of(m, yaop), need_c));
-      pruned += dead;
-      pruned += drop_dead_if_results(m, subtree_ops(m, rb), *lb_last);
-      pruned += drop_dead_if_results(m, subtree_ops(m, ra), *la_last);
+      if (filter_while_carries(m, oi, need_c, need_f)) {
+        pruned += dead;
+        pruned += drop_dead_if_results(m, subtree_ops(m, rb), *lb_last);
+        pruned += drop_dead_if_results(m, subtree_ops(m, ra), *la_last);
+      }
     } else if (op.kind == OpKind::If && op.n_regions == 2 && op.n_out > 0) {
-      const RegionId rt = op.region_id(0), re = op.region_id(1);
-      if (m.region(rt).ops.empty() || m.region(re).ops.empty()) continue;
-      const OpId yt = m.region(rt).ops.back(), ye = m.region(re).ops.back();
-      const Op ytop = m.op(yt), yeop = m.op(ye);
-      if (ytop.kind != OpKind::Yield || yeop.kind != OpKind::Yield) continue;
       const size_t n = op.n_out;
-      if (ytop.n_in != n || yeop.n_in != n) continue;
       vector<uint8_t> need(n, 0);
       for (size_t k = 0; k < n; ++k) need[k] = I.n_uses(m.out(op, (int)k)) > 0;
       const int dead = (int)std::count(need.begin(), need.end(), 0);
       if (dead == 0) continue;
-      set_outs(m, oi, keep_mask(outs_of(m, op), need));
-      set_ins(m, yt, keep_mask(ins_of(m, ytop), need));
-      set_ins(m, ye, keep_mask(ins_of(m, yeop), need));
-      pruned += dead;
+      if (filter_if_results(m, oi, need)) pruned += dead;
     }
   }
   return pruned;

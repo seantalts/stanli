@@ -98,6 +98,7 @@ enum BlockOpFlags : uint8_t {
 
 inline constexpr int64_t kFoldMinTerms = 256;
 inline constexpr int64_t kShortLogSumExp = 8;
+inline constexpr uint32_t kMaxDynRank = 12;
 
 enum StageMask : uint8_t {
   kStageHigh = 1u << 0,
@@ -266,22 +267,50 @@ struct OpTraits {
 #define STANLI_IR_CAST_OPS(X) \
   X(ToF64, 0) X(ToI32, 1) X(ToI1, 2)
 
-// X(name, id, supports_overwrite)
-#define STANLI_IR_ADJ_MODES(X) \
-  X(Whole,       0,  true)     \
-  X(Assign,      1,  true)     \
-  X(Index,       2,  true)     \
-  X(Slice,       3,  true)     \
-  X(Scatter,     4,  true)     \
-  X(GatherFrom,  5,  true)     \
-  X(InsertPull,  6,  true)     \
-  X(Lp,          7,  true)     \
-  X(SelectRoute, 8,  true)     \
-  X(UnaryRule,   9,  false)    \
-  X(BinaryRule,  10, false)    \
-  X(TernaryRule, 11, true)     \
-  X(ReduceRule,  12, true)     \
-  X(DotRule,              13, false)   X(DynFillPull,          14, false)   X(DynViewPull,          15, false)   X(DynLoadPull,          16, false)   X(DynStorePull,         17, false)   X(DynSkipIdx,           18, true)    X(DynGatherPull,        19, false)   X(DynScatterAddPull,    20, false)   X(DynScatterAssignPull, 21, false)   X(DynZeroSlot,          22, false)
+// Operand mask rule for AdjAccum write-mask and cell-operand queries.
+enum class AdjMaskRule : uint8_t {
+  Slot0,           // {0}
+  Slots01,         // {0, 1}
+  Slots012,        // {0, 1, 2}
+  AuxHigh2,        // (aux >> 16) & 0x3
+  AuxHigh3,        // (aux >> 16) & 0x7
+  LawLow2,         // law & 0x3
+  Slot0OrLawBit0,  // 0x1 | ((law & kDynStorePullFromCell) ? 0x2 : 0)
+};
+
+struct AdjModeSchema {
+  uint8_t min_in;
+  uint8_t max_in;
+  bool supports_overwrite;
+  AdjMaskRule write_mask;
+  AdjMaskRule cell_mask;
+};
+
+// X(name, id, min_in, max_in, supports_overwrite, write_mask, cell_mask)
+#define STANLI_IR_ADJ_MODES(X)                                                                           \
+  X(Whole,                0,  2, 2,                         true,  Slot0,    Slot0)                      \
+  X(Assign,               1,  2, 2,                         true,  Slot0,    Slot0)                      \
+  X(Index,                2,  3, 6,                         true,  Slot0,    Slot0)                      \
+  X(Slice,                3,  2, 2,                         true,  Slot0,    Slot0)                      \
+  X(Scatter,              4,  3, 3,                         true,  Slot0,    Slot0)                      \
+  X(GatherFrom,           5,  3, 3,                         true,  Slot0,    Slot0)                      \
+  X(InsertPull,           6,  3, 6,                         true,  Slot0,    Slots01)                    \
+  X(Lp,                   7,  1, 1,                         true,  Slot0,    Slot0)                      \
+  X(SelectRoute,          8,  3, 3,                         true,  Slot0,    Slot0)                      \
+  X(UnaryRule,            9,  4, 4,                         false, Slot0,    Slot0)                      \
+  X(BinaryRule,           10, 6, 6,                         false, AuxHigh2, Slots01)                    \
+  X(TernaryRule,          11, 8, 8,                         true,  AuxHigh3, Slots012)                   \
+  X(ReduceRule,           12, 4, 4,                         true,  Slot0,    Slot0)                      \
+  X(DotRule,              13, 7, 7,                         false, LawLow2,  Slots01)                    \
+  X(DynFillPull,          14, 2, 2,                         false, Slot0,    Slot0)                      \
+  X(DynViewPull,          15, 4, 4,                         false, Slot0,    Slot0)                      \
+  X(DynLoadPull,          16, 4, 3 + kMaxDynRank,           false, Slot0,    Slot0)                      \
+  X(DynStorePull,         17, 3, 2 + kMaxDynRank,           false, Slot0,    Slot0OrLawBit0)             \
+  X(DynSkipIdx,           18, 3, 2 + kMaxDynRank,           true,  Slot0,    Slot0)                      \
+  X(DynGatherPull,        19, 4, 4,                         false, Slot0,    Slot0)                      \
+  X(DynScatterAddPull,    20, 4, 4,                         false, Slot0,    Slot0)                      \
+  X(DynScatterAssignPull, 21, 6, 6,                         false, LawLow2,  LawLow2)                    \
+  X(DynZeroSlot,          22, 2, 1 + kMaxDynRank,           false, Slot0,    Slot0)
 // clang-format on
 
 #define STANLI_ENUM_ENTRY_ID(name, id, ...) name = id,
@@ -547,21 +576,64 @@ inline constexpr bool binary_rule_overwrites(BinaryOp op) {
   return false;
 }
 
-// Whether an AdjAccum in `mode`, with the op's aux, may store its
-// result in full (kAdjOverwrite) instead of adding it.
-inline constexpr bool kAdjModeSupportsOverwrite[kAdjModeCount] = {
-#define STANLI_ADJ_MODE_OW(name, id, ow) ow,
-    STANLI_IR_ADJ_MODES(STANLI_ADJ_MODE_OW)
-#undef STANLI_ADJ_MODE_OW
+// Single source of truth for AdjAccum arity bounds, overwrite capability,
+// written-cell masks, and cell-operand masks.
+inline constexpr AdjModeSchema kAdjModeSchemas[kAdjModeCount] = {
+#define STANLI_ADJ_MODE_SCHEMA_ROW(name, id, min_in, max_in, ow, wmask, cmask) \
+  {static_cast<uint8_t>(min_in), static_cast<uint8_t>(max_in), (ow),           \
+   AdjMaskRule::wmask, AdjMaskRule::cmask},
+    STANLI_IR_ADJ_MODES(STANLI_ADJ_MODE_SCHEMA_ROW)
+#undef STANLI_ADJ_MODE_SCHEMA_ROW
 };
 
+inline constexpr AdjModeSchema kFallbackAdjModeSchema{
+    0, 0, false, AdjMaskRule::Slot0, AdjMaskRule::Slot0};
+
+inline constexpr const AdjModeSchema& adj_mode_schema(AdjMode mode) noexcept {
+  const size_t idx = static_cast<size_t>(mode);
+  return idx < kAdjModeCount ? kAdjModeSchemas[idx] : kFallbackAdjModeSchema;
+}
+
+inline constexpr uint8_t eval_adj_mask_rule(AdjMaskRule rule, uint32_t aux,
+                                            uint8_t law) noexcept {
+  switch (rule) {
+    case AdjMaskRule::Slot0:
+      return 0x1u;
+    case AdjMaskRule::Slots01:
+      return 0x3u;
+    case AdjMaskRule::Slots012:
+      return 0x7u;
+    case AdjMaskRule::AuxHigh2:
+      return static_cast<uint8_t>((aux >> 16) & 0x3u);
+    case AdjMaskRule::AuxHigh3:
+      return static_cast<uint8_t>((aux >> 16) & 0x7u);
+    case AdjMaskRule::LawLow2:
+      return static_cast<uint8_t>(law & 0x3u);
+    case AdjMaskRule::Slot0OrLawBit0:
+      return static_cast<uint8_t>(
+          0x1u | ((law & kDynStorePullFromCell) != 0 ? 0x2u : 0u));
+  }
+  return 0x1u;
+}
+
+inline constexpr uint8_t adj_writes_mask(AdjMode mode, uint32_t aux,
+                                         uint8_t law) noexcept {
+  return eval_adj_mask_rule(adj_mode_schema(mode).write_mask, aux, law);
+}
+
+inline constexpr uint8_t adj_cell_mask(AdjMode mode, uint32_t aux,
+                                       uint8_t law) noexcept {
+  return eval_adj_mask_rule(adj_mode_schema(mode).cell_mask, aux, law);
+}
+
+// Whether an AdjAccum in `mode`, with the op's aux, may store its
+// result in full (kAdjOverwrite) instead of adding it.
 inline constexpr bool adj_supports_overwrite(AdjMode mode, uint32_t aux) {
   if (mode == AdjMode::UnaryRule)
     return unary_rule_overwrites(static_cast<UnaryOp>(aux & 0xFFFFu));
   if (mode == AdjMode::BinaryRule)
     return binary_rule_overwrites(static_cast<BinaryOp>(aux & 0xFFFFu));
-  const size_t idx = static_cast<size_t>(mode);
-  return idx < kAdjModeCount && kAdjModeSupportsOverwrite[idx];
+  return adj_mode_schema(mode).supports_overwrite;
 }
 
 inline constexpr OpTraits kOpTraits[kOpKindCount] = {
@@ -608,6 +680,38 @@ inline constexpr bool op_has_side_effect(OpKind kind) {
 }
 inline constexpr bool op_is_effect_or_throw(OpKind kind) {
   return (op_traits(kind).traits & (kTraitSideEffect | kTraitMayThrow)) != 0;
+}
+inline constexpr bool is_tape_op(OpKind kind) noexcept {
+  return static_cast<uint16_t>(kind) >=
+             static_cast<uint16_t>(OpKind::TapePushF64) &&
+         static_cast<uint16_t>(kind) <=
+             static_cast<uint16_t>(OpKind::TapeReadTrip);
+}
+
+enum class TapeChannel : uint8_t { F64 = 0, Bit = 1, Trip = 2 };
+
+inline constexpr OpKind tape_push_op(TapeChannel ch) noexcept {
+  switch (ch) {
+    case TapeChannel::F64:
+      return OpKind::TapePushF64;
+    case TapeChannel::Bit:
+      return OpKind::TapePushBit;
+    case TapeChannel::Trip:
+      return OpKind::TapePushTrip;
+  }
+  return OpKind::TapePushF64;
+}
+
+inline constexpr OpKind tape_pop_op(TapeChannel ch, bool multi_sweep) noexcept {
+  switch (ch) {
+    case TapeChannel::F64:
+      return multi_sweep ? OpKind::TapeReadF64 : OpKind::TapePopF64;
+    case TapeChannel::Bit:
+      return multi_sweep ? OpKind::TapeReadBit : OpKind::TapePopBit;
+    case TapeChannel::Trip:
+      return multi_sweep ? OpKind::TapeReadTrip : OpKind::TapePopTrip;
+  }
+  return OpKind::TapePopF64;
 }
 
 struct BlockCalloutInfo {

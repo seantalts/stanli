@@ -2020,6 +2020,87 @@ void test_option2_acceptance() {
     )";
     check_throws("opt2__r1_mst_inf_mu", mst_inf_mu_src,
                  R"({"k": 2, "S": [[1, 0], [0, 1]]})", {0.0, 0.0});
+    // Retired multi_student_t onto .stanfunctions via dynamic OP_LDLT_D:
+    // rejects non-symmetric dynamic scale matrix and handles array[] vector y.
+    const std::string mst_asym_src = R"(
+      data { int k; }
+      parameters { real x; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        vector[kk] y = rep_vector(0.0, kk);
+        vector[kk] mu = rep_vector(0.0, kk);
+        matrix[kk, kk] S = diag_matrix(rep_vector(1.0, kk));
+        S[1, 2] = 0.5;
+        target += multi_student_t_lpdf(y | 4.0, mu, S) + x;
+      }
+    )";
+    check_throws("opt2__mst_dyn_asymmetric_rejects", mst_asym_src,
+                 R"({"k": 2})", {0.0, 0.0});
+    const std::string mst_rv_src = R"(
+      data { int k; }
+      parameters { row_vector[3] y; row_vector[3] mu; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        matrix[kk, kk] S = diag_matrix(rep_vector(2.0, kk));
+        target += multi_student_t_lpdf(y[1:kk] | 5.0, mu[1:kk], S);
+      }
+    )";
+    const std::string mst_rv_ref = R"(
+      parameters { row_vector[2] y; row_vector[2] mu; }
+      model {
+        target += multi_student_t_lpdf(y | 5.0, mu,
+                                       diag_matrix(rep_vector(2.0, 2)));
+      }
+    )";
+    {
+      const CompiledModel cm_ref = compile_source("mst_rv_ref", mst_rv_ref);
+      const Eval want =
+          eval_interp(*cm_ref.program.program, {0.3, -0.4, 0.7, 0.1});
+      check_eval("opt2__mst_dyn_row_vec", mst_rv_src, R"({"k": 2})",
+                 {0.3, -0.4, 9.0, 0.7, 0.1, -9.0, 0.0}, [&](const Eval& e) {
+                   check_close("opt2__mst_dyn_row_vec lp", e.lp, want.lp,
+                               1e-11);
+                   check_close("opt2__mst_dyn_row_vec g0", e.grad[0],
+                               want.grad[0], 1e-11);
+                   check_close("opt2__mst_dyn_row_vec g1", e.grad[1],
+                               want.grad[1], 1e-11);
+                   check_close("opt2__mst_dyn_row_vec g3", e.grad[3],
+                               want.grad[2], 1e-11);
+                   check_close("opt2__mst_dyn_row_vec g4", e.grad[4],
+                               want.grad[3], 1e-11);
+                 });
+    }
+    // Retired dynamic array-outcome categorical_logit onto .stanfunctions.
+    const std::string cat_arr_src = R"(
+      data { int k; array[3] int y; }
+      parameters { vector[4] beta; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        target += categorical_logit_lpmf(y[1:kk] | beta[1:kk]);
+      }
+    )";
+    const std::string cat_arr_ref = R"(
+      data { array[3] int y; }
+      parameters { vector[3] beta; }
+      model { target += categorical_logit_lpmf(y | beta); }
+    )";
+    {
+      const CompiledModel cm_ref =
+          compile_source("cat_arr_ref", cat_arr_ref, R"({"y": [1, 3, 2]})");
+      const Eval want = eval_interp(*cm_ref.program.program, {0.2, -0.5, 0.8});
+      check_eval(
+          "opt2__cat_logit_dyn_arr", cat_arr_src, R"({"k": 3, "y": [1, 3, 2]})",
+          {0.2, -0.5, 0.8, 9.0, 0.0}, [&](const Eval& e) {
+            check_close("opt2__cat_logit_dyn_arr lp", e.lp, want.lp, 1e-12);
+            for (int i = 0; i < 3; ++i)
+              check_close("opt2__cat_logit_dyn_arr g", e.grad[i], want.grad[i],
+                          1e-12);
+            check_close("opt2__cat_logit_dyn_arr g3", e.grad[3], 0.0, 1e-12);
+          });
+    }
   });
 
   // 14. diag_matrix(dyn_vec) works on kDyn IR for k=0 and k>0 with AD.

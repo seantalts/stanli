@@ -812,13 +812,16 @@ struct Verifier {
     auto len_of = [&](int k) -> int64_t {
       return m.types[m.in(op, k).v].size();
     };
-    auto bad_arity = [&](const char* expected) {
-      return failf(fn_id, r, oi, "AdjAccum::%s n_in=%u, expected %s",
-                   adj_mode_name(mode), u(op.n_in), expected);
-    };
+    const AdjModeSchema& sc = adj_mode_schema(mode);
+    if (op.n_in < sc.min_in || op.n_in > sc.max_in) {
+      if (sc.min_in == sc.max_in)
+        return failf(fn_id, r, oi, "AdjAccum::%s n_in=%u, expected %u",
+                     adj_mode_name(mode), u(op.n_in), u(sc.min_in));
+      return failf(fn_id, r, oi, "AdjAccum::%s n_in=%u, expected [%u, %u]",
+                   adj_mode_name(mode), u(op.n_in), u(sc.min_in), u(sc.max_in));
+    }
     switch (mode) {
       case AdjMode::Whole:
-        if (op.n_in != 2) return bad_arity("2");
         if (!m.type(m.in(op, 0)).is_dyn() && !m.type(m.in(op, 1)).is_dyn() &&
             (len_of(0) < 0 || len_of(1) < 0 ||
              !(len_of(0) == len_of(1) || len_of(0) == 1 || len_of(1) == 1)))
@@ -826,7 +829,6 @@ struct Verifier {
                       oi);
         break;
       case AdjMode::Assign:
-        if (op.n_in != 2) return bad_arity("2");
         if (m.type(m.in(op, 0)).is_dyn() != m.type(m.in(op, 1)).is_dyn())
           return fail("AdjAccum::Assign cannot mix dynamic and static operands",
                       fn_id, r, oi);
@@ -836,7 +838,6 @@ struct Verifier {
                       oi);
         break;
       case AdjMode::Index: {
-        if (op.n_in < 3 || op.n_in > 6) return bad_arity("[3, 6]");
         if (len_of(1) != 1)
           return fail("AdjAccum::Index source must be scalar", fn_id, r, oi);
         if (!check_scalar_from(fn_id, r, oi, op, 2,
@@ -850,7 +851,6 @@ struct Verifier {
         break;
       }
       case AdjMode::Slice: {
-        if (op.n_in != 2) return bad_arity("2");
         const int64_t ld = len_of(0), ls = len_of(1);
         if (ld < 0 || static_cast<int64_t>(op.aux) > ls ||
             ld > ls - static_cast<int64_t>(op.aux))
@@ -859,7 +859,6 @@ struct Verifier {
         break;
       }
       case AdjMode::Scatter: {
-        if (op.n_in != 3) return bad_arity("3");
         const int64_t ld = len_of(0), ls = len_of(1), lidx = len_of(2);
         if (op.law & kGatherRun) {
           if (lidx != 1 || ls > ld)
@@ -872,7 +871,6 @@ struct Verifier {
         break;
       }
       case AdjMode::GatherFrom: {
-        if (op.n_in != 3) return bad_arity("3");
         const int64_t ld = len_of(0), lidx = len_of(2);
         if (ld != lidx && ld != 1)
           return fail("AdjAccum::GatherFrom dst length incompatible with index",
@@ -880,7 +878,6 @@ struct Verifier {
         break;
       }
       case AdjMode::InsertPull: {
-        if (op.n_in < 3 || op.n_in > 6) return bad_arity("[3, 6]");
         const int64_t lv = len_of(0), lxp = len_of(1);
         if (op.law & kInsertRun) {
           if (op.n_in != 3 || len_of(2) != 1 || lv < 1 || lv > lxp)
@@ -903,12 +900,10 @@ struct Verifier {
         break;
       }
       case AdjMode::Lp:
-        if (op.n_in != 1) return bad_arity("1");
         if (len_of(0) <= 0)
           return fail("AdjAccum::Lp dst length must be positive", fn_id, r, oi);
         break;
       case AdjMode::SelectRoute: {
-        if (op.n_in != 3) return bad_arity("3");
         const int64_t n = len_of(2);
         if (!broadcast_len_ok(len_of(1), n) || !broadcast_len_ok(len_of(0), n))
           return fail("AdjAccum::SelectRoute operand lengths incompatible",
@@ -916,7 +911,6 @@ struct Verifier {
         break;
       }
       case AdjMode::UnaryRule: {
-        if (op.n_in != 4) return bad_arity("4");
         if ((op.aux & 0xFFFFu) >= static_cast<uint32_t>(UnaryOp::Count_))
           return fail("AdjAccum::UnaryRule invalid UnaryOp", fn_id, r, oi);
         const int64_t n = len_of(3);
@@ -926,7 +920,6 @@ struct Verifier {
         break;
       }
       case AdjMode::BinaryRule: {
-        if (op.n_in != 6) return bad_arity("6");
         if ((op.aux & 0xFFFFu) >= static_cast<uint32_t>(BinaryOp::Count_))
           return fail("AdjAccum::BinaryRule invalid BinaryOp", fn_id, r, oi);
         const int64_t n = len_of(5);
@@ -937,7 +930,6 @@ struct Verifier {
         break;
       }
       case AdjMode::TernaryRule: {
-        if (op.n_in != 8) return bad_arity("8");
         if ((op.aux & 0xFFFFu) >= static_cast<uint32_t>(TernaryOp::Count_))
           return fail("AdjAccum::TernaryRule invalid TernaryOp", fn_id, r, oi);
         const int64_t n = len_of(7);
@@ -948,7 +940,6 @@ struct Verifier {
         break;
       }
       case AdjMode::ReduceRule:
-        if (op.n_in != 4) return bad_arity("4");
         if (op.aux >= static_cast<uint32_t>(ReduceOp::Count_))
           return fail("AdjAccum::ReduceRule invalid ReduceOp", fn_id, r, oi);
         if (len_of(0) != len_of(1) || len_of(2) != 1 || len_of(3) != 1)
@@ -956,7 +947,6 @@ struct Verifier {
                       fn_id, r, oi);
         break;
       case AdjMode::DynFillPull: {
-        if (op.n_in != 2) return bad_arity("2");
         const Type& t0 = m.type(m.in(op, 0));
         const Type& t1 = m.type(m.in(op, 1));
         if (t0.rank != 0 || !t1.is_dyn() || t0.elem != t1.elem)
@@ -966,7 +956,6 @@ struct Verifier {
         break;
       }
       case AdjMode::DynViewPull: {
-        if (op.n_in != 4) return bad_arity("4");
         const Type& t0 = m.type(m.in(op, 0));
         const Type& t1 = m.type(m.in(op, 1));
         const Type& t2 = m.type(m.in(op, 2));
@@ -979,7 +968,6 @@ struct Verifier {
         break;
       }
       case AdjMode::DynGatherPull: {
-        if (op.n_in != 4) return bad_arity("4");
         const Type& t0 = m.type(m.in(op, 0));
         const Type& t1 = m.type(m.in(op, 1));
         const Type& t2 = m.type(m.in(op, 2));
@@ -993,7 +981,6 @@ struct Verifier {
         break;
       }
       case AdjMode::DynScatterAddPull: {
-        if (op.n_in != 4) return bad_arity("4");
         const Type& t0 = m.type(m.in(op, 0));
         const Type& t1 = m.type(m.in(op, 1));
         const Type& t2 = m.type(m.in(op, 2));
@@ -1012,7 +999,6 @@ struct Verifier {
         break;
       }
       case AdjMode::DynScatterAssignPull: {
-        if (op.n_in != 6) return bad_arity("6");
         if ((op.law & ~3u) != 0)
           return fail("AdjAccum::DynScatterAssignPull invalid law mask", fn_id,
                       r, oi);
@@ -1033,8 +1019,6 @@ struct Verifier {
         break;
       }
       case AdjMode::DynLoadPull: {
-        if (op.n_in < 4 || op.n_in > static_cast<int>(3 + kMaxDynRank))
-          return bad_arity("4..15");
         const Type& t0 = m.type(m.in(op, 0));
         const Type& t1 = m.type(m.in(op, 1));
         const Type& t2 = m.type(m.in(op, 2));
@@ -1050,8 +1034,6 @@ struct Verifier {
         break;
       }
       case AdjMode::DynStorePull: {
-        if (op.n_in < 3 || op.n_in > static_cast<int>(2 + kMaxDynRank))
-          return bad_arity("3..14");
         if ((op.law & ~kDynStorePullFromCell) != 0)
           return fail("AdjAccum::DynStorePull has invalid law flags", fn_id, r,
                       oi);
@@ -1075,8 +1057,6 @@ struct Verifier {
         break;
       }
       case AdjMode::DynSkipIdx: {
-        if (op.n_in < 3 || op.n_in > static_cast<int>(2 + kMaxDynRank))
-          return bad_arity("3..14");
         const Type& t0 = m.type(m.in(op, 0));
         const Type& t1 = m.type(m.in(op, 1));
         if (!t0.is_dyn() || !dyn_or_static_shape_compat(t0, t1) ||
@@ -1091,8 +1071,6 @@ struct Verifier {
         break;
       }
       case AdjMode::DynZeroSlot:
-        if (op.n_in < 2 || op.n_in > static_cast<int>(1 + kMaxDynRank))
-          return bad_arity("2..13");
         if (!m.type(m.in(op, 0)).is_dyn() ||
             m.type(m.in(op, 0)).rank != op.n_in - 1)
           return fail("AdjAccum::DynZeroSlot base type/rank mismatch", fn_id, r,
@@ -1104,7 +1082,6 @@ struct Verifier {
                         r, oi);
         break;
       case AdjMode::DotRule: {
-        if (op.n_in != 7) return bad_arity("7");
         const int64_t n = static_cast<int64_t>(op.aux);
         if (len_of(3) != 1 || len_of(5) != 1 || len_of(6) != 1)
           return fail("AdjAccum::DotRule start indices and seed must be scalar",
@@ -1478,8 +1455,7 @@ struct Verifier {
             return fail("For body region must end with Yield", fn_id, r0, oi);
           const Op y = m.op(body.ops.back());
           if ((op.law & kForChunkReduce) != 0) {
-            if ((op.law & kForBlock) == 0 || (op.law & kForReverse) != 0 ||
-                (op.law & kLoopPushTrip) != 0 || op.n_out != 0)
+            if (!is_chunk_reduce_header_valid(op))
               return fail(
                   "kForChunkReduce requires forward kForBlock For without "
                   "kLoopPushTrip or carried outputs",
@@ -1559,40 +1535,9 @@ struct Verifier {
                   "forward kForBlock For must have n_out=0 and a single iv "
                   "region arg",
                   fn_id, r, oi);
-            if (!walk_subtree_ops(r0, [&](RegionId cur, OpId boi,
-                                          const Op& bop) {
-                  if (is_loop_op(bop.kind))
-                    return fail("kForBlock For body cannot contain nested loop",
-                                fn_id, cur, boi);
-                  if (bop.kind == OpKind::Print || bop.kind == OpKind::Rng ||
-                      bop.kind == OpKind::FatalError)
-                    return fail(
-                        "kForBlock For body cannot contain Print, Rng, or "
-                        "FatalError",
-                        fn_id, cur, boi);
-                  if (bop.kind == OpKind::CallKernel &&
-                      bop.aux < m.sites.size() &&
-                      (m.sites[bop.aux].stateful ||
-                       m.sites[bop.aux].make_state != nullptr))
-                    return fail(
-                        "kForBlock For body cannot contain stateful CallKernel",
-                        fn_id, cur, boi);
-                  if (bop.kind == OpKind::AdjZero &&
-                      ((bop.law & kAdjZeroPrefix) != 0 ||
-                       (bop.n_in >= 1 && m.types[m.in(bop, 0).v].size() != 1)))
-                    return fail(
-                        "kForBlock For body AdjZero must target scalar cell "
-                        "only",
-                        fn_id, cur, boi);
-                  for (int k = 0; k < bop.n_out; ++k)
-                    if (m.types[m.out(bop, k).v].size() != 1)
-                      return fail(
-                          "kForBlock For body ops must produce scalar outputs "
-                          "only",
-                          fn_id, cur, boi);
-                  return true;
-                }))
-              return false;
+            BlockBodyViolation viol;
+            if (!check_block_body_legality(m, r0, {}, &viol))
+              return fail(viol.reason, fn_id, viol.region, viol.op);
           }
           break;
         }
@@ -2595,68 +2540,86 @@ struct Verifier {
                : -1;
   }
 
+  int64_t kernel_dyn_scratch_tag(const Op& kop) const {
+    if (kop.aux >= m.sites.size()) return -1;
+    bool has_dyn = false;
+    for (int j = 0; j < kop.n_in; ++j)
+      if (m.types[m.in(kop, j).v].is_dyn()) has_dyn = true;
+    for (int j = 0; j < kop.n_out; ++j)
+      if (m.types[m.out(kop, j).v].is_dyn()) has_dyn = true;
+    if (!has_dyn) return -1;
+    const DynKernelSpec* ds = dyn_kernel_spec(m.sites[kop.aux].opcode);
+    return (ds && ds->may_use_scratch)
+               ? static_cast<int64_t>(m.sites[kop.aux].opcode)
+               : -1;
+  }
+
+  static int64_t dyn_val_tag(const Type& t) noexcept {
+    return (static_cast<int64_t>(t.rank) << 8) | static_cast<int64_t>(t.elem);
+  }
+
+  static TapeEv::Kind tape_ev_channel(TapeEv::Kind k) noexcept {
+    return (k == TapeEv::Bit || k == TapeEv::Trip) ? k : TapeEv::F64;
+  }
+
+  // Single decoder for atomic (non-control) tape events of one op.
+  // Invokes cb(is_push, TapeEv) in runtime order: forward pushes in operand
+  // order (0..n_in-1) and reverse pops in LIFO order (n_out-1..0).
+  template <typename Fn>
+  void decode_op_tape_events(const Op& op, Fn&& cb) const {
+    const OpKind k = op.kind;
+    auto emit_f64_operands = [&](bool is_push) {
+      const int n = is_push ? op.n_in : op.n_out;
+      for (int idx = 0; idx < n; ++idx) {
+        // TapePopF64 / TapeReadF64 pop outputs in reverse (LIFO) order.
+        const int j = is_push ? idx : (n - 1 - idx);
+        const ValueId v = is_push ? m.in(op, j) : m.out(op, j);
+        if (!v.valid() || v.v >= m.types.size()) continue;
+        const Type& t = m.types[v.v];
+        if (t.is_dyn())
+          cb(is_push, TapeEv{TapeEv::DynVal, dyn_val_tag(t)});
+        else
+          cb(is_push, TapeEv{TapeEv::F64, t.size()});
+      }
+    };
+    if (const int tk_i = tape_op_kind(k, true); tk_i >= 0) {
+      const auto tk = static_cast<TapeEv::Kind>(tk_i);
+      if (tk == TapeEv::F64)
+        emit_f64_operands(true);
+      else
+        cb(true, TapeEv{tk, 0});
+    } else if (const int tk_i = tape_op_kind(k, false); tk_i >= 0) {
+      const auto tk = static_cast<TapeEv::Kind>(tk_i);
+      if (tk == TapeEv::F64)
+        emit_f64_operands(false);
+      else
+        cb(false, TapeEv{tk, 0});
+    } else if (k == OpKind::Insert && (op.law & kInsertSaveOld) != 0) {
+      cb(true, TapeEv{TapeEv::F64, insert_save_len(op)});
+    } else if (k == OpKind::DynStore && (op.law & kDynStoreSaveOld) != 0) {
+      cb(true, TapeEv{TapeEv::F64, 1});
+    } else if (k == OpKind::CallKernel) {
+      const bool is_push =
+          op.sub == static_cast<uint16_t>(KernelCall::ForwardSaveScratch);
+      const bool is_pop = is_backward_kernel_call(op.sub);
+      if (is_push || is_pop) {
+        const int64_t dtag = kernel_dyn_scratch_tag(op);
+        if (dtag >= 0) {
+          cb(is_push, TapeEv{TapeEv::DynScratch, dtag});
+        } else {
+          const int64_t sl = kernel_scratch_len(op);
+          if (sl > 0) cb(is_push, TapeEv{TapeEv::F64, sl});
+        }
+      }
+    }
+  }
+
   STANLI_V_COLD void collect_tape_stream(RegionId r, bool is_push,
                                          std::vector<TapeEv>& out) const {
     for (OpId oi : m.regions[r.v].ops) {
       const Op op = m.op(oi);
       const OpKind k = op.kind;
-      auto emit_f64_operands = [&](bool is_out, std::vector<TapeEv>& dst) {
-        const int n = is_out ? op.n_out : op.n_in;
-        for (int idx = 0; idx < n; ++idx) {
-          // TapePopF64 / TapeReadF64 pop outputs in reverse (LIFO) order.
-          const int j = is_out ? (n - 1 - idx) : idx;
-          const ValueId v = is_out ? m.out(op, j) : m.in(op, j);
-          if (!v.valid() || v.v >= m.types.size()) continue;
-          const Type& t = m.types[v.v];
-          if (t.is_dyn()) {
-            const int64_t tag = (static_cast<int64_t>(t.rank) << 8) |
-                                static_cast<int64_t>(t.elem);
-            append_tape_ev(dst, {TapeEv::DynVal, tag});
-          } else {
-            append_tape_ev(dst, {TapeEv::F64, t.size()});
-          }
-        }
-      };
-      auto kernel_dyn_scratch_tag = [&](const Op& kop) -> int64_t {
-        if (kop.aux >= m.sites.size()) return -1;
-        bool has_dyn = false;
-        for (int j = 0; j < kop.n_in; ++j)
-          if (m.types[m.in(kop, j).v].is_dyn()) has_dyn = true;
-        for (int j = 0; j < kop.n_out; ++j)
-          if (m.types[m.out(kop, j).v].is_dyn()) has_dyn = true;
-        if (!has_dyn) return -1;
-        const DynKernelSpec* ds = dyn_kernel_spec(m.sites[kop.aux].opcode);
-        return (ds && ds->may_use_scratch)
-                   ? static_cast<int64_t>(m.sites[kop.aux].opcode)
-                   : -1;
-      };
-      if (const int tk_i = tape_op_kind(k, is_push); tk_i >= 0) {
-        const auto tk = static_cast<TapeEv::Kind>(tk_i);
-        if (tk == TapeEv::F64)
-          emit_f64_operands(!is_push, out);
-        else
-          append_tape_ev(out, {tk, 0});
-      } else if (k == OpKind::Insert) {
-        if (is_push && (op.law & kInsertSaveOld))
-          append_tape_ev(out, {TapeEv::F64, insert_save_len(op)});
-      } else if (k == OpKind::DynStore) {
-        if (is_push && (op.law & kDynStoreSaveOld))
-          append_tape_ev(out, {TapeEv::F64, 1});
-      } else if (k == OpKind::CallKernel) {
-        const bool match =
-            is_push ? op.sub ==
-                          static_cast<uint16_t>(KernelCall::ForwardSaveScratch)
-                    : is_backward_kernel_call(op.sub);
-        if (match) {
-          const int64_t dtag = kernel_dyn_scratch_tag(op);
-          if (dtag >= 0) {
-            append_tape_ev(out, {TapeEv::DynScratch, dtag});
-          } else {
-            const int64_t sl = kernel_scratch_len(op);
-            if (sl > 0) append_tape_ev(out, {TapeEv::F64, sl});
-          }
-        }
-      } else if (k == OpKind::If || k == OpKind::For || k == OpKind::While) {
+      if (k == OpKind::If || k == OpKind::For || k == OpKind::While) {
         const bool push_flag =
             is_push && ((k == OpKind::If ? op.law & kIfPushBit
                                          : op.law & kLoopPushTrip) != 0);
@@ -2670,7 +2633,11 @@ struct Verifier {
                   : (k == OpKind::For ? TapeEv::For : TapeEv::While);
           append_tape_ev(out, {tk, 0, push_flag, std::move(a), std::move(b)});
         }
+        continue;
       }
+      decode_op_tape_events(op, [&](bool ev_push, TapeEv ev) {
+        if (ev_push == is_push) append_tape_ev(out, std::move(ev));
+      });
     }
   }
 
@@ -2966,82 +2933,7 @@ struct Verifier {
         stack.pop_back();
         return true;
       };
-      auto kernel_dyn_scratch_tag = [&](const Op& kop) -> int64_t {
-        if (kop.aux >= m.sites.size()) return -1;
-        bool has_dyn = false;
-        for (int j = 0; j < kop.n_in; ++j)
-          if (m.types[m.in(kop, j).v].is_dyn()) has_dyn = true;
-        for (int j = 0; j < kop.n_out; ++j)
-          if (m.types[m.out(kop, j).v].is_dyn()) has_dyn = true;
-        if (!has_dyn) return -1;
-        const DynKernelSpec* ds = dyn_kernel_spec(m.sites[kop.aux].opcode);
-        return (ds && ds->may_use_scratch)
-                   ? static_cast<int64_t>(m.sites[kop.aux].opcode)
-                   : -1;
-      };
-      if (k == OpKind::TapePushF64) {
-        if (chan == TapeEv::F64) {
-          for (int j = 0; j < op.n_in; ++j) {
-            const ValueId v = m.in(op, j);
-            if (!v.valid() || v.v >= m.types.size()) continue;
-            const Type& t = m.types[v.v];
-            if (t.is_dyn())
-              append_tape_ev(
-                  stack, {TapeEv::DynVal, (static_cast<int64_t>(t.rank) << 8) |
-                                              static_cast<int64_t>(t.elem)});
-            else
-              append_tape_ev(stack, {TapeEv::F64, t.size()});
-          }
-        }
-      } else if (k == OpKind::TapePushBit || k == OpKind::TapePushTrip) {
-        const auto tk = static_cast<TapeEv::Kind>(tape_op_kind(k, true));
-        if (chan == tk) append_tape_ev(stack, {tk});
-      } else if (k == OpKind::Insert) {
-        if (chan == TapeEv::F64 && (op.law & kInsertSaveOld))
-          append_tape_ev(stack, {TapeEv::F64, insert_save_len(op)});
-      } else if (k == OpKind::DynStore) {
-        if (chan == TapeEv::F64 && (op.law & kDynStoreSaveOld))
-          append_tape_ev(stack, {TapeEv::F64, 1});
-      } else if (k == OpKind::TapePopF64 || k == OpKind::TapeReadF64) {
-        if (chan == TapeEv::F64) {
-          for (int j = op.n_out - 1; j >= 0; --j) {
-            const ValueId v = m.out(op, j);
-            if (!v.valid() || v.v >= m.types.size()) continue;
-            const Type& t = m.types[v.v];
-            if (t.is_dyn()) {
-              if (!pop_exact(TapeEv::DynVal,
-                             (static_cast<int64_t>(t.rank) << 8) |
-                                 static_cast<int64_t>(t.elem),
-                             "DynVal"))
-                return false;
-            } else if (t.size() > 0 && !pop_tape_f64(stack, t.size(), why)) {
-              return false;
-            }
-          }
-        }
-      } else if (const int tk_i = tape_op_kind(k, false); tk_i >= 0) {
-        const auto tk = static_cast<TapeEv::Kind>(tk_i);
-        if (chan == tk && !pop_tape_kind(stack, tk, tape_channel_name(tk), why))
-          return false;
-      } else if (k == OpKind::CallKernel) {
-        if (chan != TapeEv::F64) continue;
-        const int64_t dtag = kernel_dyn_scratch_tag(op);
-        if (dtag >= 0) {
-          if (op.sub == static_cast<uint16_t>(KernelCall::ForwardSaveScratch))
-            append_tape_ev(stack, {TapeEv::DynScratch, dtag});
-          else if (is_backward_kernel_call(op.sub) &&
-                   !pop_exact(TapeEv::DynScratch, dtag, "DynScratch"))
-            return false;
-        } else {
-          const int64_t sl = kernel_scratch_len(op);
-          if (sl <= 0) continue;
-          if (op.sub == static_cast<uint16_t>(KernelCall::ForwardSaveScratch))
-            append_tape_ev(stack, {TapeEv::F64, sl});
-          else if (is_backward_kernel_call(op.sub) &&
-                   !pop_tape_f64(stack, sl, why))
-            return false;
-        }
-      } else if (k == OpKind::If) {
+      if (k == OpKind::If) {
         const bool push_bit =
             (chan == TapeEv::Bit) && ((op.law & kIfPushBit) != 0);
         std::vector<TapeEv> tp, tq, ep, eq;
@@ -3104,6 +2996,26 @@ struct Verifier {
           *why = "unexpected tape pops inside While";
           return false;
         }
+      } else {
+        bool ok = true;
+        decode_op_tape_events(op, [&](bool ev_push, TapeEv ev) {
+          if (!ok || tape_ev_channel(ev.kind) != chan) return;
+          if (ev_push) {
+            append_tape_ev(stack, std::move(ev));
+          } else if (ev.kind == TapeEv::DynVal) {
+            if (!pop_exact(TapeEv::DynVal, ev.f64_len, "DynVal")) ok = false;
+          } else if (ev.kind == TapeEv::DynScratch) {
+            if (!pop_exact(TapeEv::DynScratch, ev.f64_len, "DynScratch"))
+              ok = false;
+          } else if (ev.kind == TapeEv::F64) {
+            if (ev.f64_len > 0 && !pop_tape_f64(stack, ev.f64_len, why))
+              ok = false;
+          } else if (!pop_tape_kind(stack, ev.kind, tape_channel_name(ev.kind),
+                                    why)) {
+            ok = false;
+          }
+        });
+        if (!ok) return false;
       }
     }
     return true;
@@ -3859,73 +3771,61 @@ struct Verifier {
           int64_t words = 0;
           bool is_push_pop = false;
         };
-        std::vector<TapeItem> fwd_items;
-        for (OpId poi : v.m.regions[then_r.v].ops) {
-          const Op pop = v.m.op(poi);
-          if (pop.n_regions > 0) return false;
-          if (pop.kind == OpKind::TapePopF64 ||
-              pop.kind == OpKind::TapeReadF64 ||
-              (pop.kind == OpKind::CallKernel &&
-               is_backward_kernel_call(pop.sub) &&
-               v.kernel_scratch_len(pop) > 0))
-            return false;
-          if (pop.kind == OpKind::TapePushF64) {
-            int64_t w = 0;
-            for (int k = 0; k < pop.n_in; ++k) {
-              const ValueId pv = v.m.in(pop, k);
-              if (pv.v >= v.m.types.size() || v.m.types[pv.v].size() < 1)
-                return false;
-              w += v.m.types[pv.v].size();
+        auto collect_f64_items = [&](RegionId reg_id, bool want_push,
+                                     OpId stop_at, std::vector<TapeItem>& items,
+                                     bool* reached_stop) -> bool {
+          for (OpId cur_oi : v.m.regions[reg_id.v].ops) {
+            const Op cur = v.m.op(cur_oi);
+            if (cur.n_regions > 0) return false;
+            int64_t words = 0;
+            bool saw = false;
+            bool ok = true;
+            v.decode_op_tape_events(cur, [&](bool ev_push, TapeEv ev) {
+              if (!ok || tape_ev_channel(ev.kind) != TapeEv::F64) return;
+              if (ev_push != want_push || ev.kind != TapeEv::F64 ||
+                  ev.f64_len < 1) {
+                ok = false;
+                return;
+              }
+              saw = true;
+              words += ev.f64_len;
+            });
+            if (!ok) return false;
+            if (saw) {
+              if (!want_push) {
+                if ((cur.kind == OpKind::TapePopF64 ||
+                     cur.kind == OpKind::TapeReadF64) &&
+                    cur.kind != sd.kind)
+                  return false;
+                if (cur.kind == OpKind::CallKernel &&
+                    is_backward_kernel_call(cur.sub)) {
+                  const bool q_read =
+                      cur.sub ==
+                          static_cast<uint16_t>(KernelCall::BackwardRead) ||
+                      cur.sub == static_cast<uint16_t>(
+                                     KernelCall::DensityBackwardRead);
+                  if (q_read != (sd.kind == OpKind::TapeReadF64)) return false;
+                }
+              }
+              const bool is_pp = want_push ? (cur.kind == OpKind::TapePushF64)
+                                           : (cur.kind == OpKind::TapePopF64 ||
+                                              cur.kind == OpKind::TapeReadF64);
+              items.push_back({cur_oi, words, is_pp});
             }
-            fwd_items.push_back({poi, w, true});
-          } else if (pop.kind == OpKind::Insert && (pop.law & kInsertSaveOld)) {
-            fwd_items.push_back({poi, v.insert_save_len(pop), false});
-          } else if (pop.kind == OpKind::CallKernel &&
-                     pop.sub == static_cast<uint16_t>(
-                                    KernelCall::ForwardSaveScratch)) {
-            const int64_t sl = v.kernel_scratch_len(pop);
-            if (sl > 0) fwd_items.push_back({poi, sl, false});
+            if (stop_at.valid() && cur_oi.v == stop_at.v) {
+              if (reached_stop) *reached_stop = true;
+              break;
+            }
           }
-        }
-        std::vector<TapeItem> bwd_items;
+          return true;
+        };
+        std::vector<TapeItem> fwd_items, bwd_items;
         bool reached_sd = false;
-        for (OpId qoi : v.m.regions[pop_r.v].ops) {
-          const Op qop = v.m.op(qoi);
-          if (qop.n_regions > 0) return false;
-          if (qop.kind == OpKind::TapePushF64 ||
-              (qop.kind == OpKind::Insert && (qop.law & kInsertSaveOld)) ||
-              (qop.kind == OpKind::CallKernel &&
-               qop.sub ==
-                   static_cast<uint16_t>(KernelCall::ForwardSaveScratch) &&
-               v.kernel_scratch_len(qop) > 0))
-            return false;
-          if (qop.kind == OpKind::TapePopF64 ||
-              qop.kind == OpKind::TapeReadF64) {
-            // TapePopF64 and TapeReadF64 advance separate tape cursors.
-            if (qop.kind != sd.kind) return false;
-            int64_t w = 0;
-            for (int k = 0; k < qop.n_out; ++k) {
-              const ValueId qv = v.m.out(qop, k);
-              if (qv.v >= v.m.types.size() || v.m.types[qv.v].size() < 1)
-                return false;
-              w += v.m.types[qv.v].size();
-            }
-            bwd_items.push_back({qoi, w, true});
-          } else if (qop.kind == OpKind::CallKernel &&
-                     is_backward_kernel_call(qop.sub)) {
-            const int64_t sl = v.kernel_scratch_len(qop);
-            if (sl > 0) {
-              const bool q_read =
-                  qop.sub == static_cast<uint16_t>(KernelCall::BackwardRead);
-              if (q_read != (sd.kind == OpKind::TapeReadF64)) return false;
-              bwd_items.push_back({qoi, sl, false});
-            }
-          }
-          if (qoi.v == sd_oi.v) {
-            reached_sd = true;
-            break;
-          }
-        }
+        if (!collect_f64_items(then_r, /*want_push=*/true, {}, fwd_items,
+                               nullptr) ||
+            !collect_f64_items(pop_r, /*want_push=*/false, sd_oi, bwd_items,
+                               &reached_sd))
+          return false;
         if (!reached_sd || bwd_items.empty() ||
             bwd_items.size() > fwd_items.size())
           return false;

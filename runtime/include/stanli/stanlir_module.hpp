@@ -67,8 +67,40 @@ enum OpEffectBit : uint16_t {
   kEffNonDet = 1u << 7,      // kTraitNonDet
 };
 
+struct UdfGraphSummary {
+  uint16_t effects = kEffNone;
+  bool has_out_of_range_callee = false;
+  bool has_non_callable_udf = false;
+  bool has_non_forward_call = false;
+  bool has_lp_call = false;
+};
+
+UdfGraphSummary inspect_udf_graph(const Module& m, uint32_t root_fn);
 uint16_t op_effects(const Module& m, OpId oi);
 uint16_t callee_effects(const Module& m, uint32_t fn_id);
+
+// Structural block-body legality options shared by mark_block_loops,
+// stanlir_stdlib_inline, block_safe_fused_body, and stanlir_verify.
+struct BlockBodyLegalityOpts {
+  bool forbid_tape_and_save = false;
+  bool forbid_non_forward_kernel = false;
+  bool check_adj_zero_scalar = true;
+};
+
+struct BlockBodyViolation {
+  RegionId region{};
+  OpId op{};
+  const char* reason = nullptr;
+};
+
+bool check_block_body_legality(const Module& m, RegionId r,
+                               const BlockBodyLegalityOpts& opts = {},
+                               BlockBodyViolation* out = nullptr);
+
+inline bool is_chunk_reduce_header_valid(const Op& op) noexcept {
+  return op.kind == OpKind::For && (op.law & kForBlock) != 0 &&
+         (op.law & (kForReverse | kLoopPushTrip)) == 0 && op.n_out == 0;
+}
 
 // Whether operand k of `op` names a value only to identify its adjoint cell
 // (never as a runtime value, and never to be remapped by CSE/copy-prop).
@@ -79,39 +111,10 @@ inline bool is_cell_operand(const Op& op, int k) {
        op.sub == static_cast<uint16_t>(CallUdfMode::AccumLpAdj)))
     return k >= 0 && k < op.n_in;
   if (op.kind == OpKind::AdjAccum) {
-    switch (static_cast<AdjMode>(op.sub)) {
-      case AdjMode::InsertPull:
-        return k == 0 || k == 1;
-      case AdjMode::BinaryRule:
-      case AdjMode::DotRule:
-        return k < 2;
-      case AdjMode::TernaryRule:
-        return k < 3;
-      case AdjMode::Whole:
-      case AdjMode::Assign:
-      case AdjMode::Index:
-      case AdjMode::Slice:
-      case AdjMode::Scatter:
-      case AdjMode::GatherFrom:
-      case AdjMode::Lp:
-      case AdjMode::SelectRoute:
-      case AdjMode::UnaryRule:
-      case AdjMode::ReduceRule:
-      case AdjMode::DynFillPull:
-      case AdjMode::DynViewPull:
-      case AdjMode::DynLoadPull:
-      case AdjMode::DynSkipIdx:
-      case AdjMode::DynGatherPull:
-      case AdjMode::DynScatterAddPull:
-      case AdjMode::DynZeroSlot:
-      case AdjMode::Count_:
-        return k == 0;
-      case AdjMode::DynStorePull:
-        return k == 0 || ((op.law & kDynStorePullFromCell) != 0 && k == 1);
-      case AdjMode::DynScatterAssignPull:
-        return k < 2 && ((op.law >> k) & 1u);
-    }
-    return k == 0;
+    return k >= 0 && k < 8 &&
+           ((adj_cell_mask(static_cast<AdjMode>(op.sub), op.aux, op.law) >>
+             static_cast<uint8_t>(k)) &
+            1u) != 0;
   }
   if (op.kind == OpKind::CallKernel && is_backward_kernel_call(op.sub)) {
     const int n = static_cast<int>(op.law);

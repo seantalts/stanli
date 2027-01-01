@@ -45,6 +45,7 @@
 
 // dens::density_bwd, whose summed pullback gen_kernel can emit inline.
 #include "../kernels/densities_impl.hpp"
+#include "stanlir_deriv_rules.hpp"
 #include "stanlir_passes_internal.hpp"
 #include "stanlir_seq_lse_match.hpp"
 
@@ -88,14 +89,6 @@ int adj_seed_index(AdjMode mode) {
     default:
       return -1;
   }
-}
-
-bool is_tape_op(OpKind k) {
-  return k == OpKind::TapePushF64 || k == OpKind::TapePopF64 ||
-         k == OpKind::TapeReadF64 || k == OpKind::TapePushBit ||
-         k == OpKind::TapePopBit || k == OpKind::TapeReadBit ||
-         k == OpKind::TapePushTrip || k == OpKind::TapePopTrip ||
-         k == OpKind::TapeReadTrip;
 }
 
 bool is_adj_op_kind(const Op& op) {
@@ -301,6 +294,15 @@ bool dk_det_shape(const DynKernelShape* ins, int n_in, uint8_t,
   *out = DynKernelShape{0, {1, 1, 1, 1}, 1};
   return true;
 }
+bool dk_ldlt_d_shape(const DynKernelShape* ins, int n_in, uint8_t,
+                     DynKernelShape* out) {
+  if (n_in != 1 || ins[0].rank != 2 || ins[0].dims[0] != ins[0].dims[1] ||
+      ins[0].dims[0] < 0)
+    return false;
+  const int32_t n = ins[0].dims[0];
+  *out = DynKernelShape{1, {n, 1, 1, 1}, n};
+  return true;
+}
 bool dk_mvn_chol_shape(const DynKernelShape* ins, int n_in, uint8_t,
                        DynKernelShape* out) {
   if (n_in != 3 || ins[0].rank != 1 || ins[1].rank != 1 || ins[2].rank != 2)
@@ -421,6 +423,8 @@ const DynKernelSpec* dyn_kernel_spec(uint16_t opcode) noexcept {
       {OP_VARIANCE, dk_red1_shape, dk_lse_scratch, dk_no_idata, true},
       {OP_CHOLESKY, dk_chol_shape, dk_zero_scratch, dk_chol_idata, false, false,
        0u, false, 1u, true},
+      {OP_LDLT_D, dk_ldlt_d_shape, dk_zero_scratch, dk_chol_idata, false, false,
+       0u, false, 1u, false},
       {OP_DETERMINANT, dk_det_shape, dk_zero_scratch, dk_chol_idata, false,
        false, 0u, false, 1u, false},
       {OP_NORM2, dk_red1_shape, dk_zero_scratch, dk_no_idata, false},
@@ -486,11 +490,8 @@ void compute_activity(Module& m, uint32_t fn_idx) {
   const FnInfo info = pass_detail::analyze(m, fn_idx, /*activity=*/false);
   const Function& fn = m.functions[fn_idx];
   const size_t nv = m.types.size();
-  std::vector<std::vector<uint32_t>> fwd(nv), bwd(nv);
-  pass_detail::derivative_edges(m, info, [&](ValueId a, ValueId b) {
-    fwd[a.v].push_back(b.v);
-    bwd[b.v].push_back(a.v);
-  });
+  const pass_detail::DerivativeGraph graph =
+      pass_detail::DerivativeGraph::build(m, info, /*build_bwd=*/true);
   std::vector<uint32_t> sinks;
   for (OpId oi : info.ops) {
     // A pullback computes adjoints, not values: nothing in it is active.
@@ -522,18 +523,6 @@ void compute_activity(Module& m, uint32_t fn_idx) {
       for (int k = 0; k < op.n_out; ++k) sinks.push_back(m.out(op, k).v);
   }
   for (ValueId r : fn.results) sinks.push_back(r.v);
-  auto flood = [&](std::vector<uint32_t> stack,
-                   const std::vector<std::vector<uint32_t>>& adj) {
-    std::vector<uint8_t> seen(nv, 0);
-    for (uint32_t v : stack) seen[v] = 1;
-    for (; !stack.empty();) {
-      const uint32_t v = stack.back();
-      stack.pop_back();
-      for (uint32_t w : adj[v])
-        if (!seen[w]) seen[w] = 1, stack.push_back(w);
-    }
-    return seen;
-  };
   std::vector<uint32_t> roots, f64_sinks;
   for (OpId oi : info.ops) {
     if (info.in_pullback[info.op_region[oi.v].v]) continue;
@@ -550,8 +539,8 @@ void compute_activity(Module& m, uint32_t fn_idx) {
   }
   for (uint32_t s : sinks)
     if (f64(m, ValueId{s})) f64_sinks.push_back(s);
-  const std::vector<uint8_t> from_param = flood(roots, fwd);
-  const std::vector<uint8_t> to_sink = flood(f64_sinks, bwd);
+  const std::vector<uint8_t> from_param = graph.flood_fwd(roots);
+  const std::vector<uint8_t> to_sink = graph.flood_bwd(f64_sinks);
   for (size_t v = 0; v < nv; ++v) {
     if (!info.def_region[v].valid()) continue;
     uint8_t& flags = m.types[v].flags;
@@ -1521,9 +1510,9 @@ class ReverseAd {
   }
   ValueId mul_v(ValueId a, ValueId b) { return b_.binary(BinaryOp::Mul, a, b); }
   ValueId neg_v(ValueId a) { return b_.unary(UnaryOp::Neg, a); }
-  ValueId emit_tape_pop(OpKind pop, OpKind read, const Type& t) {
+  ValueId emit_tape_pop(TapeChannel ch, const Type& t) {
     const ValueId v = b_.new_value(t);
-    b_.emit(pop_kind(pop, read), 0, {}, {v}, 0, 0, kEffect);
+    b_.emit(tape_pop_op(ch, opt_.multi_sweep), 0, {}, {v}, 0, 0, kEffect);
     return v;
   }
   void transfer_inits(const Op& op, int count, int init_base,
@@ -1812,9 +1801,6 @@ class ReverseAd {
     comp_value_[c] = v;
   }
   std::vector<std::vector<uint32_t>> members_;  // cell -> values
-  OpKind pop_kind(OpKind pop, OpKind read) const {
-    return opt_.multi_sweep ? read : pop;
-  }
 
   Module& m_;
   uint32_t fn_idx_;
@@ -3252,23 +3238,14 @@ bool ReverseAd::plan_rev(OpId oi) {
 }
 
 // Whether a fused For loop body can run in blocks via exec_block_for (scalar
-// values only, no nested loops, no tape/scratch ops, no non-forward kernels).
+// values only, no nested loops, no tape/scratch ops, no non-forward or
+// stateful/make_state kernels, no non-scalar AdjZero).
 bool block_safe_fused_body(const Module& m, RegionId r) {
-  bool safe = true;
-  for_each_op_rec(m, r, [&](RegionId, OpId, const Op& op) {
-    if (!safe) return;
-    if (is_loop(op.kind) || op.kind == OpKind::Print ||
-        op.kind == OpKind::Rng || op.kind == OpKind::FatalError ||
-        is_tape_op(op.kind) ||
-        (op.kind == OpKind::If && (op.law & kIfPushBit)) ||
-        (op.kind == OpKind::Insert && (op.law & kInsertSaveOld)) ||
-        (op.kind == OpKind::CallKernel &&
-         (op.sub != (uint16_t)KernelCall::Forward || m.sites[op.aux].stateful)))
-      safe = false;
-    for (int k = 0; k < op.n_out && safe; ++k)
-      if (m.type(m.out(op, k)).size() != 1) safe = false;
-  });
-  return safe;
+  BlockBodyLegalityOpts opts;
+  opts.forbid_tape_and_save = true;
+  opts.forbid_non_forward_kernel = true;
+  opts.check_adj_zero_scalar = true;
+  return check_block_body_legality(m, r, opts);
 }
 
 void ReverseAd::emit_fused_for(OpId oi, RegionId dst) {
@@ -3891,8 +3868,8 @@ void ReverseAd::gen_region(RegionId r, const std::vector<Transfer>& transfers,
   if (repeated && !saves_[r.v].empty()) {
     std::vector<ValueId> outs;
     for (ValueId v : saves_[r.v]) outs.push_back(fresh(v));
-    b_.emit(pop_kind(OpKind::TapePopF64, OpKind::TapeReadF64), 0, {}, outs, 0,
-            0, kEffect);
+    b_.emit(tape_pop_op(TapeChannel::F64, opt_.multi_sweep), 0, {}, outs, 0, 0,
+            kEffect);
     for (size_t k = 0; k < outs.size(); ++k) map.set(saves_[r.v][k].v, outs[k]);
   }
   // Recompute rematerialized values in program order; their operands are
@@ -3974,8 +3951,7 @@ void ReverseAd::gen_insert_op(OpId oi, const Op& op, ValueMap& map) {
     const Type old_t = is_run  ? Type::vec((int32_t)m_.type(v).size())
                        : multi ? Type::vec((int32_t)m_.type(idx[0]).size())
                                : Type::scalar();
-    const ValueId old =
-        emit_tape_pop(OpKind::TapePopF64, OpKind::TapeReadF64, old_t);
+    const ValueId old = emit_tape_pop(TapeChannel::F64, old_t);
     std::vector<ValueId> ins{P(y)};
     ins.insert(ins.end(), idx.begin(), idx.end());
     ins.push_back(old);
@@ -4017,27 +3993,10 @@ void ReverseAd::gen_unary_op(OpId oi, const Op& op, ValueId y, ValueId seed,
     }
   }
   if (va(x)) {
-    ValueId c;
-    switch (uop) {
-      case UnaryOp::Neg:
-        c = neg_v(seed);
-        break;
-      case UnaryOp::Exp:
-        c = mul_v(seed, P(y));
-        break;
-      case UnaryOp::Log:
-        c = b_.binary(BinaryOp::Div, seed, P(x));
-        break;
-      case UnaryOp::Log1p:
-        c = b_.binary(BinaryOp::Div, seed,
-                      b_.binary(BinaryOp::Add, b_.constant(1.0), P(x)));
-        break;
-      case UnaryOp::Square:
-        c = mul_v(mul_v(seed, b_.constant(2.0)), P(x));
-        break;
-      default:
-        throw std::logic_error("StanLIR: no value rule for this unary op");
-    }
+    UnaryDerivStatus st = UnaryDerivStatus::Unsupported;
+    const ValueId c = emit_unary_ir_deriv(b_, uop, P(x), P(y), seed, &st);
+    if (st != UnaryDerivStatus::Ok)
+      throw std::logic_error("StanLIR: no value rule for this unary op");
     return contribute(x, c);
   }
   accum(AdjMode::UnaryRule,
@@ -4048,50 +4007,43 @@ void ReverseAd::gen_unary_op(OpId oi, const Op& op, ValueId y, ValueId seed,
 void ReverseAd::gen_binary_op(OpId oi, const Op& op, ValueId y, ValueId seed,
                               ValueMap& map) {
   const auto P = [&](ValueId v) { return pv(map, v); };
-  const auto div_zero_safe = [&](ValueId q) {
-    // Avoid (-0) * inf = NaN when quotient is 0 and seed / b overflows.
-    return b_.select(b_.cmp(CmpOp::Eq, P(y), b_.constant(0.0)), seed, q);
-  };
   const ValueId a = m_.in(op, 0), bv = m_.in(op, 1);
   const bool aa = active(m_, a), ab = active(m_, bv);
   const BinaryOp bop = (BinaryOp)op.sub;
   if (!is_callback() && bop == BinaryOp::Lbeta) {
     if (m_.type(y).size() == 0 || (!aa && !ab)) return;
-    const ValueId p[2] = {P(a), P(bv)};
-    const ValueId dab =
-        b_.unary(UnaryOp::Digamma, b_.binary(BinaryOp::Add, p[0], p[1]));
-    for (int k = 0; k < 2; ++k)
-      if (active(m_, m_.in(op, k)))
-        add_adj(m_.in(op, k),
-                mul_v(seed, b_.binary(BinaryOp::Sub,
-                                      b_.unary(UnaryOp::Digamma, p[k]), dab)));
+    const auto [ta, tb] =
+        emit_lbeta_ir_partials(b_, P(a), P(bv), aa, ab, seed, seed);
+    if (aa) add_adj(a, ta);
+    if (ab) add_adj(bv, tb);
     return;
   }
   if (!is_callback() && bop == BinaryOp::Div) {
     if (m_.type(y).size() == 0) return;
     const ValueId r = get_bwd_recip(oi, map);
-    const ValueId q = (aa || ab)
-                          ? (r.valid() ? mul_v(seed, r)
-                                       : b_.binary(BinaryOp::Div, seed, P(bv)))
-                          : ValueId{};
-    if (aa) add_adj(a, q);
-    if (ab) add_adj(bv, mul_v(neg_v(P(y)), div_zero_safe(q)));
+    const auto [ta, tb] = emit_div_ir_partials(b_, P(bv), P(y), aa, ab, seed,
+                                               seed, r, /*zero_safe=*/true);
+    if (aa) add_adj(a, ta);
+    if (ab) add_adj(bv, tb);
     return;
   }
-  if (aa && va(a))
-    contribute(a, bop == BinaryOp::Mul   ? mul_v(seed, P(bv))
-                  : bop == BinaryOp::Div ? b_.binary(BinaryOp::Div, seed, P(bv))
-                                         : seed);
-  if (ab && va(bv)) {
-    ValueId c = seed;
-    if (bop == BinaryOp::Sub)
-      c = neg_v(seed);
-    else if (bop == BinaryOp::Mul)
-      c = mul_v(seed, P(a));
-    else if (bop == BinaryOp::Div)
-      c = mul_v(neg_v(P(y)),
-                div_zero_safe(b_.binary(BinaryOp::Div, seed, P(bv))));
-    contribute(bv, c);
+  if (bop == BinaryOp::Div && ((aa && va(a)) || (ab && va(bv)))) {
+    const auto [ta, tb] =
+        emit_div_ir_partials(b_, P(bv), P(y), aa && va(a), ab && va(bv), seed,
+                             seed, ValueId{}, /*zero_safe=*/true);
+    if (aa && va(a)) contribute(a, ta);
+    if (ab && va(bv)) contribute(bv, tb);
+  } else {
+    if (aa && va(a))
+      contribute(a, bop == BinaryOp::Mul ? mul_v(seed, P(bv)) : seed);
+    if (ab && va(bv)) {
+      ValueId c = seed;
+      if (bop == BinaryOp::Sub)
+        c = neg_v(seed);
+      else if (bop == BinaryOp::Mul)
+        c = mul_v(seed, P(a));
+      contribute(bv, c);
+    }
   }
   const bool inplace_lhs = is_inplace_linear_op(m_, op) && same_cell(a, y);
   uint32_t act =
@@ -4124,11 +4076,12 @@ void ReverseAd::gen_ternary_op(const Op& op, ValueId y, ValueId seed,
   const uint32_t flags =
       (np ? kRuleNegProduct : 0u) | (na ? kRuleNegAddend : 0u);
   if (fma) {
-    if (active(m_, x0) && va(x0))
-      contribute(x0, np ? neg_v(mul_v(seed, P(x1))) : mul_v(seed, P(x1)));
-    if (active(m_, x1) && va(x1))
-      contribute(x1, np ? neg_v(mul_v(seed, P(x0))) : mul_v(seed, P(x0)));
-    if (active(m_, x2) && va(x2)) contribute(x2, na ? neg_v(seed) : seed);
+    const auto p = emit_fma_ir_partials(
+        b_, op.aux, P(x0), P(x1), active(m_, x0) && va(x0),
+        active(m_, x1) && va(x1), active(m_, x2) && va(x2), seed, seed, seed);
+    if (p.ta.valid()) contribute(x0, p.ta);
+    if (p.tb.valid()) contribute(x1, p.tb);
+    if (p.tc.valid()) contribute(x2, p.tc);
   }
   uint32_t act = 0;
   for (int k = 0; k < 3; ++k)
@@ -4234,8 +4187,8 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
       }
     }
     if (save_old_[oi.v]) {
-      const ValueId old = emit_tape_pop(OpKind::TapePopF64, OpKind::TapeReadF64,
-                                        Type::scalar(m_.type(val).elem));
+      const ValueId old =
+          emit_tape_pop(TapeChannel::F64, Type::scalar(m_.type(val).elem));
       std::vector<ValueId> ins{P(y)};
       ins.insert(ins.end(), idx.begin(), idx.end());
       ins.push_back(old);
@@ -4598,8 +4551,7 @@ void ReverseAd::gen_for(OpId oi, ValueMap& map) {
   const std::vector<ValueId> yields = yield_values(m_, body_idx);
   const int n = op.n_out;
   ValueId trip = push_flag_[oi.v]
-                     ? emit_tape_pop(OpKind::TapePopTrip, OpKind::TapeReadTrip,
-                                     Type::scalar(Elem::I32))
+                     ? emit_tape_pop(TapeChannel::Trip, Type::scalar(Elem::I32))
                      : b_.binary(BinaryOp::TripCount, pv(map, m_.in(op, 0)),
                                  pv(map, m_.in(op, 1)));
   for (int k = 0; k < n; ++k) {
@@ -4652,8 +4604,7 @@ void ReverseAd::gen_while(OpId oi, ValueMap& map) {
                              aargs = m_.region(ra).args;
   const std::vector<ValueId> yb = yield_values(m_, rb),
                              ya = yield_values(m_, ra);
-  const ValueId n = emit_tape_pop(OpKind::TapePopTrip, OpKind::TapeReadTrip,
-                                  Type::scalar(Elem::I32));
+  const ValueId n = emit_tape_pop(TapeChannel::Trip, Type::scalar(Elem::I32));
   // Bwd(before_n) first: its forwarded values carry the results' adjoints.
   std::vector<Transfer> to_fwd, from_after, to_after;
   for (int j = 0; j < op.n_out; ++j) {
@@ -4678,10 +4629,9 @@ void ReverseAd::gen_while(OpId oi, ValueMap& map) {
 void ReverseAd::gen_if(OpId oi, ValueMap& map) {
   settle_all();
   const Op op = m_.op(oi);
-  const ValueId c = push_flag_[oi.v]
-                        ? emit_tape_pop(OpKind::TapePopBit, OpKind::TapeReadBit,
-                                        Type::scalar(Elem::I1))
-                        : pv(map, m_.in(op, 0));
+  const ValueId c =
+      push_flag_[oi.v] ? emit_tape_pop(TapeChannel::Bit, Type::scalar(Elem::I1))
+                       : pv(map, m_.in(op, 0));
   const RegionId parent = b_.current_region();
   const RegionId rt = new_regions(2);
   for (int br = 0; br < 2; ++br) {
@@ -5282,13 +5232,10 @@ AdResult ReverseAd::run() {
       if (!cache) cache = collect_fn_consts(m_, m_.functions[fi]);
       return plan_block_loop(m_, m_.functions[fi], body_reg, nullptr, &*cache);
     };
-    const auto is_block_for0 = [](const Op& op) {
-      return op.kind == OpKind::For && (op.law & kForBlock) &&
-             !(op.law & (kForReverse | kLoopPushTrip)) && op.n_out == 0;
-    };
     for (const auto& [src_oi, ad_oi] : for_pairs_) {
       const Op sop = m_.op(src_oi), aop = m_.op(ad_oi);
-      if (is_block_for0(sop) && is_block_for0(aop) &&
+      if (is_chunk_reduce_header_valid(sop) &&
+          is_chunk_reduce_header_valid(aop) &&
           eligible(fn_idx_, src_consts, sop.first_region) &&
           eligible(ad_fn, ad_consts, aop.first_region)) {
         m_.or_op_law(src_oi, kForChunkReduce);
@@ -5297,7 +5244,8 @@ AdResult ReverseAd::run() {
     }
     for (OpId oi : bwd_chunk_candidates_) {
       const Op op = m_.op(oi);
-      if (is_block_for0(op) && eligible(bwd_fn, bwd_consts, op.first_region))
+      if (is_chunk_reduce_header_valid(op) &&
+          eligible(bwd_fn, bwd_consts, op.first_region))
         m_.or_op_law(oi, kForChunkReduce);
     }
   };

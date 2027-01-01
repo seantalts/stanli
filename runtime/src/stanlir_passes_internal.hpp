@@ -485,8 +485,11 @@ inline const double* const_pool_data(const Module& m, const FnInfo& I,
 
 // Calls edge(a, b) for each forward edge from value a to value b along
 // which a derivative can flow, over the non-pullback ops of `info`.
+// When `ignore_kernel_masks` is true (forward-mode tangent analysis), every F64
+// CallKernel input connects to every F64 output regardless of backward/mask.
 template <class F>
-void derivative_edges(const Module& m, const FnInfo& info, F&& edge_any) {
+void derivative_edges(const Module& m, const FnInfo& info, F&& edge_any,
+                      bool ignore_kernel_masks = false) {
   auto edge = [&](ValueId a, ValueId b) {
     if (f64(m, a) && f64(m, b)) edge_any(a, b);
   };
@@ -565,10 +568,11 @@ void derivative_edges(const Module& m, const FnInfo& info, F&& edge_any) {
         break;
       case OpKind::CallKernel: {
         const KernelSite& site = m.sites[op.aux];
-        if (site.backward == nullptr) break;
+        if (!ignore_kernel_masks && site.backward == nullptr) break;
         for (int k = 0; k < op.n_out; ++k)
           for (int j = 0; j < op.n_in; ++j)
-            if ((site.adjoint_mask >> j) & 1u) edge(m.in(op, j), m.out(op, k));
+            if (ignore_kernel_masks || ((site.adjoint_mask >> j) & 1u) != 0)
+              edge(m.in(op, j), m.out(op, k));
         break;
       }
       case OpKind::Const:
@@ -644,6 +648,84 @@ void derivative_edges(const Module& m, const FnInfo& info, F&& edge_any) {
     }
   }
 }
+
+// Flat CSR derivative reachability graph built from `derivative_edges`.
+// Shared by pass activity (`stanlir_passes.cpp`), reverse AD
+// (`stanlir_ad.cpp`), and forward-mode tangent cloning (`stanlir_tangent.cpp`).
+struct DerivativeGraph {
+  size_t nv = 0;
+  std::vector<uint32_t> fwd_start, fwd_to;
+  std::vector<uint32_t> bwd_start, bwd_to;
+
+  static DerivativeGraph build(const Module& m, const FnInfo& info,
+                               bool build_bwd = false,
+                               bool ignore_kernel_masks = false) {
+    DerivativeGraph g;
+    g.nv = m.types.size();
+    g.fwd_start.assign(g.nv + 1, 0);
+    if (build_bwd) g.bwd_start.assign(g.nv + 1, 0);
+    derivative_edges(
+        m, info,
+        [&](ValueId a, ValueId b) {
+          ++g.fwd_start[a.v + 1];
+          if (build_bwd) ++g.bwd_start[b.v + 1];
+        },
+        ignore_kernel_masks);
+    for (size_t v = 0; v < g.nv; ++v) {
+      g.fwd_start[v + 1] += g.fwd_start[v];
+      if (build_bwd) g.bwd_start[v + 1] += g.bwd_start[v];
+    }
+    g.fwd_to.resize(g.fwd_start[g.nv]);
+    std::vector<uint32_t> fat(g.fwd_start.begin(), g.fwd_start.end() - 1);
+    std::vector<uint32_t> bat;
+    if (build_bwd) {
+      g.bwd_to.resize(g.bwd_start[g.nv]);
+      bat.assign(g.bwd_start.begin(), g.bwd_start.end() - 1);
+    }
+    derivative_edges(
+        m, info,
+        [&](ValueId a, ValueId b) {
+          g.fwd_to[fat[a.v]++] = b.v;
+          if (build_bwd) g.bwd_to[bat[b.v]++] = a.v;
+        },
+        ignore_kernel_masks);
+    return g;
+  }
+
+  static std::vector<uint8_t> flood(size_t nv,
+                                    const std::vector<uint32_t>& start,
+                                    const std::vector<uint32_t>& to,
+                                    const std::vector<uint32_t>& seeds) {
+    std::vector<uint8_t> seen(nv, 0);
+    std::vector<uint32_t> stack;
+    stack.reserve(seeds.size());
+    for (uint32_t v : seeds) {
+      if (v < nv && !seen[v]) {
+        seen[v] = 1;
+        stack.push_back(v);
+      }
+    }
+    while (!stack.empty()) {
+      const uint32_t v = stack.back();
+      stack.pop_back();
+      for (uint32_t e = start[v]; e < start[v + 1]; ++e) {
+        const uint32_t w = to[e];
+        if (!seen[w]) {
+          seen[w] = 1;
+          stack.push_back(w);
+        }
+      }
+    }
+    return seen;
+  }
+
+  std::vector<uint8_t> flood_fwd(const std::vector<uint32_t>& seeds) const {
+    return flood(nv, fwd_start, fwd_to, seeds);
+  }
+  std::vector<uint8_t> flood_bwd(const std::vector<uint32_t>& seeds) const {
+    return flood(nv, bwd_start, bwd_to, seeds);
+  }
+};
 
 struct Affine {
   uint32_t iv = kNone;
@@ -791,6 +873,97 @@ inline void set_outs(Module& m, OpId oi, const std::vector<ValueId>& outs) {
     m.operands.insert(m.operands.end(), outs.begin(), outs.end());
     m.set_op_outputs(oi, first, (uint16_t)outs.size());
   }
+}
+
+template <typename T>
+inline std::vector<T> keep_by_mask(const std::vector<T>& v,
+                                   const std::vector<uint8_t>& keep,
+                                   size_t prefix = 0) {
+  std::vector<T> out(v.begin(),
+                     v.begin() + static_cast<std::ptrdiff_t>(prefix));
+  for (size_t k = prefix; k < v.size(); ++k)
+    if (keep[k - prefix]) out.push_back(v[k]);
+  return out;
+}
+
+// Atomically filter results of an If op and both branch Yields.
+inline bool filter_if_results(Module& m, OpId if_oi,
+                              const std::vector<uint8_t>& keep) {
+  const Op op = m.op(if_oi);
+  if (op.kind != OpKind::If || op.n_regions != 2 || keep.size() != op.n_out)
+    return false;
+  const RegionId rt = op.region_id(0), re = op.region_id(1);
+  if (m.region(rt).ops.empty() || m.region(re).ops.empty()) return false;
+  const OpId yt = m.region(rt).ops.back(), ye = m.region(re).ops.back();
+  const Op ytop = m.op(yt), yeop = m.op(ye);
+  if (ytop.kind != OpKind::Yield || yeop.kind != OpKind::Yield ||
+      ytop.n_in != op.n_out || yeop.n_in != op.n_out)
+    return false;
+  set_outs(m, if_oi, keep_by_mask(outs_of(m, op), keep));
+  set_ins(m, yt, keep_by_mask(ins_of(m, ytop), keep));
+  set_ins(m, ye, keep_by_mask(ins_of(m, yeop), keep));
+  return true;
+}
+
+// Atomically filter carried slots of a forward For op (init operands, results,
+// body args after iv, and optionally body Yield operands).
+inline bool filter_for_carries(Module& m, OpId for_oi,
+                               const std::vector<uint8_t>& keep,
+                               bool update_yield = true) {
+  const Op op = m.op(for_oi);
+  if (op.kind != OpKind::For || (op.law & kForReverse) != 0 ||
+      op.n_regions != 1 || keep.size() != op.n_out || op.n_in != op.n_out + 2)
+    return false;
+  const RegionId rb = op.region_id(0);
+  if (m.region(rb).args.size() != keep.size() + 1) return false;
+  OpId yi{};
+  if (update_yield) {
+    if (m.region(rb).ops.empty()) return false;
+    yi = m.region(rb).ops.back();
+    const Op yop = m.op(yi);
+    if (yop.kind != OpKind::Yield || yop.n_in != op.n_out) return false;
+  }
+  set_ins(m, for_oi, keep_by_mask(ins_of(m, op), keep, 2));
+  set_outs(m, for_oi, keep_by_mask(outs_of(m, op), keep));
+  m.region(rb).args = keep_by_mask(m.region(rb).args, keep, 1);
+  if (update_yield) set_ins(m, yi, keep_by_mask(ins_of(m, m.op(yi)), keep));
+  return true;
+}
+
+// Atomically erase one carried slot of a forward For op.
+inline bool erase_for_carry(Module& m, OpId for_oi, int slot,
+                            bool update_yield = true) {
+  const Op op = m.op(for_oi);
+  if (slot < 0 || slot >= op.n_out) return false;
+  std::vector<uint8_t> keep(op.n_out, 1);
+  keep[static_cast<size_t>(slot)] = 0;
+  return filter_for_carries(m, for_oi, keep, update_yield);
+}
+
+// Atomically filter carried (before) and forwarded (after/result) slots of a
+// While op.
+inline bool filter_while_carries(Module& m, OpId while_oi,
+                                 const std::vector<uint8_t>& keep_carry,
+                                 const std::vector<uint8_t>& keep_fwd) {
+  const Op op = m.op(while_oi);
+  if (op.kind != OpKind::While || op.n_regions != 2 ||
+      keep_carry.size() != op.n_in || keep_fwd.size() != op.n_out)
+    return false;
+  const RegionId rb = op.region_id(0), ra = op.region_id(1);
+  if (m.region(rb).ops.empty() || m.region(ra).ops.empty()) return false;
+  const OpId yb = m.region(rb).ops.back(), ya = m.region(ra).ops.back();
+  const Op ybop = m.op(yb), yaop = m.op(ya);
+  if (ybop.kind != OpKind::Yield || yaop.kind != OpKind::Yield ||
+      m.region(rb).args.size() != op.n_in || yaop.n_in != op.n_in ||
+      m.region(ra).args.size() != op.n_out || ybop.n_in != op.n_out + 1)
+    return false;
+  set_ins(m, while_oi, keep_by_mask(ins_of(m, op), keep_carry));
+  set_outs(m, while_oi, keep_by_mask(outs_of(m, op), keep_fwd));
+  m.region(rb).args = keep_by_mask(m.region(rb).args, keep_carry);
+  m.region(ra).args = keep_by_mask(m.region(ra).args, keep_fwd);
+  set_ins(m, yb, keep_by_mask(ins_of(m, ybop), keep_fwd, 1));
+  set_ins(m, ya, keep_by_mask(ins_of(m, yaop), keep_carry));
+  return true;
 }
 
 template <typename T>

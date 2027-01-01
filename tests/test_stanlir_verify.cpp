@@ -1,5 +1,6 @@
 // Unit tests for MLIR-style inter-pass IR verification (stanlir_verify) and
 // explicit IR contracts (SSA-chained CheckIndex & kRequiresCompensatedAdjoint).
+#include <stanli/block_math_special.hpp>
 #include <stanli/poison_scratch.hpp>
 #include <stanli/stanlir.hpp>
 #include "../runtime/src/stanlir_kernel_exec.hpp"
@@ -3904,31 +3905,65 @@ void test_op_effects_and_callee_effects() {
 }
 
 void test_core_contracts() {
-  // 1. Defect B3: kAdjModeSupportsOverwrite matches adj_supports_overwrite for
-  //    all non-op-dependent modes, including the 7 modes previously marked
-  //    false.
+  // 1. AdjModeSchema SSOT: supports_overwrite, arity bounds, and
+  //    adj_writes_mask ⊆ adj_cell_mask across all AdjModes and flag combos.
   for (size_t i = 0; i < kAdjModeCount; ++i) {
     const AdjMode mode = static_cast<AdjMode>(i);
+    const AdjModeSchema& sc = kAdjModeSchemas[i];
+    expect(sc.min_in >= 1 && sc.min_in <= sc.max_in,
+           "AdjModeSchema arity bounds sane", adj_mode_name(mode));
     if (mode == AdjMode::UnaryRule || mode == AdjMode::BinaryRule) {
-      expect(!kAdjModeSupportsOverwrite[i],
-             "kAdjModeSupportsOverwrite false for op-dependent AdjMode");
-      continue;
+      expect(!sc.supports_overwrite,
+             "AdjModeSchema.supports_overwrite false for op-dependent AdjMode");
+    } else {
+      expect(sc.supports_overwrite == adj_supports_overwrite(mode, 0),
+             "AdjModeSchema.supports_overwrite matches adj_supports_overwrite",
+             adj_mode_name(mode));
     }
-    expect(kAdjModeSupportsOverwrite[i] == adj_supports_overwrite(mode, 0),
-           "kAdjModeSupportsOverwrite matches adj_supports_overwrite",
-           adj_mode_name(mode));
+    for (uint32_t act_bits = 0; act_bits < 8; ++act_bits) {
+      for (uint8_t law = 0; law < 4; ++law) {
+        const uint32_t aux = act_bits << 16;
+        const uint8_t wm = adj_writes_mask(mode, aux, law);
+        const uint8_t cm = adj_cell_mask(mode, aux, law);
+        expect((wm & ~cm) == 0,
+               "AdjModeSchema adj_writes_mask subset of adj_cell_mask",
+               adj_mode_name(mode));
+        Op fake;
+        fake.kind = OpKind::AdjAccum;
+        fake.sub = static_cast<uint16_t>(mode);
+        fake.aux = aux;
+        fake.law = law;
+        for (int k = 0; k < 8; ++k) {
+          expect(adj_writes(fake, k) == (((wm >> k) & 1u) != 0),
+                 "adj_writes matches adj_writes_mask", adj_mode_name(mode));
+          expect(is_cell_operand(fake, k) == (((cm >> k) & 1u) != 0),
+                 "is_cell_operand matches adj_cell_mask", adj_mode_name(mode));
+        }
+      }
+    }
   }
   for (AdjMode m :
        {AdjMode::Assign, AdjMode::Index, AdjMode::Scatter, AdjMode::GatherFrom,
         AdjMode::InsertPull, AdjMode::SelectRoute, AdjMode::ReduceRule}) {
     expect(adj_supports_overwrite(m, 0) &&
-               kAdjModeSupportsOverwrite[static_cast<size_t>(m)],
+               kAdjModeSchemas[static_cast<size_t>(m)].supports_overwrite,
            "fixed AdjMode supports overwrite", adj_mode_name(m));
   }
   expect(!adj_supports_overwrite(AdjMode::Count_, 0),
          "AdjMode::Count_ does not support overwrite");
   expect(!adj_supports_overwrite(static_cast<AdjMode>(kAdjModeCount + 1), 0),
          "out-of-range AdjMode does not support overwrite");
+  // TapeChannel push/pop/read SSOT mapping.
+  expect(tape_push_op(TapeChannel::F64) == OpKind::TapePushF64 &&
+             tape_pop_op(TapeChannel::F64, false) == OpKind::TapePopF64 &&
+             tape_pop_op(TapeChannel::F64, true) == OpKind::TapeReadF64 &&
+             tape_push_op(TapeChannel::Bit) == OpKind::TapePushBit &&
+             tape_pop_op(TapeChannel::Bit, false) == OpKind::TapePopBit &&
+             tape_pop_op(TapeChannel::Bit, true) == OpKind::TapeReadBit &&
+             tape_push_op(TapeChannel::Trip) == OpKind::TapePushTrip &&
+             tape_pop_op(TapeChannel::Trip, false) == OpKind::TapePopTrip &&
+             tape_pop_op(TapeChannel::Trip, true) == OpKind::TapeReadTrip,
+         "TapeChannel maps consistently to push/pop/read ops");
 
   // 2. AdOptions::mode() 3-state contract and invalid combination rejection.
   {
@@ -4207,6 +4242,149 @@ void test_dyn_materialize_law_contracts() {
                  "must be Arg or Const");
 }
 
+void test_stage3_ssot_invariants() {
+  // 1. check_block_body_legality rejects make_state != nullptr even when
+  //    stateful == false (fixing block_safe_fused_body drift).
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar());
+    KernelSite ks;
+    ks.n_in = 1;
+    ks.forward =
+        +[](stanli::KernelCtx& ctx) { ctx.out.data[0] = ctx.in[0].data[0]; };
+    ks.backward = +[](stanli::KernelCtx& ctx) {
+      if (ctx.in_adj[0].data) ctx.in_adj[0].data[0] += ctx.out_adj;
+    };
+    ks.stateful = false;
+    ks.make_state = +[](const stanli::KernelShape&) -> stanli::KernelState* {
+      return nullptr;
+    };
+    ks.may_throw = false;
+    const uint32_t sid = b.add_site(ks);
+    b.for_loop(
+        b.constant_i32(0), b.constant_i32(3), {},
+        [&](ValueId, const std::vector<ValueId>&) -> std::vector<ValueId> {
+          const ValueId y = b.call_kernel(sid, {x}, {Type::scalar()})[0];
+          b.target_add(y);
+          return {};
+        });
+    const OpId loop_oi = m.region(m.functions[fn].body).ops.back();
+    const RegionId body = m.op(loop_oi).region_id(0);
+    BlockBodyViolation viol;
+    expect(!check_block_body_legality(m, body, {}, &viol),
+           "check_block_body_legality rejects make_state != nullptr kernel");
+    // Forcing kForBlock on High-stage IR must be rejected by the verifier via
+    // check_block_body_legality.
+    m.or_op_law(loop_oi, kForBlock);
+    expect_invalid(m, IrStage::High,
+                   "verifier rejects kForBlock with make_state != nullptr",
+                   "stateful CallKernel");
+    expect(is_chunk_reduce_header_valid(m.op(loop_oi)),
+           "is_chunk_reduce_header_valid accepts forward kForBlock n_out=0");
+    m.or_op_law(loop_oi, kLoopPushTrip);
+    expect(!is_chunk_reduce_header_valid(m.op(loop_oi)),
+           "is_chunk_reduce_header_valid rejects kLoopPushTrip");
+    // Clear forced flags: mark_block_loops and joint AD must keep kForBlock off
+    // a loop whose body has a make_state != nullptr kernel.
+    m.set_op_law(loop_oi, 0);
+    pass_vectorize_for_interp(m, fn);
+    bool any_block_after_pass = false;
+    for (OpId oi : m.region(m.functions[fn].body).ops)
+      if (m.op(oi).kind == OpKind::For && (m.op(oi).law & kForBlock) != 0)
+        any_block_after_pass = true;
+    expect(!any_block_after_pass,
+           "mark_block_loops refuses kForBlock on make_state kernel");
+    AdOptions aopt;
+    aopt.joint = true;
+    const AdResult ad = build_reverse_ad(m, fn, aopt);
+    bool fused_has_block = false;
+    for (OpId oi : m.region(m.functions[ad.fwdbwd_fn].body).ops) {
+      const Op op = m.op(oi);
+      if (op.kind == OpKind::For && (op.law & kForBlock) != 0)
+        fused_has_block = true;
+    }
+    expect(!fused_has_block,
+           "joint AD keeps kForBlock off fused body with make_state kernel");
+  }
+
+  // 2. inspect_udf_graph cycle-safe mutual recursion and mode/callable checks.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t f0 = b.begin_function(FunctionRole::LogProb);
+    m.functions[f0].callable_udf = true;
+    const ValueId p0 = b.param(Type::scalar());
+    const uint32_t f1 = b.begin_function(FunctionRole::LogProb);
+    m.functions[f1].callable_udf = false;
+    const ValueId p1 = b.param(Type::scalar());
+    // f1 calls f0 (cycle) with kCallUdfLp and emits TargetAdd.
+    const ValueId r1 = b.new_value(Type::scalar());
+    b.emit(OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::Forward), {p1},
+           {r1}, f0, kCallUdfLp, kMayThrow);
+    b.target_add(r1);
+    m.functions[f1].results = {r1};
+    // f0 calls f1.
+    b.resume_function(f0);
+    b.set_region(m.functions[f0].body);
+    const ValueId r0 = b.new_value(Type::scalar());
+    b.emit(OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::Forward), {p0},
+           {r0}, f1, 0, kMayThrow);
+    m.functions[f0].results = {r0};
+
+    const UdfGraphSummary s = inspect_udf_graph(m, f0);
+    expect(!s.has_out_of_range_callee,
+           "inspect_udf_graph: valid mutual recursion has no OOB callee");
+    expect(s.has_non_callable_udf,
+           "inspect_udf_graph: detects transitive non-callable_udf");
+    expect(s.has_lp_call, "inspect_udf_graph: detects transitive kCallUdfLp");
+    expect((s.effects & kEffTargetAdd) != 0,
+           "inspect_udf_graph: detects transitive TargetAdd");
+    expect(inspect_udf_graph(m, 999).has_out_of_range_callee,
+           "inspect_udf_graph: detects OOB root_fn");
+  }
+
+  // 3. build_tangent_ir InvPhi extreme-tail stability (matches
+  //    stanlir_semantics.hpp: kSqrtTwoPi * exp(0.5 * y^2)) and CSR
+  //    DerivativeGraph multi-step For carry swap.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::Callback);
+    const ValueId p = b.param(Type::scalar());
+    const ValueId y = b.unary(UnaryOp::InvPhi, p);
+    // Multi-step carry swap: (a, b) starts as (0, 0), iteration 1 sets b = y,
+    // iteration 2 swaps a = b, so `a` only becomes active after 2 trips!
+    const auto out = b.for_loop(
+        b.constant_i32(0), b.constant_i32(1),
+        {b.constant(0.0), b.constant(0.0)},
+        [&](ValueId, const std::vector<ValueId>& c) -> std::vector<ValueId> {
+          return {c[1], y};
+        });
+    b.set_results({out[0]});
+    TangentOptions topt;
+    topt.active_params = {0};
+    const TangentResult tr = build_tangent_ir(m, fn, topt);
+    expect(tr.ok, "build_tangent_ir InvPhi + carry-swap succeeded");
+    layout_values(m);
+    lower_to_core(m);
+    expect_valid(m, IrStage::Core, "tangent InvPhi + carry-swap valid");
+    InterpRunner runner(m, AdResult{}, kNone, tr.fn_idx);
+    // p = 1e-12 -> inv_Phi(p) ~ -7.0345, deriv = sqrt(2*pi) * exp(0.5 * y^2).
+    const double pval = 1e-12;
+    const double yval = stanli::block_math::inv_Phi_unchecked_scalar(pval);
+    const double want = stanli::block_math::kSqrtTwoPi *
+                        stanli::block_math::exp_scalar(0.5 * yval * yval);
+    const double params[2] = {pval, 1.0};
+    double res_v = 0.0;
+    runner.write_array(params, &res_v);
+    const double rel = std::fabs(res_v - want) / std::max(1.0, std::fabs(want));
+    expect(std::isfinite(res_v) && rel < 1e-12,
+           "tangent InvPhi extreme-tail & multi-step carry swap exact");
+  }
+}
+
 int main() {
   test_structural_bounds();
   test_stage_and_arity();
@@ -4240,6 +4418,7 @@ int main() {
   test_core_contracts();
   test_dyn_store_pull_from_cell_contracts();
   test_dyn_materialize_law_contracts();
+  test_stage3_ssot_invariants();
   if (g_failed == 0) {
     std::printf("test_stanlir_verify: PASS\n");
     return 0;
