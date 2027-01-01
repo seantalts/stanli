@@ -1,5 +1,5 @@
 // Continuous segmented dynamic panel regression exercising parameter-dependent
-// 2D matrix allocation, 2D DynLoad/DynStore AR(1) recursion, and block column
+// 2D matrix allocation, 2D DynLoad/DynStore MA(1) recursion, and block column
 // views inside loops.
 data {
   int<lower=1> N;
