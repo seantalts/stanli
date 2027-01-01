@@ -734,13 +734,15 @@ void test_direct_callback_expansion_and_runtime_data_cache() {
     CompiledModel cm = compile_source("ode_direct_expanded_ops", R"(
 functions {
   vector rhs(real t, vector y, real a) {
-    real s = sin(0.2 * t) + cos(0.3 * t) + tan(0.1 * t)
-             + sinh(0.05 * t) + cosh(0.05 * t)
-             + asin(0.2) + acos(0.3) + atan(0.4)
-             + log1p(0.1) + expm1(0.1);
-    real b = fmax(y[1], 0.0) + fmin(y[1], 10.0)
-             + atan2(0.3, 0.7) + hypot(0.3, 0.4)
-             + log_diff_exp(1.0, 0.2) + lmultiply(0.2, 1.5);
+    real u = 0.2 * y[1];
+    real v = 0.1 * a;
+    real s = sin(u + 0.1 * t) + cos(u + 0.2 * t) + tan(u)
+             + sinh(u) + cosh(u)
+             + asin(u) + acos(u) + atan(u + v)
+             + log1p(u) + expm1(u);
+    real b = fmax(y[1], 0.5) + fmin(y[1], 1.5)
+             + atan2(u + 0.3, v + 0.7) + hypot(u + 0.3, v + 0.4)
+             + log_diff_exp(v + 1.0, u + 0.1) + lmultiply(v + 0.2, y[1] + 0.5);
     return [-a * (0.01 * s + 0.01 * b) * y[1]]';
   }
 }
@@ -760,13 +762,17 @@ model {
     }
     expect_true("expanded trig/min/max/etc ODE enables direct_rk",
                 saw_direct_rk);
-    const Eval interp = eval_interp(prog, {std::log(0.8)});
+    const std::vector<double> p{std::log(0.8)};
+    const Eval interp = eval_interp(prog, p);
+    const std::vector<double> fd = central_fd(prog, p);
     expect_true("expanded direct_rk interp finite",
                 std::isfinite(interp.lp) && interp.grad.size() == 1 &&
                     std::isfinite(interp.grad[0]));
+    expect_true("expanded direct_rk grad matches central FD",
+                fd.size() == 1 && std::fabs(interp.grad[0] - fd[0]) <=
+                                      1e-5 * std::max(1.0, std::fabs(fd[0])));
     if (ir::jit_available()) {
-      const Eval jit =
-          eval_jit(prog, {std::log(0.8)}, "ode_direct_expanded_ops");
+      const Eval jit = eval_jit(prog, p, "ode_direct_expanded_ops");
       expect_true("expanded direct_rk interp/jit lp bitwise equal",
                   interp.lp == jit.lp);
       expect_true("expanded direct_rk interp/jit grad bitwise equal",
@@ -919,8 +925,12 @@ model {
     opts.reduce_sum_min_chunk_ns = 30000;
     CompiledModel cm =
         compile_source("ode_rs_notice", src, R"({"ids": [1, 2, 3, 4]})", opts);
+#if defined(STAN_THREADS) && !defined(__EMSCRIPTEN__)
     expect_true("serial reduce_sum with 2 ODE calls reports notice",
                 !cm.reduce_sum_notice.empty());
+#else
+    (void)cm;
+#endif
   }
 }
 
