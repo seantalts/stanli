@@ -1648,8 +1648,15 @@ class AbBenchCorpusPinCoresTests(unittest.TestCase):
     ab = self._load_ab()
     with tempfile.TemporaryDirectory() as td:
       results = pathlib.Path(td) / "results.jsonl"
-      results.write_text('{"model": "m1", "status": "ok"}\n{"model": "m2", "sta\n')
-      self.assertEqual(ab.load_latest_records(results), {"m1": {"model": "m1", "status": "ok"}})
+      for suffix in ('{"model": "m2", "sta\n', '{"model": "m2", "sta'):
+        results.write_text('{"model": "m1", "status": "ok"}\n' + suffix)
+        self.assertEqual(ab.load_latest_records(results), {"m1": {"model": "m1", "status": "ok"}})
+        # Subsequent append must stay valid JSONL and reload cleanly.
+        ab.append_result(results, {"model": "m2", "status": "ok"})
+        self.assertEqual(
+            ab.load_latest_records(results),
+            {"m1": {"model": "m1", "status": "ok"}, "m2": {"model": "m2", "status": "ok"}},
+        )
       results.write_text('{"model": "m1", "status": "ok"}\n{bad}\n{"model": "m2", "status": "ok"}\n')
       with self.assertRaisesRegex(ValueError, r"results\.jsonl:2: corrupt JSONL"):
         ab.load_latest_records(results)

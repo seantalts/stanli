@@ -165,24 +165,35 @@ def compute_input_hash(stan_sha256, data_sha256, points_data=None):
 def load_latest_records(results_path):
     """Map model name -> latest JSONL record from OUT_DIR/results.jsonl.
 
-    Tolerates (with a warning) a single truncated trailing line left by an
-    interrupted write, while reporting filename:lineno for interior corruption.
+    Truncates (with a warning) a single damaged trailing line left by an
+    interrupted write so subsequent appends stay valid JSONL, while reporting
+    filename:lineno for interior corruption.
     """
     latest = {}
     if not results_path.exists():
         return latest
-    raw_lines = [(lineno, line) for lineno, line in enumerate(results_path.read_text().splitlines(), 1)
-                 if line.strip()]
-    for idx, (lineno, line) in enumerate(raw_lines):
+    raw = results_path.read_bytes()
+    non_empty = []
+    offset = 0
+    for lineno, chunk in enumerate(raw.splitlines(keepends=True), 1):
+        if chunk.strip():
+            non_empty.append((lineno, offset, chunk))
+        offset += len(chunk)
+    truncate_at = None
+    for idx, (lineno, line_offset, chunk) in enumerate(non_empty):
         try:
-            rec = json.loads(line)
-        except json.JSONDecodeError as exc:
-            if idx == len(raw_lines) - 1:
-                print(f"ab_bench_corpus: ignoring truncated trailing record at "
+            rec = json.loads(chunk.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            if idx == len(non_empty) - 1:
+                print(f"ab_bench_corpus: truncating damaged trailing record at "
                       f"{results_path}:{lineno}: {exc}", file=sys.stderr, flush=True)
-                continue
+                truncate_at = line_offset
+                break
             raise ValueError(f"{results_path}:{lineno}: corrupt JSONL record: {exc}") from exc
         latest[rec["model"]] = rec
+    if truncate_at is not None:
+        with results_path.open("r+b") as fh:
+            fh.truncate(truncate_at)
     return latest
 
 
