@@ -64,9 +64,11 @@ optional<Val> Lowerer::try_recursive_udf_call(const Expr& e,
   // Speculative bounded inlining for data-known recursive calls: try inlining
   // directly into the caller within (max_depth, max_ops) so constant folding
   // and kForBlock SIMD see straight-line IR; bail out cleanly to CallUdf on
-  // depth/op-budget overflow, runtime-guarded branches/loops, or kDyn values.
+  // depth/op-budget overflow, runtime-guarded branches/loops inside the callee,
+  // or kDyn values.
   if (spec_inline_) {
-    if (any_dyn || runtime_ifs_ > 0 || runtime_loops_ > 0 ||
+    if (any_dyn || runtime_ifs_ > spec_inline_->base_ifs ||
+        runtime_loops_ > spec_inline_->base_loops ||
         spec_inline_->depth + 1 > spec_inline_->max_depth ||
         ++spec_inline_->calls > spec_inline_->max_calls ||
         m_.num_ops() - spec_inline_->start_ops > spec_inline_->max_ops)
@@ -82,11 +84,12 @@ optional<Val> Lowerer::try_recursive_udf_call(const Expr& e,
   }
 
   if (whole_model_ && !any_dyn && any_known && runtime_ifs_ == 0 &&
-      runtime_loops_ == 0 && !rec_udfs_->solver_fns.count(&f)) {
+      !rec_udfs_->solver_fns.count(&f)) {
     OpenSnapshot open{*this, std::make_unique<LoopSnapshot>(take_snapshot())};
     ++open_snapshots_;
     const size_t start_ops = m_.num_ops();
-    spec_inline_ = RecInlineBudget{1, 32, start_ops, 512, 1, 512};
+    spec_inline_ = RecInlineBudget{1, 32,  start_ops,    512,
+                                   1, 512, runtime_ifs_, runtime_loops_};
     try {
       optional<Val> out = function_body(f, raw_args, vars, propto);
       if ((out && out->is_dyn()) ||
@@ -530,7 +533,10 @@ void Lowerer::lower_body_with_seeding(const mir::FunDef& f, size_t scope_base) {
   vector<optional<Val>> seeded(f.results.size());
   while (true) {
     for (size_t k = 0; k < seeded.size(); ++k)
-      if (seeded[k]) bind(result_key(k), filler(*seeded[k]), false);
+      if (seeded[k])
+        bind(result_key(k),
+             seeded[k]->is_dyn() ? dyn_filler(*seeded[k]) : filler(*seeded[k]),
+             false);
     try {
       stmts(f.body);
       break;

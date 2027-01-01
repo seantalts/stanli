@@ -691,6 +691,8 @@ Val known_scalar(double x, bool is_int) {
 // A declared variable before its first assignment: NaN, or INT_MIN for an
 // int, as Stan initializes it.
 Val filler(Val shape) {
+  if (shape.is_dyn())
+    refuse("internal: static filler() called on dynamic container");
   shape.v = ValueId{};
   shape.known = true;
   shape.kv.assign(shape.scalar() ? 1 : (size_t)shape.raw_len(),
@@ -2272,6 +2274,7 @@ class Lowerer {
   Val dyn_alloc_val(ViewKind kind, ViewKind leaf, const vector<ValueId>& dims,
                     bool is_int, DynInitKind init,
                     ValueId fill_scalar = ValueId{}, size_t n_array_dims = 0);
+  Val dyn_filler(const Val& shape);
   Val to_dyn(const Val& x, uint8_t target_rank = 0,
              optional<Elem> target_elem = nullopt);
   Val dyn_convert_elem(const Val& x, bool want_int);
@@ -2705,6 +2708,8 @@ class Lowerer {
     size_t max_ops = 512;
     size_t calls = 0;
     size_t max_calls = 512;
+    int base_ifs = 0;
+    int base_loops = 0;
   };
   struct SpecInlineBail {};
   optional<RecInlineBudget> spec_inline_;
@@ -3369,8 +3374,16 @@ void Lowerer::runtime_if(ValueId c, FunctionRef<void()> then_branch,
       const Binding* r1 = branch_binding(env1, Key{si, key});
       const Binding* r2 = branch_binding(env2, Key{si, key});
       if (!scope0.count(key) && (r1 || r2)) {
-        const Val v1 = r1 ? r1->val : filler(r2->val);
-        const Val v2 = r2 ? r2->val : filler(r1->val);
+        const auto make_missing = [&](RegionId reg, const Val& ref) -> Val {
+          if (!ref.is_dyn()) return filler(ref);
+          const RegionId saved = b_.current_region();
+          b_.set_region(reg);
+          const Val dv = dyn_filler(ref);
+          b_.set_region(saved);
+          return dv;
+        };
+        const Val v1 = r1 ? r1->val : make_missing(rt, r2->val);
+        const Val v2 = r2 ? r2->val : make_missing(re, r1->val);
         merges.push_back(Merge{si, key, v1, v2});
       }
     }
@@ -3457,10 +3470,17 @@ Val Lowerer::value_if(ValueId c, FunctionRef<Val()> then_value,
   if ((!merge_shape_compatible(a, e) || a.is_int != e.is_int) &&
       then_always != else_always) {
     if (then_always) {
-      a = filler(e);
+      if (e.is_dyn()) {
+        const RegionId saved = b_.current_region();
+        b_.set_region(rt);
+        a = dyn_filler(e);
+        b_.set_region(saved);
+      } else {
+        a = filler(e);
+      }
       re_emit_rt = true;
     } else {
-      e = filler(a);
+      e = a.is_dyn() ? dyn_filler(a) : filler(a);
     }
   }
   if (!merge_shape_compatible(a, e) || a.is_int != e.is_int) {
@@ -4229,12 +4249,37 @@ void Lowerer::rolled_for(const Stmt& s, const Val& lo, const Val& hi) {
         return yield_carried_vals(*this, names, shapes);
       });
   rebind_carried_vals(*this, names, shapes, outs);
-  if (temp_mir_depth_ == 0)
-    for (const RegionPackSpec& before : shapes)
-      if (before.init_known_int) {
-        int_loops_.push_back(origin(&s));
-        break;
+  if (temp_mir_depth_ == 0) {
+    bool has_active_dep = false;
+    if (!m_.region(b_.current_region()).ops.empty()) {
+      const OpId last_oi = m_.region(b_.current_region()).ops.back();
+      const Op last_op = m_.op(last_oi);
+      if (last_op.kind == OpKind::For) {
+        auto check_reg = [&](auto&& self, RegionId r) -> void {
+          for (OpId oi : m_.region(r).ops) {
+            if (has_active_dep) return;
+            const Op o = m_.op(oi);
+            for (int k = 0; k < o.n_in; ++k) {
+              if (m_.type(m_.in(o, k)).has(kStaticVar)) {
+                has_active_dep = true;
+                return;
+              }
+            }
+            for (int rk = 0; rk < o.n_regions; ++rk)
+              self(self, o.region_id(rk));
+          }
+        };
+        check_reg(check_reg, last_op.region_id(0));
       }
+    }
+    if (!has_active_dep) {
+      for (const RegionPackSpec& before : shapes)
+        if (before.init_known_int) {
+          int_loops_.push_back(origin(&s));
+          break;
+        }
+    }
+  }
 }
 
 // A While for `while (cond)`, and for a for loop that may exit early or

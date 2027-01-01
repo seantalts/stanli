@@ -762,6 +762,15 @@ class VersionCoalescer {
         pinned[v] = 1;
         pinned[m.storage_of[v]] = 1;
       }
+    // Pin direct DynView bases and outputs so coalescing never mutates a
+    // borrowed view's backing HomeId buffer.
+    for (OpId oi : info.ops) {
+      const Op op = m.op(oi);
+      if (op.kind != OpKind::DynView) continue;
+      if (op.n_in >= 1 && m.in(op, 0).valid()) pinned[m.in(op, 0).v] = 1;
+      for (int k = 0; k < op.n_out; ++k)
+        if (m.out(op, k).valid()) pinned[m.out(op, k).v] = 1;
+    }
     kidx_.assign(m.types.size(), -1);
     for (RegionId r : info.regions) {
       for (ValueId a : m.region(r).args) consider(a, pinned, excluded);
@@ -791,11 +800,13 @@ class VersionCoalescer {
     croot_.resize(vals_.size());
     for (size_t i = 0; i < vals_.size(); ++i) sroot_[i] = croot_[i] = (int)i;
     copy_groups();
-    // Inserts and in-place linear updates (OP_ADD/OP_SUB, Binary Add/Sub)
-    // first: they are the copies inside a trip.
+    // Inserts, DynStores/scatters, and in-place linear updates
+    // (OP_ADD/OP_SUB, Binary Add/Sub) first: they are the copies inside a trip.
     for (OpId oi : info_.ops) {
       const Op op = m_.op(oi);
-      if (op.kind == OpKind::Insert) {
+      if (op.kind == OpKind::Insert || op.kind == OpKind::DynStore ||
+          op.kind == OpKind::DynScatterAdd ||
+          op.kind == OpKind::DynScatterAssign) {
         const ValueId x = m_.in(op, 0);
         bool once = true;
         for (int k = 1; k < op.n_in; ++k) once = once && m_.in(op, k).v != x.v;
@@ -862,7 +873,8 @@ class VersionCoalescer {
 
   void consider(ValueId v, const std::vector<uint8_t>& pinned,
                 const std::vector<uint8_t>& excluded) {
-    if (m_.type(v).is_dyn() || m_.type(v).size() < 2 || pinned[v.v] ||
+    const Type& t = m_.type(v);
+    if ((!t.is_dyn() && t.size() < 2) || pinned[v.v] ||
         (v.v < excluded.size() && excluded[v.v]) || kidx_[v.v] >= 0)
       return;
     kidx_[v.v] = (int32_t)vals_.size();
@@ -1044,7 +1056,10 @@ class VersionCoalescer {
       return r == small_root || r == large_root;
     };
     const auto allowed = [&](const Op& op, int pos) {
-      return ((op.kind == OpKind::Insert || is_inplace_linear_op(m_, op)) &&
+      return ((op.kind == OpKind::Insert || op.kind == OpKind::DynStore ||
+               op.kind == OpKind::DynScatterAdd ||
+               op.kind == OpKind::DynScatterAssign ||
+               is_inplace_linear_op(m_, op)) &&
               pos == 0) ||
              (op.kind == OpKind::For && pos >= 2) || op.kind == OpKind::While;
     };
@@ -1107,9 +1122,16 @@ class VersionCoalescer {
   void merge(ValueId x, ValueId y, bool cell,
              const std::vector<uint8_t>* cell_ok) {
     const int a = k(x), b = k(y);
-    if (a < 0 || b < 0 || m_.type(x).is_dyn() || m_.type(y).is_dyn() ||
-        m_.type(x).size() != m_.type(y).size())
+    if (a < 0 || b < 0) return;
+    const Type &tx = m_.type(x), &ty = m_.type(y);
+    if (tx.is_dyn() != ty.is_dyn()) return;
+    if (tx.is_dyn()) {
+      if (tx.elem != ty.elem || tx.rank != ty.rank ||
+          tx.has(kMatrixLeaf) != ty.has(kMatrixLeaf))
+        return;
+    } else if (tx.size() != ty.size()) {
       return;
+    }
     auto merge_in = [&](std::vector<int>& root,
                         std::map<int, std::vector<int>>& classes,
                         bool check_storage) {
@@ -2013,8 +2035,8 @@ void ReverseAd::plan_versions() {
   std::vector<uint8_t> cell_ok(m_.types.size(), 0);
   for (size_t v = 0; v < uf_.size(); ++v) {
     const ValueId x{(uint32_t)v};
-    cell_ok[v] = !m_.type(x).is_dyn() && active(m_, x) &&
-                 class_size[cell_class(x)] == 1 && !va_[v] && !fused_outer_[v];
+    cell_ok[v] = active(m_, x) && class_size[cell_class(x)] == 1 && !va_[v] &&
+                 !fused_outer_[v];
   }
   VersionCoalescer c(m_, fn_idx_, info_, excluded);
   if (c.empty()) return;
@@ -3963,21 +3985,31 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
     std::vector<ValueId> idx;
     for (int k = 1; k + 1 < op.n_in; ++k) idx.push_back(P(in(k)));
     const bool ip = in_place_[oi.v] != 0;
+    const bool shared_cell = act(x) && same_cell(x, y);
     if (pb_[oi.v]) {
-      const ValueId sy = adj_read(y);
-      if (act(val)) {
-        std::vector<ValueId> ins{val, sy};
-        ins.insert(ins.end(), idx.begin(), idx.end());
-        accum(AdjMode::DynStorePull, ins, 0, 0);
-      }
-      if (ip && act(x)) {
-        std::vector<ValueId> ins{y};
-        ins.insert(ins.end(), idx.begin(), idx.end());
-        accum(AdjMode::DynZeroSlot, ins, 0, 0);
-      } else if (!ip && act(x)) {
-        std::vector<ValueId> ins{x, sy};
-        ins.insert(ins.end(), idx.begin(), idx.end());
-        accum(AdjMode::DynSkipIdx, ins, 0, 0);
+      if (ip || shared_cell) {
+        if (act(val)) {
+          std::vector<ValueId> ins{val, y};
+          ins.insert(ins.end(), idx.begin(), idx.end());
+          accum(AdjMode::DynStorePull, ins, 0, kDynStorePullFromCell);
+        }
+        if (act(x)) {
+          std::vector<ValueId> ins{y};
+          ins.insert(ins.end(), idx.begin(), idx.end());
+          accum(AdjMode::DynZeroSlot, ins, 0, 0);
+        }
+      } else {
+        const ValueId sy = adj_read(y);
+        if (act(val)) {
+          std::vector<ValueId> ins{val, sy};
+          ins.insert(ins.end(), idx.begin(), idx.end());
+          accum(AdjMode::DynStorePull, ins, 0, 0);
+        }
+        if (act(x)) {
+          std::vector<ValueId> ins{x, sy};
+          ins.insert(ins.end(), idx.begin(), idx.end());
+          accum(AdjMode::DynSkipIdx, ins, 0, 0);
+        }
       }
     }
     if (save_old_[oi.v]) {

@@ -47,6 +47,11 @@ enum class DynInitKind : uint8_t {
 inline constexpr uint8_t kDynStoreInPlace = 1u << 0;
 inline constexpr uint8_t kDynStoreSaveOld = 1u << 1;
 
+// Law flag for AdjAccum(DynStorePull): operand 1 is the adjoint-owning value
+// itself (read via C(in(1))) instead of an AdjRead snapshot (read via
+// K(in(1))).
+inline constexpr uint8_t kDynStorePullFromCell = 1u << 0;
+
 inline constexpr uint32_t kLog1pChecked = 1;
 inline constexpr uint32_t kLgammaSortedRec = 1;
 inline constexpr uint32_t kFmaContracted = 1;

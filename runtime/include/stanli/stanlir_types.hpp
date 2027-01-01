@@ -78,6 +78,29 @@ struct HomeId {
 };
 
 inline int64_t checked_dyn_product(uint32_t rank, const int32_t* dims) {
+  if (rank == 1) [[likely]] {
+    const int32_t d0 = dims[0];
+    if (d0 < 0) [[unlikely]]
+      throw std::domain_error("DynBuf: negative extent");
+    return static_cast<int64_t>(d0);
+  }
+  if (rank == 2) {
+    const int32_t d0 = dims[0], d1 = dims[1];
+    if (d0 < 0 || d1 < 0) [[unlikely]]
+      throw std::domain_error("DynBuf: negative extent");
+    const int64_t p = static_cast<int64_t>(d0) * static_cast<int64_t>(d1);
+    if constexpr (sizeof(size_t) < sizeof(int64_t)) {
+      if (static_cast<uint64_t>(p) >
+          static_cast<uint64_t>(std::numeric_limits<size_t>::max()) /
+              sizeof(double))
+        throw std::length_error("DynBuf: element count overflow");
+    } else if (static_cast<uint64_t>(p) >
+               static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) /
+                   sizeof(double)) {
+      throw std::length_error("DynBuf: element count overflow");
+    }
+    return p;
+  }
   if (rank < 1 || rank > kMaxDynRank)
     throw std::invalid_argument("DynBuf: rank must be in 1.." +
                                 std::to_string(kMaxDynRank) + " (got " +
@@ -118,6 +141,20 @@ inline size_t checked_dyn_bytes(int64_t n_elems) {
 // trailing matrix leaf column-major.
 inline int64_t dyn_storage_offset(uint32_t rank, const int32_t* dims,
                                   const int64_t* idx, bool matrix_leaf) {
+  if (rank == 1 && !matrix_leaf) [[likely]] {
+    const int64_t i0 = idx[0];
+    if (i0 < 0 || i0 >= static_cast<int64_t>(dims[0])) [[unlikely]]
+      throw std::out_of_range("StanLIR: dynamic index out of bounds");
+    return i0;
+  }
+  if (rank == 2) {
+    const int64_t i0 = idx[0], i1 = idx[1];
+    const int64_t d0 = static_cast<int64_t>(dims[0]);
+    const int64_t d1 = static_cast<int64_t>(dims[1]);
+    if (i0 < 0 || i0 >= d0 || i1 < 0 || i1 >= d1) [[unlikely]]
+      throw std::out_of_range("StanLIR: dynamic index out of bounds");
+    return matrix_leaf ? (i1 * d0 + i0) : (i0 * d1 + i1);
+  }
   if (rank < 1 || rank > kMaxDynRank)
     throw std::invalid_argument("DynBuf: rank out of range");
   if (matrix_leaf && rank < 2)
@@ -231,6 +268,12 @@ struct DynBuf {
     return dim_unchecked(k);
   }
   int64_t len() const {
+    if (rank_ == 1) [[likely]] {
+      if (dims_[0] < 0) [[unlikely]]
+        throw std::domain_error("DynBuf: negative extent");
+      return static_cast<int64_t>(dims_[0]);
+    }
+    if (rank_ == 2) return checked_dyn_product(2, dims_);
     int32_t d[kMaxDynRank];
     copy_dims(d);
     return checked_dyn_product(rank_, d);

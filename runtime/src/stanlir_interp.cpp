@@ -1900,9 +1900,10 @@ struct ColdCtx {
         } else {
           if (db.len() != sb.len())
             throw std::invalid_argument("StanLIR: dyn AdjAccum len mismatch");
+          const int64_t n = db.len();
           double* dp = db.data();
           const double* sp = sb.cdata();
-          for (int64_t k = 0; k < db.len(); ++k) dp[k] += sp[k];
+          for (int64_t k = 0; k < n; ++k) dp[k] += sp[k];
         }
         return;
       }
@@ -1940,8 +1941,9 @@ struct ColdCtx {
       const DynBuf sb = load_dyn_buf(K(in(op, 1)));
       if (sb.is_empty()) return;
       double acc = 0.0;
+      const int64_t slen = sb.len();
       const double* sp = sb.cdata();
-      for (int64_t k = 0; k < sb.len(); ++k) acc += sp[k];
+      for (int64_t k = 0; k < slen; ++k) acc += sp[k];
       C(in(op, 0))[0] += acc;
       return;
     }
@@ -1985,7 +1987,9 @@ struct ColdCtx {
       return;
     }
     if (mode == AdjMode::DynStorePull) {
-      const DynBuf sb = load_dyn_buf(K(in(op, 1)));
+      const double* slot =
+          (op.law & kDynStorePullFromCell) ? C(in(op, 1)) : K(in(op, 1));
+      const DynBuf sb = load_dyn_buf(slot);
       if (sb.is_empty() || sb.len() == 0) return;
       const int64_t idx0 = dyn_linear_index0(
           sb, op, 2, op.n_in - 2, m_.type(in(op, 1)).has(kMatrixLeaf));
@@ -2009,11 +2013,15 @@ struct ColdCtx {
       const int64_t skip0 = dyn_linear_index0(
           sb, op, 2, op.n_in - 2, m_.type(in(op, 1)).has(kMatrixLeaf));
       const double* sp = sb.cdata();
-      for (int64_t k = 0; k < sb.len(); ++k) {
-        if (ow)
-          dp[k] = (k == skip0) ? 0.0 : sp[k];
-        else if (k != skip0)
-          dp[k] += sp[k];
+      const int64_t slen = sb.len();
+      if (ow) {
+        if (slen > 0 && dp != sp)
+          std::memcpy(dp, sp, static_cast<size_t>(slen) * sizeof(double));
+        dp[skip0] = 0.0;
+      } else {
+        for (int64_t k = 0; k < slen; ++k) {
+          if (k != skip0) dp[k] += sp[k];
+        }
       }
       return;
     }
@@ -2077,8 +2085,9 @@ struct ColdCtx {
         throw std::invalid_argument(
             "StanLIR: DynScatterAddPull value length mismatch");
       const double* sp = sb.cdata();
+      const int64_t slen = sb.len();
       for (int64_t k = 0; k < n_idx; ++k)
-        dp[lv == 1 ? 0 : k] += sp[checked_index(iv[k], sb.len())];
+        dp[lv == 1 ? 0 : k] += sp[checked_index(iv[k], slen)];
       return;
     }
     if (mode == AdjMode::DynScatterAssignPull) {
@@ -3910,13 +3919,13 @@ inline int64_t vm_checked_index(double raw, int64_t size) {
 
 struct DirectEval : ColdCtx {
   uint32_t fn_idx_;
-  VmScratch& sc_;
+  VmScratch* sc_;
   BlockPlanCache* block_plans_;
   GuardedChunkCapture* chunk_cap_;
   const double* pool_;
 
   DirectEval(const Module& m, uint32_t fn_idx, IrFrame& f, Skips skips,
-             VmScratch& sc, BlockPlanCache* block_plans = nullptr,
+             VmScratch* sc, BlockPlanCache* block_plans = nullptr,
              GuardedChunkCapture* chunk_cap = nullptr)
       : ColdCtx{m, m.functions[fn_idx], f, skips},
         fn_idx_(fn_idx),
@@ -3962,9 +3971,74 @@ struct DirectEval : ColdCtx {
       }
     }
     if (any_dyn) {
-      // Independent home-buffer ownership on carried/merged kDyn transfers:
-      // snapshot all dynamic sources whenever parallel or any src/dst share a
-      // slot or HomeId so swaps and self-updates never alias or UAF.
+      // Independent home-buffer ownership on carried/merged kDyn transfers.
+      // Fast path: when transferring a single slot, running sequentially, or
+      // when no destination HomeId/slot can alias a different source, copy
+      // directly and skip memcpy entirely when src already lives in dst's home.
+      bool need_snap = false;
+      if (parallel && n > 1) {
+        for (size_t j = 0; j < n && !need_snap; ++j) {
+          const bool dst_dyn = m_.types[dst[j].v].is_dyn();
+          const uint32_t d0 = voff(dst[j]);
+          const int64_t dlen = m_.types[dst[j].v].storage_doubles();
+          const HomeId dh = dst_dyn ? primal_home(dst[j]) : HomeId{};
+          const DynBuf dj_src =
+              dst_dyn ? load_dyn_buf(vals + voff(src[j])) : DynBuf{};
+          const bool dj_noop =
+              dst_dyn && dj_src.home().valid() && dj_src.home() == dh;
+          for (size_t k = 0; k < n && !need_snap; ++k) {
+            if (k == j) continue;
+            if (k > j && ranges_overlap(d0, dlen, voff(src[k]),
+                                        m_.types[src[k].v].storage_doubles())) {
+              need_snap = true;
+              break;
+            }
+            if (dst_dyn && !dj_noop && m_.types[src[k].v].is_dyn()) {
+              const DynBuf sk = load_dyn_buf(vals + voff(src[k]));
+              if (sk.home().valid()) {
+                if (sk.home() == dh) need_snap = true;
+              } else if (sk.cdata() != nullptr && sk.len() > 0 &&
+                         dj_src.cdata() != nullptr) {
+                // Borrowed DynView without a HomeId: conservatively snapshot.
+                need_snap = true;
+              }
+            }
+          }
+        }
+      }
+      if (!need_snap) {
+        for (size_t k = 0; k < n; ++k) {
+          const uint32_t d = voff(dst[k]);
+          const uint32_t s = voff(src[k]);
+          if (m_.types[dst[k].v].is_dyn()) {
+            const DynBuf sb = load_dyn_buf(vals + s);
+            if (sb.rank() >= 1 && sb.rank() <= kMaxDynRank &&
+                (!sb.is_empty() || sb.home().valid() ||
+                 sb.rank() == m_.types[dst[k].v].rank)) {
+              const HomeId h = primal_home(dst[k]);
+              if (sb.home().valid() && sb.home() == h) {
+                if (s != d) store_dyn_buf(vals + d, sb);
+              } else {
+                const int64_t len = sb.len();
+                int32_t dims[kMaxDynRank] = {1, 1, 1, 1, 1, 1,
+                                             1, 1, 1, 1, 1, 1};
+                sb.copy_dims(dims);
+                double* p = dyn_pool().resize(h.id, len);
+                if (len > 0 && p != sb.cdata())
+                  std::memcpy(p, sb.cdata(),
+                              static_cast<size_t>(len) * sizeof(double));
+                store_dyn_buf(vals + d, DynBuf::owned(p, h, sb.rank(), dims));
+              }
+            } else {
+              store_dyn_buf(vals + d, DynBuf::empty(m_.types[dst[k].v].rank));
+            }
+          } else {
+            const int64_t len = m_.types[dst[k].v].storage_doubles();
+            if (s != d) copy_small_or_mem(vals + d, vals + s, len);
+          }
+        }
+        return;
+      }
       struct DynSnap {
         bool has_shape = false;
         uint32_t rank = 1;
@@ -4067,9 +4141,16 @@ struct DirectEval : ColdCtx {
             total += (size_t)len;
           }
         }
-        sc_.par_buf.resize(total);
-        vmvec::copy_parallel_pairs(vals, pairs.data(), pairs.size(),
-                                   sc_.par_buf.data());
+        std::vector<double> tmp_par;
+        double* par_buf = nullptr;
+        if (sc_) {
+          sc_->par_buf.resize(total);
+          par_buf = sc_->par_buf.data();
+        } else {
+          tmp_par.resize(total);
+          par_buf = tmp_par.data();
+        }
+        vmvec::copy_parallel_pairs(vals, pairs.data(), pairs.size(), par_buf);
         return;
       }
     }
@@ -4370,8 +4451,10 @@ struct DirectEval : ColdCtx {
     const bool push_trip = (op.law & kLoopPushTrip) != 0;
     if ((op.law & kForBlock) && !push_trip && op.n_out == 0 &&
         op.n_regions == 1 && n_carried == 0 && trip >= kMinTileTrips) {
-      const int32_t brc = vm_run_block_for(m_, fn_idx_, f_, skips_, sc_, oi, lo,
-                                           trip, block_plans_);
+      VmScratch local_sc;
+      VmScratch& use_sc = sc_ ? *sc_ : local_sc;
+      const int32_t brc = vm_run_block_for(m_, fn_idx_, f_, skips_, use_sc, oi,
+                                           lo, trip, block_plans_);
       if (brc > 0) return 1;
       if (brc == 0) return 0;
     }
@@ -5292,7 +5375,7 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
                            IrFrame& f, Skips skips, VmScratch& sc,
                            BlockPlanCache* block_cache, ValueId iv_val,
                            int64_t lo, int64_t start, int64_t count) {
-  DirectEval eval(m, fn_idx, f, skips, sc, block_cache);
+  DirectEval eval(m, fn_idx, f, skips, &sc, block_cache);
   double* const iv_ptr = f.vals + m.val_offset[iv_val.v];
   for (int64_t t = start; t < start + count; ++t) {
     *iv_ptr = (double)(lo + t);
@@ -5375,7 +5458,7 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
                               iv_val, lo, 0, trip);
   }
 
-  DirectEval eval(m, fn_idx, f, skips, sc, block_cache, &cap);
+  DirectEval eval(m, fn_idx, f, skips, &sc, block_cache, &cap);
   int64_t s = 0;
   auto for_each_idx = [&](auto&& fn) {
     for (auto& ib : idx_backups) fn(ib);
@@ -5486,7 +5569,7 @@ int32_t run_direct_function(const Module& m, uint32_t fn_idx, IrFrame& frame,
   try {
     const double outer_comp = frame.lp_comp;
     frame.lp_comp = 0.0;
-    DirectEval eval(m, fn_idx, frame, skips, sc, block_plans);
+    DirectEval eval(m, fn_idx, frame, skips, &sc, block_plans);
     OpId y;
     const int32_t rc = eval.exec_region(m.region(m.functions[fn_idx].body), y);
     if (rc == 0) frame.lp += frame.lp_comp;
