@@ -273,6 +273,7 @@ paths and hashes in raw records unchanged.
 | [2026-12-05 · Streaming Hessian, shared eigendecomposition, matrix-cell index path](../../notes/performance/2026-12-05-hessian-eigen-cells.md) | Dated results: three bit-preserving speedups, their proof obligations, and the deferred and dropped items of the audit's workstream 6. |
 | [2026-12-14 · Mixture, capture-recapture and HMM models after StanLIR](../../notes/performance/2026-12-14-mixture-hmm-densities.md) | Dated results: why eight mixture and HMM models were slower than before StanLIR, what was fixed, and three causes that remain. The timings predate #835, which retired the AOT density kernels. |
 | [2026-12-16 · Block loops against whole-container loops](../../notes/performance/2026-12-16-block-vs-vector-loops.md) | Dated results: why a hand-written Student-t loop lost to its carried-sum form, the rule that keeps such loops for the block engines, and corpus surveys of vectorized against plain loops and of blocks against one trip at a time. |
+| [2027-01-01 · v0.49.0 sub-1.5× (and sub-2.0× tail) bottleneck analysis](../../notes/performance/v0490-sub-1_5x-tail-analysis.md) | Profiles of all four `< 1.5×` corpus models and the `1.5×–2.0×` tail at `913f7263a`, root-cause families with IR/stack evidence, and ranked architectural wins cross-checked against `failed-experiments.md`. |
 
 ## Parallel reductions
 

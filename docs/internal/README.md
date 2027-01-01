@@ -15,6 +15,7 @@ use it for lookup, not as a required reading list. Human readers start at
 | Native reduce_sum, shared inputs, worker ownership | [Parallel reductions](research/parallelism.md) | Shipped interface versus historical prototypes, deterministic partitions and memory costs. |
 | Binaries, browser packaging, interfaces, installation | [Packaging and interfaces](research/packaging.md) | Current contracts and earlier designs or rejected packaging experiments. |
 | Rejected or abandoned performance experiments | [Failed experiments](../../notes/performance/failed-experiments.md) | Dated negative results, root causes, and re-test triggers before repeating perf work. |
+| v0.49.0 sub-1.5× tail bottlenecks and next wins | [Sub-1.5× tail analysis](../../notes/performance/v0490-sub-1_5x-tail-analysis.md) | Profiles of all four `< 1.5×` models (and `1.5×–2.0×` tail) at `913f7263a` plus ranked fixes. |
 
 ## Rules for interpreting the records
 
