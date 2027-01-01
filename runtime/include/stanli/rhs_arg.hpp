@@ -53,6 +53,24 @@ inline bool binds_as_constant(const RhsArg& a) {
   return true;
 }
 
+// Single authoritative classification of an RhsArg consumed by both callback
+// packing and callback compilation.
+enum class RhsArgKind : uint8_t {
+  KnownInt,
+  KnownFiniteReal,
+  RuntimeParam,
+  RuntimeData,
+  Dynamic,
+};
+
+inline RhsArgKind classify_rhs_arg(const RhsArg& a) {
+  if (a.is_dyn) return RhsArgKind::Dynamic;
+  if (a.is_int && !a.is_param) return RhsArgKind::KnownInt;
+  if (a.is_param) return RhsArgKind::RuntimeParam;
+  if (binds_as_constant(a)) return RhsArgKind::KnownFiniteReal;
+  return RhsArgKind::RuntimeData;
+}
+
 }  // namespace stanli
 
 #endif

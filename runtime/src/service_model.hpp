@@ -174,23 +174,54 @@ class SinkLogger : public stan::callbacks::logger {
 };
 
 // Collects the rows a service writes: `leading` service columns, then the
-// model's.
+// model's. Throws std::logic_error on width mismatch instead of silently
+// dropping rows, and supports checkpoint/rollback for multi-path services.
 class RowCollector {
  public:
+  struct Checkpoint {
+    size_t n_rows = 0;
+    size_t lead_size = 0;
+    size_t values_size = 0;
+  };
+
   explicit RowCollector(size_t leading) : leading_(leading) {}
 
   void set_columns(size_t n_columns) { n_columns_ = n_columns; }
   void push(const double* lead, const double* vals, size_t n_vals) {
-    if (n_vals != n_columns_) return;
-    lead_.insert(lead_.end(), lead, lead + leading_);
-    values_.insert(values_.end(), vals, vals + n_vals);
+    if (n_vals != n_columns_)
+      throw std::logic_error("RowCollector width mismatch: got " +
+                             std::to_string(n_vals) + " values, expected " +
+                             std::to_string(n_columns_));
+    if (leading_ > 0) lead_.insert(lead_.end(), lead, lead + leading_);
+    if (n_vals > 0) values_.insert(values_.end(), vals, vals + n_vals);
     ++n_rows_;
   }
 
-  size_t n_columns() const { return n_columns_; }
-  size_t rows() const { return n_rows_; }
-  double lead(size_t i, size_t k) const { return lead_[i * leading_ + k]; }
-  std::vector<double>& values() { return values_; }
+  Checkpoint checkpoint() const noexcept {
+    return {n_rows_, lead_.size(), values_.size()};
+  }
+
+  void rollback(Checkpoint cp) noexcept {
+    n_rows_ = cp.n_rows;
+    lead_.resize(cp.lead_size);
+    values_.resize(cp.values_size);
+  }
+
+  size_t n_columns() const noexcept { return n_columns_; }
+  size_t rows() const noexcept { return n_rows_; }
+  double lead(size_t i, size_t k) const noexcept {
+    return lead_[i * leading_ + k];
+  }
+  std::vector<double>& values() noexcept { return values_; }
+
+  template <typename OutFn>
+  void copy_lead_column(size_t k, size_t start_row, std::vector<double>& dst,
+                        OutFn&& transform) const {
+    const size_t count = n_rows_ > start_row ? n_rows_ - start_row : 0;
+    dst.resize(count);
+    for (size_t i = 0; i < count; ++i)
+      dst[i] = transform(lead(start_row + i, k));
+  }
 
  private:
   size_t leading_;

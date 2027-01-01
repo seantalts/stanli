@@ -1155,6 +1155,80 @@ void test_pathfinder(stanli_model* m) {
                        sizeof err);
   expect("multi-path refuses zero num_psis_draws",
          rc != 0 && n == 0 && std::strstr(err, "num_psis_draws") != nullptr);
+  // Truncated struct_size ending before psis_resample with zeroed trailing
+  // bytes must agree across check, capacity query, and execution (preserving
+  // the default psis_resample = 1 rather than reading past struct_size).
+  {
+    stanli_pathfinder_opts trunc = o;
+    trunc.num_paths = 2;
+    trunc.num_draws = 50;
+    trunc.num_psis_draws = 25;
+    trunc.psis_resample = 0;  // deliberately zero beyond struct_size
+    trunc.struct_size = offsetof(stanli_pathfinder_opts, psis_resample);
+    const int64_t cap = stanli_pathfinder_max_draws(&trunc);
+    expect("truncated pathfinder_opts capacity ignores trailing psis_resample",
+           cap == 25);
+    expect("truncated pathfinder_opts check ignores trailing psis_resample",
+           stanli_pathfinder_opts_check(&trunc, err, sizeof err) == 0);
+    std::vector<double> tbuf((size_t)cap * kWidth);
+    int64_t tn = -1;
+    rc = call_pathfinder(m, &trunc, tbuf.data(), nullptr, nullptr, nullptr, &tn,
+                         nullptr, nullptr, nullptr, nullptr, nullptr, err,
+                         sizeof err);
+    expect("truncated pathfinder_opts run matches capacity",
+           rc == 0 && tn == cap);
+    // Truncated sample_opts ending inside resume_in with nonzero trailing
+    // bytes must not dereference the partial pointer.
+    stanli_sample_opts s_trunc;
+    stanli_sample_opts_init(&s_trunc);
+    s_trunc.warmup = 10;
+    s_trunc.samples = 12;
+    s_trunc.thin = 2;
+    std::memset(&s_trunc.resume_in, 0xFF, sizeof(s_trunc.resume_in));
+    std::memset(&s_trunc.resume_in_len, 0xFF, sizeof(s_trunc.resume_in_len));
+    s_trunc.struct_size = offsetof(stanli_sample_opts, resume_in) + 1;
+    expect("truncated sample_opts ignores partial resume_in pointer",
+           stanli_n_stored_draws(&s_trunc) == 6);
+
+    // Truncated run_callbacks ending inside interrupted / poll must zero
+    // incomplete pointer fields rather than dereferencing garbage bytes.
+    stanli_run_callbacks cb_trunc;
+    stanli_run_callbacks_init(&cb_trunc);
+    std::memset(&cb_trunc.interrupted, 0xFF, sizeof(cb_trunc.interrupted));
+    cb_trunc.struct_size = offsetof(stanli_run_callbacks, interrupted) + 1;
+    int64_t tn_cb = -1;
+    std::vector<double> cb_buf((size_t)cap * kWidth);
+    expect(
+        "truncated run_callbacks safe in pathfinder",
+        stanli_pathfinder(m, &trunc, cb_buf.data(), nullptr, nullptr, nullptr,
+                          &tn_cb, nullptr, &cb_trunc, err, sizeof err) == 0 &&
+            tn_cb == cap);
+    stanli_run_callbacks cb_poll_trunc;
+    stanli_run_callbacks_init(&cb_poll_trunc);
+    std::memset(&cb_poll_trunc.poll, 0xFF, sizeof(cb_poll_trunc.poll));
+    cb_poll_trunc.struct_size = offsetof(stanli_run_callbacks, poll) + 1;
+    tn_cb = -1;
+    expect("truncated run_callbacks ignores partial poll pointer",
+           stanli_pathfinder(m, &trunc, cb_buf.data(), nullptr, nullptr,
+                             nullptr, &tn_cb, nullptr, &cb_poll_trunc, err,
+                             sizeof err) == 0 &&
+               tn_cb == cap);
+
+    // Truncated walnuts_opts ending inside init must not dereference partial
+    // init pointer.
+    stanli_walnuts_opts w_trunc;
+    stanli_walnuts_opts_init(&w_trunc);
+    w_trunc.chains = 1;
+    w_trunc.warmup = 2;
+    w_trunc.samples = 2;
+    std::memset(&w_trunc.init, 0xFF, sizeof(w_trunc.init));
+    w_trunc.struct_size = offsetof(stanli_walnuts_opts, init) + 1;
+    std::vector<double> w_draws(2 * (size_t)stanli_n_unconstrained(m));
+    expect("truncated walnuts_opts ignores partial init pointer",
+           stanli_sample_walnuts_ex(m, &w_trunc, w_draws.data(), nullptr,
+                                    nullptr, nullptr, nullptr, &cb_trunc, err,
+                                    sizeof err) == 0);
+  }
   o.num_psis_draws = o.num_draws;
 
   // Errors and interrupts.

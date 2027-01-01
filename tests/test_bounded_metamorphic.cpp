@@ -7,7 +7,7 @@
 // Every cell carries an explicit expected outcome (Pass, BoundedRefused, or
 // RuntimeReject) so unexpected refusals, stanc3 errors, silent mismatches, and
 // poisoned-lane gradient leaks all fail loudly.
-#include "expect.hpp"
+#include "model_test.hpp"
 
 #include <stanli/compile.hpp>
 #include <stanli/data.hpp>
@@ -42,10 +42,7 @@ constexpr double kPoisonNeg = -999.456;
 
 enum class Expect { Pass, BoundedRefused, RuntimeReject };
 
-struct Eval {
-  double lp = 0.0;
-  std::vector<double> grad;
-};
+using Eval = stanli::test::ModelEval;
 
 struct Padded {
   std::vector<double> oracle;
@@ -118,46 +115,20 @@ bool is_stanc_err_msg(const std::string& msg) {
 
 CompiledModel compile_source(const std::string& name, const std::string& src,
                              const std::string& data_json) {
-  const StancResult r = embedded_stanc_compile(
-      src.c_str(), (name + ".stan").c_str(), nullptr, 0, 0);
-  if (!r.mir) throw std::runtime_error("stanc3: " + r.error);
-  return compile_model(*r.mir, DataMap::from_json(data_json));
+  return stanli::test::compile_model_source(name, src, data_json);
 }
-
 Eval eval_interp(const ir::StanLirProgram& prog,
                  const std::vector<double>& params) {
-  ir::InterpRunner runner(*prog.module, prog.ad, prog.plain_fn);
-  Eval out;
-  out.grad.assign(params.size(), 0.0);
-  out.lp = runner.gradient(params.data(), 1.0, out.grad.data());
-  return out;
+  return stanli::test::eval_model_interp(prog, params);
 }
-
 std::shared_ptr<const ir::JitRunner> compile_jit(const ir::StanLirProgram& prog,
                                                  const std::string& label) {
-  ir::JitPolicy policy;
-  policy.mode = ir::JitMode::Force;
-  policy.count_runs = true;
-  ir::JitEntries e;
-  e.fwd = prog.ad.fwdbwd_fn != ir::kNone ? prog.ad.fwdbwd_fn : prog.ad.fwd_fn;
-  e.bwd = prog.ad.fwdbwd_fn != ir::kNone ? ir::kNone : prog.ad.bwd_fn;
-  e.write_array = prog.plain_fn;
-  auto jit = ir::JitRunner::compile(*prog.module, e, policy, label);
-  if (!jit || !jit->compiled())
-    throw std::runtime_error("JIT compile failed for " + label);
-  return jit;
+  return stanli::test::compile_model_jit(prog, label);
 }
-
 Eval eval_jit(const ir::StanLirProgram& prog, const std::vector<double>& params,
               const std::string& label, bool* ran_jit = nullptr) {
-  auto jit = compile_jit(prog, label);
-  ir::InterpRunner runner(*prog.module, prog.ad, prog.plain_fn);
-  runner.set_jit(jit);
-  Eval out;
-  out.grad.assign(params.size(), 0.0);
-  out.lp = runner.gradient(params.data(), 1.0, out.grad.data());
-  if (ran_jit) *ran_jit = jit->jit_runs() > 0;
-  return out;
+  return stanli::test::eval_model_jit(prog, params, label, false, nullptr,
+                                      ran_jit);
 }
 
 std::string compare_evals(const std::string& tag, const Eval& oracle,

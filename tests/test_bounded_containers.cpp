@@ -3,7 +3,7 @@
 // indexing/assignment, shape queries, masked elementwise ops, and bounded
 // reductions across both InterpRunner and JitRunner (with STANLI_VERIFY_IR=1
 // and STANLI_POISON_SCRATCH=1).
-#include "expect.hpp"
+#include "model_test.hpp"
 
 #include <stanli/compile.hpp>
 #include <stanli/data.hpp>
@@ -33,83 +33,28 @@ namespace {
 
 int g_cases = 0;
 
-struct Eval {
-  double lp = 0.0;
-  std::vector<double> grad;
-};
+using Eval = stanli::test::ModelEval;
 
 CompiledModel compile_source(const std::string& name, const std::string& src,
                              const std::string& data_json = "{}") {
-  const StancResult r = embedded_stanc_compile(
-      src.c_str(), (name + ".stan").c_str(), nullptr, 0, 0);
-  if (!r.mir) {
-    std::fprintf(stderr, "%s: stanc3: %s\n", name.c_str(), r.error.c_str());
-    throw std::runtime_error(name + " failed stanc3 compilation");
-  }
-  return compile_model(*r.mir, DataMap::from_json(data_json));
+  return stanli::test::compile_model_source(name, src, data_json);
 }
-
 Eval eval_interp(const ir::StanLirProgram& prog,
                  const std::vector<double>& params) {
-  ir::InterpRunner runner(*prog.module, prog.ad, prog.plain_fn);
-  Eval out;
-  out.grad.assign(params.size(), 0.0);
-  out.lp = runner.gradient(params.data(), 1.0, out.grad.data());
-  return out;
+  return stanli::test::eval_model_interp(prog, params);
 }
-
 Eval eval_jit(const ir::StanLirProgram& prog, const std::vector<double>& params,
               const std::string& label, bool expect_throw = false) {
-  ir::InterpRunner runner(*prog.module, prog.ad, prog.plain_fn);
-  ir::JitPolicy policy;
-  policy.mode = ir::JitMode::Force;
-  policy.count_runs = true;
-  ir::JitEntries e;
-  e.fwd = prog.ad.fwdbwd_fn != ir::kNone ? prog.ad.fwdbwd_fn : prog.ad.fwd_fn;
-  e.bwd = prog.ad.fwdbwd_fn != ir::kNone ? ir::kNone : prog.ad.bwd_fn;
-  e.write_array = prog.plain_fn;
-  auto jit = ir::JitRunner::compile(*prog.module, e, policy, label);
-  expect_true(label + " JIT compiled", jit && jit->compiled());
-  runner.set_jit(jit);
-  Eval out;
-  out.grad.assign(params.size(), 0.0);
-  try {
-    out.lp = runner.gradient(params.data(), 1.0, out.grad.data());
-  } catch (const std::exception&) {
-    if (!expect_throw) throw;
-    expect_true(label + " JIT ran before throwing", jit->jit_runs() > 0);
-    throw;
-  }
-  expect_true(label + " JIT ran native entry", jit->jit_runs() > 0);
-  return out;
+  return stanli::test::eval_model_jit(prog, params, label, expect_throw);
 }
-
 std::vector<double> central_fd(const ir::StanLirProgram& prog,
                                const std::vector<double>& params,
                                double eps = 1e-6) {
-  ir::InterpRunner runner(*prog.module, prog.ad, prog.plain_fn);
-  std::vector<double> g(params.size(), 0.0);
-  std::vector<double> p = params;
-  for (size_t i = 0; i < params.size(); ++i) {
-    p[i] = params[i] + eps;
-    const double hi = runner.forward_double(p.data());
-    p[i] = params[i] - eps;
-    const double lo = runner.forward_double(p.data());
-    p[i] = params[i];
-    g[i] = (hi - lo) / (2.0 * eps);
-  }
-  return g;
+  return stanli::test::model_central_fd(prog, params, eps);
 }
-
 void check_close(const std::string& label, double got, double want,
                  double rel_tol = 1e-11) {
-  const double scale = std::max(1.0, std::fabs(want));
-  const double diff = std::fabs(got - want);
-  if (!(diff <= rel_tol * scale)) {
-    std::fprintf(stderr, "FAIL %s: got=%.17g want=%.17g diff=%.3e tol=%.3e\n",
-                 label.c_str(), got, want, diff, rel_tol * scale);
-    ++failures;
-  }
+  stanli::test::check_model_close(label, got, want, rel_tol);
 }
 
 void check_eval(const std::string& label, const std::string& src,

@@ -47,6 +47,9 @@ struct WalnutsConfig {
   // Streaming consumers can omit the returned unconstrained draw matrix.
   // `stats`, `on_stored`, `observe`, and `progress` still receive every draw.
   bool retain_draws = true;
+  // Streaming C callers that did not request walnuts_stats can omit retaining
+  // per-draw {rev_fail__, max_halvings__} rows in WalnutsExtraStats.
+  bool retain_extra_rows = true;
   // Called on the chain's own thread right after a post-warmup draw is
   // produced, before `observe` and `progress`. A throw fails the chain.
   std::function<void(int64_t row, const double* q, const SamplerRow& stats)>

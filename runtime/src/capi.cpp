@@ -24,10 +24,14 @@
 #include <stanli/sparse_factor.hpp>
 #include <stanli/whiten.hpp>
 
+#include "bs_manifest_codec.hpp"
 #include "build_id.hpp"
+#include "capi_error.hpp"
+#include "chain_runner.hpp"
 #include "mir_tuples.hpp"
 #include "copy_doubles.hpp"
 #include "data_document.hpp"
+#include "output_projection.hpp"
 #include "rapidjson.hpp"
 #include "finite_diff_hessian.hpp"
 #include "service_poll.hpp"
@@ -58,63 +62,10 @@
 
 namespace {
 
-void put_err(char* err, size_t err_len, const char* what) noexcept {
-  if (err == nullptr || err_len == 0) return;
-  std::strncpy(err, what, err_len - 1);
-  err[err_len - 1] = '\0';
-}
-
-void put_err_pair(char* err, size_t err_len, const char* prefix,
-                  const char* suffix) noexcept {
-  if (err == nullptr || err_len == 0) return;
-  size_t pos = 0;
-  const size_t cap = err_len - 1;
-  if (prefix != nullptr) {
-    for (; prefix[pos] != '\0' && pos < cap; ++pos) err[pos] = prefix[pos];
-  }
-  if (suffix != nullptr) {
-    for (size_t i = 0; suffix[i] != '\0' && pos < cap; ++i, ++pos)
-      err[pos] = suffix[i];
-  }
-  err[pos] = '\0';
-}
-
-// Exception barrier for extern "C" entry points. Catches detail::Interrupted
-// (which does not derive from std::exception), std::exception, and anything
-// else so no C++ exception can ever cross the C ABI.
-template <typename R, typename Body>
-R guarded_impl(char* err, size_t err_len, R fail_val, bool has_interrupt_flag,
-               int* interrupted, Body&& body) noexcept {
-  try {
-    return body();
-  } catch (const stanli::detail::Interrupted&) {
-    if (has_interrupt_flag) {
-      if (interrupted != nullptr) *interrupted = 1;
-      return R{};
-    }
-    put_err(err, err_len, "interrupted");
-    return fail_val;
-  } catch (const std::exception& e) {
-    put_err(err, err_len, e.what());
-    return fail_val;
-  } catch (...) {
-    put_err(err, err_len, "unexpected internal error");
-    return fail_val;
-  }
-}
-
-template <typename R, typename Body>
-R guarded(char* err, size_t err_len, R fail_val, Body&& body) noexcept {
-  return guarded_impl(err, err_len, fail_val, false, nullptr,
-                      std::forward<Body>(body));
-}
-
-template <typename R, typename Body>
-R guarded_interruptible(char* err, size_t err_len, R fail_val, int* interrupted,
-                        Body&& body) noexcept {
-  return guarded_impl(err, err_len, fail_val, true, interrupted,
-                      std::forward<Body>(body));
-}
+using stanli::capi_detail::guarded;
+using stanli::capi_detail::guarded_interruptible;
+using stanli::capi_detail::put_err;
+using stanli::capi_detail::put_err_pair;
 
 // Argument rules for every entry point, with one wording. The first broken
 // rule wins.
@@ -347,11 +298,7 @@ void constrained_row(stanli::Executor& ex, const stanli::CompiledModel& cm,
                      const double* q, double* out) {
   copy_doubles(ex.params_data(), q, ex.n_params());
   ex.run_forward_only();
-  int64_t at = 0;
-  for (const auto& v : cm.views) {
-    const double* p = std::as_const(ex).value_ptr(v.slot);
-    for (int64_t i = 0; i < v.len; ++i) out[at++] = p[v.storage_index(i)];
-  }
+  stanli::OutputProjection::copy_views(cm.views, std::as_const(ex), out);
 }
 
 // The output row of every entry point: the write_array columns when the
@@ -424,6 +371,15 @@ bool struct_size_err(const char* prefix, const char* type_name, char* err,
   return false;
 }
 
+template <typename T, typename Field>
+void clear_truncated_field(size_t src_struct_size, T& dst,
+                           Field T::* field) noexcept {
+  const auto* base = reinterpret_cast<const unsigned char*>(&dst);
+  const auto* ptr = reinterpret_cast<const unsigned char*>(&(dst.*field));
+  const size_t end = static_cast<size_t>(ptr - base) + sizeof(Field);
+  if (src_struct_size < end) dst.*field = Field{};
+}
+
 template <typename T>
 bool read_sized_opts(const T* src, T* dst, void (*init_fn)(T*),
                      const char* type_name, char* err,
@@ -444,10 +400,32 @@ bool read_sized_opts(const T* src, T* dst, void (*init_fn)(T*),
   return true;
 }
 
+// Reads a sized options struct and zeroes any pointer/field that was only
+// partially covered by `src->struct_size`.
+template <typename T, typename... Fields>
+bool read_sized_opts_guarded(const T* src, T* dst, void (*init_fn)(T*),
+                             const char* type_name, char* err, size_t err_len,
+                             Fields T::*... fields) noexcept {
+  if (!read_sized_opts(src, dst, init_fn, type_name, err, err_len))
+    return false;
+  if (src != nullptr) {
+    const size_t sz = src->struct_size;
+    (clear_truncated_field(sz, *dst, fields), ...);
+  }
+  return true;
+}
+
 bool read_callbacks(const stanli_run_callbacks* src, stanli_run_callbacks* dst,
                     char* err, size_t err_len) noexcept {
-  if (!read_sized_opts(src, dst, stanli_run_callbacks_init,
-                       "stanli_run_callbacks", err, err_len))
+  if (!read_sized_opts_guarded(
+          src, dst, stanli_run_callbacks_init, "stanli_run_callbacks", err,
+          err_len, &stanli_run_callbacks::poll,
+          &stanli_run_callbacks::poll_user, &stanli_run_callbacks::progress,
+          &stanli_run_callbacks::progress_user, &stanli_run_callbacks::log,
+          &stanli_run_callbacks::log_user, &stanli_run_callbacks::draw,
+          &stanli_run_callbacks::draw_user, &stanli_run_callbacks::step,
+          &stanli_run_callbacks::step_user, &stanli_run_callbacks::path,
+          &stanli_run_callbacks::path_user, &stanli_run_callbacks::interrupted))
     return false;
   if (dst->interrupted != nullptr) *dst->interrupted = 0;
   return true;
@@ -701,16 +679,20 @@ void lbfgs_rules(Rules& r, const Opts& x) {
   r.at_least("history_size", x.history_size, 1);
 }
 
+// Single normalization/validation step shared by check, capacity, and run.
 template <typename T, typename Fn>
-int check_opts(const T* o, char* err, size_t err_len, Fn&& fn,
-               const char* null_msg = "null options") noexcept {
+int check_opts_sized(const T* o, void (*init_fn)(T*), const char* type_name,
+                     char* err, size_t err_len, Fn&& fn,
+                     const char* null_msg = "null options") noexcept {
   return guarded(err, err_len, 1, [&] {
     if (o == nullptr) {
       put_err(err, err_len, null_msg);
       return 1;
     }
+    T norm;
+    if (!read_sized_opts(o, &norm, init_fn, type_name, err, err_len)) return 1;
     Rules r;
-    fn(r, *o);
+    fn(r, norm);
     return r.report(err, err_len);
   });
 }
@@ -797,6 +779,62 @@ stanli::PathfinderRunConfig pathfinder_config(const stanli_pathfinder_opts& o) {
   copy_pathfinder_fields(cfg, o);
   cfg.inits = o.inits;
   return cfg;
+}
+
+enum class PathfinderMode { SinglePath, MultiRaw, MultiPsis };
+
+struct PathfinderPlan {
+  stanli::PathfinderRunConfig config;
+  PathfinderMode mode = PathfinderMode::SinglePath;
+  int64_t max_rows = 0;
+};
+
+PathfinderPlan plan_pathfinder(const stanli_pathfinder_opts& norm, Rules* r) {
+  PathfinderPlan plan;
+  plan.config = pathfinder_config(norm);
+  const auto& x = norm;
+  if (x.num_paths > 1) {
+    plan.mode = (x.psis_resample != 0 && x.calculate_lp != 0)
+                    ? PathfinderMode::MultiPsis
+                    : PathfinderMode::MultiRaw;
+  } else {
+    plan.mode = PathfinderMode::SinglePath;
+  }
+  if (r != nullptr) {
+    r->chain_ids(x.chain_id, 1);
+    r->at_least("num_paths", x.num_paths, 1);
+    r->at_least("num_draws", x.num_draws, 1);
+    if (plan.mode == PathfinderMode::MultiPsis)
+      r->at_least("num_psis_draws", x.num_psis_draws, 1);
+    r->at_least("num_elbo_draws", x.num_elbo_draws, 1);
+    r->at_least("max_lbfgs_iters", x.max_lbfgs_iters, 1);
+    lbfgs_rules(*r, x);
+    r->init_radius(x.init_radius);
+    r->at_least("refresh", x.refresh, 0);
+  }
+  plan.max_rows = stanli::pathfinder_max_draws(plan.config);
+  return plan;
+}
+
+struct NutsPlan {
+  int64_t thin = 1;
+  int64_t samples = 0;
+  int64_t warmup = 0;
+  int64_t sample_offset = 0;
+  int64_t max_rows = 0;
+};
+
+NutsPlan plan_nuts_draws(const stanli_sample_opts& norm,
+                         int64_t sample_offset) {
+  NutsPlan plan;
+  plan.thin = norm.thin > 0 ? (int64_t)norm.thin : 1;
+  plan.samples = norm.samples > 0 ? (int64_t)norm.samples : 0;
+  plan.warmup = norm.warmup > 0 ? (int64_t)norm.warmup : 0;
+  plan.sample_offset = sample_offset;
+  plan.max_rows = kept_before(sample_offset + plan.samples, plan.thin) -
+                  kept_before(sample_offset, plan.thin) +
+                  (norm.save_warmup ? kept_before(plan.warmup, plan.thin) : 0);
+  return plan;
 }
 
 // FNV-1a, 64-bit.
@@ -960,17 +998,8 @@ stanli::ChainState read_resume(const stanli_model& m, int c,
   return state;
 }
 
-// RapidJSON's UTF-8 Writer reserves `2 + 6 * length` bytes in a 32-bit
-// SizeType, so strings longer than this would wrap before writing.
-constexpr size_t kMaxJsonStringLen = (UINT32_MAX - 2u) / 6u;
-constexpr size_t kMaxJsonDepth = 256;
-
-void check_json_string_len(size_t len, const char* field,
-                           size_t limit = kMaxJsonStringLen) {
-  if (len > limit)
-    throw std::length_error(std::string("BridgeStan manifest field \"") +
-                            field + "\" exceeds JSON string length limit");
-}
+using stanli::bs_manifest::check_json_string_len;
+using stanli::bs_manifest::kMaxJsonDepth;
 
 // Enforce nesting depth and string/key length bounds before calling RapidJSON's
 // parser (whose SizeType is 32-bit). Every JSON escape sequence is at least as
@@ -1008,40 +1037,13 @@ void check_json_bounds(const std::string& json) {
   }
 }
 
-// Standard base64 with `=` padding, matching base64_decode in
-// runtime/src/bridgestan_abi.cpp.
-std::string base64_encode(const void* data, size_t bytes, const char* field) {
-  static constexpr char digits[] =
-      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  constexpr size_t kMaxRawBytes = (kMaxJsonStringLen / 4) * 3;
-  check_json_string_len(bytes, field, kMaxRawBytes);
-  const size_t encoded_len = ((bytes + 2) / 3) * 4;
-  check_json_string_len(encoded_len, field);
-  const auto* p = static_cast<const unsigned char*>(data);
-  std::string out;
-  out.reserve(encoded_len);
-  for (size_t i = 0; i < bytes; i += 3) {
-    const uint32_t a = p[i];
-    const uint32_t b = i + 1 < bytes ? p[i + 1] : 0;
-    const uint32_t c = i + 2 < bytes ? p[i + 2] : 0;
-    const uint32_t word = (a << 16) | (b << 8) | c;
-    out.push_back(digits[(word >> 18) & 63]);
-    out.push_back(digits[(word >> 12) & 63]);
-    out.push_back(i + 1 < bytes ? digits[(word >> 6) & 63] : '=');
-    out.push_back(i + 2 < bytes ? digits[word & 63] : '=');
-  }
-  return out;
-}
-
 // The data argument bs_model_construct reads: the object in `data_json` with
 // a "__stanli" manifest for this runtime as its first member, replacing any
 // manifest already there. When `whiten` is non-null, the manifest also carries
-// a "whiten" object matching read_whiten in runtime/src/bridgestan_abi.cpp.
+// a "whiten" object encoded by bs_manifest::encode_whiten.
 std::string bridgestan_payload(const std::string& data_json,
                                const std::string& mir, const std::string& name,
                                const stanli::WhitenSpec* whiten = nullptr) {
-  static_assert(sizeof(double) == 8 && sizeof(int64_t) == 8,
-                "whitening manifest expects 8-byte double and int64_t");
   check_json_bounds(data_json);
   check_json_string_len(mir.size(), "mir");
   check_json_string_len(name.size(), "name");
@@ -1060,38 +1062,8 @@ std::string bridgestan_payload(const std::string& data_json,
   manifest.AddMember("mir", jstr(mir), a);
   manifest.AddMember("name", jstr(name), a);
   if (whiten != nullptr) {
-    stanli_rapidjson::Value w(stanli_rapidjson::kObjectType);
-    auto add_w = [&](const char* key, const auto& vec) {
-      const std::string field = std::string("whiten.") + key;
-      check_json_string_len(vec.size(), field.c_str(), SIZE_MAX / 8);
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
-      std::vector<uint8_t> le_bytes(vec.size() * 8);
-      for (size_t i = 0; i < vec.size(); ++i) {
-        uint64_t bits = 0;
-        std::memcpy(&bits, &vec[i], 8);
-        put_u64(le_bytes.data() + i * 8, bits);
-      }
-      auto val =
-          jstr(base64_encode(le_bytes.data(), le_bytes.size(), field.c_str()));
-#else
-      auto val = jstr(base64_encode(vec.data(), vec.size() * 8, field.c_str()));
-#endif
-      w.AddMember(stanli_rapidjson::StringRef(key), val, a);
-    };
-    add_w("q_hat", whiten->q_hat);
-    add_w("perm", whiten->perm);
-    add_w("col_ptr", whiten->col_ptr);
-    add_w("row_idx", whiten->row_idx);
-    add_w("values", whiten->values);
-    if (whiten->has_c()) {
-      add_w("c", whiten->c);
-      if (whiten->k > 0) {
-        w.AddMember("k", stanli_rapidjson::Value(whiten->k), a);
-        add_w("b", whiten->cb);
-        add_w("w", whiten->cw);
-      }
-    }
-    manifest.AddMember("whiten", w, a);
+    manifest.AddMember("whiten", stanli::bs_manifest::encode_whiten(*whiten, a),
+                       a);
   }
   out.AddMember("__stanli", manifest, a);
   // `data` outlives the write below, so its members move rather than copy.
@@ -1970,29 +1942,28 @@ stanli_whitening* stanli_laplace_whiten(stanli_model* m, const double* q_start,
         std::function<bool()> ask = make_poll_fn(cb);
         stanli::detail::ThrottledPoll throttle(&ask);
         throttle.check();
+        stanli::Executor& ex = m->executor(true);
         stanli::laplace::Gradient grad(
             [&](const Eigen::VectorXd& q, Eigen::VectorXd& g) {
               throttle.check();
               g.resize(n);
-              double lp;
-              char why[1024] = "";
-              if (stanli_grad(m, q.data(), 1, &lp, g.data(), why, sizeof why) !=
-                  STANLI_EVAL_OK)
-                throw stanli::laplace::EvalError(why);
-              return lp;
+              copy_doubles(ex.params_data(), q.data(), n);
+              try {
+                return ex.gradient(g.data());
+              } catch (const std::exception& e) {
+                throw stanli::laplace::EvalError(e.what());
+              }
             });
         const auto hessian = [&](const Eigen::VectorXd& q) {
           Eigen::MatrixXd h(n, n);
-          double lp;
-          int stopped = 0;
-          char why[4096] = "";
-          stanli_run_callbacks hcb{sizeof hcb, cb.poll, cb.poll_user};
-          hcb.interrupted = &stopped;
-          if (stanli_hessian(m, q.data(), &lp, nullptr, h.data(), &hcb, why,
-                             sizeof why) != 0)
-            throw std::runtime_error(
-                std::string("Hessian evaluation failed: ") + why);
-          if (stopped) throw stanli::detail::Interrupted{};
+          Eigen::VectorXd g(n);
+          const auto value_and_gradient = [&](const double* x, double* gv) {
+            throttle.check();
+            copy_doubles(ex.params_data(), x, n);
+            return ex.gradient(gv);
+          };
+          stanli::detail::finite_diff_hessian_from_grad(
+              n, q.data(), g.data(), h.data(), value_and_gradient);
           return h;
         };
         auto out = std::make_unique<stanli_whitening>();
@@ -2504,25 +2475,17 @@ int stanli_sample_walnuts_ex(stanli_model* m, const stanli_walnuts_opts* opts,
   stanli_walnuts_opts o;
   stanli_walnuts_outputs out_opts;
   stanli_run_callbacks cb;
-  if (!read_sized_opts(opts, &o, stanli_walnuts_opts_init,
-                       "stanli_walnuts_opts", err, err_len) ||
-      !read_sized_opts(outputs, &out_opts, stanli_walnuts_outputs_init,
-                       "stanli_walnuts_outputs", err, err_len) ||
+  if (!read_sized_opts_guarded(opts, &o, stanli_walnuts_opts_init,
+                               "stanli_walnuts_opts", err, err_len,
+                               &stanli_walnuts_opts::init) ||
+      !read_sized_opts_guarded(outputs, &out_opts, stanli_walnuts_outputs_init,
+                               "stanli_walnuts_outputs", err, err_len,
+                               &stanli_walnuts_outputs::inv_metric,
+                               &stanli_walnuts_outputs::warmup_seconds,
+                               &stanli_walnuts_outputs::sampling_seconds,
+                               &stanli_walnuts_outputs::walnuts_stats) ||
       !read_callbacks(callbacks, &cb, err, err_len))
     return -1;
-  if (outputs != nullptr) {
-    const size_t osz = outputs->struct_size;
-    if (osz < offsetof(stanli_walnuts_outputs, inv_metric) + sizeof(double*))
-      out_opts.inv_metric = nullptr;
-    if (osz <
-        offsetof(stanli_walnuts_outputs, warmup_seconds) + sizeof(double*))
-      out_opts.warmup_seconds = nullptr;
-    if (osz <
-        offsetof(stanli_walnuts_outputs, sampling_seconds) + sizeof(double*))
-      out_opts.sampling_seconds = nullptr;
-    if (osz < offsetof(stanli_walnuts_outputs, walnuts_stats) + sizeof(double*))
-      out_opts.walnuts_stats = nullptr;
-  }
   return guarded_interruptible(err, err_len, -1, cb.interrupted, [&] {
     require_model(m);
     Rules r;
@@ -2553,6 +2516,7 @@ int stanli_sample_walnuts_ex(stanli_model* m, const stanli_walnuts_opts* opts,
     if (o.max_error > 0) cfg.max_error = o.max_error;
     cfg.init_radius = o.init_radius;
     cfg.retain_draws = false;
+    cfg.retain_extra_rows = out_opts.walnuts_stats != nullptr;
 
     struct FlushStdout {
       ~FlushStdout() {
@@ -2572,16 +2536,10 @@ int stanli_sample_walnuts_ex(stanli_model* m, const stanli_walnuts_opts* opts,
         wa_rngs.emplace_back(o.seed, static_cast<unsigned>(o.chain_id + c));
     }
 
-    stanli::ChainProgressObserver progress_observer;
-    if (cb.progress != nullptr && o.refresh > 0) {
-      progress_observer = [&](int chain, int64_t i, bool warmup, int64_t ndiv,
-                              int64_t ntd) {
-        const int64_t completed = warmup ? i + 1 : (int64_t)cfg.warmup + i + 1;
-        cb.progress(cfg.chain_id + chain, completed,
-                    (int64_t)cfg.warmup + cfg.samples, warmup ? 1 : 0, ndiv,
-                    ntd, cb.progress_user);
-      };
-    }
+    const stanli::ChainProgressObserver progress_observer =
+        stanli::detail::make_chain_progress_observer(
+            cb.progress, cb.progress_user, cfg.chain_id, cfg.warmup, 0,
+            cfg.samples, o.refresh);
 
     stanli::DrawObserver step_observer;
     if (n_chains == 1 && cb.step != nullptr) {
@@ -2613,8 +2571,7 @@ int stanli_sample_walnuts_ex(stanli_model* m, const stanli_walnuts_opts* opts,
         setup.execs, cfg, setup.req_threads, progress_observer, o.refresh,
         make_poll_fn(cb), writer, o.init, step_observer);
 
-    int failed = 0;
-    std::string first_error;
+    stanli::detail::ChainStreamStatus stream_status;
     for (int c = 0; c < n_chains; ++c) {
       const auto& chain_res = res[(size_t)c];
       if (chain_seconds != nullptr) chain_seconds[c] = chain_res.seconds;
@@ -2638,17 +2595,12 @@ int stanli_sample_walnuts_ex(stanli_model* m, const stanli_walnuts_opts* opts,
               chain_res.extra.extra_rows[(size_t)r_i][1];
         }
       }
-      if (cb.interrupted != nullptr && chain_res.interrupted)
-        *cb.interrupted = 1;
-      if (!chain_res.error.empty() && failed++ == 0) {
-        first_error = n_chains == 1
-                          ? chain_res.error
-                          : "chain " + std::to_string(cfg.chain_id + c) + ": " +
-                                chain_res.error;
-      }
+      stream_status.record(cfg.chain_id, c, n_chains, chain_res.interrupted,
+                           cb.interrupted, chain_res.error);
     }
-    if (failed) put_err(err, err_len, first_error.c_str());
-    return failed;
+    if (stream_status.failed)
+      put_err(err, err_len, stream_status.first_error.c_str());
+    return stream_status.failed;
   });
 }
 
@@ -2672,8 +2624,9 @@ void stanli_pathfinder_init_opts_init(stanli_pathfinder_init_opts* o) {
 
 int stanli_pathfinder_init_opts_check(const stanli_pathfinder_init_opts* o,
                                       char* err, size_t err_len) {
-  return check_opts(
-      o, err, err_len,
+  return check_opts_sized(
+      o, stanli_pathfinder_init_opts_init, "stanli_pathfinder_init_opts", err,
+      err_len,
       [](Rules& r, const auto& x) {
         r.at_least("num_iterations", x.num_iterations, 1);
         r.at_least("num_elbo_draws", x.num_elbo_draws, 1);
@@ -2869,18 +2822,15 @@ int stanli_sample_check(const stanli_sample_opts* o,
 int64_t stanli_n_stored_draws(const stanli_sample_opts* o) {
   if (o == nullptr) return 0;
   stanli_sample_opts norm;
-  if (!read_sized_opts(o, &norm, stanli_sample_opts_init, "stanli_sample_opts",
-                       nullptr, 0))
+  if (!read_sized_opts_guarded(
+          o, &norm, stanli_sample_opts_init, "stanli_sample_opts", nullptr, 0,
+          &stanli_sample_opts::resume_in, &stanli_sample_opts::resume_in_len))
     return 0;
-  const int64_t thin = norm.thin > 0 ? (int64_t)norm.thin : 1;
   const int64_t offset =
       norm.resume_in != nullptr && norm.resume_in_len != nullptr
           ? resume_offset(norm.resume_in[0], norm.resume_in_len[0])
           : 0;
-  const int64_t samples = norm.samples > 0 ? (int64_t)norm.samples : 0;
-  const int64_t warmup = norm.warmup > 0 ? (int64_t)norm.warmup : 0;
-  return kept_before(offset + samples, thin) - kept_before(offset, thin) +
-         (norm.save_warmup ? kept_before(warmup, thin) : 0);
+  return plan_nuts_draws(norm, offset).max_rows;
 }
 
 size_t stanli_resume_size(const stanli_model* m) {
@@ -2958,8 +2908,8 @@ void stanli_adapt_opts_init(stanli_adapt_opts* o) {
 
 int stanli_adapt_opts_check(const stanli_adapt_opts* o, char* err,
                             size_t err_len) {
-  return check_opts(
-      o, err, err_len,
+  return check_opts_sized(
+      o, stanli_adapt_opts_init, "stanli_adapt_opts", err, err_len,
       [](Rules& r, const auto& x) {
         r.positive("gamma", x.gamma);
         r.positive("kappa", x.kappa);
@@ -3004,10 +2954,16 @@ int stanli_sample(stanli_model* m, const stanli_sample_opts* opts,
   stanli_metric_opts mo;
   stanli_adapt_opts ao;
   stanli_run_callbacks cb;
-  if (!read_sized_opts(opts, &o, stanli_sample_opts_init, "stanli_sample_opts",
-                       err, err_len) ||
-      !read_sized_opts(metric, &mo, stanli_metric_opts_init,
-                       "stanli_metric_opts", err, err_len) ||
+  if (!read_sized_opts_guarded(
+          opts, &o, stanli_sample_opts_init, "stanli_sample_opts", err, err_len,
+          &stanli_sample_opts::inits, &stanli_sample_opts::resume_in,
+          &stanli_sample_opts::resume_in_len,
+          &stanli_sample_opts::resume_out) ||
+      !read_sized_opts_guarded(metric, &mo, stanli_metric_opts_init,
+                               "stanli_metric_opts", err, err_len,
+                               &stanli_metric_opts::inv_metric,
+                               &stanli_metric_opts::adapted_step_size,
+                               &stanli_metric_opts::adapted_inv_metric) ||
       !read_sized_opts(adapt, &ao, stanli_adapt_opts_init, "stanli_adapt_opts",
                        err, err_len) ||
       !read_callbacks(callbacks, &cb, err, err_len))
@@ -3029,7 +2985,6 @@ int stanli_sample(stanli_model* m, const stanli_sample_opts* opts,
       return -1;
     const int n_chains = o.chains;
     const int64_t n = m->ex->n_params();
-    const int64_t n_stored = stanli_n_stored_draws(&o);
 
     std::vector<stanli::ChainState> resumes;
     int64_t sample_offset = 0;
@@ -3056,6 +3011,8 @@ int stanli_sample(stanli_model* m, const stanli_sample_opts* opts,
               std::to_string(transitions) + ")");
       }
     }
+    const NutsPlan nuts_plan = plan_nuts_draws(o, sample_offset);
+    const int64_t n_stored = nuts_plan.max_rows;
 
     stanli::NutsConfig cfg;
     cfg.seed = o.seed;
@@ -3118,17 +3075,10 @@ int stanli_sample(stanli_model* m, const stanli_sample_opts* opts,
 
     ChainExecSetup setup(*m, n_chains, o.num_threads);
 
-    stanli::ChainProgressObserver progress_observer;
-    if (cb.progress != nullptr && refresh > 0) {
-      progress_observer = [&](int chain, int64_t i, bool warmup, int64_t ndiv,
-                              int64_t ntd) {
-        const int64_t completed =
-            warmup ? i + 1 : (int64_t)cfg.warmup + sample_offset + i + 1;
-        cb.progress(cfg.chain_id + chain, completed,
-                    (int64_t)cfg.warmup + sample_offset + cfg.samples,
-                    warmup ? 1 : 0, ndiv, ntd, cb.progress_user);
-      };
-    }
+    const stanli::ChainProgressObserver progress_observer =
+        stanli::detail::make_chain_progress_observer(
+            cb.progress, cb.progress_user, cfg.chain_id, cfg.warmup,
+            sample_offset, cfg.samples, refresh);
 
     const int64_t width = row_width(*m);
     const bool want_values =
@@ -3181,8 +3131,7 @@ int stanli_sample(stanli_model* m, const stanli_sample_opts* opts,
         make_poll_fn(cb), writer, o.inits, mo.inv_metric,
         resumes.empty() ? nullptr : resumes.data());
 
-    int failed = 0;
-    std::string first_error;
+    stanli::detail::ChainStreamStatus stream_status;
     auto* report_base = reinterpret_cast<unsigned char*>(reports);
     for (int c = 0; c < n_chains; ++c) {
       const auto& r = res[(size_t)c];
@@ -3199,8 +3148,6 @@ int stanli_sample(stanli_model* m, const stanli_sample_opts* opts,
         std::memcpy(report_base + (size_t)c * report_stride, &rep,
                     report_stride);
       }
-      if (cb.interrupted != nullptr && r.report.interrupted)
-        *cb.interrupted = 1;
       if (r.error.empty()) {
         if (o.resume_out != nullptr)
           write_resume(o.resume_out + (size_t)c * resume_size(n), *m,
@@ -3211,13 +3158,13 @@ int stanli_sample(stanli_model* m, const stanli_sample_opts* opts,
         if (mo.adapted_inv_metric != nullptr && metric_len > 0 &&
             (int64_t)r.report.inv_metric.size() == metric_len)
           copy_out(mo.adapted_inv_metric + c * metric_len, r.report.inv_metric);
-      } else if (failed++ == 0) {
-        first_error =
-            "chain " + std::to_string(cfg.chain_id + c) + ": " + r.error;
       }
+      stream_status.record(cfg.chain_id, c, n_chains, r.report.interrupted,
+                           cb.interrupted, r.error);
     }
-    if (failed) put_err(err, err_len, first_error.c_str());
-    return failed;
+    if (stream_status.failed)
+      put_err(err, err_len, stream_status.first_error.c_str());
+    return stream_status.failed;
   });
 }
 
@@ -3350,68 +3297,65 @@ int64_t stanli_diagnose_report(const double* draws, int64_t n_chains,
 
 int stanli_optimize_opts_check(const stanli_optimize_opts* o, char* err,
                                size_t err_len) {
-  return check_opts(o, err, err_len, [](Rules& r, const auto& x) {
-    r.chain_ids(x.chain_id, 1);
-    r.at_least("iter", x.iter, 1);
-    lbfgs_rules(r, x);
-    r.init_radius(x.init_radius);
-  });
+  return check_opts_sized(o, stanli_optimize_opts_init, "stanli_optimize_opts",
+                          err, err_len, [](Rules& r, const auto& x) {
+                            r.chain_ids(x.chain_id, 1);
+                            r.at_least("iter", x.iter, 1);
+                            lbfgs_rules(r, x);
+                            r.init_radius(x.init_radius);
+                          });
 }
 
 int stanli_fixed_param_opts_check(const stanli_fixed_param_opts* o, char* err,
                                   size_t err_len) {
-  return check_opts(o, err, err_len, [](Rules& r, const auto& x) {
-    r.at_least("chains", x.chains, 1);
-    r.chain_ids(x.chain_id, x.chains);
-    r.at_least("samples", x.samples, 0);
-    r.at_least("thin", x.thin, 1);
-    r.init_radius(x.init_radius);
-    r.at_least("refresh", x.refresh, 0);
-  });
+  return check_opts_sized(o, stanli_fixed_param_opts_init,
+                          "stanli_fixed_param_opts", err, err_len,
+                          [](Rules& r, const auto& x) {
+                            r.at_least("chains", x.chains, 1);
+                            r.chain_ids(x.chain_id, x.chains);
+                            r.at_least("samples", x.samples, 0);
+                            r.at_least("thin", x.thin, 1);
+                            r.init_radius(x.init_radius);
+                            r.at_least("refresh", x.refresh, 0);
+                          });
 }
 
 int stanli_laplace_opts_check(const stanli_laplace_opts* o, char* err,
                               size_t err_len) {
-  return check_opts(o, err, err_len, [](Rules& r, const auto& x) {
-    r.at_least("draws", x.draws, 1);
-    r.at_least("refresh", x.refresh, 0);
-  });
+  return check_opts_sized(o, stanli_laplace_opts_init, "stanli_laplace_opts",
+                          err, err_len, [](Rules& r, const auto& x) {
+                            r.at_least("draws", x.draws, 1);
+                            r.at_least("refresh", x.refresh, 0);
+                          });
 }
 
 int stanli_pathfinder_opts_check(const stanli_pathfinder_opts* o, char* err,
                                  size_t err_len) {
-  return check_opts(o, err, err_len, [](Rules& r, const auto& x) {
-    r.chain_ids(x.chain_id, 1);
-    r.at_least("num_paths", x.num_paths, 1);
-    r.at_least("num_draws", x.num_draws, 1);
-    if (x.num_paths > 1 && x.psis_resample != 0 && x.calculate_lp != 0)
-      r.at_least("num_psis_draws", x.num_psis_draws, 1);
-    r.at_least("num_elbo_draws", x.num_elbo_draws, 1);
-    r.at_least("max_lbfgs_iters", x.max_lbfgs_iters, 1);
-    lbfgs_rules(r, x);
-    r.init_radius(x.init_radius);
-    r.at_least("refresh", x.refresh, 0);
-  });
+  return check_opts_sized(
+      o, stanli_pathfinder_opts_init, "stanli_pathfinder_opts", err, err_len,
+      [](Rules& r, const auto& x) { (void)plan_pathfinder(x, &r); });
 }
 
 int stanli_variational_opts_check(const stanli_variational_opts* o, char* err,
                                   size_t err_len) {
-  return check_opts(o, err, err_len, [](Rules& r, const auto& x) {
-    r.chain_ids(x.chain_id, 1);
-    r.require(
-        x.algorithm == STANLI_ADVI_MEANFIELD ||
-            x.algorithm == STANLI_ADVI_FULLRANK,
-        "algorithm must be STANLI_ADVI_MEANFIELD or STANLI_ADVI_FULLRANK");
-    r.at_least("iter", x.iter, 1);
-    r.at_least("grad_samples", x.grad_samples, 1);
-    r.at_least("elbo_samples", x.elbo_samples, 1);
-    r.positive("eta", x.eta);
-    r.at_least("adapt_iter", x.adapt_iter, 1);
-    r.positive("tol_rel_obj", x.tol_rel_obj);
-    r.at_least("eval_elbo", x.eval_elbo, 1);
-    r.at_least("output_samples", x.output_samples, 1);
-    r.init_radius(x.init_radius);
-  });
+  return check_opts_sized(
+      o, stanli_variational_opts_init, "stanli_variational_opts", err, err_len,
+      [](Rules& r, const auto& x) {
+        r.chain_ids(x.chain_id, 1);
+        r.require(
+            x.algorithm == STANLI_ADVI_MEANFIELD ||
+                x.algorithm == STANLI_ADVI_FULLRANK,
+            "algorithm must be STANLI_ADVI_MEANFIELD or STANLI_ADVI_FULLRANK");
+        r.at_least("iter", x.iter, 1);
+        r.at_least("grad_samples", x.grad_samples, 1);
+        r.at_least("elbo_samples", x.elbo_samples, 1);
+        r.positive("eta", x.eta);
+        r.at_least("adapt_iter", x.adapt_iter, 1);
+        r.positive("tol_rel_obj", x.tol_rel_obj);
+        r.at_least("eval_elbo", x.eval_elbo, 1);
+        r.at_least("output_samples", x.output_samples, 1);
+        r.init_radius(x.init_radius);
+      });
 }
 
 void stanli_optimize_opts_init(stanli_optimize_opts* o) {
@@ -3551,10 +3495,11 @@ void stanli_pathfinder_opts_init(stanli_pathfinder_opts* o) {
 int64_t stanli_pathfinder_max_draws(const stanli_pathfinder_opts* o) {
   if (o == nullptr) return 0;
   stanli_pathfinder_opts norm;
-  if (!read_sized_opts(o, &norm, stanli_pathfinder_opts_init,
-                       "stanli_pathfinder_opts", nullptr, 0))
+  if (!read_sized_opts_guarded(o, &norm, stanli_pathfinder_opts_init,
+                               "stanli_pathfinder_opts", nullptr, 0,
+                               &stanli_pathfinder_opts::inits))
     return 0;
-  return stanli::pathfinder_max_draws(pathfinder_config(norm));
+  return plan_pathfinder(norm, nullptr).max_rows;
 }
 
 int stanli_pathfinder(stanli_model* m, const stanli_pathfinder_opts* opts,
@@ -3562,6 +3507,17 @@ int stanli_pathfinder(stanli_model* m, const stanli_pathfinder_opts* opts,
                       double* path, int64_t* n_draws, double* summary,
                       const stanli_run_callbacks* callbacks, char* err,
                       size_t err_len) {
+  stanli_pathfinder_opts guarded_opts;
+  if (opts != nullptr) {
+    if (!read_sized_opts_guarded(opts, &guarded_opts,
+                                 stanli_pathfinder_opts_init,
+                                 "stanli_pathfinder_opts", err, err_len,
+                                 &stanli_pathfinder_opts::inits)) {
+      if (n_draws != nullptr) *n_draws = 0;
+      return 1;
+    }
+    opts = &guarded_opts;
+  }
   return run_with_opts(
       opts, stanli_pathfinder_opts_init, "stanli_pathfinder_opts",
       [&](const stanli_pathfinder_opts* o, char* e, size_t n) {
@@ -3576,12 +3532,11 @@ int stanli_pathfinder(stanli_model* m, const stanli_pathfinder_opts* opts,
           host.path = [p = cb.path, u = cb.path_user](int32_t i, double lp) {
             p(i, lp, u);
           };
-        const stanli::PathfinderRunConfig cfg = pathfinder_config(o);
+        const PathfinderPlan plan = plan_pathfinder(o, nullptr);
         const stanli::AlgorithmResult r =
-            stanli::run_pathfinder_paths(*m->ex, host, cfg);
-        const int rc =
-            finish_alg_result(r, cb, stanli::pathfinder_max_draws(cfg), false,
-                              "pathfinder", err, err_len);
+            stanli::run_pathfinder_paths(*m->ex, host, plan.config);
+        const int rc = finish_alg_result(r, cb, plan.max_rows, false,
+                                         "pathfinder", err, err_len);
         if (rc != 0 || r.interrupted) return rc;
         copy_alg_outputs(r, values, lp, lp_approx);
         copy_out(path, r.path);

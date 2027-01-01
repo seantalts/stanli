@@ -33,6 +33,7 @@
 #include <stanli/density_registry.hpp>
 #include <tuple>
 #include "mir_builtin_tuples.hpp"
+#include "mir_effects.hpp"
 
 #include <stanli/function_ref.hpp>
 #include <stanli/function_registry.hpp>
@@ -944,129 +945,42 @@ Val make_csr_part_val(vector<double> kv, bool is_int) {
   return out;
 }
 
-template <typename StmtHit, typename ExprHit>
-bool any_mir_expr(const Expr& e, const FunMap* funs, std::set<string>* seen,
-                  bool follow_stmt_call, const StmtHit& sh, const ExprHit& eh);
-
-template <typename StmtHit, typename ExprHit>
-bool any_mir_stmt(const Stmt& s, const FunMap* funs, std::set<string>* seen,
-                  bool follow_stmt_call, const StmtHit& sh, const ExprHit& eh) {
-  if (sh(s)) return true;
-  bool found = false;
-  mir::for_each_expr(s, [&](const Expr& e) {
-    found = found || any_mir_expr(e, funs, seen, follow_stmt_call, sh, eh);
-  });
-  if (follow_stmt_call)
-    if (const auto call = mir::user_defined_statement_call(s))
-      found =
-          found || any_mir_expr(*call, funs, seen, follow_stmt_call, sh, eh);
-  for (const Stmt& child : s.body)
-    found = found || any_mir_stmt(child, funs, seen, follow_stmt_call, sh, eh);
-  return found;
-}
-
-template <typename StmtHit, typename ExprHit>
-bool any_mir_expr(const Expr& e, const FunMap* funs, std::set<string>* seen,
-                  bool follow_stmt_call, const StmtHit& sh, const ExprHit& eh) {
-  if (eh(e)) return true;
-  if (e.kind == Expr::FunApp && e.fn_lib == Expr::Lib::UserDefined && funs) {
-    const string key = mir::function_key(e);
-    const auto f = funs->find(key);
-    if (f != funs->end() && seen->insert(key).second)
-      for (const Stmt& st : f->second->body)
-        if (any_mir_stmt(st, funs, seen, follow_stmt_call, sh, eh)) return true;
-  }
-  for (const Expr& a : e.args)
-    if (any_mir_expr(a, funs, seen, follow_stmt_call, sh, eh)) return true;
-  return false;
-}
-
 // Does the code read target(), directly or in a function it calls?
 bool reads_target(const Stmt& s, const FunMap* funs, std::set<string>* seen) {
-  return any_mir_stmt(
+  return mir::any_mir_stmt(
       s, funs, seen, true, [](const Stmt&) { return false; },
       [](const Expr& e) { return mir::stateful_intrinsic_kind(e); });
-}
-
-bool has_observable_effects(const mir::FunDef* root_fn, const Expr* root_expr,
-                            const FunMap* funs, bool strict_user_calls) {
-  std::set<string> seen;
-  vector<const mir::FunDef*> todo;
-  if (root_fn) {
-    seen.insert(mir::function_key(root_fn->name, root_fn->overload));
-    todo.push_back(root_fn);
-  }
-  bool found = false;
-  auto visit_expr = [&](auto&& self, const Expr& e) -> void {
-    if (found) return;
-    if (mir::stateful_intrinsic_kind(e) ||
-        (e.kind == Expr::FunApp && e.fn_suffix == mir::FnSuffix::Rng)) {
-      found = true;
-      return;
-    }
-    const bool user_call =
-        e.kind == Expr::FunApp && e.fn_lib == Expr::Lib::UserDefined;
-    if (user_call || e.kind == Expr::Var) {
-      if (user_call && strict_user_calls && !funs) {
-        found = true;
-        return;
-      }
-      if (funs) {
-        const string key = mir::function_key(e);
-        const auto g = funs->find(key);
-        if (g == funs->end()) {
-          if (user_call && strict_user_calls) {
-            found = true;
-            return;
-          }
-        } else if (seen.insert(key).second) {
-          todo.push_back(g->second);
-        }
-      }
-    }
-    for (const Expr& a : e.args) self(self, a);
-  };
-  auto visit_stmt = [&](auto&& self, const Stmt& s) -> void {
-    if (found) return;
-    const string_view internal = mir::internal_name(s);
-    if (s.kind == Stmt::TargetPE || message_action(internal) ||
-        (strict_user_calls && internal == "FnCheck")) {
-      found = true;
-      return;
-    }
-    if (strict_user_calls)
-      if (const auto call = mir::user_defined_statement_call(s))
-        visit_expr(visit_expr, *call);
-    mir::for_each_expr(s, [&](const Expr& e) { visit_expr(visit_expr, e); });
-    for (const Stmt& child : s.body) self(self, child);
-  };
-  if (root_expr) visit_expr(visit_expr, *root_expr);
-  while (!todo.empty() && !found) {
-    const mir::FunDef* g = todo.back();
-    todo.pop_back();
-    for (const Stmt& st : g->body) visit_stmt(visit_stmt, st);
-  }
-  return found;
 }
 
 // Whether running `f` has an effect that a reduce_sum chunk must not repeat
 // or reorder: a print, reject or fatal error, a random draw, or a read or
 // change of the target, in `f` or in a function that it calls or passes on.
 bool observable_effects(const mir::FunDef& f, const FunMap* funs) {
-  return has_observable_effects(&f, nullptr, funs, false);
+  constexpr uint32_t kMask = mir::kEffectMessage | mir::kEffectTargetRead |
+                             mir::kEffectTargetWrite | mir::kEffectRng;
+  return mir::has_mir_effects(&f, nullptr, funs, kMask);
 }
 
 // Whether evaluating `e` may trigger observable effects (print, reject,
 // fatal_error, FnCheck, RNG, or target/Jacobian state), directly or through
 // any user function it calls.
 bool expr_has_observable_effects(const Expr& root, const FunMap* funs) {
-  return has_observable_effects(nullptr, &root, funs, true);
+  constexpr uint32_t kMask = mir::kEffectMessage | mir::kEffectTargetRead |
+                             mir::kEffectTargetWrite | mir::kEffectRng |
+                             mir::kEffectCheck | mir::kEffectUnknownCall;
+  return mir::has_mir_effects(nullptr, &root, funs, kMask);
+}
+
+bool is_ir_message_effect(const Op& op) {
+  return (op.kind == OpKind::Print || op.kind == OpKind::Reject ||
+          op.kind == OpKind::FatalError) &&
+         (op.flags & kEffect) != 0;
 }
 
 bool has_unsupported_check_op(const Module& m) {
   for (uint32_t oi = 0; oi < (uint32_t)m.num_ops(); ++oi) {
     const Op op = m.op(OpId{oi});
-    if (op.kind == OpKind::Reject && !(op.flags & kEffect)) return true;
+    if (op.kind == OpKind::Reject && !is_ir_message_effect(op)) return true;
   }
   return false;
 }
@@ -1115,24 +1029,20 @@ LowerResult lower_reduce_chunk(const FunMap* funs, const mir::FunDef& f,
 // it calls? A for loop's upper bound runs again before every iteration, as
 // in the C++ that stanc emits. Without these effects it gives the same
 // value every time, so it can run once.
-bool is_rng_expr(const Expr& e) {
-  return e.kind == Expr::FunApp && e.name.size() > 4 &&
-         e.name.compare(e.name.size() - 4, 4, "_rng") == 0;
-}
 bool has_effect(const Expr& e, const FunMap* funs, std::set<string>* seen) {
-  return any_mir_expr(
+  return mir::any_mir_expr(
       e, funs, seen, false,
       [](const Stmt& s) {
         return s.kind == Stmt::NRFunApp && s.fn_name == "FnPrint";
       },
-      is_rng_expr);
+      mir::is_rng_call_expr);
 }
 
 // Whether a statement or any user function it calls contains a While loop.
 // Unrolling a For around such a body duplicates the While loop (and its
 // state, containers, and code size) without enabling loop vectorization.
 bool has_while(const Stmt& s, const FunMap* funs, std::set<string>* seen) {
-  return any_mir_stmt(
+  return mir::any_mir_stmt(
       s, funs, seen, false,
       [](const Stmt& st) { return st.kind == Stmt::While; },
       [](const Expr&) { return false; });
@@ -1142,7 +1052,7 @@ bool has_while(const Stmt& s, const FunMap* funs, std::set<string>* seen) {
 // a loop, a jump or a conditional expression. An unrolled copy of such a
 // statement folds the branches that its known integers decide.
 bool branches(const Stmt& s, const FunMap* funs, std::set<string>* seen) {
-  return any_mir_stmt(
+  return mir::any_mir_stmt(
       s, funs, seen, true,
       [](const Stmt& st) {
         return st.kind == Stmt::For || st.kind == Stmt::IfElse ||
@@ -3176,8 +3086,8 @@ Binding* Lowerer::lookup(const string& name) {
 
 // A caller's data name, bound when the program first reads it.
 Binding* Lowerer::extern_binding(const string& name, bool /*read*/) {
-  if (name.empty() || (name[0] == '\x01' && name != kTargetPrefix &&
-                       name.rfind(kEmptyStatusPrefix, 0) != 0))
+  if (name.empty() ||
+      (name[0] == '\x01' && name.rfind(kEmptyStatusPrefix, 0) != 0))
     return nullptr;
   return data_binding(name);
 }
@@ -7663,7 +7573,9 @@ optional<Val> Lowerer::ranged_reduction(const Expr& e) {
       is_binary_reduction(kind))
     return nullopt;
   const Expr& arg = e.args[0];
-  if (mir::is_unsized(e, UnsizedLeaf::Int)) return nullopt;
+  if (mir::is_unsized(e, UnsizedLeaf::Int) ||
+      (kind == ReductionKind::Prod && arg.unsized.leaf == UnsizedLeaf::Int))
+    return nullopt;
 
   if (is_fixed_width_affine_slice_pure(arg)) return nullopt;
   if (should_prefer_unroll(
@@ -8653,6 +8565,8 @@ Val Lowerer::builtin_kernel(const Expr& e, const BuiltinSpec& spec,
 
 Val Lowerer::density(const Expr& e, const DensitySpec& spec) {
   if ((int)e.args.size() != spec.arity) refuse_cat(e.name, ": wrong arity");
+  if (spec.evaluation == DensityEvaluationPolicy::Stdlib)
+    refuse_cat(e.name, ": stdlib density has no direct kernel");
   // Fast zero-effect check: if any argument may contain a dynamic container,
   // evaluate all arguments left-to-right first so a kDyn Val never hits
   // static density_call_plan.
@@ -9720,7 +9634,7 @@ Val Lowerer::stdlib_intrinsic_call(const Expr& e) {
 Val Lowerer::complex_linalg(const Expr& e) {
   if (e.args.size() < 4)
     refuse("FnComplexLinalg: expected opcode, variant, and inputs");
-  const int32_t kind = static_cast<int32_t>(e.args[0].lit_i);
+  const auto kind = static_cast<mir::ComplexLinalgKind>(e.args[0].lit_i);
   const uint8_t variant = static_cast<uint8_t>(e.args[1].lit_i);
   vector<Val> ins;
   ins.reserve(e.args.size() - 2);
@@ -9744,7 +9658,7 @@ Val Lowerer::complex_linalg(const Expr& e) {
   vector<int32_t> idata;
   int64_t out_len = 0;
   switch (kind) {
-    case 0: {  // OP_COMPLEX_FFT
+    case mir::ComplexLinalgKind::Fft: {
       if (ins.size() != 2) refuse("FnComplexLinalg(fft): expected 2 inputs");
       const int64_t r = rows_of(ins[0]), c = cols_of(ins[0]);
       opcode = OP_COMPLEX_FFT;
@@ -9752,7 +9666,7 @@ Val Lowerer::complex_linalg(const Expr& e) {
       out_len = 2 * r * c;
       break;
     }
-    case 1: {  // OP_COMPLEX_MDIVIDE_RIGHT
+    case mir::ComplexLinalgKind::MdivideRight: {
       if (ins.size() != 4)
         refuse("FnComplexLinalg(mdivide_right): expected 4 inputs");
       const int64_t br = rows_of(ins[0]), bc = cols_of(ins[0]);
@@ -9766,7 +9680,7 @@ Val Lowerer::complex_linalg(const Expr& e) {
       out_len = 2 * br * bc;
       break;
     }
-    case 2: {  // OP_SOLVE_SYLVESTER
+    case mir::ComplexLinalgKind::Sylvester: {
       if (ins.size() != 6)
         refuse("FnComplexLinalg(solve_sylvester): expected 6 inputs");
       const int64_t ar = rows_of(ins[0]), ac = cols_of(ins[0]);
@@ -9780,42 +9694,24 @@ Val Lowerer::complex_linalg(const Expr& e) {
       out_len = 2 * cr * cc;
       break;
     }
-    case 3:  // OP_COMPLEX_SCHUR
-    case 4:  // OP_COMPLEX_EIGEN
-    case 5:  // OP_COMPLEX_EIGEN_SYM
-    {
+    case mir::ComplexLinalgKind::Schur:
+    case mir::ComplexLinalgKind::Eigen:
+    case mir::ComplexLinalgKind::EigenSym:
+    case mir::ComplexLinalgKind::Svd: {
       if (ins.size() != 2) refuse("FnComplexLinalg(decomp): expected 2 inputs");
+      const auto* dspec = mir::find_complex_decomp(kind, variant & 0x03u);
+      if (!dspec) refuse("FnComplexLinalg(decomp): unknown decomposition mode");
       const int64_t r = rows_of(ins[0]), c = cols_of(ins[0]);
-      if (r != 0 && c != 0 && r != c)
+      if (dspec->requires_square && r != 0 && c != 0 && r != c)
         refuse("complex decomposition: matrix must be square");
-      const uint8_t mode = variant & 0x03u;
-      if (kind == 3) {
-        opcode = OP_COMPLEX_SCHUR;
-        out_len = (mode == 0 ? 4 : 2) * r * c;
-      } else {
-        opcode = (kind == 4) ? OP_COMPLEX_EIGEN : OP_COMPLEX_EIGEN_SYM;
-        out_len =
-            (mode == 0) ? (2 * r * c + 2 * r) : (mode == 1 ? 2 * r : 2 * r * c);
-      }
-      if ((variant & 0x04u) != 0) adj_mask &= 0x01u;
+      if (dspec->accepts_real_input && (variant & 0x04u) != 0)
+        adj_mask &= 0x01u;
+      opcode = kind == mir::ComplexLinalgKind::Schur      ? OP_COMPLEX_SCHUR
+               : kind == mir::ComplexLinalgKind::Eigen    ? OP_COMPLEX_EIGEN
+               : kind == mir::ComplexLinalgKind::EigenSym ? OP_COMPLEX_EIGEN_SYM
+                                                          : OP_COMPLEX_SVD;
       idata = {(int32_t)r, (int32_t)c};
-      break;
-    }
-    case 6: {  // OP_COMPLEX_SVD
-      if (ins.size() != 2) refuse("FnComplexLinalg(svd): expected 2 inputs");
-      const int64_t m = rows_of(ins[0]), n = cols_of(ins[0]);
-      const int64_t k = std::min(m, n);
-      const uint8_t mode = variant & 0x03u;
-      opcode = OP_COMPLEX_SVD;
-      idata = {(int32_t)m, (int32_t)n};
-      if (mode == 0)
-        out_len = 2 * m * k + k + 2 * n * k;
-      else if (mode == 1)
-        out_len = k;
-      else if (mode == 2)
-        out_len = 2 * m * k;
-      else
-        out_len = 2 * n * k;
+      out_len = dspec->packed_len(r, c);
       break;
     }
     default:
@@ -11120,21 +11016,10 @@ Val Lowerer::call(const Expr& e) {
           Type::scalar(Elem::F64), 0, 0, kEffect);
       return with_value(known_scalar(0.0, false), tv);
     }
-    if (!track_target_) refuse("target() in this context");
-    ValueId base_v;
-    if (whole_model_) {
-      // CmdStan's get_lp: lp__ (the Jacobians so far) plus the
-      // accumulator's sum.
-      base_v = jac_sum_ ? materialize(*jac_sum_) : b_.constant(0.0);
-    } else {
-      // The caller's target before the region, plus the region's own terms.
-      Binding* prefix = scopes_.front().count(kTargetPrefix)
-                            ? &scopes_.front()[kTargetPrefix]
-                            : extern_binding(kTargetPrefix, true);
-      if (!prefix || !prefix->val.scalar() || prefix->val.is_int)
-        refuse("target() is unavailable in this context");
-      base_v = materialize(prefix->val);
-    }
+    if (!track_target_ || !whole_model_) refuse("target() in this context");
+    // CmdStan's get_lp: lp__ (the Jacobians so far) plus the
+    // accumulator's sum.
+    const ValueId base_v = jac_sum_ ? materialize(*jac_sum_) : b_.constant(0.0);
     return with_value(
         known_scalar(0.0, false),
         b_.binary(BinaryOp::Add, base_v,
@@ -12239,27 +12124,32 @@ Val Lowerer::call_unary_op(const Expr& e) {
     return sum(
         integer ? a : to_real(a), integer,
         autodiff(e.args[0]) ? SumGrouping::InOrder : SumGrouping::Compensated);
-  if (e.name == "prod" && integer) {
-    if (a.scalar()) return a;
-    if (a.static_len() == 0) return known_scalar(1, true);
-    if (a.known && (int64_t)a.kv.size() == a.static_len()) {
+  if (e.name == "prod" &&
+      (integer || (e.args[0].unsized.depth == 1 &&
+                   e.args[0].unsized.leaf == UnsizedLeaf::Int))) {
+    Val r;
+    if (a.scalar()) {
+      r = a;
+    } else if (a.static_len() == 0) {
+      r = known_scalar(1, true);
+    } else if (a.known && (int64_t)a.kv.size() == a.static_len()) {
       int acc = 1;
       for (double x : a.kv) acc = int_arith(IntOp::Mul, acc, (int)x);
-      return known_scalar(acc, true);
+      r = known_scalar(acc, true);
+    } else {
+      r.is_int = true;
+      const ValueId av = materialize(a);
+      if (a.static_len() == 1) {
+        r.v = to_i32(b_, b_.extract(av, {c0()}));
+      } else {
+        r.v = for_one(b_, c0(), b_.constant_i32((int32_t)(a.static_len() - 1)),
+                      c1(), [&](ValueId i, ValueId carried) {
+                        const ValueId xi = to_i32(b_, b_.extract(av, {i}));
+                        return b_.binary(BinaryOp::IMul, carried, xi);
+                      });
+      }
     }
-    Val r;
-    r.is_int = true;
-    const ValueId av = materialize(a);
-    if (a.static_len() == 1) {
-      r.v = to_i32(b_, b_.extract(av, {c0()}));
-      return r;
-    }
-    r.v = for_one(b_, c0(), b_.constant_i32((int32_t)(a.static_len() - 1)),
-                  c1(), [&](ValueId i, ValueId carried) {
-                    const ValueId xi = to_i32(b_, b_.extract(av, {i}));
-                    return b_.binary(BinaryOp::IMul, carried, xi);
-                  });
-    return r;
+    return integer ? r : to_real(r);
   }
   // OP_PROD_VEC multiplies a vector, row vector or real array in
   // ascending order.
@@ -12445,11 +12335,10 @@ std::shared_ptr<StanLirProgram> finish_program(
   // (Builder::unsupported_check), which may throw but is not an effect.
   p->has_effect = false;
   for (uint32_t oi = 0; oi < (uint32_t)m->num_ops(); ++oi) {
-    const ir::Op op = m->op(OpId{oi});
-    if ((op.kind == OpKind::Print || op.kind == OpKind::Reject ||
-         op.kind == OpKind::FatalError) &&
-        (op.flags & kEffect))
+    if (is_ir_message_effect(m->op(OpId{oi}))) {
       p->has_effect = true;
+      break;
+    }
   }
   p->module = std::move(m);
   return p;
@@ -12575,10 +12464,10 @@ Val make_known_callback_int(const CallbackArg& a, const mir::UnsizedView& view,
 
 std::string validate_callback_signature(const mir::FunDef& f, size_t n_args,
                                         const CallbackContract& spec) {
-  if (f.arg_names.size() != n_args + spec.real_lead_formals)
+  const size_t lead = spec.real_lead_formals();
+  if (f.arg_names.size() != n_args + lead)
     return string(spec.what) + " takes " + to_string(f.arg_names.size()) +
-           " arguments, the call passes " +
-           to_string(n_args + spec.real_lead_formals);
+           " arguments, the call passes " + to_string(n_args + lead);
   if (f.arg_views.size() != f.arg_names.size())
     return string(spec.what) + " has incomplete argument metadata";
   for (size_t i = 0; i < f.arg_views.size(); ++i)
@@ -12586,6 +12475,18 @@ std::string validate_callback_signature(const mir::FunDef& f, size_t n_args,
       return string(spec.what) + " argument " + to_string(i + 1) +
              " has an unsupported logical view";
   return {};
+}
+
+vector<ValueId> emit_callback_dyn_params(
+    Builder& b, const vector<CallbackArgLayout>& dyn_args) {
+  vector<ValueId> dyn_params;
+  dyn_params.reserve(dyn_args.size());
+  for (const CallbackArgLayout& da : dyn_args) {
+    Type dt = Type::dyn(da.rank, da.is_int ? Elem::I32 : Elem::F64);
+    if (da.matrix_leaf) dt.flags |= kMatrixLeaf;
+    dyn_params.push_back(b.param(dt, da.active, da.active));
+  }
+  return dyn_params;
 }
 
 void unpack_callback_args(Builder& b, const mir::FunDef& f, size_t lead,
@@ -12598,66 +12499,72 @@ void unpack_callback_args(Builder& b, const mir::FunDef& f, size_t lead,
   for (size_t k = 0; k < args.size(); ++k) {
     const CallbackArg& a = args[k];
     const mir::UnsizedView& view = f.arg_views[k + lead];
-    if (a.is_dyn) {
-      if (dyn_at >= dyn_params.size())
-        refuse("dynamic callback argument mismatch");
-      Val v;
-      if (view.depth) {
-        v.kind = ViewKind::Array;
-        v.leaf = leaf_of_unsized(view.leaf);
-      } else if (view.leaf == UnsizedLeaf::Vector) {
-        v.kind = ViewKind::Vector;
-      } else if (view.leaf == UnsizedLeaf::RowVector) {
-        v.kind = ViewKind::RowVector;
-      } else if (view.leaf == UnsizedLeaf::Matrix) {
-        v.kind = ViewKind::Matrix;
-        v.leaf = ViewKind::Matrix;
-      } else {
-        refuse("dynamic callback argument must be a container");
+    switch (classify_rhs_arg(a)) {
+      case RhsArgKind::Dynamic: {
+        if (dyn_at >= dyn_params.size())
+          refuse("dynamic callback argument mismatch");
+        Val v;
+        if (view.depth) {
+          v.kind = ViewKind::Array;
+          v.leaf = leaf_of_unsized(view.leaf);
+        } else if (view.leaf == UnsizedLeaf::Vector) {
+          v.kind = ViewKind::Vector;
+        } else if (view.leaf == UnsizedLeaf::RowVector) {
+          v.kind = ViewKind::RowVector;
+        } else if (view.leaf == UnsizedLeaf::Matrix) {
+          v.kind = ViewKind::Matrix;
+          v.leaf = ViewKind::Matrix;
+        } else {
+          refuse("dynamic callback argument must be a container");
+        }
+        v.set_raw_len(-1);
+        v.set_raw_rows(-1);
+        v.set_raw_cols(-1);
+        v.set_dyn_rank(a.rank);
+        if (v.kind == ViewKind::Array)
+          v.set_raw_dims(vector<int64_t>(a.rank, 0));
+        v.is_int = a.is_int;
+        v.v = dyn_params[dyn_at++];
+        vals.push_back(std::move(v));
+        vars.push_back(a.is_param && !a.is_int);
+        break;
       }
-      v.set_raw_len(-1);
-      v.set_raw_rows(-1);
-      v.set_raw_cols(-1);
-      v.set_dyn_rank(a.rank);
-      if (v.kind == ViewKind::Array) v.set_raw_dims(vector<int64_t>(a.rank, 0));
-      v.is_int = a.is_int;
-      v.v = dyn_params[dyn_at++];
-      vals.push_back(std::move(v));
-      vars.push_back(a.is_param && !a.is_int);
-      continue;
+      case RhsArgKind::KnownInt:
+        vals.push_back(make_known_callback_int(a, view, false));
+        vars.push_back(false);
+        break;
+      case RhsArgKind::KnownFiniteReal: {
+        Val v = callback_view(view, a.len, &a);
+        if (v.scalar()) v = known_scalar(a.reals[0], false);
+        v.known = true;
+        v.kv = a.reals;
+        vals.push_back(std::move(v));
+        vars.push_back(false);
+        break;
+      }
+      case RhsArgKind::RuntimeParam:
+      case RhsArgKind::RuntimeData: {
+        const ValueId src = a.is_param ? param_v : xr_v;
+        int64_t& at = a.is_param ? param_at : xr_at;
+        Val v = callback_view(view, a.len, &a);
+        v.is_int = a.is_int;
+        ValueId x;
+        if (v.scalar()) {
+          x = b.extract(src, {b.constant_i32((int32_t)at)});
+        } else if (a.len == 0) {
+          v.known = true;
+        } else if (at == 0 && a.len == (a.is_param ? n_param : n_xr)) {
+          x = src;
+        } else {
+          x = b.gather_run(src, b.constant_i32((int32_t)at), (int32_t)a.len);
+        }
+        if (x.valid()) v.v = a.is_int ? b.cast(CastOp::ToI32, x) : x;
+        at += a.len;
+        vals.push_back(std::move(v));
+        vars.push_back(a.is_param && !a.is_int);
+        break;
+      }
     }
-    if (a.is_int && !a.is_param) {
-      vals.push_back(make_known_callback_int(a, view, false));
-      vars.push_back(false);
-      continue;
-    }
-    if (binds_as_constant(a)) {
-      Val v = callback_view(view, a.len, &a);
-      if (v.scalar()) v = known_scalar(a.reals[0], false);
-      v.known = true;
-      v.kv = a.reals;
-      vals.push_back(std::move(v));
-      vars.push_back(false);
-      continue;
-    }
-    const ValueId src = a.is_param ? param_v : xr_v;
-    int64_t& at = a.is_param ? param_at : xr_at;
-    Val v = callback_view(view, a.len, &a);
-    v.is_int = a.is_int;
-    ValueId x;
-    if (v.scalar()) {
-      x = b.extract(src, {b.constant_i32((int32_t)at)});
-    } else if (a.len == 0) {
-      v.known = true;
-    } else if (at == 0 && a.len == (a.is_param ? n_param : n_xr)) {
-      x = src;
-    } else {
-      x = b.gather_run(src, b.constant_i32((int32_t)at), (int32_t)a.len);
-    }
-    if (x.valid()) v.v = a.is_int ? b.cast(CastOp::ToI32, x) : x;
-    at += a.len;
-    vals.push_back(std::move(v));
-    vars.push_back(a.is_param && !a.is_int);
   }
 }
 
@@ -12683,12 +12590,16 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
                            CallbackFamily family, bool values_only,
                            const HigherOrderFn& higher_order = {}) {
   const CallbackContract spec = callback_contract(family);
-  const bool dae = spec.abi_has_yp;
+  const bool dae = spec.has_state_deriv();
   const bool quadrature = family == CallbackFamily::Quadrature;
   const bool covariance = family == CallbackFamily::Covariance;
   if (string sig_err = validate_callback_signature(f, args.size(), spec);
       !sig_err.empty())
     return refused(std::move(sig_err));
+  CallbackPackingPlan pack;
+  string pack_err;
+  if (!plan_callback_packing(args, nullptr, &pack, &pack_err, spec.what))
+    return refused(std::move(pack_err));
   RetryState retry;
   return with_lower_restarts(
       &retry, /*allow_unroll=*/false, /*allow_version=*/false,
@@ -12701,23 +12612,6 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
         L.callback_values_only_ = values_only;
         L.local_shapes = retry.local_shapes;
         L.begin(FunctionRole::Callback);
-        int64_t n_th = 0, n_xr = 0;
-        // Data with known, finite values binds as constants
-        // (binds_as_constant), so that what the callback computes from data
-        // alone folds when it is lowered.
-        std::vector<CallbackArgLayout> dyn_args;
-        for (const CallbackArg& a : args) {
-          if (a.is_dyn) {
-            if (a.rank < 1 || a.rank > kMaxDynRank)
-              refuse("dynamic callback argument rank out of range");
-            dyn_args.push_back(CallbackArgLayout{true, a.rank, a.matrix_leaf,
-                                                 a.is_int,
-                                                 a.is_param && !a.is_int, 0});
-            continue;
-          }
-          if ((a.is_int && !a.is_param) || binds_as_constant(a)) continue;
-          (a.is_param ? n_th : n_xr) += a.len;
-        }
         Builder& b = L.builder();
         vector<LiveIn> ins;
         const auto add_in = [&](const char* name, int64_t len, bool active,
@@ -12728,56 +12622,38 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
           ins.push_back(LiveIn{name, len, active, active});
           return v;
         };
-        // t: the solvers never need its derivative.
-        const ValueId t = add_in("t", 1, false, true);
-        const int64_t y_len = spec.y_scalar ? 1 : n_y;
-        const ValueId y = add_in("y", y_len, spec.y_active, spec.y_scalar);
-        const ValueId yp = dae ? add_in("yp", y_len, true, false) : ValueId{};
-        const ValueId th =
-            n_th ? add_in("theta", n_th, true, false) : ValueId{};
-        const ValueId xr = n_xr ? add_in("x_r", n_xr, false, false) : ValueId{};
-        vector<ValueId> dyn_params;
-        dyn_params.reserve(dyn_args.size());
-        for (size_t di = 0; di < dyn_args.size(); ++di) {
-          const CallbackArgLayout& da = dyn_args[di];
-          Type dt = Type::dyn(da.rank, da.is_int ? Elem::I32 : Elem::F64);
-          if (da.matrix_leaf) dt.flags |= kMatrixLeaf;
-          const ValueId dv = b.param(dt, da.active, da.active);
-          dyn_params.push_back(dv);
-        }
-
         vector<Val> vals;
         vector<bool> vars;
-        const auto push_arg = [&](Val v, bool is_var) {
+        size_t formal_idx = 0;
+        for (uint8_t si = 0; si < spec.lead_slot_count; ++si) {
+          const CallbackSlot& slot = spec.lead_slots[si];
+          const int64_t slot_len = slot.scalar ? 1 : n_y;
+          const ValueId sv =
+              add_in(slot.name, slot_len, slot.active, slot.scalar);
+          if (!slot.binds_formal) continue;
+          Val v = slot.scalar
+                      ? make_val(sv)
+                      : callback_view(f.arg_views[formal_idx], n_y, nullptr);
+          v.v = sv;
           vals.push_back(std::move(v));
-          vars.push_back(is_var);
-        };
-        if (spec.real_lead_formals >= 2) push_arg(make_val(t), false);
-        if (spec.real_lead_formals >= 1) {
-          const size_t y_idx = spec.real_lead_formals >= 2 ? 1 : 0;
-          Val yv = spec.y_scalar
-                       ? make_val(y)
-                       : callback_view(f.arg_views[y_idx], n_y, nullptr);
-          yv.v = y;
-          push_arg(std::move(yv), spec.y_active);
+          vars.push_back(slot.active);
+          ++formal_idx;
         }
-        if (dae) {
-          Val ypv = callback_view(f.arg_views[2], n_y, nullptr);
-          ypv.v = yp;
-          push_arg(std::move(ypv), true);
-        }
-        unpack_callback_args(b, f, spec.real_lead_formals, args, th, xr, n_th,
-                             n_xr, dyn_params, vals, vars);
+        const ValueId th = pack.n_param
+                               ? add_in("theta", pack.n_param, true, false)
+                               : ValueId{};
+        const ValueId xr =
+            pack.n_xr ? add_in("x_r", pack.n_xr, false, false) : ValueId{};
+        const vector<ValueId> dyn_params =
+            emit_callback_dyn_params(b, pack.dyn_args);
+        unpack_callback_args(b, f, spec.real_lead_formals(), args, th, xr,
+                             pack.n_param, pack.n_xr, dyn_params, vals, vars);
         // f returns n_y values, as its state does: a vector, or an array of
         // reals in the integrate_ode_* interface (an integrand returns a real;
         // a covariance function returns an n_y x n_y matrix).
         optional<Val> shape;
         if (covariance) {
-          Val ms;
-          ms.kind = ViewKind::Matrix;
-          ms.set_raw_dims({n_y, n_y});
-          ms.set_raw_len((int64_t)n_y * n_y);
-          shape = ms;
+          shape = make_matrix_val(n_y, n_y);
         } else if (!quadrature && f.results.size() == 1 &&
                    (mir::is_unsized(f.results[0], UnsizedLeaf::Vector) ||
                     (f.results[0].depth == 1 &&
@@ -12812,12 +12688,12 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
         p->kind = ProgramKind::Callback;
         p->ins = std::move(ins);
         p->outs = {LiveOut{"f", n_out, false}};
-        p->callback.n_y = y_len;
+        p->callback.n_y = spec.y_scalar() ? 1 : n_y;
         p->callback.n_yp = dae ? n_y : 0;
-        p->callback.n_theta = n_th;
-        p->callback.n_xr = n_xr;
+        p->callback.n_theta = pack.n_param;
+        p->callback.n_xr = pack.n_xr;
         p->callback.dae = dae;
-        p->callback.dyn_args = std::move(dyn_args);
+        p->callback.dyn_args = pack.dyn_args;
         return make_lower_ok(std::move(p), retry.restarts);
       });
 }
@@ -12972,9 +12848,6 @@ LowerResult lower_model_once(const vector<Stmt>& body,
     append_live_out(L, values[k], result_key(k), &results, &outs);
   }
   b.set_results(results);
-  if (options.max_plain_ops != 0 && m->num_ops() > options.max_plain_ops)
-    return refused("body program too large: " + to_string(m->num_ops()) +
-                   " ops");
   // Before any pass: the ops that nothing reads now are the model's own,
   // which Stan evaluates; a pass may later leave its own ops unread.
   mark_unread_ops(*m, L.fn_, wa, &L.grad_values_);
@@ -13046,26 +12919,17 @@ LaplaceLlResult compile_laplace_ll_programs(
   }
 
   // Pack runtime x_r (skipping data args bound as constants) and collect dyn.
-  int64_t n_eta = 0, n_xr = 0;
-  std::vector<double> packed_xr;
-  if (!filter_callback_xr(args, x_r_in, &n_eta, &n_xr, &packed_xr, &out.why,
-                          spec.what))
+  CallbackPackingPlan pack;
+  if (!plan_callback_packing(args, &x_r_in, &pack, &out.why, spec.what))
     return out;
-  std::vector<CallbackArgLayout> dyn_args;
-  for (const CallbackArg& a : args) {
-    if (!a.is_dyn) continue;
-    if (a.rank < 1 || a.rank > kMaxDynRank) {
-      out.why = "dynamic callback argument rank out of range";
-      return out;
-    }
-    dyn_args.push_back(CallbackArgLayout{true, a.rank, a.matrix_leaf, a.is_int,
-                                         a.is_param && !a.is_int, 0});
-  }
+  const int64_t n_eta = pack.n_param;
+  const int64_t n_xr = pack.n_xr;
+  const std::vector<CallbackArgLayout>& dyn_args = pack.dyn_args;
 
   out.n_theta = n_theta;
   out.n_eta = n_eta;
   out.n_xr = n_xr;
-  out.x_r = std::move(packed_xr);
+  out.x_r = std::move(pack.packed_xr);
   out.theta_off = 0;
   int64_t off = n_theta;
   if (n_eta > 0) {
@@ -13106,13 +12970,8 @@ LaplaceLlResult compile_laplace_ll_programs(
           const ValueId xr_p =
               n_xr > 0 ? b.param(Type::vec((int32_t)n_xr), false, false)
                        : ValueId{};
-          vector<ValueId> dyn_params;
-          dyn_params.reserve(dyn_args.size());
-          for (const CallbackArgLayout& da : dyn_args) {
-            Type dt = Type::dyn(da.rank, da.is_int ? Elem::I32 : Elem::F64);
-            if (da.matrix_leaf) dt.flags |= kMatrixLeaf;
-            dyn_params.push_back(b.param(dt, da.active, da.active));
-          }
+          const vector<ValueId> dyn_params =
+              emit_callback_dyn_params(b, dyn_args);
 
           vector<Val> vals;
           vector<bool> vars;
@@ -13120,8 +12979,8 @@ LaplaceLlResult compile_laplace_ll_programs(
           tv.v = th_p;
           vals.push_back(std::move(tv));
           vars.push_back(true);
-          unpack_callback_args(b, f, spec.real_lead_formals, args, eta_p, xr_p,
-                               n_eta, n_xr, dyn_params, vals, vars);
+          unpack_callback_args(b, f, spec.real_lead_formals(), args, eta_p,
+                               xr_p, n_eta, n_xr, dyn_params, vals, vars);
 
           const std::optional<Val> r = L.callee_body(f, vals, vars, false);
           if (!r || !r->scalar())

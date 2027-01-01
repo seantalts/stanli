@@ -632,7 +632,8 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
         self.assertEqual(producer["container"]["image"],
                          self.jobs["oracle"]["container"]["image"])
         for name, expected_needs in (
-                ("asan", ["browser-compiler", "stanc-linux"]),
+                ("asan-build", ["browser-compiler", "stanc-linux"]),
+                ("asan", ["asan-build", "browser-compiler", "stanc-linux"]),
                 ("tsan", ["browser-compiler"])):
             job = self.jobs[name]
             with self.subTest(job=name):
@@ -682,7 +683,7 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                 # main's cache is read-only; see
                 # test_pull_requests_save_only_compiler_cache_deltas.
         asan_restore = self.cache_step(asan_job["steps"], "Restore the ASan compiler cache")
-        asan_main = self.cache_step(self.jobs["asan"]["steps"], "Restore the compiler cache")
+        asan_main = self.cache_step(self.jobs["asan-build"]["steps"], "Restore the compiler cache")
         tsan_restore = self.cache_step(tsan_job["steps"], "Restore the TSan compiler cache")
         tsan_main = self.cache_step(self.jobs["tsan"]["steps"], "Restore the compiler cache")
         for pr_cache, main_cache in ((asan_restore, asan_main),
@@ -812,11 +813,11 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                                             ("wheels.yml", "mac-replay")},
         ("wheels.yml", "windows"): set(),
         ("wheels.yml", "tsan"): {("wheels.yml", "san-pr-tsan")},
-        ("wheels.yml", "asan"): {("wheels.yml", "san-pr-asan")},
+        ("wheels.yml", "asan-build"): {("wheels.yml", "san-pr-asan")},
     }
     FAMILY = {"build": "release-v4", "build-macos-x64": "release-v4",
               "windows": "release-v2", "tsan": "tsan-clang-o1-g1-v1",
-              "asan": "asan-clang-o1-g1-v4"}
+              "asan-build": "asan-clang-o1-g1-v4"}
 
     def test_main_trims_only_caches_whose_saver_builds_everything(self):
         for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
@@ -856,15 +857,7 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                     runs = expression(job.get("if", "true"), context)
                     self.assertEqual(bool(runs and expression(trim["if"], context)), trims)
                     self.assertEqual(bool(runs and expression(save["if"], context)), trims)
-                if name == "asan":
-                    for other_shard in ("core-models", "signatures"):
-                        other_ctx = CacheBudgetTest.Run({
-                            "github.event_name": "push",
-                            "github.ref": "refs/heads/main",
-                            "matrix.shard": other_shard,
-                        })
-                        self.assertFalse(expression(trim["if"], other_ctx))
-                        self.assertFalse(expression(save["if"], other_ctx))
+                # asan-build is a single producer job (no shard matrix).
                 # Every restore of this family is the saver's or a listed reader's.
                 marker = f"ccache-{self.FAMILY[name]}" if name not in (
                     "build", "build-macos-x64", "windows") else self.FAMILY[name]
@@ -1298,7 +1291,7 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
     def test_linux_builds_preserve_compiler_warnings(self):
         for job_name, step_name in (
                 ("build", "Configure and build"),
-                ("asan", "Build with -fsanitize=address,signed-integer-overflow")):
+                ("asan-build", "Build with -fsanitize=address,signed-integer-overflow")):
             with self.subTest(job=job_name):
                 run = self.step(job_name, step_name)["run"]
                 self.assertIn("/usr/bin/time -v -o /tmp/time.out", run)
@@ -2520,7 +2513,7 @@ class SilentFailureGuardTest(unittest.TestCase):
         self.assertNotIn("asan-jit", jobs)
         self.assertNotIn("jit-off", jobs)
         asan_build = next(
-            s for s in jobs["asan"]["steps"]
+            s for s in jobs["asan-build"]["steps"]
             if s.get("name") == "Build with -fsanitize=address,signed-integer-overflow"
         )["run"]
         san_pr_build = next(

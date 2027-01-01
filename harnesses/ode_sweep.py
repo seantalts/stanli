@@ -172,6 +172,9 @@ def run(cmd, **kw):
 
 def reldiff(a, b):
     """Relative difference, with an absolute floor for values near zero."""
+    nf = check_status.classify_nonfinite_pair(a, b)
+    if nf is not None:
+        return 0.0 if nf != "mismatch" else float("inf")
     d = abs(a - b)
     if d == 0:
         return 0.0
@@ -203,7 +206,10 @@ def compare_legacy_write_array(exe, check, stan, data):
             return worst, n_cmp, (
                 "wa_shape", f"point {point}: cmdstan {len(a)}, stanli {len(b)}")
         n_cmp += len(a)
-        worst = max([worst] + [reldiff(x, y) for x, y in zip(a, b)])
+        for x, y in zip(a, b):
+            if check_status.classify_nonfinite_pair(x, y) == "mismatch":
+                return float("inf"), n_cmp, ("nonfinite_mismatch", f"point {point}")
+            worst = max(worst, reldiff(x, y))
     return worst, n_cmp, None
 
 

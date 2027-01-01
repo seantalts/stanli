@@ -117,6 +117,7 @@ struct ExecLogpGrad {
 struct CollectHandler {
   std::vector<std::vector<double>>* out;
   bool retain_draws = true;
+  bool retain_extra_rows = true;
   SamplerStats* stats;
   WalnutsExtraStats* extra = nullptr;
   const DrawObserver* observe;
@@ -165,7 +166,8 @@ struct CollectHandler {
     const SamplerRow row{lp,         accept_stat, cur_step, treedepth,
                          n_leapfrog, divergent,   energy};
     if (stats) stats->rows.push_back(row);
-    if (extra) extra->extra_rows.push_back({rev_fail, max_halvings});
+    if (extra && retain_extra_rows)
+      extra->extra_rows.push_back({rev_fail, max_halvings});
     if (on_stored != nullptr && *on_stored) (*on_stored)(samp_i, q.data(), row);
     if (*observe) (*observe)(samp_i, false, q.data());
     if (*progress) (*progress)(samp_i, false, n_div, n_td);
@@ -249,8 +251,9 @@ std::vector<std::vector<double>> run_walnuts(Executor& ex,
 
   if (cfg.retain_draws) draws.reserve((size_t)cfg.samples);
   int64_t eval_count = 0;
-  CollectHandler handler{&draws,   cfg.retain_draws, stats,          extra,
-                         &observe, &progress,        &cfg.on_stored, &stopped};
+  CollectHandler handler{
+      &draws,   cfg.retain_draws, cfg.retain_extra_rows, stats,   extra,
+      &observe, &progress,        &cfg.on_stored,        &stopped};
   handler.eval_count = &eval_count;
   handler.max_depth = cfg.max_depth;
   ExecLogpGrad logp_grad{

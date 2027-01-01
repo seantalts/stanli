@@ -31,8 +31,10 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import os
 import pathlib
+import re
 import subprocess
 import tempfile
 
@@ -68,8 +70,8 @@ class CheckStatus:
         return (wa["names"], wa["values"])
 
 
-def read(path):
-    """The records in `path`; empty when the run wrote none.
+def decode(raw):
+    """Decode JSONL status bytes into a CheckStatus.
 
     Each line is decoded on its own and split only at a newline byte, so a
     U+2028 inside a message stays inside its record. A run that died while
@@ -78,10 +80,9 @@ def read(path):
     and ends the reading; the records before it are kept.
     """
     status = CheckStatus()
-    path = pathlib.Path(path)
-    if not path.exists():
+    if not raw:
         return status
-    for line in path.read_bytes().split(b"\n"):
+    for line in raw.split(b"\n"):
         if not line.strip():
             continue
         try:
@@ -100,6 +101,22 @@ def read(path):
             status.torn = True
             break
     return status
+
+
+def status_from_text(raw):
+    """Decode JSONL status text or bytes using `decode()`."""
+    if not raw:
+        return CheckStatus()
+    data = raw.encode("utf-8", errors="replace") if isinstance(raw, str) else raw
+    return decode(data)
+
+
+def read(path):
+    """The records in `path`; empty when the run wrote none."""
+    path = pathlib.Path(path)
+    if not path.exists():
+        return CheckStatus()
+    return decode(path.read_bytes())
 
 
 def run_check(cmd, timeout=None, cwd=None, env=None):
@@ -135,8 +152,7 @@ def accepted(lp_grad):
     """
     if not lp_grad:
         return False
-    values = [float(x) for x in lp_grad]
-    return not all(v != v for v in values)
+    return not all(v != v for v in (float(x) for x in lp_grad))
 
 
 # --- evaluation points --------------------------------------------------------
@@ -163,3 +179,67 @@ def eval_point(i, variant):
         u = _mix(i)
         return -1.5 + 3.0 * u if variant == 3 else 0.1 + 0.8 * u
     return 0.1 + 0.05 * float(i % 7) - 0.15 * float(i % 3)
+
+
+# --- JIT execution proof ------------------------------------------------------
+
+JIT_SUMMARY_RE = re.compile(
+    r"stanli_jit summary: compiled=(\d+) fallback=(\d+) "
+    r"jit_runs=(\d+) interp_runs=(\d+)")
+JIT_FALLBACK_RE = re.compile(r"stanli_jit: stanlir island fallback=(\w+)")
+
+
+@dataclasses.dataclass(frozen=True)
+class JitExecution:
+    """Parsed STANLI_JIT_STATS=1 summary for a forced-JIT execution."""
+    compiled: int
+    fallbacks: int
+    jit_runs: int
+    interp_runs: int
+    reasons: tuple[str, ...] = ()
+
+    def validate(self, at, *, require_native=True):
+        """Return list of proof violations (empty when native JIT ran cleanly)."""
+        problems = []
+        if require_native and self.compiled <= 0:
+            problems.append(f"{at}: nothing compiled, so nothing was compared")
+        if require_native and self.jit_runs <= 0:
+            problems.append(f"{at}: jit_runs={self.jit_runs}, so no native runs executed")
+        if self.fallbacks:
+            detail = f" ({', '.join(self.reasons)})" if self.reasons else ""
+            problems.append(f"{at}: {self.fallbacks} programs fell back to the interpreter{detail}")
+        if self.interp_runs:
+            problems.append(f"{at}: {self.interp_runs} runs were interpreted")
+        return problems
+
+
+def parse_jit_summary(stderr):
+    """Parse the last `stanli_jit summary:` line in `stderr`, or None."""
+    matches = list(JIT_SUMMARY_RE.finditer(stderr or ""))
+    if not matches:
+        return None
+    compiled, fallbacks, jit_runs, interp_runs = (
+        int(x) for x in matches[-1].groups())
+    reasons = tuple(sorted(set(JIT_FALLBACK_RE.findall(stderr or ""))))
+    return JitExecution(
+        compiled=compiled,
+        fallbacks=fallbacks,
+        jit_runs=jit_runs,
+        interp_runs=interp_runs,
+        reasons=reasons,
+    )
+
+
+def classify_nonfinite_pair(want, got):
+    """Classify a float pair when either value is non-finite.
+
+    Returns None when both values are finite, "both_nan" / "both_pos_inf" /
+    "both_neg_inf" when non-finite values match, or "mismatch" otherwise.
+    """
+    if math.isfinite(want) and math.isfinite(got):
+        return None
+    if math.isnan(want) and math.isnan(got):
+        return "both_nan"
+    if math.isinf(want) and math.isinf(got) and (want > 0) == (got > 0):
+        return "both_pos_inf" if want > 0 else "both_neg_inf"
+    return "mismatch"

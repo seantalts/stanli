@@ -5,152 +5,21 @@ namespace stanli {
 namespace ir {
 namespace {
 
-static bool fun_name_is_lp(const std::string& name) {
-  auto ends = [&](const char* suf) {
-    const size_t n = std::strlen(suf);
-    return name.size() >= n && name.compare(name.size() - n, n, suf) == 0;
-  };
-  return ends("_lp") || ends("_jacobian");
-}
-
-static void collect_udf_calls_expr(
-    const Expr& e,
-    const std::function<void(const std::string&, size_t, const std::string&)>&
-        cb,
-    bool* has_solver) {
-  if (has_solver && mir::higher_order_call(e)) *has_solver = true;
-  if (e.kind == Expr::FunApp && e.fn_lib == Expr::Lib::UserDefined)
-    cb(e.name, e.args.size(), mir::function_key(e));
-  for (const Expr& a : e.args) collect_udf_calls_expr(a, cb, has_solver);
-}
-
-static void collect_udf_calls_stmt(
-    const Stmt& s,
-    const std::function<void(const std::string&, size_t, const std::string&)>&
-        cb,
-    bool* has_target, bool* has_solver) {
-  if (s.kind == Stmt::TargetPE && has_target) *has_target = true;
-  if (s.has_init) collect_udf_calls_expr(s.init, cb, has_solver);
-  for (const Expr& d : s.read_dims) collect_udf_calls_expr(d, cb, has_solver);
-  for (const Expr& i : s.lhs_idx) collect_udf_calls_expr(i, cb, has_solver);
-  collect_udf_calls_expr(s.rhs, cb, has_solver);
-  collect_udf_calls_expr(s.target, cb, has_solver);
-  for (const Expr& a : s.fn_args) collect_udf_calls_expr(a, cb, has_solver);
-  collect_udf_calls_expr(s.lower, cb, has_solver);
-  collect_udf_calls_expr(s.upper, cb, has_solver);
-  collect_udf_calls_expr(s.cond, cb, has_solver);
-  if (auto call = mir::user_defined_statement_call(s))
-    collect_udf_calls_expr(*call, cb, has_solver);
-  for (const Stmt& c : s.body)
-    collect_udf_calls_stmt(c, cb, has_target, has_solver);
-}
-
 static std::shared_ptr<RecUdfState> compute_recursive_udf_sccs(
     const FunMap* funs) {
   if (!funs || funs->empty()) return nullptr;
-  std::vector<const mir::FunDef*> nodes;
-  std::map<std::string, size_t> by_key;
-  std::map<std::pair<std::string, size_t>, std::vector<size_t>> by_name_arity;
-  std::set<const mir::FunDef*> seen_ptrs;
-  for (const auto& kv : *funs) {
-    const mir::FunDef* fp = kv.second;
-    if (!fp || !seen_ptrs.insert(fp).second) continue;
-    const size_t idx = nodes.size();
-    nodes.push_back(fp);
-    by_key[mir::function_key(*fp)] = idx;
-    by_name_arity[{fp->name, fp->arg_names.size()}].push_back(idx);
-  }
-  const size_t N = nodes.size();
-  std::vector<std::vector<size_t>> adj(N);
-  std::vector<bool> node_lp(N, false), node_solver(N, false);
-  for (size_t u = 0; u < N; ++u) {
-    const mir::FunDef* fp = nodes[u];
-    bool has_target = fun_name_is_lp(fp->name);
-    bool has_solver = false;
-    auto add_edge = [&](const std::string& name, size_t arity,
-                        const std::string& key) {
-      auto it = by_key.find(key);
-      if (it != by_key.end()) {
-        adj[u].push_back(it->second);
-        return;
-      }
-      auto nit = by_name_arity.find({name, arity});
-      if (nit != by_name_arity.end())
-        for (size_t v : nit->second) adj[u].push_back(v);
-    };
-    for (const Stmt& st : fp->body)
-      collect_udf_calls_stmt(st, add_edge, &has_target, &has_solver);
-    node_lp[u] = has_target;
-    node_solver[u] = has_solver;
-  }
-
-  std::vector<int> index(N, -1), lowlink(N, 0), on_stack(N, 0);
-  std::vector<size_t> st;
-  int next_idx = 0;
+  const mir::MirCallGraph g = mir::MirCallGraph::build(*funs);
   auto state = std::make_shared<RecUdfState>();
-  std::function<void(size_t)> dfs = [&](size_t u) {
-    index[u] = lowlink[u] = next_idx++;
-    st.push_back(u);
-    on_stack[u] = 1;
-    for (size_t v : adj[u]) {
-      if (index[v] == -1) {
-        dfs(v);
-        lowlink[u] = std::min(lowlink[u], lowlink[v]);
-      } else if (on_stack[v]) {
-        lowlink[u] = std::min(lowlink[u], index[v]);
-      }
-    }
-    if (lowlink[u] == index[u]) {
-      std::vector<size_t> scc;
-      while (true) {
-        const size_t w = st.back();
-        st.pop_back();
-        on_stack[w] = 0;
-        scc.push_back(w);
-        if (w == u) break;
-      }
-      bool is_rec = scc.size() > 1;
-      if (!is_rec) {
-        for (size_t v : adj[u])
-          if (v == u) {
-            is_rec = true;
-            break;
-          }
-      }
-      if (is_rec) {
-        bool any_lp = false;
-        bool any_solver = false;
-        for (size_t w : scc) {
-          any_lp = any_lp || node_lp[w];
-          any_solver = any_solver || node_solver[w];
-        }
-        for (size_t w : scc) {
-          state->rec_fns.insert(nodes[w]);
-          if (any_lp) state->lp_fns.insert(nodes[w]);
-          if (any_solver) state->solver_fns.insert(nodes[w]);
-        }
-      }
-    }
-  };
-  for (size_t u = 0; u < N; ++u)
-    if (index[u] == -1) dfs(u);
-  if (state->rec_fns.empty()) return nullptr;
-  bool changed = true;
-  while (changed) {
-    changed = false;
-    for (size_t u = 0; u < N; ++u) {
-      if (state->lp_fns.count(nodes[u]) || !state->rec_fns.count(nodes[u]))
-        continue;
-      for (size_t v : adj[u]) {
-        if (state->lp_fns.count(nodes[v])) {
-          state->lp_fns.insert(nodes[u]);
-          changed = true;
-          break;
-        }
-      }
-    }
+  constexpr uint32_t kLpBits = mir::kEffectTargetWrite | mir::kEffectLpName;
+  for (size_t u = 0; u < g.nodes.size(); ++u) {
+    if (!g.is_recursive[u]) continue;
+    state->rec_fns.insert(g.nodes[u]);
+    if ((g.call_transitive_effects[u] & kLpBits) != 0)
+      state->lp_fns.insert(g.nodes[u]);
+    if ((g.scc_direct_effects[u] & mir::kEffectSolver) != 0)
+      state->solver_fns.insert(g.nodes[u]);
   }
-  return state;
+  return state->rec_fns.empty() ? nullptr : state;
 }
 
 optional<Val> Lowerer::try_recursive_udf_call(const Expr& e,

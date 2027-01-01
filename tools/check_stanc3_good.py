@@ -1177,23 +1177,26 @@ def record(models, ctx, args):
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
     driver = REPO / "tools" / "ref_driver.cpp"
-    driver_sha = cmdstan_ref.driver_digest(driver)[:16]
     driver_o = cmdstan_ref.compile_driver_object(
         driver, compile_flags, work, name="ref_driver", run=must)
 
     def model_object(path, source):
         sha = sha256(source.read_bytes())
-        for root in (args.ref_objs, work / "objs"):
-            status = root / sha / "status"
+        model_ident = cmdstan_ref.driver_identity(
+            driver, compile_flags, link_tail=tuple(link_tail),
+            model_sha256=sha, extra=(("stanc_args", " ".join(stanc_args)),))
+        local_key = model_ident.digest("model")[:24]
+        for candidate in (args.ref_objs / sha, work / "objs" / local_key):
+            status = candidate / "status"
             if status.exists():
-                return root / sha, status.read_text().strip()
+                return candidate, status.read_text().strip()
         if not args.build_objects and (
                 "source" not in ctx["overrides"].get(path, {})):
             # The large function-signature models need several GB each to
             # compile; building them here beside the prebuild swaps the
             # machine. Only adapted sources, which are small, build here.
             raise RuntimeError(f"{path}: no CmdStan object in {args.ref_objs}")
-        obj = work / "objs" / sha
+        obj = work / "objs" / local_key
         obj.mkdir(parents=True, exist_ok=True)
         r = run_process([args.stanc, *stanc_args, source,
                          f"--o={obj / 'model.hpp'}"], 600)
@@ -1229,7 +1232,11 @@ def record(models, ctx, args):
                                   status[len("stanc_fail: "):])))
         if status != "ok":
             raise RuntimeError(f"{path}: CmdStan build failed: {status}")
-        exe = work / "bin" / f"{obj.name[:24]}-{driver_sha}"
+        exe_ident = cmdstan_ref.driver_identity(
+            driver, compile_flags, link_tail=tuple(link_tail),
+            model_sha256=obj.name)
+        exe_key = exe_ident.digest("exe")[:16]
+        exe = work / "bin" / f"{obj.name[:24]}-{exe_key}"
         if not exe.exists():
             cmdstan_ref.link_prebuilt_exe(
                 obj / "model.o", driver_o, link_tail, exe,

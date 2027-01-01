@@ -9,6 +9,13 @@ import subprocess
 import sys
 import tempfile
 
+_REPO = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(_REPO / "tools"))
+import check_status  # noqa: E402
+
+
+JIT_ENABLED = True
+
 
 def run_stan(
     stanli_check: pathlib.Path,
@@ -30,6 +37,7 @@ def run_stan(
         if jit:
             env.pop("STANLI_DISABLE_JIT", None)
             env["STANLI_JIT_FORCE"] = "1"
+            env["STANLI_JIT_STATS"] = "1"
         else:
             env["STANLI_DISABLE_JIT"] = "1"
             env.pop("STANLI_JIT_FORCE", None)
@@ -60,6 +68,15 @@ def run_stan(
                 f"{name} (jit={int(jit)}): expected {expected_pts} OK lines, "
                 f"got {len(oks)}:\n{combined}"
             )
+        if jit:
+            jit_exec = check_status.parse_jit_summary(r.stderr)
+            if jit_exec is None:
+                raise AssertionError(
+                    f"{name}: forced JIT run printed no JIT summary:\n{combined}"
+                )
+            problems = jit_exec.validate(name)
+            if problems:
+                raise AssertionError("; ".join(problems) + f"\n{combined}")
         return oks, r.stdout
 
 
@@ -75,6 +92,9 @@ def check_parity(
     ok_i, out_i = run_stan(
         stanli_check, name, code, data, jit=False, pts=pts, wa_values=wa_values
     )
+    if not JIT_ENABLED:
+        print(f"PASS {name} ({len(ok_i)} pts, interp only)")
+        return ok_i, out_i
     ok_j, out_j = run_stan(
         stanli_check, name, code, data, jit=True, pts=pts, wa_values=wa_values
     )
@@ -107,7 +127,12 @@ def main() -> int:
         type=pathlib.Path,
         default=pathlib.Path("build-rel/stanli_check"),
     )
+    jit_grp = ap.add_mutually_exclusive_group()
+    jit_grp.add_argument("--require-jit", action="store_true")
+    jit_grp.add_argument("--no-jit", action="store_true")
     args = ap.parse_args()
+    global JIT_ENABLED
+    JIT_ENABLED = not args.no_jit
     sc = args.stanli_check.resolve()
 
     # 1. P3-A: multinomial_logit_lpmf count-before-logit precedence.

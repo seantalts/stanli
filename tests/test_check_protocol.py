@@ -251,6 +251,26 @@ echo "MIR from stanli_check"
 """
 
 
+class VerifyRefsGuard(unittest.TestCase):
+    def test_verify_refs_rejects_internal_error_even_when_class_matches(self):
+        import verify_refs
+        pt = {"error": "runtime_error", "message": "domain failure"}
+        ran = (
+            subprocess.CompletedProcess([], 0, "", ""),
+            check_status.CheckStatus(
+                compile={"record": "compile", "ok": True},
+                points={0: {"record": "point", "point": 0, "ok": False,
+                            "error": "runtime_error",
+                            "message": "internal error: invariant violated"}},
+            ),
+        )
+        verdict, *_ = verify_refs.check_point(
+            "m", pathlib.Path("m.stan"), pathlib.Path("m.json"),
+            pathlib.Path("stanli_check"), point=0, pt=pt,
+            timeout=30.0, no_wa=True, ran=ran)
+        self.assertEqual(verdict, "REJECT_CLASS_MISMATCH")
+
+
 class WasmCheckDriver(unittest.TestCase):
     """tools/wasm_check.cjs against a stub stanli.js."""
 
@@ -430,6 +450,7 @@ class WasmCheckDriver(unittest.TestCase):
         proc, _, log, _ = self.run_driver("--mir", self.mir, "--columns")
         self.assertEqual((proc.returncode, proc.stdout), (0, "a,b\n"))
         self.assert_released(log)
+
 
 
 if __name__ == "__main__":

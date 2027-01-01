@@ -42,6 +42,7 @@ enum class DensityShape : uint8_t {
 enum class DensityEvaluationPolicy : uint8_t {
   GraphKernel,
   AllInteger,
+  Stdlib,
 };
 
 enum class AllIntegerDensity : uint8_t {

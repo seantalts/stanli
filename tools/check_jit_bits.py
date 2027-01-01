@@ -163,9 +163,8 @@ def check_skipped_inline_allowlist(expected):
 POINTS = "0,1,2,3,4"
 SWITCHES = ("STANLI_DISABLE_JIT", "STANLI_JIT_FORCE", "STANLI_JIT_STATS",
             "STANLI_JIT_SYNC")
-SUMMARY = re.compile(r"stanli_jit summary: compiled=(\d+) fallback=(\d+) "
-                     r"jit_runs=(\d+) interp_runs=(\d+)")
-FALLBACK = re.compile(r"stanli_jit: stanlir island fallback=(\w+)")
+SUMMARY = check_status.JIT_SUMMARY_RE
+FALLBACK = check_status.JIT_FALLBACK_RE
 TIMEOUT = 900
 
 
@@ -275,24 +274,14 @@ def compare_pair(case, expected, jit, jit_status, interp, interp_status):
         why = fail_msg if fail_msg is not None else (
             interp.stderr.strip()[-160:] or "-")
         return [f"{at}: exit {interp.returncode}: {why}"]
-    if not (interp_status.compile or {}).get("ok") or not interp_status.points:
-        return [f"{at}: empty or torn status record on exit 0"]
-    problems = []
-    stats = SUMMARY.search(jit.stderr)
-    if not stats:
+    expected_pts = {int(x) for x in POINTS.split(",")}
+    if (not (interp_status.compile or {}).get("ok")
+            or not expected_pts.issubset(interp_status.points.keys())):
+        return [f"{at}: empty, incomplete, or torn status record on exit 0"]
+    jit_exec = check_status.parse_jit_summary(jit.stderr)
+    if jit_exec is None:
         return [f"{at}: the forced run printed no JIT summary"]
-    compiled, fallbacks, jit_runs, interp_runs = (int(x) for x in stats.groups())
-    reasons = sorted(set(FALLBACK.findall(jit.stderr)))
-    if compiled == 0:
-        problems.append(f"{at}: nothing compiled, so nothing was compared")
-    if jit_runs <= 0:
-        problems.append(f"{at}: jit_runs={jit_runs}, so no native runs executed")
-    if fallbacks:
-        problems.append(f"{at}: {fallbacks} programs fell back to the "
-                        f"interpreter ({', '.join(reasons)})")
-    if interp_runs:
-        problems.append(f"{at}: {interp_runs} runs were interpreted")
-    return problems
+    return jit_exec.validate(at)
 
 
 def check_case(check, case, data, expected, cpu):

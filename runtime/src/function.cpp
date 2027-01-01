@@ -1,4 +1,5 @@
 #include <stanli/function.hpp>
+#include "capi_error.hpp"
 
 #if __has_include(<stanli/capi.h>)
 #include <stanli/capi.h>
@@ -37,11 +38,9 @@
 
 namespace {
 
-void put_err(char* err, size_t err_len, const std::string& what) {
-  if (err == nullptr || err_len == 0) return;
-  std::strncpy(err, what.c_str(), err_len - 1);
-  err[err_len - 1] = '\0';
-}
+using stanli::capi_detail::guarded;
+using stanli::capi_detail::guarded_with_cleanup;
+using stanli::capi_detail::put_err;
 
 size_t leaf_rank(stanli::mir::UnsizedLeaf leaf) {
   using Leaf = stanli::mir::UnsizedLeaf;
@@ -642,7 +641,7 @@ extern "C" {
 stanli_function* stanli_function_new_from_mir(const char* mir_text,
                                               const char* function_name,
                                               char* err, size_t err_len) {
-  try {
+  return guarded(err, err_len, static_cast<stanli_function*>(nullptr), [&] {
     if (mir_text == nullptr || function_name == nullptr)
       throw std::runtime_error("function MIR and name must not be null");
     auto out = std::make_unique<stanli_function>();
@@ -680,10 +679,7 @@ stanli_function* stanli_function_new_from_mir(const char* mir_text,
     out->has_print =
         function_candidates_have_print(out->candidates, out->program->fun_defs);
     return out.release();
-  } catch (const std::exception& e) {
-    put_err(err, err_len, e.what());
-    return nullptr;
-  }
+  });
 }
 
 stanli_function* stanli_function_new_from_stan(const char* stan_code,
@@ -741,74 +737,72 @@ int stanli_function_call(const stanli_function* function,
                          void* result_context, char* err, size_t err_len) {
   stanli::ExecutionTrace trace;
   const bool report_trace = function && function->report_execution;
-  try {
-    if (function == nullptr || arguments == nullptr || write_result == nullptr)
-      throw std::runtime_error(
-          "function, arguments, and result writer must not be null");
-    const FunctionCandidate* cand = select_function(
-        function->candidates, function->requested_name, arguments);
-    const stanli::mir::FunDef* selected = cand->def;
+  return guarded_with_cleanup(
+      err, err_len, 1,
+      [&] {
+        if (function == nullptr || arguments == nullptr ||
+            write_result == nullptr)
+          throw std::runtime_error(
+              "function, arguments, and result writer must not be null");
+        const FunctionCandidate* cand = select_function(
+            function->candidates, function->requested_name, arguments);
+        const stanli::mir::FunDef* selected = cand->def;
 
-    std::vector<stanli::DataMap::Entry> values;
-    values.reserve(selected->arg_names.size());
-    for (size_t i = 0; i < selected->arg_names.size(); ++i) {
-      auto value = arguments->at(selected->arg_names[i]);
-      validate_argument(selected->arg_names[i], selected->arg_views[i], value);
-      // DataMap keeps an integer mirror so integer data can be promoted to a
-      // real formal. Once selected, the formal owns the type: leaving the
-      // mirror set would make a real identity function return an integer and
-      // could make later interpreter operations choose integer semantics.
-      if (selected->arg_views[i].leaf != stanli::mir::UnsizedLeaf::Int) {
-        value.is_int = false;
-        value.i.clear();
-      }
-      values.push_back(std::move(value));
-    }
-    if (auto extra = extra_argument_error(*selected, *arguments))
-      throw std::runtime_error(*extra);
-    if (auto cm = complex_pair_mismatch(*cand, *arguments))
-      throw std::runtime_error(*cm);
+        std::vector<stanli::DataMap::Entry> values;
+        values.reserve(selected->arg_names.size());
+        for (size_t i = 0; i < selected->arg_names.size(); ++i) {
+          auto value = arguments->at(selected->arg_names[i]);
+          validate_argument(selected->arg_names[i], selected->arg_views[i],
+                            value);
+          // DataMap keeps an integer mirror so integer data can be promoted to
+          // a real formal. Once selected, the formal owns the type: leaving the
+          // mirror set would make a real identity function return an integer
+          // and could make later interpreter operations choose integer
+          // semantics.
+          if (selected->arg_views[i].leaf != stanli::mir::UnsizedLeaf::Int) {
+            value.is_int = false;
+            value.i.clear();
+          }
+          values.push_back(std::move(value));
+        }
+        if (auto extra = extra_argument_error(*selected, *arguments))
+          throw std::runtime_error(*extra);
+        if (auto cm = complex_pair_mismatch(*cand, *arguments))
+          throw std::runtime_error(*cm);
 
-    const PlanResult resolved = resolve_plan(*function, *selected, values);
-    const bool ok = resolved.plan && resolved.plan->ok;
-    const std::string why =
-        ok ? resolved.note
-           : (resolved.plan && !resolved.plan->refusal.empty()
-                  ? resolved.plan->refusal
-                  : (!resolved.note.empty()
-                         ? resolved.note
-                         : "standalone function compilation failed"));
-    if (function->report_execution)
-      stanli::report_execution_function(
-          selected->name, ok, why,
-          ok && resolved.plan->program
-              ? (int64_t)resolved.plan->program->module->types.size()
-              : 0);
-    if (!ok) throw std::runtime_error(why);
-    // Execution errors propagate. Never repeat effects through a fallback.
-    std::vector<stanli::DataMap::Entry> results =
-        run_function(*resolved.plan, values, resolved.allow_native);
-    if (results.empty()) results.emplace_back();
-    for (const stanli::DataMap::Entry& r : results)
-      if (write_result(result_context, r.is_int ? 1 : 0,
-                       r.r.empty() ? nullptr : r.r.data(), r.r.size(),
-                       r.i.empty() ? nullptr : r.i.data(), r.i.size(),
-                       r.dims.empty() ? nullptr : r.dims.data(),
-                       r.dims.size()) != 0)
-        throw std::runtime_error("function result writer failed");
-    if (report_trace)
-      stanli::emit_diagnostic(stanli::execution_trace_report(trace));
-    return 0;
-  } catch (const std::exception& e) {
-    put_err(err, err_len, e.what());
-    if (report_trace) {
-      try {
-        stanli::emit_diagnostic(stanli::execution_trace_report(trace));
-      } catch (...) {
-      }  // Preserve the original C-API error even if a sink fails.
-    }
-    return 1;
-  }
+        const PlanResult resolved = resolve_plan(*function, *selected, values);
+        const bool ok = resolved.plan && resolved.plan->ok;
+        const std::string why =
+            ok ? resolved.note
+               : (resolved.plan && !resolved.plan->refusal.empty()
+                      ? resolved.plan->refusal
+                      : (!resolved.note.empty()
+                             ? resolved.note
+                             : "standalone function compilation failed"));
+        if (function->report_execution)
+          stanli::report_execution_function(
+              selected->name, ok, why,
+              ok && resolved.plan->program
+                  ? (int64_t)resolved.plan->program->module->types.size()
+                  : 0);
+        if (!ok) throw std::runtime_error(why);
+        // Execution errors propagate. Never repeat effects through a fallback.
+        std::vector<stanli::DataMap::Entry> results =
+            run_function(*resolved.plan, values, resolved.allow_native);
+        if (results.empty()) results.emplace_back();
+        for (const stanli::DataMap::Entry& r : results)
+          if (write_result(result_context, r.is_int ? 1 : 0,
+                           r.r.empty() ? nullptr : r.r.data(), r.r.size(),
+                           r.i.empty() ? nullptr : r.i.data(), r.i.size(),
+                           r.dims.empty() ? nullptr : r.dims.data(),
+                           r.dims.size()) != 0)
+            throw std::runtime_error("function result writer failed");
+        return 0;
+      },
+      [&] {
+        if (report_trace)
+          stanli::emit_diagnostic(stanli::execution_trace_report(trace));
+      });
 }
 
 int stanli_function_call_values(const stanli_function* function,
@@ -817,7 +811,7 @@ int stanli_function_call_values(const stanli_function* function,
                                 stanli_function_result_writer write_result,
                                 void* result_context, char* err,
                                 size_t err_len) {
-  try {
+  return guarded(err, err_len, 1, [&] {
     if (argument_size != 0 && arguments == nullptr)
       throw std::runtime_error("function arguments must not be null");
     stanli::DataMap values;
@@ -862,10 +856,7 @@ int stanli_function_call_values(const stanli_function* function,
     }
     return stanli_function_call(function, &values, write_result, result_context,
                                 err, err_len);
-  } catch (const std::exception& e) {
-    put_err(err, err_len, e.what());
-    return 1;
-  }
+  });
 }
 
 }  // extern "C"

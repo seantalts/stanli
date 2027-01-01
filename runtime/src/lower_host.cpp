@@ -1401,104 +1401,33 @@ std::vector<int> Lowering::const_ints(const mir::Expr& e) {
   return out;
 }
 namespace {
-template <class OnFun>
-unsigned expr_direct_effects(
-    const mir::Expr& e, const std::map<std::string, const mir::FunDef*>& funs,
-    OnFun&& on_fun) {
-  unsigned found = 0;
-  if (e.kind == mir::Expr::FunApp) {
-    if (mir::stateful_intrinsic_kind(e)) found |= Lowering::kStatefulEffect;
-    if (e.fn_suffix == mir::FnSuffix::Rng) found |= Lowering::kRngEffect;
-    if (e.fn_lib == mir::Expr::Lib::UserDefined)
-      found |= on_fun(mir::function_key(e));
-  } else if (e.kind == mir::Expr::Var) {
-    if (const mir::FunDef* callback = mir::find_function(funs, e))
-      found |= on_fun(mir::function_key(*callback));
-  }
-  return found;
+unsigned map_host_effects(uint32_t bits) {
+  unsigned out = 0;
+  if (bits & mir::kEffectMessage) out |= Lowering::kMessageEffect;
+  if (bits & (mir::kEffectTargetRead | mir::kEffectTargetWrite |
+              mir::kEffectUnknownReduce | mir::kEffectReduceEffect))
+    out |= Lowering::kStatefulEffect;
+  if (bits & mir::kEffectRng) out |= Lowering::kRngEffect;
+  return out;
 }
 }  // namespace
+
+const mir::MirCallGraph& Lowering::effect_graph() {
+  if (!effect_graph_ || effect_graph_fun_count_ != fun_defs.size()) {
+    effect_graph_ = mir::MirCallGraph::build(fun_defs);
+    effect_graph_fun_count_ = fun_defs.size();
+  }
+  return *effect_graph_;
+}
+
 unsigned Lowering::expr_effects(const mir::Expr& e) {
   if (e.kind == mir::Expr::LitInt || e.kind == mir::Expr::LitReal) return 0;
   if (e.kind == mir::Expr::Var && fun_defs.empty()) return 0;
-  unsigned effects = expr_direct_effects(
-      e, fun_defs, [&](const std::string& k) { return fun_effects(k); });
-  if (e.kind == mir::Expr::FunApp && mir::is_reduce_sum(e) &&
-      reduce_sum_effectful(e))
-    effects |= kStatefulEffect;
-  for (const auto& a : e.args) effects |= expr_effects(a);
-  return effects;
+  return map_host_effects(effect_graph().expr_effects(e, fun_defs));
 }
+
 unsigned Lowering::fun_effects(const std::string& name) {
-  auto memo = effectful_cache.find(name);
-  if (memo != effectful_cache.end()) return memo->second;
-
-  // Recursion is not itself an observable effect.  Walk the complete
-  // reachable call graph for this query, treating an edge back into the
-  // active component as already being examined.  Memoize a node only when
-  // its walk reached no function above it on the active path: inside an
-  // effectful recursive component, a node's answer can depend on statements
-  // that an outer frame has not visited yet.
-  std::map<std::string, size_t> visiting;  // active path, name -> depth
-  size_t highest_reached = SIZE_MAX;
-  std::function<unsigned(const std::string&)> visit_fun;
-  std::function<unsigned(const mir::Expr&)> visit_expr;
-  std::function<unsigned(const mir::Stmt&)> visit_stmt;
-
-  visit_fun = [&](const std::string& called) -> unsigned {
-    auto known = effectful_cache.find(called);
-    if (known != effectful_cache.end()) return known->second;
-    const size_t depth = visiting.size();
-    const auto [active, fresh] = visiting.emplace(called, depth);
-    if (!fresh) {
-      highest_reached = std::min(highest_reached, active->second);
-      return 0;
-    }
-    const size_t outer_reached = highest_reached;
-    highest_reached = SIZE_MAX;
-    unsigned found = 0;
-    auto f = fun_defs.find(called);
-    if (f != fun_defs.end())
-      for (const auto& s : f->second->body) found |= visit_stmt(s);
-    visiting.erase(called);
-    if (highest_reached >= depth) effectful_cache[called] = found;
-    highest_reached = std::min(outer_reached, highest_reached);
-    return found;
-  };
-
-  visit_expr = [&](const mir::Expr& e) -> unsigned {
-    unsigned found = expr_direct_effects(e, fun_defs, visit_fun);
-    if (mir::is_reduce_sum(e)) {
-      if (e.args.empty() || e.args[0].kind != mir::Expr::Var) {
-        found |= kStatefulEffect;
-      } else {
-        const mir::FunDef* partial = mir::find_function(fun_defs, e.args[0]);
-        if (partial == nullptr)
-          found |= kStatefulEffect;
-        else if (visit_fun(mir::function_key(*partial)))
-          found |= kStatefulEffect;
-      }
-    }
-    for (const auto& a : e.args) found |= visit_expr(a);
-    return found;
-  };
-
-  visit_stmt = [&](const mir::Stmt& s) -> unsigned {
-    unsigned found = 0;
-    if (s.kind == mir::Stmt::TargetPE) found |= kStatefulEffect;
-    if (message_action(mir::internal_name(s))) found |= kMessageEffect;
-    if (const auto call = mir::user_defined_statement_call(s))
-      found |= visit_expr(*call);
-    for (const auto& e : s.fn_args) found |= visit_expr(e);
-    if (s.has_init) found |= visit_expr(s.init);
-    found |= visit_expr(s.rhs) | visit_expr(s.target) | visit_expr(s.lower) |
-             visit_expr(s.upper) | visit_expr(s.cond);
-    for (const auto& e : s.lhs_idx) found |= visit_expr(e);
-    for (const auto& child : s.body) found |= visit_stmt(child);
-    return found;
-  };
-
-  return visit_fun(name);
+  return map_host_effects(effect_graph().fun_effects(name));
 }
 
 #undef LH_COLD

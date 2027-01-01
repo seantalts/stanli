@@ -1278,9 +1278,18 @@ set(STANLI_TESTS_WITH_MIR_FIXTURES
   test_wa_parallel_abi
   test_write_array)
 include(cmake/StanliTestDispatch.cmake)
+add_library(stanli_model_test OBJECT tests/model_test.cpp)
+target_link_libraries(stanli_model_test PRIVATE ${STANLI_TEST_RUNTIME_TARGET})
+if(STANLI_FAST_TEST_TUS)
+  stanli_configure_test_tu(stanli_model_test)
+elseif(STANLI_FAST_TEST_TUS_O0)
+  target_compile_options(stanli_model_test PRIVATE -O0)
+endif()
+
 function(stanli_add_test NAME)
-  cmake_parse_arguments(PARSE_ARGV 1 _test "OPTIMIZED;DEBUG_SWITCHES_ONLY;NO_REGISTER" ""
-                        "ARGS;SOURCES")
+  cmake_parse_arguments(PARSE_ARGV 1 _test
+    "OPTIMIZED;DEBUG_SWITCHES_ONLY;NO_REGISTER;MODEL_TEST;STANC;VERIFY;POISON;FULL_ACCEPTANCE;TWO_ARG"
+    "COST" "ARGS;SOURCES;LABELS;ENV")
   if(NAME IN_LIST STANLI_TEST_STANDALONE)
     add_executable(${NAME} tests/${NAME}.cpp ${_test_SOURCES}
       $<TARGET_OBJECTS:stanli_tbb_stub>)
@@ -1313,7 +1322,16 @@ function(stanli_add_test NAME)
   elseif(STANLI_FAST_TEST_TUS_O0)
     target_compile_options(${NAME} PRIVATE -O0)
   endif()
+  if(_test_STANC)
+    stanli_test_stanc(${NAME})
+  endif()
+  if(_test_MODEL_TEST)
+    set_property(GLOBAL PROPERTY "STANLI_SUITE_MODEL_TEST_${NAME}" TRUE)
+  endif()
   stanli_register_dispatch_suite(${_bucket} ${NAME})
+  if(_test_TWO_ARG)
+    set_property(GLOBAL PROPERTY "STANLI_SUITE_TWOARG_${NAME}" TRUE)
+  endif()
   # Tests run from the repo root so fixture paths are stable.
   if(_test_NO_REGISTER OR (_test_DEBUG_SWITCHES_ONLY AND NOT STANLI_DEBUG_SWITCHES))
     return()
@@ -1321,6 +1339,25 @@ function(stanli_add_test NAME)
   add_test(NAME ${NAME}
            COMMAND stanli_tests_${_bucket} --suite ${NAME} ${_test_ARGS}
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  set(_test_env ${_test_ENV})
+  if(_test_VERIFY)
+    list(APPEND _test_env "STANLI_VERIFY_IR=1")
+  endif()
+  if(_test_POISON)
+    list(APPEND _test_env "STANLI_POISON_SCRATCH=1")
+  endif()
+  if(_test_FULL_ACCEPTANCE)
+    list(APPEND _test_env "STANLI_REQUIRE_FULL_ACCEPTANCE=1")
+  endif()
+  if(_test_env)
+    set_property(TEST ${NAME} APPEND PROPERTY ENVIRONMENT ${_test_env})
+  endif()
+  if(_test_LABELS)
+    set_property(TEST ${NAME} APPEND PROPERTY LABELS ${_test_LABELS})
+  endif()
+  if(DEFINED _test_COST)
+    set_tests_properties(${NAME} PROPERTIES COST "${_test_COST}")
+  endif()
 endfunction()
 
 # The native sampler. With the embed object it is one self-contained
@@ -2098,21 +2135,12 @@ if(STANLI_EMBED_OBJECT OR STANLI_PORTABLE_COMPILER)
   stanli_add_test(test_novar_p3)
   stanli_test_stanc(test_novar_p3)
   # Control-flow x feature interaction matrix across interpreter and JIT.
-  stanli_add_test(test_cf_matrix)
-  stanli_test_stanc(test_cf_matrix)
-  set_tests_properties(test_cf_matrix PROPERTIES ENVIRONMENT
-                       "STANLI_VERIFY_IR=1;STANLI_POISON_SCRATCH=1")
+  stanli_add_test(test_cf_matrix MODEL_TEST STANC VERIFY POISON)
   # Bounded runtime containers, upper-bound tracking, slicing, and ops.
-  stanli_add_test(test_bounded_containers)
-  stanli_test_stanc(test_bounded_containers)
-  set_tests_properties(test_bounded_containers PROPERTIES ENVIRONMENT
-                       "STANLI_VERIFY_IR=1;STANLI_POISON_SCRATCH=1;STANLI_REQUIRE_FULL_ACCEPTANCE=1")
+  stanli_add_test(test_bounded_containers MODEL_TEST STANC VERIFY POISON FULL_ACCEPTANCE)
   # Runtime solver controls, callback args, DAE times, map_rect int data,
   # nested/standalone/reduce_sum solvers, and @vjp callbacks.
-  stanli_add_test(test_solver_runtime)
-  stanli_test_stanc(test_solver_runtime)
-  set_tests_properties(test_solver_runtime PROPERTIES ENVIRONMENT
-                       "STANLI_VERIFY_IR=1;STANLI_POISON_SCRATCH=1")
+  stanli_add_test(test_solver_runtime MODEL_TEST STANC VERIFY POISON)
 endif()
 if(STANLI_EMBED_OBJECT)
   # Register an embedded-stanc C++ test on the interpreter and (when enabled)
@@ -2167,10 +2195,8 @@ if(STANLI_EMBED_OBJECT)
   set_tests_properties(test_stanlir_unique_row PROPERTIES ENVIRONMENT
                        "STANLI_VERIFY_IR=1")
   # Metamorphic Producer x Consumer x Context oracle for bounded runtime slices.
-  stanli_add_test(test_bounded_metamorphic)
+  stanli_add_test(test_bounded_metamorphic MODEL_TEST VERIFY POISON FULL_ACCEPTANCE)
   stanli_embed_stanc(test_bounded_metamorphic)
-  set_tests_properties(test_bounded_metamorphic PROPERTIES ENVIRONMENT
-                       "STANLI_VERIFY_IR=1;STANLI_POISON_SCRATCH=1;STANLI_REQUIRE_FULL_ACCEPTANCE=1")
   # First-class --ablate-pass bitmask parsing, pass gating, and gradient parity.
   stanli_add_test(test_ablate_pass)
   stanli_embed_stanc(test_ablate_pass)
@@ -2760,8 +2786,25 @@ if(Python3_Interpreter_FOUND)
                    --fixture-passes
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME test_dyn_cmdstan_parity
-           COMMAND ${Python3_EXECUTABLE} tests/test_dyn_cmdstan_parity.py
-                   --replay --stanli-check $<TARGET_FILE:stanli_check>
+           COMMAND ${Python3_EXECUTABLE} tools/verify_refs.py --corpus dyn_e2e
+                   --check $<TARGET_FILE:stanli_check>
+           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  set(_issue1010_mir "${CMAKE_CURRENT_BINARY_DIR}/issue1010_keep_multi_index.mir")
+  add_custom_command(
+    OUTPUT "${_issue1010_mir}"
+    COMMAND ${Python3_EXECUTABLE} -c
+            "import pathlib, subprocess, sys; r = subprocess.run(sys.argv[2:], check=True, stdout=subprocess.PIPE); pathlib.Path(sys.argv[1]).write_bytes(r.stdout)"
+            "${_issue1010_mir}"
+            $<TARGET_FILE:stanli_check> --emit-mir
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/regressions/issue1010_keep_multi_index.stan"
+    DEPENDS stanli_check
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/regressions/issue1010_keep_multi_index.stan"
+    VERBATIM)
+  add_executable(test_dyn_issue1010_sweep tests/test_dyn_cmdstan_parity.cpp "${_issue1010_mir}")
+  target_link_libraries(test_dyn_issue1010_sweep PRIVATE stanli_shared)
+  add_test(NAME test_dyn_issue1010_sweep
+           COMMAND test_dyn_issue1010_sweep "${_issue1010_mir}"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/regressions/issue1010_keep_multi_index.json"
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   if(TARGET stanli_run)
     add_test(NAME test_dyn_e2e_bindings
@@ -2773,10 +2816,12 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME test_dyn_p3_e2e
            COMMAND ${Python3_EXECUTABLE} tests/test_dyn_p3_e2e.py
                    --stanli-check $<TARGET_FILE:stanli_check>
+                   $<IF:$<BOOL:${STANLI_ENABLE_JIT}>,--require-jit,--no-jit>
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME test_p4_recursion_e2e
            COMMAND ${Python3_EXECUTABLE} tests/test_p4_recursion_e2e.py
                    --stanli-check $<TARGET_FILE:stanli_check>
+                   $<IF:$<BOOL:${STANLI_ENABLE_JIT}>,--require-jit,--no-jit>
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME test_dyn_retirement
            COMMAND ${Python3_EXECUTABLE} tests/test_dyn_retirement.py

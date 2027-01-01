@@ -14,38 +14,65 @@
 
 namespace stanli {
 
+bool plan_callback_packing(const std::vector<RhsArg>& args,
+                           const std::vector<double>* src_xr,
+                           CallbackPackingPlan* plan, std::string* why,
+                           const char* what) {
+  CallbackPackingPlan out;
+  size_t at = 0;
+  for (const RhsArg& a : args) {
+    const RhsArgKind kind = classify_rhs_arg(a);
+    switch (kind) {
+      case RhsArgKind::Dynamic:
+        if (a.rank < 1 || a.rank > ir::kMaxDynRank) {
+          if (why) *why = "dynamic callback argument rank out of range";
+          return false;
+        }
+        out.dyn_args.push_back(ir::CallbackArgLayout{
+            true, a.rank, a.matrix_leaf, a.is_int, a.is_param && !a.is_int, 0});
+        break;
+      case RhsArgKind::KnownInt:
+        break;
+      case RhsArgKind::RuntimeParam:
+        out.n_param += a.len;
+        break;
+      case RhsArgKind::KnownFiniteReal:
+      case RhsArgKind::RuntimeData: {
+        const size_t len = static_cast<size_t>(a.len);
+        const bool is_runtime = kind == RhsArgKind::RuntimeData;
+        if (src_xr != nullptr) {
+          if (at + len > src_xr->size()) {
+            if (why) *why = std::string(what) + " data arguments overrun x_r";
+            return false;
+          }
+          if (is_runtime) {
+            out.packed_xr.insert(out.packed_xr.end(), src_xr->begin() + at,
+                                 src_xr->begin() + at + len);
+          }
+          at += len;
+        }
+        if (is_runtime) out.n_xr += a.len;
+        break;
+      }
+    }
+  }
+  if (src_xr != nullptr && at != src_xr->size()) {
+    if (why) *why = std::string(what) + " data arguments do not cover x_r";
+    return false;
+  }
+  if (plan) *plan = std::move(out);
+  return true;
+}
+
 bool filter_callback_xr(const std::vector<RhsArg>& args,
                         const std::vector<double>& src_xr, int64_t* n_param,
                         int64_t* n_xr, std::vector<double>* packed_xr,
                         std::string* why, const char* what) {
-  int64_t th = 0, xr = 0;
-  std::vector<double> out;
-  size_t at = 0;
-  for (const RhsArg& a : args) {
-    if (a.is_dyn) continue;
-    if (a.is_int && !a.is_param) continue;
-    if (a.is_param) {
-      th += a.len;
-      continue;
-    }
-    const size_t len = static_cast<size_t>(a.len);
-    if (at + len > src_xr.size()) {
-      if (why) *why = std::string(what) + " data arguments overrun x_r";
-      return false;
-    }
-    if (!binds_as_constant(a)) {
-      out.insert(out.end(), src_xr.begin() + at, src_xr.begin() + at + len);
-      xr += a.len;
-    }
-    at += len;
-  }
-  if (at != src_xr.size()) {
-    if (why) *why = std::string(what) + " data arguments do not cover x_r";
-    return false;
-  }
-  if (n_param) *n_param = th;
-  if (n_xr) *n_xr = xr;
-  if (packed_xr) *packed_xr = std::move(out);
+  CallbackPackingPlan plan;
+  if (!plan_callback_packing(args, &src_xr, &plan, why, what)) return false;
+  if (n_param) *n_param = plan.n_param;
+  if (n_xr) *n_xr = plan.n_xr;
+  if (packed_xr) *packed_xr = std::move(plan.packed_xr);
   return true;
 }
 

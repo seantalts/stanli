@@ -10,6 +10,13 @@ import subprocess
 import sys
 import tempfile
 
+_REPO = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(_REPO / "tools"))
+import check_status  # noqa: E402
+
+
+JIT_ENABLED = True
+
 
 def run_stan(
     sc: pathlib.Path,
@@ -31,6 +38,7 @@ def run_stan(
         if jit:
             env.pop("STANLI_DISABLE_JIT", None)
             env["STANLI_JIT_FORCE"] = "1"
+            env["STANLI_JIT_STATS"] = "1"
         else:
             env["STANLI_DISABLE_JIT"] = "1"
             env.pop("STANLI_JIT_FORCE", None)
@@ -48,6 +56,15 @@ def run_stan(
                 raise AssertionError(
                     f"{name}: expected {expect_err!r} in:\n{combined}"
                 )
+            if jit:
+                jit_exec = check_status.parse_jit_summary(r.stderr)
+                if jit_exec is None:
+                    raise AssertionError(
+                        f"{name}: forced JIT expect_err run printed no JIT summary:\n{combined}"
+                    )
+                problems = jit_exec.validate(name)
+                if problems:
+                    raise AssertionError("; ".join(problems) + f"\n{combined}")
             return [], combined
         if r.returncode != 0 or "EVAL_FAIL" in combined:
             raise AssertionError(
@@ -59,6 +76,15 @@ def run_stan(
             raise AssertionError(
                 f"{name} (jit={int(jit)}): expected {expected} OK lines, got:\n{combined}"
             )
+        if jit:
+            jit_exec = check_status.parse_jit_summary(r.stderr)
+            if jit_exec is None:
+                raise AssertionError(
+                    f"{name}: forced JIT run printed no JIT summary:\n{combined}"
+                )
+            problems = jit_exec.validate(name)
+            if problems:
+                raise AssertionError("; ".join(problems) + f"\n{combined}")
         return oks, combined
 
 
@@ -89,9 +115,10 @@ def check_parity(
     want_fn=None,
 ) -> None:
     ok_i, _ = run_stan(sc, name, code, data, jit=False, pts=pts)
-    ok_j, _ = run_stan(sc, name, code, data, jit=True, pts=pts)
-    if ok_i != ok_j:
-        raise AssertionError(f"{name}: interp != JIT\n  interp: {ok_i}\n  jit:    {ok_j}")
+    if JIT_ENABLED:
+        ok_j, _ = run_stan(sc, name, code, data, jit=True, pts=pts)
+        if ok_i != ok_j:
+            raise AssertionError(f"{name}: interp != JIT\n  interp: {ok_i}\n  jit:    {ok_j}")
     if want_fn is not None:
         pt_ids = [int(p.strip()) for p in pts.split(",") if p.strip()]
         for pt_id, li in zip(pt_ids, ok_i):
@@ -100,7 +127,8 @@ def check_parity(
             want = want_fn(x_val, vals)
             if not want:
                 raise AssertionError(f"{name}: oracle mismatch at pt {pt_id} (x={x_val}): {vals}")
-    print(f"PASS {name} ({len(ok_i)} pts, interp==jit)")
+    mode = "interp==jit" if JIT_ENABLED else "interp only"
+    print(f"PASS {name} ({len(ok_i)} pts, {mode})")
 
 
 def geom_sum(n: int, decay: float) -> float:
@@ -114,7 +142,12 @@ def geom_sum(n: int, decay: float) -> float:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--stanli-check", type=pathlib.Path, default=pathlib.Path("build-rel/stanli_check"))
+    jit_grp = ap.add_mutually_exclusive_group()
+    jit_grp.add_argument("--require-jit", action="store_true")
+    jit_grp.add_argument("--no-jit", action="store_true")
     args = ap.parse_args()
+    global JIT_ENABLED
+    JIT_ENABLED = not args.no_jit
     sc = args.stanli_check.resolve()
 
     # 1. Direct recursion at depths 100, 1000, 10000 (interp == JIT + exact closed-form grad!).
@@ -230,8 +263,9 @@ model {
 }
 """
     run_stan(sc, "reject_depth_500", rej_code, "{}", jit=False, pts="0", expect_err="hit bottom at depth 500")
-    run_stan(sc, "reject_depth_500", rej_code, "{}", jit=True, pts="0", expect_err="hit bottom at depth 500")
-    print("PASS reject_depth_500 (interp + jit)")
+    if JIT_ENABLED:
+        run_stan(sc, "reject_depth_500", rej_code, "{}", jit=True, pts="0", expect_err="hit bottom at depth 500")
+    print("PASS reject_depth_500 (" + ("interp + jit" if JIT_ENABLED else "interp only") + ")")
 
     # 5. Acyclic UDF remains 100% inlined (no CallUdf in Core IR).
     acyc_code = """
@@ -312,11 +346,12 @@ model {
         sp.write_text(recover_code)
         dp.write_text("{}")
         outputs = []
-        for jit in (False, True):
+        for jit in ((False, True) if JIT_ENABLED else (False,)):
             env = dict(os.environ, STANLI_VERIFY_IR="1")
             if jit:
                 env.pop("STANLI_DISABLE_JIT", None)
                 env["STANLI_JIT_FORCE"] = "1"
+                env["STANLI_JIT_STATS"] = "1"
             else:
                 env["STANLI_DISABLE_JIT"] = "1"
                 env.pop("STANLI_JIT_FORCE", None)
@@ -346,9 +381,19 @@ model {
                 x_val = eval_point_0(pt_id)
                 assert math.isclose(vals[0], 51.0 * x_val, rel_tol=1e-10, abs_tol=1e-10), (pt_id, x_val, vals)
                 assert math.isclose(vals[1], 51.0, rel_tol=1e-10, abs_tol=1e-10), (pt_id, x_val, vals)
+            if jit:
+                jit_exec = check_status.parse_jit_summary(r.stderr)
+                if jit_exec is None:
+                    raise AssertionError(
+                        f"recover: forced JIT run printed no JIT summary:\n{r.stdout}\n{r.stderr}"
+                    )
+                problems = jit_exec.validate("recover")
+                if problems:
+                    raise AssertionError("; ".join(problems) + f"\n{r.stdout}\n{r.stderr}")
             outputs.append(lines)
-        assert outputs[0] == outputs[1], f"recover interp != jit: {outputs}"
-    print("PASS valid_reject_valid_recovery (interp==jit)")
+        if JIT_ENABLED:
+            assert outputs[0] == outputs[1], f"recover interp != jit: {outputs}"
+    print("PASS valid_reject_valid_recovery (" + ("interp==jit" if JIT_ENABLED else "interp only") + ")")
 
     print("ALL P4-SCC STAN E2E TESTS PASSED!")
     return 0

@@ -187,8 +187,7 @@ static void check_density_integer_slots() {
   int planned = 0;
   for (const FunctionSpec& fs : function_specs()) {
     const DensitySpec* spec = fs.density();
-    if (spec == nullptr || spec->opcode == OP_COUNT_ ||
-        spec->integer_args < 1 ||
+    if (spec == nullptr || spec->integer_args < 1 ||
         spec->evaluation != DensityEvaluationPolicy::GraphKernel ||
         spec->glm_layout)
       continue;
@@ -847,6 +846,25 @@ int main() {
       head_ints->argument_kind(0) != FunctionArgumentKind::Integer) {
     std::printf("FAIL exact integer overload lost to a promoted one\n");
     return 1;
+  }
+  for (const FunctionSpec& spec : function_specs()) {
+    if (spec.opcode() == OP_COUNT_) {
+      std::printf("FAIL %s still uses OP_COUNT_ as a placeholder opcode\n",
+                  std::string(spec.name).c_str());
+      return 1;
+    }
+    if (spec.impl_kind() == FunctionImplKind::Stdlib &&
+        spec.opcode() != OP_NONE_) {
+      std::printf("FAIL stdlib spec %s must have OP_NONE_\n",
+                  std::string(spec.name).c_str());
+      return 1;
+    }
+    if (spec.impl_kind() == FunctionImplKind::Kernel &&
+        spec.opcode() == OP_NONE_) {
+      std::printf("FAIL kernel spec %s must have a non-zero opcode\n",
+                  std::string(spec.name).c_str());
+      return 1;
+    }
   }
   check_builtin_layouts();
   check_density_activity_guard();

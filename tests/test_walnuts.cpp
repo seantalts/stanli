@@ -240,6 +240,19 @@ int main() {
     cfg.chain_id = 2;
     auto b = run_walnuts(ex.executor(), cfg);
     expect_in("chain_id 2 differs", a != b ? 1 : 0, 1, 1);
+    {
+      WalnutsConfig stream_cfg = cfg;
+      stream_cfg.retain_draws = false;
+      stream_cfg.retain_extra_rows = false;
+      WalnutsExtraStats extra;
+      auto streamed = run_walnuts(ex.executor(), stream_cfg, nullptr,
+                                  DrawObserver{}, ProgressObserver{}, &extra);
+      expect_in("streaming drops draws", (double)streamed.size(), 0, 0);
+      expect_in("streaming drops extra_rows", (double)extra.extra_rows.size(),
+                0, 0);
+      expect_in("streaming keeps inv_metric", (double)extra.inv_metric.size(),
+                3, 3);
+    }
     expect_in("stats rows", (double)stats.rows.size(), 50, 50);
     std::vector<double> grad(3);
     for (size_t s = 0; s < a.size() && s < stats.rows.size(); ++s) {

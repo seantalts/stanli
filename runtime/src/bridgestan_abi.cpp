@@ -46,7 +46,9 @@
 #include <stanli/whiten.hpp>
 
 #include "build_id.hpp"
+#include "bs_manifest_codec.hpp"
 #include "checked_size.hpp"
+#include "output_projection.hpp"
 #include "copy_doubles.hpp"
 #include "data_document.hpp"
 
@@ -166,13 +168,8 @@ class bs_model {
   std::unique_ptr<stanli::Executor> wa_ex;
   std::unique_ptr<stanli::ExecutorPool> wa_pool;
 
-  // Every CSV column in order, and where its three sections meet.
-  // Everything before n_tp_start is a constrained parameter,
-  // [n_tp_start, n_gq_start) a transformed parameter, the rest a
-  // generated quantity.
-  std::vector<stanli::CompiledModel::ParamView> cols;
-  size_t n_tp_start = 0;
-  size_t n_gq_start = 0;
+  // Immutable output projection over CSV columns and their three sections.
+  stanli::OutputProjection proj;
 
   std::string name = "stanli_model";
   std::string info;
@@ -180,34 +177,6 @@ class bs_model {
   // One per (include_tp, include_gq) combination, indexed below. Owned by
   // the model and freed with it, as the header promises.
   std::string names[4];
-
-  static size_t flag_index(bool tp, bool gq) {
-    return (tp ? 1u : 0u) | (gq ? 2u : 0u);
-  }
-
-  // The column ranges a flag pair selects, in output order.
-  std::vector<std::pair<size_t, size_t>> slices(bool tp, bool gq) const {
-    std::vector<std::pair<size_t, size_t>> r;
-    r.emplace_back(size_t(0), tp ? n_gq_start : n_tp_start);
-    if (gq) r.emplace_back(n_gq_start, cols.size());
-    return r;
-  }
-
-  int64_t count(bool tp, bool gq) const {
-    int64_t n = 0;
-    for (const auto& s : slices(tp, gq))
-      for (size_t i = s.first; i < s.second; ++i) n += cols[i].len;
-    return n;
-  }
-
-  template <typename OutFn>
-  void copy_views(const std::vector<stanli::CompiledModel::ParamView>& views,
-                  const stanli::Executor& lease, OutFn&& emit) const {
-    for (const auto& v : views) {
-      const double* p = lease.value_ptr(v.slot);
-      for (int64_t i = 0; i < v.len; ++i) emit(p[v.storage_index(i)]);
-    }
-  }
 
   stanli::ExecutorPool::Lease acquire_with(
       const std::unique_ptr<stanli::ExecutorPool>& p,
@@ -217,21 +186,18 @@ class bs_model {
     return lease;
   }
 
-  // Every CSV column for one unconstrained draw, in column order. `rng`
-  // may be null, which the ABI allows whenever generated quantities were
-  // not requested.
-  std::vector<double> full_row(const double* theta_unc,
-                               stanli::WaRng* rng) const {
-    std::vector<double> row;
+  // Runs the write_array graph (or log_prob graph if there is none) and writes
+  // the selected sections directly into `out` with zero intermediate row copy.
+  void constrain_selected(const double* theta_unc, bool include_tp,
+                          bool include_gq, stanli::WaRng* rng,
+                          double* out) const {
     auto lease = acquire_with(wa_pool ? wa_pool : pool, theta_unc);
     // The compiled graph always evaluates the complete row. Discarded generated
     // quantities therefore draw from a scratch stream when the caller did not
     // request them.
     stanli::WaRng scratch(1);
     lease->run_forward_only(stanli::EvalState{rng == nullptr ? &scratch : rng});
-    copy_views(cols, std::as_const(*lease),
-               [&](double x) { row.push_back(x); });
-    return row;
+    proj.write_selected(std::as_const(*lease), include_tp, include_gq, out);
   }
 
   // The constrained parameters alone, from the log_prob graph, which runs
@@ -240,7 +206,7 @@ class bs_model {
   void params_row(const double* theta_unc, double* out) const {
     auto lease = acquire_with(pool, theta_unc);
     lease->run_forward_only();
-    copy_views(cm.views, std::as_const(*lease), [&](double x) { *out++ = x; });
+    stanli::OutputProjection::copy_views(cm.views, std::as_const(*lease), out);
   }
 
   // forward(), or forward + reverse when grad is non-null.
@@ -260,121 +226,9 @@ namespace stanli {
 
 namespace {
 
-uint64_t get_le_u64(const unsigned char* at) {
-  uint64_t v = 0;
-  for (int i = 0; i < 8; ++i) v |= static_cast<uint64_t>(at[i]) << (8 * i);
-  return v;
-}
-
-std::string base64_decode(const std::string& text, const char* field) {
-  auto value = [](unsigned char c) -> int {
-    if (c >= 'A' && c <= 'Z') return c - 'A';
-    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-    if (c >= '0' && c <= '9') return c - '0' + 52;
-    if (c == '+') return 62;
-    if (c == '/') return 63;
-    return -1;
-  };
-  const std::string bad = std::string("whiten.") + field + " is not base64";
-  if (text.size() % 4 != 0) throw std::runtime_error(bad);
-  std::string out;
-  out.reserve(text.size() / 4 * 3);
-  for (size_t i = 0; i < text.size(); i += 4) {
-    const bool last = i + 4 == text.size();
-    uint32_t word = 0;
-    int pad = 0;
-    for (size_t j = 0; j < 4; ++j) {
-      const char c = text[i + j];
-      int v = 0;
-      if (c == '=' && last && j >= 2) {
-        ++pad;
-      } else {
-        v = value(static_cast<unsigned char>(c));
-        if (v < 0 || pad > 0) throw std::runtime_error(bad);
-      }
-      word = word << 6 | (uint32_t)v;
-    }
-    out.push_back(static_cast<char>(word >> 16));
-    if (pad < 2) out.push_back(static_cast<char>(word >> 8));
-    if (pad < 1) out.push_back(static_cast<char>(word));
-  }
-  return out;
-}
-
-std::string manifest_array_bytes(const stanli_rapidjson::Value& obj,
-                                 const char* field, bool required) {
-  const std::string pfx = std::string("whiten.") + field;
-  const auto it = obj.FindMember(field);
-  if (it == obj.MemberEnd()) {
-    if (required)
-      throw std::runtime_error(std::string("whiten has no \"") + field +
-                               "\" field");
-    return {};
-  }
-  if (!it->value.IsString()) throw std::runtime_error(pfx + " is not a string");
-  std::string bytes = base64_decode(
-      std::string(it->value.GetString(), it->value.GetStringLength()), field);
-  if (bytes.size() % 8 != 0)
-    throw std::runtime_error(pfx + " is not a whole number of 8-byte values");
-  return bytes;
-}
-
-template <class T>
-std::vector<T> manifest_array(const stanli_rapidjson::Value& obj,
-                              const char* field, bool required) {
-  static_assert(sizeof(T) == 8, "whitening manifest expects 8-byte elements");
-  const std::string bytes = manifest_array_bytes(obj, field, required);
-  std::vector<T> out(bytes.size() / sizeof(T));
-  if (!out.empty()) {
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
-    const auto* src = reinterpret_cast<const unsigned char*>(bytes.data());
-    for (size_t i = 0; i < out.size(); ++i) {
-      const uint64_t bits = get_le_u64(src + i * sizeof(T));
-      std::memcpy(&out[i], &bits, sizeof(T));
-    }
-#else
-    std::memcpy(out.data(), bytes.data(), bytes.size());
-#endif
-  }
-  return out;
-}
-
 std::shared_ptr<const WhitenSpec> read_whiten(
     const stanli_rapidjson::Value& obj) {
-  if (!obj.IsObject()) throw std::runtime_error("whiten is not an object");
-  const auto q_hat = manifest_array<double>(obj, "q_hat", true);
-  const auto perm = manifest_array<int64_t>(obj, "perm", true);
-  const auto col_ptr = manifest_array<int64_t>(obj, "col_ptr", true);
-  const auto row_idx = manifest_array<int64_t>(obj, "row_idx", true);
-  const auto values = manifest_array<double>(obj, "values", true);
-  int64_t k = 0;
-  const auto kit = obj.FindMember("k");
-  if (kit != obj.MemberEnd()) {
-    if (!kit->value.IsInt64() || kit->value.GetInt64() < 0)
-      throw std::runtime_error("whiten.k is not a non-negative integer");
-    k = kit->value.GetInt64();
-  }
-  const bool has_c = obj.FindMember("c") != obj.MemberEnd();
-  const auto c = manifest_array<double>(obj, "c", k > 0);
-  const auto b = manifest_array<double>(obj, "b", k > 0);
-  const auto w = manifest_array<double>(obj, "w", k > 0);
-  const auto n = (int64_t)q_hat.size();
-  if ((int64_t)perm.size() != n || (int64_t)col_ptr.size() != n + 1 ||
-      row_idx.size() != values.size())
-    throw std::runtime_error("whiten arrays disagree on the parameter count");
-  if (has_c && (int64_t)c.size() != n)
-    throw std::runtime_error("whiten low-rank arrays have the wrong sizes");
-  if (k > 0) {
-    const int64_t nk = checked_size(
-        n, k, "the low-rank width k is too large for n parameters");
-    if ((int64_t)c.size() != n || (int64_t)b.size() != nk ||
-        (int64_t)w.size() != nk)
-      throw std::runtime_error("whiten low-rank arrays have the wrong sizes");
-  }
-  return make_whiten_spec(
-      q_hat.data(), n, perm.data(), col_ptr.data(), row_idx.data(),
-      values.data(), (int64_t)values.size(), k, has_c ? c.data() : nullptr,
-      k > 0 ? b.data() : nullptr, k > 0 ? w.data() : nullptr);
+  return bs_manifest::decode_whiten(obj);
 }
 
 bool read_manifest(const stanli_rapidjson::Value& root, BsManifest* out,
@@ -486,29 +340,21 @@ bs_model* model_from_data(
     if (m->cm.write_array && !m->cm.write_array->columns.empty()) {
       auto& wa = *m->cm.write_array;
       init_exec(m->wa_ex, m->wa_pool, wa.program);
-      m->cols = wa.columns;
-      m->n_tp_start = wa.n_tp_start;
-      m->n_gq_start = wa.n_gq_start;
+      m->proj.init(wa.columns, wa.n_tp_start, wa.n_gq_start);
     }
     stanli::report_execution_host("bridgestan", m->cm, m->wa_ex != nullptr,
                                   "parameters_only");
-    if (m->cols.empty()) {
+    if (m->proj.cols.empty()) {
       // No write_array: the constrained parameters are the whole CSV, and
       // there is no tp or gq section.
-      m->cols = m->cm.views;
-      m->n_tp_start = m->cols.size();
-      m->n_gq_start = m->cols.size();
+      m->proj.init(m->cm.views, m->cm.views.size(), m->cm.views.size());
     }
 
     // The name strings the ABI hands out are owned by the model, so they
     // are built once here rather than per call.
     for (int f = 0; f < 4; ++f) {
       const bool tp = (f & 1) != 0, gq = (f & 2) != 0;
-      std::vector<std::string> flat;
-      for (const auto& s : m->slices(tp, gq))
-        for (size_t i = s.first; i < s.second; ++i)
-          m->cols[i].append_names(flat);
-      m->names[(size_t)f] = join_csv(flat);
+      m->names[(size_t)f] = join_csv(m->proj.names(tp, gq));
     }
     {
       std::vector<std::string> flat;
@@ -627,7 +473,8 @@ const char* bs_model_info(const bs_model* m) { return m->info.c_str(); }
 
 const char* bs_param_names(const bs_model* m, bool include_tp,
                            bool include_gq) {
-  return m->names[bs_model::flag_index(include_tp, include_gq)].c_str();
+  return m->names[stanli::OutputProjection::flag_index(include_tp, include_gq)]
+      .c_str();
 }
 
 const char* bs_param_unc_names(const bs_model* m) {
@@ -635,7 +482,7 @@ const char* bs_param_unc_names(const bs_model* m) {
 }
 
 int bs_param_num(const bs_model* m, bool include_tp, bool include_gq) {
-  return (int)m->count(include_tp, include_gq);
+  return (int)m->proj.count(include_tp, include_gq);
 }
 
 int bs_param_unc_num(const bs_model* m) { return (int)m->cm.n_unconstrained; }
@@ -662,24 +509,8 @@ int bs_param_constrain(const bs_model* m, bool include_tp, bool include_gq,
     }
     // The write_array graph has no prefix that stops before generated
     // quantities, so asking for transformed parameters runs them too.
-    const std::vector<double> row =
-        m->full_row(theta_unc, rng == nullptr ? nullptr : &rng->rng);
-    // Column index -> offset into the row, so a slice can be copied out.
-    size_t at = 0, out = 0;
-    std::vector<size_t> offset(m->cols.size() + 1, 0);
-    for (size_t i = 0; i < m->cols.size(); ++i) {
-      offset[i] = at;
-      at += (size_t)m->cols[i].len;
-    }
-    offset[m->cols.size()] = at;
-    if (row.size() != at)
-      return refuse(error_msg, "write_array produced " +
-                                   std::to_string(row.size()) + " values for " +
-                                   std::to_string(at) + " columns");
-    for (const auto& s : m->slices(include_tp, include_gq))
-      for (size_t i = s.first; i < s.second; ++i)
-        for (int64_t k = 0; k < m->cols[i].len; ++k)
-          theta[out++] = row[offset[i] + (size_t)k];
+    m->constrain_selected(theta_unc, include_tp, include_gq,
+                          rng == nullptr ? nullptr : &rng->rng, theta);
     return 0;
   });
 }
@@ -722,11 +553,11 @@ int bs_param_unconstrain(const bs_model* m, const double* theta,
   return bs_guard(error_msg, "bs_param_unconstrain", [&]() {
     int64_t declared = 0;
     for (const auto& view : m->cm.views) declared += view.len;
-    if (declared != (int64_t)m->count(false, false))
+    if (declared != (int64_t)m->proj.count(false, false))
       return refuse(error_msg,
                     "the declared parameters hold " + std::to_string(declared) +
                         " constrained values but this model reports " +
-                        std::to_string(m->count(false, false)) +
+                        std::to_string(m->proj.count(false, false)) +
                         "; theta cannot be split");
     m->unconstrain_values(inits_from_flat(m->cm, theta), theta_unc);
     return 0;

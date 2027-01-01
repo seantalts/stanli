@@ -476,6 +476,17 @@ def truth_bound(entry, platform=None):
     return own if own is not None else max(entry["bound"], DEFAULT_ULP_BOUND)
 
 
+class _ValueEvidence:
+    """Computed true-value and CmdStan proximity evidence for one label."""
+    __slots__ = ("ulps", "contract")
+
+    def __init__(self, x, name, stored, cmdstan_value):
+        self.ulps = truth_ulps(x, stored["value"], stored["scale"])
+        floor = float(stored["scale"]) if output_kind(name) == "grad" else 0.0
+        self.contract = hp_contract.check(
+            x, stored["value"], A=0.0, floor=floor, cmdstan=cmdstan_value)
+
+
 def default_truth_gate(truth, point, got, measured=None, platform=None,
                        cmdstan_values=None):
     """A GateFailure for every value at `point` that fails the default
@@ -509,11 +520,9 @@ def default_truth_gate(truth, point, got, measured=None, platform=None,
                     f"no value for it, allowed {allowed}"))
                 continue
             x = got[name]
-            ulps = truth_ulps(x, stored["value"], stored["scale"])
-            floor = float(stored["scale"]) if output_kind(name) == "grad" else 0.0
             c = cmdstan_values.get(name) if cmdstan_values is not None else None
-            res = hp_contract.check(x, stored["value"], A=0.0, floor=floor,
-                                    cmdstan=c)
+            ev = _ValueEvidence(x, name, stored, c)
+            ulps, res = ev.ulps, ev.contract
             if res["verdict"] in ("pass", "cmdstan"):
                 continue
             if measured is not None:
@@ -551,15 +560,12 @@ def truth_excused(truth, point, got, platform=None, cmdstan_values=None):
         stored = entry["points"].get(str(point), {}).get(label)
         if label in KIND_ENTRIES or stored is None or label not in got:
             continue
-        ulps = truth_ulps(got[label], stored["value"], stored["scale"])
+        c = cmdstan_values.get(label) if cmdstan_values is not None else None
+        ev = _ValueEvidence(got[label], label, stored, c)
+        ulps, res = ev.ulps, ev.contract
         if allowed <= DEFAULT_ULP_BOUND and ulps <= allowed:
             out[label] = ulps
             continue
-        floor = (float(stored["scale"]) if output_kind(label) == "grad"
-                 else 0.0)
-        c = cmdstan_values.get(label) if cmdstan_values is not None else None
-        res = hp_contract.check(got[label], stored["value"], A=0.0,
-                                floor=floor, cmdstan=c)
         if res["verdict"] == "pass" or (
                 res["verdict"] == "cmdstan"
                 and res.get("reason") != "cmdstan_ulps"
@@ -1032,12 +1038,17 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
     if "values" not in pt:
         want_err = str(pt.get("error") or "").strip().lower()
         if record is not None and record.get("ok") is False:
-            if want_err:
-                got_err = str(record.get("error") or "").strip().lower()
-                if got_err != want_err:
-                    return ("REJECT_CLASS_MISMATCH", 0.0, 0, 0,
-                            f"point {point}: CmdStan rejected with {want_err}, "
-                            f"stanli rejected with {got_err or '<empty>'}")
+            got_err = str(record.get("error") or "").strip().lower()
+            got_msg = str(record.get("message") or "").strip().lower()
+            if ("internal" in got_err or "internal error" in got_msg
+                    or "invariant" in got_msg):
+                return ("REJECT_CLASS_MISMATCH", 0.0, 0, 0,
+                        f"point {point}: stanli rejected with internal error: "
+                        f"{got_err or '<empty>'}: {got_msg[:120]}")
+            if want_err and got_err != want_err:
+                return ("REJECT_CLASS_MISMATCH", 0.0, 0, 0,
+                        f"point {point}: CmdStan rejected with {want_err}, "
+                        f"stanli rejected with {got_err or '<empty>'}")
             return ("OK", 0.0, 0, 0, "")
         if record is not None and record.get("ok") is True:
             lp_grad = record.get("lp_grad") or []
@@ -1781,11 +1792,15 @@ def replay_corpus(name, selected, check_bin, passes, jobs, timeout):
             ref = refs[model]
             if corpus.reference:
                 ref = corpus.reference(ref)
-            drift = pin_drift(ref["recorded"], () if corpus.unpinned else
-                              ("cmdstan", "stan", "math"))
-            if drift or "data_sha256" not in ref:
+            req_pins = (() if corpus.unpinned else
+                        ("cmdstan", "stan", "math", "stanc3") if name == "dyn_e2e"
+                        else ("cmdstan", "stan", "math"))
+            drift = pin_drift(ref["recorded"], req_pins)
+            if drift or "data_sha256" not in ref or (
+                    name == "dyn_e2e" and "source_sha256" not in ref):
                 return (model, "REFERENCE_INCOMPLETE", 0.0, 0, 0,
-                        drift or "no data_sha256", [])
+                        drift or ("no source_sha256" if name == "dyn_e2e"
+                                  and "source_sha256" not in ref else "no data_sha256"), [])
             if manifest and source.exists() and source_digest(source) != manifest[0]:
                 return (model, "STALE_SOURCE", 0.0, 0, 0,
                         f"{source} disagrees with its manifest; rerun the "

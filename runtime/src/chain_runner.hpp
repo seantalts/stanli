@@ -20,6 +20,7 @@
 #include <exception>
 #include <functional>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -37,6 +38,37 @@ inline bool should_report_chain_progress(int64_t warmup, int64_t samples,
   const int64_t phase_total = is_warmup ? warmup : samples;
   const int64_t numbered = is_warmup ? completed : sample_offset + completed;
   return completed == 1 || completed == phase_total || numbered % refresh == 0;
+}
+
+// Shared per-chain completion & error aggregation context for streaming C API
+// samplers (NUTS and WALNUTS).
+struct ChainStreamStatus {
+  int failed = 0;
+  std::string first_error;
+
+  void record(int chain_id, int c, int n_chains, bool interrupted,
+              int* interrupted_out, const std::string& error) {
+    if (interrupted_out != nullptr && interrupted) *interrupted_out = 1;
+    if (!error.empty() && failed++ == 0) {
+      first_error = n_chains == 1 ? error
+                                  : "chain " + std::to_string(chain_id + c) +
+                                        ": " + error;
+    }
+  }
+};
+
+// Shared C-API progress callback adapter across NUTS and WALNUTS.
+template <typename ProgressFn>
+inline ChainProgressObserver make_chain_progress_observer(
+    ProgressFn progress_fn, void* user, int chain_id, int64_t warmup,
+    int64_t sample_offset, int64_t samples, int refresh) {
+  if (progress_fn == nullptr || refresh <= 0) return {};
+  return [=](int chain, int64_t i, bool is_warmup, int64_t ndiv, int64_t ntd) {
+    const int64_t completed =
+        is_warmup ? i + 1 : warmup + sample_offset + i + 1;
+    progress_fn(chain_id + chain, completed, warmup + sample_offset + samples,
+                is_warmup ? 1 : 0, ndiv, ntd, user);
+  };
 }
 
 // Runs `n_chains` independent chains indexed 0..n_chains-1 using up to
