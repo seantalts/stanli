@@ -66,7 +66,6 @@ enum TypeFlags : uint8_t {
 
 inline constexpr int32_t kDyn = -1;
 inline constexpr int64_t kDynBufDoubles = 8;
-inline constexpr uint32_t kMaxDynRank = 12;
 
 // Strong handle identifying a growable 64B-aligned home buffer slot owned by
 // DynStoragePool. id == 0 strictly denotes unowned / empty.
@@ -441,38 +440,9 @@ static_assert(std::is_trivially_copyable_v<Op>,
 // Whether operand k of an AdjAccum in `mode`, with the op's aux and law, is
 // a cell that it adds to: a rule's inactive operands have none.
 inline bool adj_writes(AdjMode mode, uint32_t aux, uint8_t law, int k) {
-  switch (mode) {
-    case AdjMode::BinaryRule:
-      return k < 2 && ((aux >> (16 + k)) & 1u);
-    case AdjMode::TernaryRule:
-      return k < 3 && ((aux >> (16 + k)) & 1u);
-    case AdjMode::DotRule:
-      return k < 2 && ((law >> k) & 1u);
-    case AdjMode::Whole:
-    case AdjMode::Assign:
-    case AdjMode::Index:
-    case AdjMode::Slice:
-    case AdjMode::Scatter:
-    case AdjMode::GatherFrom:
-    case AdjMode::InsertPull:
-    case AdjMode::Lp:
-    case AdjMode::SelectRoute:
-    case AdjMode::UnaryRule:
-    case AdjMode::ReduceRule:
-    case AdjMode::DynFillPull:
-    case AdjMode::DynViewPull:
-    case AdjMode::DynLoadPull:
-    case AdjMode::DynStorePull:
-    case AdjMode::DynSkipIdx:
-    case AdjMode::DynGatherPull:
-    case AdjMode::DynScatterAddPull:
-    case AdjMode::DynZeroSlot:
-    case AdjMode::Count_:
-      return k == 0;
-    case AdjMode::DynScatterAssignPull:
-      return k < 2 && ((law >> k) & 1u);
-  }
-  return k == 0;
+  return k >= 0 && k < 8 &&
+         ((adj_writes_mask(mode, aux, law) >> static_cast<uint8_t>(k)) & 1u) !=
+             0;
 }
 inline bool adj_writes(const Op& op, int k) {
   return adj_writes((AdjMode)op.sub, op.aux, op.law, k);

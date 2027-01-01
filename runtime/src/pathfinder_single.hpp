@@ -30,6 +30,7 @@
 #include <cstdio>
 #include <functional>
 #include <limits>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -57,18 +58,89 @@ struct PathfinderHooks {
       on_draw;
 };
 
-// Shared Zhang-Stephens empirical-Bayes generalized Pareto tail fit for PSIS.
-// Handles small tail sizes (N = 5..9) where floor(N/4 + 0.5) - 1 == 0 without
-// requiring x_q1 > x[0]; returns false when the tail is degenerate.
-inline bool fit_generalized_pareto_tail(const std::vector<double>& x,
-                                        double sum_x, double* k_out,
-                                        double* sigma_out) {
-  const size_t M_tail = x.size();
-  if (M_tail < 5 || !(sum_x > 0.0) || !(x.back() > 0.0)) return false;
-  const double N = static_cast<double>(M_tail);
+enum class ParetoFitStatus {
+  Ok,              // Fitted k and sigma cleanly.
+  TooFewSamples,   // n == 0, tail_len < 5, or tail_len >= n.
+  NonFiniteInput,  // NaN in input or non-finite max_lr.
+  NonFiniteTail,   // Non-finite cutoff or excess.
+  ConstantTail,    // tail_max - tail_min <= 10 * DBL_MIN.
+  DegenerateTail,  // Non-positive first quartile / sum, or degenerate fit.
+};
+
+struct ParetoFit {
+  ParetoFitStatus status = ParetoFitStatus::TooFewSamples;
+  double k = std::numeric_limits<double>::quiet_NaN();
+  double sigma = std::numeric_limits<double>::quiet_NaN();
+  double max_lr = std::numeric_limits<double>::quiet_NaN();
+  double exp_cutoff = std::numeric_limits<double>::quiet_NaN();
+  double eps_diff = std::numeric_limits<double>::quiet_NaN();
+  bool cutoff_finite = true;
+  std::vector<size_t> tail_idx;  // top (tail_len + 1) indices, ascending llr
+};
+
+inline bool validate_pareto_log_ratios(const std::vector<double>& log_ratios,
+                                       ParetoFit& fit, size_t& tail_len_out) {
+  tail_len_out = 0;
+  const size_t n = log_ratios.size();
+  if (n == 0) return false;
+  double max_lr = -std::numeric_limits<double>::infinity();
+  for (double v : log_ratios) {
+    if (std::isnan(v)) {
+      fit.status = ParetoFitStatus::NonFiniteInput;
+      return false;
+    }
+    if (v > max_lr) max_lr = v;
+  }
+  if (!std::isfinite(max_lr)) {
+    fit.status = ParetoFitStatus::NonFiniteInput;
+    return false;
+  }
+  fit.max_lr = max_lr;
+  const double S = static_cast<double>(n);
+  size_t tail_len = static_cast<size_t>(std::min(0.2 * S, 3.0 * std::sqrt(S)));
+  if (tail_len >= n) tail_len = 0;
+  tail_len_out = tail_len;
+  return true;
+}
+
+inline void fit_pareto_tail_values(ParetoFit& fit, double cutoff,
+                                   const double* tail, size_t tail_len) {
+  const double tail_min = tail[0];
+  const double tail_max = tail[tail_len - 1];
+  fit.eps_diff = tail_max - tail_min;
+  fit.cutoff_finite = std::isfinite(cutoff);
+  if (fit.eps_diff <= std::numeric_limits<double>::min() * 10.0) {
+    fit.status = ParetoFitStatus::ConstantTail;
+    return;
+  }
+  if (!fit.cutoff_finite) {
+    fit.status = ParetoFitStatus::NonFiniteTail;
+    return;
+  }
+
+  // Match stan::services::pathfinder::psis_weights / psis_smooth_tail:
+  // fit generalized Pareto to weight excesses exp(l_i - m) - exp(cutoff - m).
+  const double exp_cutoff = std::exp(cutoff);
+  fit.exp_cutoff = exp_cutoff;
+  std::vector<double> x(tail_len);
+  double sum_x = 0.0;
+  for (size_t i = 0; i < tail_len; ++i) {
+    x[i] = std::exp(tail[i]) - exp_cutoff;
+    if (!std::isfinite(x[i])) {
+      fit.status = ParetoFitStatus::NonFiniteTail;
+      return;
+    }
+    sum_x += x[i];
+  }
+
+  const double N = static_cast<double>(tail_len);
   const size_t q1_idx = static_cast<size_t>(std::floor(N / 4.0 + 0.5)) - 1;
   const double x_1st_qt = x[q1_idx];
-  if (!(x_1st_qt > 0.0)) return false;
+  if (!(sum_x > 0.0) || !(x.back() > 0.0) || !(x_1st_qt > 0.0)) {
+    fit.status = ParetoFitStatus::DegenerateTail;
+    return;
+  }
+
   const double mean_x = sum_x / N;
   const double flat_profile = N * (-std::log(mean_x) - 1.0);
   const size_t grid = 30 + static_cast<size_t>(std::floor(std::sqrt(N)));
@@ -94,27 +166,109 @@ inline bool fit_generalized_pareto_tail(const std::vector<double>& x,
         !(kj != 0.0) ? flat_profile : N * (std::log(-tj / kj) - kj - 1.0);
   }
   const double top = *std::max_element(l_theta.begin(), l_theta.end());
-  if (!std::isfinite(top)) return false;
+  if (!std::isfinite(top)) {
+    fit.status = ParetoFitStatus::DegenerateTail;
+    return;
+  }
   double norm = 0.0, theta_hat = 0.0;
   for (size_t j = 0; j < grid; ++j) norm += std::exp(l_theta[j] - top);
-  if (!(norm > 0.0) || !std::isfinite(norm)) return false;
+  if (!(norm > 0.0) || !std::isfinite(norm)) {
+    fit.status = ParetoFitStatus::DegenerateTail;
+    return;
+  }
   for (size_t j = 0; j < grid; ++j)
     theta_hat += theta[j] * std::exp(l_theta[j] - top) / norm;
   if (!std::isfinite(theta_hat) || theta_hat * x.back() >= 1.0 ||
-      theta_hat == 0.0)
-    return false;
+      theta_hat == 0.0) {
+    fit.status = ParetoFitStatus::DegenerateTail;
+    return;
+  }
   double sum_log = 0.0;
   for (double v : x) sum_log += std::log1p(-theta_hat * v);
   const double k_raw = sum_log / N;
   const double sigma = -k_raw / theta_hat;
-  if (!std::isfinite(sigma)) return false;
+  if (!std::isfinite(sigma)) {
+    fit.status = ParetoFitStatus::DegenerateTail;
+    return;
+  }
   const double prior_weight = 10.0;
-  if (k_out)
-    *k_out = k_raw * N / (N + prior_weight) +
-             prior_weight * 0.5 / (N + prior_weight);
-  if (sigma_out) *sigma_out = sigma;
-  return true;
+  fit.k =
+      k_raw * N / (N + prior_weight) + prior_weight * 0.5 / (N + prior_weight);
+  fit.sigma = sigma;
+  fit.status = ParetoFitStatus::Ok;
 }
+
+// Shared Zhang-Stephens empirical-Bayes generalized Pareto tail fit for PSIS.
+// Uses x_1st_qt > 0.0 (rather than x_1st_qt > x[0]) so small tails where
+// q1_idx = floor(N/4 + 0.5) - 1 (0, 1, 1, 1, 1, 2 for N = 5..10) can still fit
+// when positive, while rejecting constant or zero-quartile tails consistently.
+// When llr_out is non-null, it is populated with log_ratios[i] - max_lr
+// whenever the input passes NaN/finite validation; llr_out == &log_ratios is
+// safe (shifting happens only after scanning completes).
+inline ParetoFit fit_pareto_tail(const std::vector<double>& log_ratios,
+                                 std::vector<double>* llr_out = nullptr) {
+  ParetoFit fit;
+  size_t tail_len = 0;
+  if (!validate_pareto_log_ratios(log_ratios, fit, tail_len)) {
+    if (llr_out) llr_out->clear();
+    return fit;
+  }
+  const size_t n = log_ratios.size();
+  const double max_lr = fit.max_lr;
+  if (llr_out) {
+    if (llr_out != &log_ratios) llr_out->resize(n);
+    for (size_t i = 0; i < n; ++i) (*llr_out)[i] = log_ratios[i] - max_lr;
+  }
+  if (tail_len < 5) return fit;
+
+  const auto llr_at = [&](size_t i) {
+    return llr_out ? (*llr_out)[i] : (log_ratios[i] - max_lr);
+  };
+  const size_t top_size = tail_len + 1;
+  std::vector<size_t> idx(n);
+  std::iota(idx.begin(), idx.end(), 0);
+  std::partial_sort(idx.begin(), idx.begin() + static_cast<ptrdiff_t>(top_size),
+                    idx.end(), [&](size_t a, size_t b) {
+                      const double la = llr_at(a);
+                      const double lb = llr_at(b);
+                      return la > lb || (la == lb && a < b);
+                    });
+  // Sort the top (tail_len + 1) indices ascending by llr to match psis.hpp.
+  idx.resize(top_size);
+  std::reverse(idx.begin(), idx.end());
+
+  const double cutoff = llr_at(idx[0]);
+  std::vector<double> tail(tail_len);
+  for (size_t i = 0; i < tail_len; ++i) tail[i] = llr_at(idx[i + 1]);
+  fit.tail_idx = std::move(idx);
+  fit_pareto_tail_values(fit, cutoff, tail.data(), tail_len);
+  return fit;
+}
+
+// Diagnostic-only entry point that sorts the owned log_ratios vector in place,
+// avoiding the index buffer allocation when callers do not smooth weights.
+inline ParetoFit fit_pareto_tail_inplace(std::vector<double>&& log_ratios) {
+  ParetoFit fit;
+  size_t tail_len = 0;
+  if (!validate_pareto_log_ratios(log_ratios, fit, tail_len)) return fit;
+  if (tail_len < 5) return fit;
+
+  const size_t n = log_ratios.size();
+  const size_t start = n - tail_len;
+  const auto cut_it = log_ratios.begin() + static_cast<ptrdiff_t>(start - 1);
+  std::nth_element(log_ratios.begin(), cut_it, log_ratios.end());
+  std::sort(cut_it + 1, log_ratios.end());
+
+  const double max_lr = fit.max_lr;
+  const double cutoff = *cut_it - max_lr;
+  for (size_t i = start; i < n; ++i) log_ratios[i] -= max_lr;
+  fit_pareto_tail_values(fit, cutoff, log_ratios.data() + start, tail_len);
+  return fit;
+}
+
+bool compute_psis_weights(const std::vector<double>& log_ratios,
+                          stan::callbacks::logger& logger,
+                          std::vector<double>& weights_out, double& khat_out);
 
 namespace pathfinder_impl {
 

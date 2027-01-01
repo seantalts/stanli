@@ -2,6 +2,8 @@
 // Kept apart from jit_lower.cpp because they include Stan Math through
 // stanlir_semantics.hpp. None of them throws: an exception is stored in the
 // frame and the helper returns 1.
+#include <stanli/stanlir_udf.hpp>
+#include <veclift/exec.hpp>
 #include "jit_veclift.hpp"
 // A build without the JIT (jit_veclift.hpp: STANLI_CPPJIT_FRONTEND) compiles
 // this file to nothing.
@@ -253,10 +255,48 @@ int32_t h_copy_parallel(IrFrame* f, const CopyParallelSlot* s) noexcept {
   }
 }
 
+namespace {
+bool is_udf_charge_op(OpKind k) noexcept {
+  return k == OpKind::TapePushF64 || k == OpKind::TapePushBit ||
+         k == OpKind::DynAlloc || k == OpKind::DynStore ||
+         k == OpKind::DynMaterialize || k == OpKind::DynView ||
+         k == OpKind::DynGather || k == OpKind::DynScatterAdd ||
+         k == OpKind::DynScatterAssign || k == OpKind::CallKernel;
+}
+
+const void* resolve_jit_udf(const void* ctx, uint32_t fn_idx) noexcept {
+  const auto* code = static_cast<const Code*>(ctx);
+  if (!code || fn_idx >= code->udf_slot.size()) return nullptr;
+  const uint32_t slot = code->udf_slot[fn_idx];
+  if (slot == kNone || slot >= code->udf_has.size() || !code->udf_has[slot])
+    return nullptr;
+  const ExecMem* em = code->current();
+  if (!em || slot >= em->udf_fn.size()) return nullptr;
+  return em->udf_fn[slot];
+}
+
+int32_t call_jit_udf(const void* fn_ptr, IrFrame* child_frame) noexcept {
+  const auto fn = reinterpret_cast<EntryFn>(const_cast<void*>(fn_ptr));
+  return veclift::call_entry(fn, child_frame, nullptr);
+}
+}  // namespace
+
 int32_t h_dyn_op(IrFrame* f, uint32_t fn_idx, uint32_t op_id) noexcept {
   const Module& m = *static_cast<const Module*>(f->module);
-  return interpret_op(m, fn_idx, *f, OpId{op_id});
+  const int32_t rc = interpret_op(m, fn_idx, *f, OpId{op_id});
+  if (rc == 0 && f->udf_ctx && is_udf_charge_op(m.op(OpId{op_id}).kind))
+    return udf_poll_active(*f);
+  return rc;
 }
+
+int32_t h_call_udf_jit(IrFrame* f, uint32_t fn_idx, uint32_t op_id,
+                       const void* code_ptr) noexcept {
+  const Module& m = *static_cast<const Module*>(f->module);
+  return exec_call_udf_native(m, fn_idx, *f, OpId{op_id}, code_ptr,
+                              &resolve_jit_udf, &call_jit_udf);
+}
+
+int32_t h_udf_poll(IrFrame* f) noexcept { return f ? udf_poll_active(*f) : 0; }
 
 int32_t h_dyn_assign(IrFrame* f, const DynAssignSlot* s) noexcept {
   const Module& m = *static_cast<const Module*>(f->module);
@@ -556,7 +596,9 @@ int32_t kernel_fold(IrFrame* f, const KernelSlot* s) noexcept {
 }  // namespace
 
 int32_t h_kernel(IrFrame* f, const KernelSlot* s) noexcept {
-  return s->n_fold > 0 ? kernel_fold(f, s) : kernel_call(f, s);
+  const int32_t rc = s->n_fold > 0 ? kernel_fold(f, s) : kernel_call(f, s);
+  if (rc == 0 && f->udf_ctx) return udf_poll_active(*f);
+  return rc;
 }
 
 int32_t h_density_bwd_fold(IrFrame* f, const DensityBwdSlot* s) noexcept {
@@ -640,7 +682,7 @@ int32_t h_adj_bin_fold(IrFrame* f, const AdjRuleSlot* r) noexcept {
 int32_t h_tape_grow(IrFrame* f, int32_t which, int64_t need) noexcept {
   try {
     f->tape.grow(which, need);
-    return 0;
+    return f->udf_ctx ? udf_poll_active(*f) : 0;
   } catch (...) {
     return store_exception(f);
   }
@@ -706,6 +748,7 @@ double* h_block_bank(IrFrame* f, int64_t bytes) noexcept {
         (reinterpret_cast<uintptr_t>(cache->block_bank_raw.get()) + 63) &
         ~uintptr_t{63});
     cache->block_bank_cap = bytes;
+    if (f->udf_ctx && udf_poll_active(*f) != 0) return nullptr;
     poison_block_bank(cache->block_bank, bytes);
     return cache->block_bank;
   } catch (...) {

@@ -582,14 +582,18 @@ uint32_t call_udf_target_fn(const Module& m, const Op& op) {
   return kNone;
 }
 
-uint16_t callee_effects_rec(const Module& m, uint32_t fn_id,
-                            std::vector<uint8_t>& seen_fn,
-                            std::vector<uint8_t>& seen_reg) {
-  if (fn_id >= m.functions.size() || seen_fn[fn_id]) return kEffNone;
+void inspect_udf_rec(const Module& m, uint32_t fn_id, bool check_callable,
+                     std::vector<uint8_t>& seen_fn,
+                     std::vector<uint8_t>& seen_reg, UdfGraphSummary& summary) {
+  if (fn_id >= m.functions.size()) {
+    summary.has_out_of_range_callee = true;
+    return;
+  }
+  if (seen_fn[fn_id]) return;
   seen_fn[fn_id] = 1;
-  uint16_t eff = kEffNone;
   const Function& f = m.functions[fn_id];
-  if (!f.body.valid() || f.body.v >= m.regions.size()) return eff;
+  if (check_callable && !f.callable_udf) summary.has_non_callable_udf = true;
+  if (!f.body.valid() || f.body.v >= m.regions.size()) return;
   std::vector<RegionId> stack{f.body};
   while (!stack.empty()) {
     const RegionId r = stack.back();
@@ -599,26 +603,48 @@ uint16_t callee_effects_rec(const Module& m, uint32_t fn_id,
     for (OpId oi : m.regions[r.v].ops) {
       if (!oi.valid() || oi.v >= m.num_ops()) continue;
       const Op op = m.op(oi);
-      eff |= static_op_effects(op);
-      const uint32_t target = call_udf_target_fn(m, op);
-      if (target != kNone)
-        eff |= callee_effects_rec(m, target, seen_fn, seen_reg);
+      summary.effects |= static_op_effects(op);
+      if (op.kind == OpKind::CallUdf) {
+        const bool is_fwd =
+            op.sub == static_cast<uint16_t>(CallUdfMode::Forward);
+        const bool is_bwd =
+            op.sub == static_cast<uint16_t>(CallUdfMode::Backward);
+        if (!is_fwd) summary.has_non_forward_call = true;
+        if ((op.law & kCallUdfLp) != 0) summary.has_lp_call = true;
+        if ((is_fwd || is_bwd) && op.aux >= m.functions.size()) {
+          summary.has_out_of_range_callee = true;
+        } else {
+          const uint32_t target = call_udf_target_fn(m, op);
+          if (target != kNone)
+            inspect_udf_rec(m, target, is_fwd, seen_fn, seen_reg, summary);
+        }
+      }
       for (int k = 0; k < op.n_regions; ++k) {
         const RegionId child = op.region_id(k);
         if (child.valid() && child.v < m.regions.size()) stack.push_back(child);
       }
     }
   }
-  return eff;
 }
 
 }  // namespace
 
-uint16_t callee_effects(const Module& m, uint32_t fn_id) {
-  if (fn_id >= m.functions.size()) return kEffNone;
+UdfGraphSummary inspect_udf_graph(const Module& m, uint32_t root_fn) {
+  UdfGraphSummary summary;
+  if (root_fn >= m.functions.size()) {
+    summary.has_out_of_range_callee = true;
+    return summary;
+  }
   std::vector<uint8_t> seen_fn(m.functions.size(), 0);
   std::vector<uint8_t> seen_reg(m.regions.size(), 0);
-  return callee_effects_rec(m, fn_id, seen_fn, seen_reg);
+  inspect_udf_rec(m, root_fn, /*check_callable=*/true, seen_fn, seen_reg,
+                  summary);
+  return summary;
+}
+
+uint16_t callee_effects(const Module& m, uint32_t fn_id) {
+  if (fn_id >= m.functions.size()) return kEffNone;
+  return inspect_udf_graph(m, fn_id).effects;
 }
 
 uint16_t op_effects(const Module& m, OpId oi) {
@@ -628,6 +654,72 @@ uint16_t op_effects(const Module& m, OpId oi) {
   const uint32_t target = call_udf_target_fn(m, op);
   if (target != kNone) eff |= callee_effects(m, target);
   return eff;
+}
+
+bool check_block_body_legality(const Module& m, RegionId r,
+                               const BlockBodyLegalityOpts& opts,
+                               BlockBodyViolation* out) {
+  auto fail = [&](RegionId cur, OpId oi, const char* reason) {
+    if (out) *out = BlockBodyViolation{cur, oi, reason};
+    return false;
+  };
+  if (!r.valid() || r.v >= m.regions.size())
+    return fail(r, {}, "kForBlock For body region out of range");
+  std::vector<RegionId> stack{r};
+  while (!stack.empty()) {
+    const RegionId cur = stack.back();
+    stack.pop_back();
+    if (!cur.valid() || cur.v >= m.regions.size()) continue;
+    for (OpId oi : m.regions[cur.v].ops) {
+      const Op op = m.op(oi);
+      if (op.kind == OpKind::For || op.kind == OpKind::While)
+        return fail(cur, oi, "kForBlock For body cannot contain nested loop");
+      if (op.kind == OpKind::Print || op.kind == OpKind::Rng ||
+          op.kind == OpKind::FatalError)
+        return fail(
+            cur, oi,
+            "kForBlock For body cannot contain Print, Rng, or FatalError");
+      if (opts.forbid_tape_and_save &&
+          (is_tape_op(op.kind) ||
+           (op.kind == OpKind::If && (op.law & kIfPushBit) != 0) ||
+           (op.kind == OpKind::Insert && (op.law & kInsertSaveOld) != 0)))
+        return fail(cur, oi,
+                    "kForBlock For body cannot contain tape or save ops");
+      if (op.kind == OpKind::CallKernel) {
+        if (opts.forbid_non_forward_kernel &&
+            op.sub != static_cast<uint16_t>(KernelCall::Forward))
+          return fail(cur, oi,
+                      "kForBlock For body cannot contain non-forward "
+                      "CallKernel");
+        if (op.aux < m.sites.size() &&
+            (m.sites[op.aux].stateful || m.sites[op.aux].make_state != nullptr))
+          return fail(cur, oi,
+                      "kForBlock For body cannot contain stateful CallKernel");
+      }
+      if (opts.check_adj_zero_scalar && op.kind == OpKind::AdjZero) {
+        const bool bad_target =
+            (op.law & kAdjZeroPrefix) != 0 ||
+            (op.n_in >= 1 && (m.types[m.in(op, 0).v].is_dyn() ||
+                              m.types[m.in(op, 0).v].size() != 1));
+        if (bad_target)
+          return fail(cur, oi,
+                      "kForBlock For body AdjZero must target scalar cell "
+                      "only");
+      }
+      for (int k = 0; k < op.n_out; ++k) {
+        const Type& ot = m.types[m.out(op, k).v];
+        if (ot.is_dyn() || ot.size() != 1)
+          return fail(cur, oi,
+                      "kForBlock For body ops must produce scalar outputs "
+                      "only");
+      }
+      for (int k = 0; k < op.n_regions; ++k) {
+        const RegionId child = op.region_id(k);
+        if (child.valid() && child.v < m.regions.size()) stack.push_back(child);
+      }
+    }
+  }
+  return true;
 }
 
 }  // namespace ir

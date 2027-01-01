@@ -668,12 +668,7 @@ void erase_op_val(Module& m, OpId oi, bool is_out, int k) {
 // Removes `slot` from a For loop's carried operands, results, and body args
 // (and optionally its body Yield operand).
 void erase_loop_slot(Module& m, OpId li, int slot, bool erase_yield = true) {
-  if (erase_yield)
-    erase_op_val(m, m.region(m.op(li).region_id(0)).ops.back(), false, slot);
-  erase_op_val(m, li, false, 2 + slot);
-  erase_op_val(m, li, true, slot);
-  vector<ValueId>& args = m.region(m.op(li).region_id(0)).args;
-  args.erase(args.begin() + 1 + slot);
+  erase_for_carry(m, li, slot, erase_yield);
 }
 
 // Keeps the error of an index outside [0, n): an unread, checked Extract of a

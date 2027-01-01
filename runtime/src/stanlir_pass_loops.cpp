@@ -4253,20 +4253,11 @@ int mark_block_loops(Module& m, uint32_t fn_idx) {
   walk_region(m, m.functions[fn_idx].body, [&](OpId li, RegionId) {
     const Op loop = m.op(li);
     if (loop.kind != OpKind::For) return;
-    bool ok =
-        !(loop.law & kForReverse) && loop.n_out == 0 && loop.n_regions == 1 &&
-        m.region(loop, 0).args.size() == 1 &&
-        (!op_tree_has_dyn(m, loop, reg_dyn) || for_only_1d_dyn_loads(m, loop));
-    if (ok) {
-      walk_region(m, loop.region_id(0), [&](OpId oi, RegionId) {
-        const Op op = m.op(oi);
-        if (is_loop(op.kind) || op.kind == OpKind::Print ||
-            op.kind == OpKind::Rng || op.kind == OpKind::FatalError ||
-            (op.kind == OpKind::CallKernel && stateful_kernel(m, op)))
-          ok = false;
-        for (int k = 0; k < op.n_out; ++k) ok = ok && len(m, m.out(op, k)) == 1;
-      });
-    }
+    const bool ok = !(loop.law & kForReverse) && loop.n_out == 0 &&
+                    loop.n_regions == 1 && m.region(loop, 0).args.size() == 1 &&
+                    (!op_tree_has_dyn(m, loop, reg_dyn) ||
+                     for_only_1d_dyn_loads(m, loop)) &&
+                    check_block_body_legality(m, loop.region_id(0));
     if (!ok) {
       if (loop.law & kForBlock)
         m.set_op_law(li, (uint8_t)(loop.law & ~kForBlock));
@@ -5064,15 +5055,30 @@ constexpr int kUnswitchMaxRounds = 16;
 // Enforces unswitch_max_depth, unswitch_max_loop_ops, byte budgets, and a
 // minimum savings gate per candidate condition.
 // Returns the number of loops unswitched.
-int64_t unswitch_count_region_ops(const Module& m, RegionId r) {
-  int64_t n = 0;
+// Exact op-count probe with recursive early stop (counts Const/Yield ops too)
+// so pathological loops cannot trigger unbounded analysis work.
+bool unswitch_count_region_ops_capped(const Module& m, RegionId r, int64_t cap,
+                                      int64_t* count) {
   for (OpId oi : m.region(r).ops) {
-    ++n;
+    if (++(*count) > cap) return false;
     const Op op = m.op(oi);
-    for (int k = 0; k < op.n_regions; ++k)
-      n += unswitch_count_region_ops(m, op.region_id(k));
+    for (int k = 0; k < op.n_regions; ++k) {
+      if (!unswitch_count_region_ops_capped(m, op.region_id(k), cap, count))
+        return false;
+    }
   }
-  return n;
+  return true;
+}
+
+void unswitch_count_body_stats(const Module& m, RegionId r,
+                               int64_t* nonconst_ops, int64_t* total_bytes) {
+  for (OpId oi : m.region(r).ops) {
+    const Op op = m.op(oi);
+    if (op.kind != OpKind::Const && op.kind != OpKind::Yield) ++(*nonconst_ops);
+    *total_bytes += estimated_op_bytes(m, op);
+    for (int k = 0; k < op.n_regions; ++k)
+      unswitch_count_body_stats(m, op.region_id(k), nonconst_ops, total_bytes);
+  }
 }
 
 bool unswitch_region_nontrivial(const Module& m, RegionId r) {
@@ -5083,198 +5089,551 @@ bool unswitch_region_nontrivial(const Module& m, RegionId r) {
   return false;
 }
 
-bool unswitch_cond_is_profitable(const Module& m, RegionId body, ValueId cond,
-                                 int64_t body_ops) {
-  const auto& ops = m.region(body).ops;
-  // An invariant If with any non-trivial arm body always benefits from
-  // hoisting the branch out of the loop.
-  for (OpId oi : ops) {
-    const Op x = m.op(oi);
-    if (x.kind == OpKind::If && x.n_regions == 2 && x.n_in >= 1 &&
-        m.in(x, 0) == cond) {
-      if (unswitch_region_nontrivial(m, x.region_id(0)) ||
-          unswitch_region_nontrivial(m, x.region_id(1)))
-        return true;
-    }
-  }
-  // For Select-only conditions, simulate backward liveness in each arm
-  // (arm 0: cond == true, arm 1: cond == false) over the pure top-level ops
-  // of `body` to estimate how many ops (and heavy ops) become dead.
-  std::unordered_map<uint32_t, size_t> def_idx;
-  def_idx.reserve(ops.size() * 2 + 1);
-  for (size_t i = 0; i < ops.size(); ++i) {
-    const Op x = m.op(ops[i]);
-    for (int k = 0; k < x.n_out; ++k) def_idx[m.out(x, k).v] = i;
-  }
-  int64_t max_saved_ops = 0;
-  for (int arm = 0; arm < 2; ++arm) {
-    std::vector<uint8_t> live(ops.size(), 0);
-    std::vector<size_t> work;
-    auto mark_val = [&](ValueId v) {
-      auto it = def_idx.find(v.v);
-      if (it != def_idx.end() && !live[it->second]) {
-        live[it->second] = 1;
-        work.push_back(it->second);
-      }
-    };
-    auto mark_region_external = [&](auto&& self, RegionId r) -> void {
-      for (OpId oi : m.region(r).ops) {
-        const Op op = m.op(oi);
-        for (int k = 0; k < op.n_in; ++k) mark_val(m.in(op, k));
-        for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
-      }
-    };
-    for (size_t i = 0; i < ops.size(); ++i) {
-      const Op x = m.op(ops[i]);
-      const bool folded_sel =
-          x.kind == OpKind::Select && x.n_in == 3 && m.in(x, 0) == cond;
-      if (folded_sel) continue;
-      // Roots: Yield, side-effecting/throwing ops, and ops with nested regions
-      // (their bodies may capture values defined at top level).
-      if (x.kind == OpKind::Yield || (x.flags & (kEffect | kMayThrow)) ||
-          x.n_regions > 0) {
-        if (!live[i]) {
-          live[i] = 1;
-          work.push_back(i);
-        }
-      }
-    }
-    while (!work.empty()) {
-      const size_t i = work.back();
-      work.pop_back();
-      const Op x = m.op(ops[i]);
-      if (x.kind == OpKind::Select && x.n_in == 3 && m.in(x, 0) == cond) {
-        mark_val(m.in(x, arm == 0 ? 1 : 2));
-        continue;
-      }
-      for (int k = 0; k < x.n_in; ++k) mark_val(m.in(x, k));
-      for (int k = 0; k < x.n_regions; ++k)
-        mark_region_external(mark_region_external, x.region_id(k));
-    }
-    // Folded Selects are only pushed onto `work` when a live op reads their
-    // result, and then only their taken arm operand is kept live. Count all
-    // folded Selects plus all dead non-Const ops.
-    int64_t saved_ops = 0;
-    int64_t saved_heavy = 0;
-    for (size_t i = 0; i < ops.size(); ++i) {
-      const Op x = m.op(ops[i]);
-      const bool folded_sel =
-          x.kind == OpKind::Select && x.n_in == 3 && m.in(x, 0) == cond;
-      if (folded_sel) {
-        ++saved_ops;
-        continue;
-      }
-      if (!live[i]) {
-        if (x.kind == OpKind::Const) continue;
-        ++saved_ops;
-        if (lp_is_heavy_op(x) || x.kind == OpKind::CallKernel) ++saved_heavy;
-      }
-    }
-    if (saved_heavy >= 1) return true;
-    if (saved_ops > max_saved_ops) max_saved_ops = saved_ops;
-  }
-  if (max_saved_ops >= kLoopCost.unswitch_min_saved_ops) return true;
-  if (body_ops > 0 &&
-      max_saved_ops * 100 >= body_ops * kLoopCost.unswitch_min_saved_pct)
+// Mirrors dce_root() plus stateful forward kernels so unswitching only credits
+// elimination of ops that DCE will truly drop (untaken If-arm effects vanish
+// because the arm is not cloned; Select-producer effects always stay live).
+bool unswitch_is_root(const Module& m, const Op& op) {
+  if (op_is_pinned(op)) return true;
+  if (op.kind == OpKind::Insert && (op.law & kInsertSaveOld)) return true;
+  if ((op.kind == OpKind::For || op.kind == OpKind::While) &&
+      (op.law & kLoopPushTrip))
     return true;
-  return false;
+  if (op.kind == OpKind::If && (op.law & kIfPushBit)) return true;
+  if (op.kind == OpKind::CallKernel) {
+    if (static_cast<KernelCall>(op.sub) != KernelCall::Forward) return true;
+    if (op.aux < m.sites.size() && m.sites[op.aux].stateful) return true;
+  }
+  return op_is_effect_or_throw(op.kind);
 }
 
-void unswitch_bump_cloned_depths(const Module& m, OpId orig, OpId copy,
-                                 int new_depth,
-                                 std::unordered_map<uint32_t, int>* depths,
-                                 bool is_root = true) {
-  const Op oop = m.op(orig), cop = m.op(copy);
-  if (is_root && oop.kind == OpKind::For) {
-    int& d = (*depths)[copy.v];
-    if (new_depth > d) d = new_depth;
-  }
-  if (oop.n_regions != cop.n_regions) return;
-  for (int k = 0; k < oop.n_regions; ++k) {
-    const auto& oops = m.region(oop.region_id(k)).ops;
-    const auto& cops = m.region(cop.region_id(k)).ops;
-    if (oops.size() != cops.size()) continue;
-    for (size_t i = 0; i < oops.size(); ++i) {
-      const Op xo = m.op(oops[i]), xc = m.op(cops[i]);
-      if (xo.kind == OpKind::For && xc.kind == OpKind::For) {
-        const auto it = depths->find(oops[i].v);
-        if (it != depths->end()) {
-          int& cd = (*depths)[cops[i].v];
-          if (it->second > cd) cd = it->second;
+bool unswitch_can_fold_if(const Module& m, const Op& op, ValueId cond, int arm,
+                          Op* out_yield) {
+  if (op.kind != OpKind::If || op.n_regions != 2 || op.n_in < 1 ||
+      (op.law & kIfPushBit) || m.in(op, 0) != cond)
+    return false;
+  const Region& live_r = m.region(op.region_id(arm == 0 ? 0 : 1));
+  if (live_r.ops.empty()) return false;
+  const Op y = m.op(live_r.ops.back());
+  if (y.kind != OpKind::Yield || y.n_in != op.n_out) return false;
+  if (out_yield) *out_yield = y;
+  return true;
+}
+
+struct UnswitchDepth {
+  int general = 0;
+  int peel = 0;
+  int family_id = -1;
+};
+
+struct UnswitchArmCost {
+  int64_t surv_ops = 0;
+  int64_t surv_bytes = 0;
+  int64_t surv_heavy = 0;
+  int64_t raw_cloned_ops = 0;
+  bool folds_nontrivial_if = false;
+  bool folds_select = false;
+  bool has_other_split = false;
+};
+
+struct UnswitchCost {
+  UnswitchArmCost arm[2];
+  int64_t body_nonconst_ops = 0;
+  int64_t body_bytes = 0;
+  int64_t net_growth_ops = 0;
+  int64_t net_growth_bytes = 0;
+  int64_t est_cloned_ops = 0;
+  int64_t max_saved_ops = 0;
+  int64_t max_saved_bytes = 0;
+  int64_t max_saved_heavy = 0;
+  bool folds_nontrivial_if = false;
+  bool folds_select = false;
+  bool is_trivial_peel = false;
+};
+
+// Reverse-SSA liveness & surviving-size estimator for specializing `r` with
+// `cond == (arm == 0)`. Skips dead If arms (when folding is guaranteed) and
+// counts folded Select ops only when `fold_select` is true (keeping Select
+// producer effects live).
+bool estimate_unswitch_region(const Module& m, RegionId r, ValueId cond,
+                              int arm, bool fold_select, bool skip_last_yield,
+                              bool force_all_yields,
+                              const DenseBitSet& all_fn_defs,
+                              const DenseBitSet& inside_defs,
+                              const DenseBitSet& consts, DenseBitSet* live_vals,
+                              UnswitchArmCost* out) {
+  const auto& ops = m.region(r).ops;
+  const size_t end = (skip_last_yield && !ops.empty() &&
+                      m.op(ops.back()).kind == OpKind::Yield)
+                         ? ops.size() - 1
+                         : ops.size();
+  bool any_live = false;
+  for (size_t idx = end; idx-- > 0;) {
+    const Op op = m.op(ops[idx]);
+    // 1. Guaranteed foldable If(cond): inline only the live arm.
+    Op y_op{};
+    if (unswitch_can_fold_if(m, op, cond, arm, &y_op)) {
+      if (unswitch_region_nontrivial(m, op.region_id(0)) ||
+          unswitch_region_nontrivial(m, op.region_id(1)))
+        out->folds_nontrivial_if = true;
+      for (int k = 0; k < op.n_out; ++k) {
+        if (live_vals->count(m.out(op, k).v))
+          live_vals->insert(m.in(y_op, k).v);
+      }
+      if (estimate_unswitch_region(m, op.region_id(arm == 0 ? 0 : 1), cond, arm,
+                                   fold_select, /*skip_last_yield=*/true,
+                                   /*force_all_yields=*/false, all_fn_defs,
+                                   inside_defs, consts, live_vals, out)) {
+        any_live = true;
+      }
+      continue;
+    }
+    // 2. Folded Select(cond, a, b) when const_fold guarantees cleanup.
+    if (fold_select && op.kind == OpKind::Select && op.n_in == 3 &&
+        op.n_out == 1 && m.in(op, 0) == cond) {
+      out->folds_select = true;
+      if (live_vals->count(m.out(op, 0).v)) {
+        live_vals->insert(m.in(op, arm == 0 ? 1 : 2).v);
+      }
+      continue;
+    }
+    // 3. Regular op (or retained control op with nested regions).
+    if ((op.kind == OpKind::If && op.n_regions == 2 && !(op.law & kIfPushBit) &&
+         op.n_in >= 1 && m.in(op, 0) != cond) ||
+        (fold_select && op.kind == OpKind::Select && op.n_in == 3 &&
+         op.n_out == 1 && m.in(op, 0) != cond)) {
+      const ValueId oc = m.in(op, 0);
+      if (all_fn_defs.count(oc.v) && !inside_defs.count(oc.v) &&
+          !consts.count(oc.v) && len(m, oc) == 1 && m.type(oc).elem == Elem::I1)
+        out->has_other_split = true;
+    }
+
+    bool out_live = false;
+    for (int k = 0; k < op.n_out; ++k) {
+      if (live_vals->count(m.out(op, k).v)) {
+        out_live = true;
+        break;
+      }
+    }
+    const bool is_yield = op.kind == OpKind::Yield;
+    const bool is_loop = op.kind == OpKind::For || op.kind == OpKind::While;
+    bool nested_live = false;
+    // Conservatively treat retained loop/branch yields and captures as live so
+    // carry/initializer liveness always matches DCE.
+    const bool keep_children_yields = is_loop || op.n_regions > 0;
+    if (op.n_regions > 0) {
+      for (int k = 0; k < op.n_regions; ++k) {
+        if (estimate_unswitch_region(m, op.region_id(k), cond, arm, fold_select,
+                                     /*skip_last_yield=*/false,
+                                     keep_children_yields, all_fn_defs,
+                                     inside_defs, consts, live_vals, out)) {
+          nested_live = true;
         }
       }
-      if (xo.n_regions > 0)
-        unswitch_bump_cloned_depths(m, oops[i], cops[i], new_depth, depths,
-                                    false);
     }
+    // Match clone_op_specialize(): every non-folded op in the live arm is
+    // cloned even if DCE later removes it.
+    ++out->raw_cloned_ops;
+    const bool live = out_live || nested_live || unswitch_is_root(m, op) ||
+                      (is_yield && force_all_yields);
+    if (!live) continue;
+    any_live = true;
+    if (op.kind != OpKind::Const && op.kind != OpKind::Yield) ++out->surv_ops;
+    if (lp_is_heavy_op(op) || op.kind == OpKind::CallKernel) ++out->surv_heavy;
+    out->surv_bytes += estimated_op_bytes(m, op);
+    for (int k = 0; k < op.n_in; ++k) live_vals->insert(m.in(op, k).v);
+  }
+  return any_live;
+}
+
+UnswitchCost estimate_unswitch(const Module& m, const Op& loop, RegionId body,
+                               ValueId cond, bool fold_select,
+                               const DenseBitSet& all_fn_defs,
+                               const DenseBitSet& inside_defs,
+                               const DenseBitSet& consts,
+                               int64_t body_nonconst_ops,
+                               int64_t body_only_bytes) {
+  UnswitchCost cost;
+  cost.body_nonconst_ops = body_nonconst_ops;
+  const int64_t loop_hdr_bytes = estimated_op_bytes(m, loop);
+  cost.body_bytes = body_only_bytes + loop_hdr_bytes;
+  // Synthetic outer If(cond) + 2 Const(I1) + 2 Yields.
+  constexpr int64_t kOuterIfOverheadBytes = 16 + 2 * 4 + 2 * 4;
+  constexpr int64_t kWrapperClonedOps =
+      2 + 2 + 2 + 1;  // 2 loop hdrs + 2 Const + 2 Yield + 1 If
+  int64_t body_heavy = 0;
+  auto count_body_heavy = [&](auto&& self, RegionId r) -> void {
+    for (OpId oi : m.region(r).ops) {
+      const Op op = m.op(oi);
+      if (lp_is_heavy_op(op) || op.kind == OpKind::CallKernel) ++body_heavy;
+      for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
+    }
+  };
+  count_body_heavy(count_body_heavy, body);
+  for (int arm = 0; arm < 2; ++arm) {
+    DenseBitSet live_vals;
+    estimate_unswitch_region(m, body, cond, arm, fold_select,
+                             /*skip_last_yield=*/false,
+                             /*force_all_yields=*/true, all_fn_defs,
+                             inside_defs, consts, &live_vals, &cost.arm[arm]);
+    cost.folds_nontrivial_if |= cost.arm[arm].folds_nontrivial_if;
+    cost.folds_select |= cost.arm[arm].folds_select;
+    const int64_t saved_ops = body_nonconst_ops - cost.arm[arm].surv_ops;
+    const int64_t saved_bytes = body_only_bytes - cost.arm[arm].surv_bytes;
+    const int64_t saved_heavy = body_heavy - cost.arm[arm].surv_heavy;
+    if (saved_ops > cost.max_saved_ops) cost.max_saved_ops = saved_ops;
+    if (saved_bytes > cost.max_saved_bytes) cost.max_saved_bytes = saved_bytes;
+    if (saved_heavy > cost.max_saved_heavy) cost.max_saved_heavy = saved_heavy;
+  }
+  const int64_t replacement_bytes = cost.arm[0].surv_bytes +
+                                    cost.arm[1].surv_bytes +
+                                    2 * loop_hdr_bytes + kOuterIfOverheadBytes;
+  cost.net_growth_ops = std::max<int64_t>(
+      0, cost.arm[0].surv_ops + cost.arm[1].surv_ops - body_nonconst_ops);
+  cost.net_growth_bytes =
+      std::max<int64_t>(0, replacement_bytes - cost.body_bytes);
+  cost.est_cloned_ops = cost.arm[0].raw_cloned_ops +
+                        cost.arm[1].raw_cloned_ops + kWrapperClonedOps;
+  // A peel is terminal only when the tiny arm has no other invariant split, so
+  // repeated peeling stays linear (not multiplicative).
+  const bool peel0 = cost.arm[0].surv_ops <= kLoopCost.unswitch_peel_max_ops &&
+                     !cost.arm[0].has_other_split;
+  const bool peel1 = cost.arm[1].surv_ops <= kLoopCost.unswitch_peel_max_ops &&
+                     !cost.arm[1].has_other_split;
+  cost.is_trivial_peel = cost.folds_nontrivial_if && (peel0 || peel1);
+  return cost;
+}
+
+bool unswitch_cost_eligible(const UnswitchCost& cost,
+                            const UnswitchDepth& cur_depth, int family_copies,
+                            bool fold_select, int64_t byte_budget,
+                            int64_t clone_budget) {
+  if (!cost.folds_nontrivial_if && !(fold_select && cost.folds_select))
+    return false;
+  if (family_copies >= kLoopCost.unswitch_max_total_copies) return false;
+  if (cost.is_trivial_peel) {
+    if (cur_depth.peel >= kLoopCost.unswitch_max_peel_depth) return false;
+  } else {
+    if (cur_depth.general >= kLoopCost.unswitch_max_depth) return false;
+  }
+  if (cost.net_growth_ops > kLoopCost.unswitch_max_growth_ops) return false;
+  const int64_t max_bytes = cost.folds_nontrivial_if
+                                ? kLoopCost.unswitch_max_growth_bytes
+                                : kLoopCost.unswitch_max_select_growth_bytes;
+  if (cost.net_growth_bytes > max_bytes) return false;
+  if (cost.net_growth_bytes > byte_budget) return false;
+  if (cost.est_cloned_ops > clone_budget) return false;
+  if (cost.folds_nontrivial_if) return true;
+  // Select-only unswitching requires both minimum savings and a duplication
+  // ratio guard (preventing bloated clones for tiny saved work).
+  const bool min_saved =
+      cost.max_saved_heavy >= 1 ||
+      cost.max_saved_ops >= kLoopCost.unswitch_min_saved_ops ||
+      (cost.body_nonconst_ops > 0 &&
+       cost.max_saved_ops * 100 >=
+           cost.body_nonconst_ops * kLoopCost.unswitch_min_saved_pct);
+  if (!min_saved) return false;
+  if (cost.net_growth_bytes > 0 &&
+      cost.max_saved_bytes * 100 <
+          cost.net_growth_bytes * kLoopCost.unswitch_select_min_saved_ratio_pct)
+    return false;
+  return true;
+}
+
+int unswitch_rank_class(const UnswitchCost& cost) {
+  if (cost.is_trivial_peel) return 0;
+  if (cost.folds_nontrivial_if) return 1;
+  return 2;
+}
+
+bool unswitch_better_candidate(ValueId ca, const UnswitchCost& a, ValueId cb,
+                               const UnswitchCost& b) {
+  const int ra = unswitch_rank_class(a), rb = unswitch_rank_class(b);
+  if (ra != rb) return ra < rb;
+  if (ra == 0) {
+    if (a.net_growth_bytes != b.net_growth_bytes)
+      return a.net_growth_bytes < b.net_growth_bytes;
+    if (a.max_saved_bytes != b.max_saved_bytes)
+      return a.max_saved_bytes > b.max_saved_bytes;
+    return ca.v < cb.v;
+  }
+  if (ra == 1) {
+    const int64_t na = a.max_saved_bytes - a.net_growth_bytes;
+    const int64_t nb = b.max_saved_bytes - b.net_growth_bytes;
+    if (na != nb) return na > nb;
+    if (a.max_saved_heavy != b.max_saved_heavy)
+      return a.max_saved_heavy > b.max_saved_heavy;
+    return ca.v < cb.v;
+  }
+  if (a.max_saved_heavy != b.max_saved_heavy)
+    return a.max_saved_heavy > b.max_saved_heavy;
+  const int64_t da = std::max<int64_t>(1, a.net_growth_bytes);
+  const int64_t db = std::max<int64_t>(1, b.net_growth_bytes);
+  const __int128 lhs = static_cast<__int128>(a.max_saved_bytes) * db;
+  const __int128 rhs = static_cast<__int128>(b.max_saved_bytes) * da;
+  if (lhs != rhs) return lhs > rhs;
+  return ca.v < cb.v;
+}
+
+void clone_region_specialize(
+    Module& m, RegionId src, RegionId dst, DenseValueMap& vmap, ValueId cond,
+    int arm, bool fold_select, bool skip_last_yield, uint32_t root_loop,
+    const UnswitchDepth& root_depth,
+    std::unordered_map<uint32_t, UnswitchDepth>* depths,
+    std::vector<int>* family_copies,
+    std::unordered_map<uint32_t, int>* cloned_nested_fids, int64_t* cloned_ops);
+
+OpId clone_op_specialize(Module& m, OpId oi, DenseValueMap& vmap, ValueId cond,
+                         int arm, bool fold_select, uint32_t root_loop,
+                         const UnswitchDepth& root_depth,
+                         std::unordered_map<uint32_t, UnswitchDepth>* depths,
+                         std::vector<int>* family_copies,
+                         std::unordered_map<uint32_t, int>* cloned_nested_fids,
+                         int64_t* cloned_ops) {
+  const auto map = [&](ValueId v) { return vmap.get_or(v.v, v); };
+  const Op op = m.op(oi);
+  if (fold_select && op.kind == OpKind::Select && op.n_in == 3 &&
+      op.n_out == 1 && m.in(op, 0) == cond) {
+    vmap[m.out(op, 0).v] = map(m.in(op, arm == 0 ? 1 : 2));
+    return OpId{};
+  }
+  vector<ValueId> ins = ins_of(m, op), outs;
+  for (ValueId& v : ins) v = map(v);
+  for (int k = 0; k < op.n_out; ++k) {
+    const ValueId y = m.out(op, k);
+    const ValueId ny = add_value(m, m.type(y));
+    vmap[y.v] = ny;
+    outs.push_back(ny);
+  }
+  uint32_t aux = op.aux;
+  if (op.kind == OpKind::CallKernel || op.kind == OpKind::Rng) {
+    m.sites.push_back(m.sites[op.aux]);
+    aux = (uint32_t)m.sites.size() - 1;
+  }
+  RegionId first_region{0};
+  if (op.n_regions) {
+    first_region = RegionId{(uint32_t)m.regions.size()};
+    m.regions.resize(m.regions.size() + op.n_regions);
+    for (int k = 0; k < op.n_regions; ++k) {
+      clone_region_specialize(
+          m, op.region_id(k), RegionId{first_region.v + (uint32_t)k}, vmap,
+          cond, arm, fold_select, /*skip_last_yield=*/false, root_loop,
+          root_depth, depths, family_copies, cloned_nested_fids, cloned_ops);
+    }
+  }
+  const OpId no =
+      lp_add_op(m, op.kind, op.sub, ins, outs, aux, op.law, op.flags);
+  if (op.n_regions) m.set_op_region(no, first_region, op.n_regions);
+  ++(*cloned_ops);
+  if (op.kind == OpKind::For) {
+    if (oi.v == root_loop) {
+      (*depths)[no.v] = root_depth;
+    } else if (const auto it = depths->find(oi.v); it != depths->end()) {
+      // Preserve nested loop family_id and split depths across enclosing
+      // splits.
+      (*depths)[no.v] = it->second;
+    } else {
+      // Share one new family_id across both cloned arms of an unsplit nested
+      // For.
+      auto [fit, inserted] = cloned_nested_fids->emplace(oi.v, -1);
+      if (inserted) {
+        fit->second = static_cast<int>(family_copies->size());
+        family_copies->push_back(2);
+      }
+      UnswitchDepth nd;
+      nd.family_id = fit->second;
+      (*depths)[no.v] = nd;
+    }
+  }
+  return no;
+}
+
+void clone_region_specialize(
+    Module& m, RegionId src, RegionId dst, DenseValueMap& vmap, ValueId cond,
+    int arm, bool fold_select, bool skip_last_yield, uint32_t root_loop,
+    const UnswitchDepth& root_depth,
+    std::unordered_map<uint32_t, UnswitchDepth>* depths,
+    std::vector<int>* family_copies,
+    std::unordered_map<uint32_t, int>* cloned_nested_fids,
+    int64_t* cloned_ops) {
+  if (!skip_last_yield) {
+    const vector<ValueId> sargs = m.region(src).args;
+    for (ValueId a : sargs) {
+      const ValueId na = add_value(m, m.type(a));
+      vmap[a.v] = na;
+      m.region(dst).args.push_back(na);
+    }
+  }
+  const vector<OpId> ops = m.region(src).ops;
+  const size_t end = (skip_last_yield && !ops.empty() &&
+                      m.op(ops.back()).kind == OpKind::Yield)
+                         ? ops.size() - 1
+                         : ops.size();
+  for (size_t i = 0; i < end; ++i) {
+    const OpId oi = ops[i];
+    const Op op = m.op(oi);
+    Op y_op{};
+    if (unswitch_can_fold_if(m, op, cond, arm, &y_op)) {
+      clone_region_specialize(m, op.region_id(arm == 0 ? 0 : 1), dst, vmap,
+                              cond, arm, fold_select, /*skip_last_yield=*/true,
+                              root_loop, root_depth, depths, family_copies,
+                              cloned_nested_fids, cloned_ops);
+      const auto map = [&](ValueId v) { return vmap.get_or(v.v, v); };
+      for (int k = 0; k < op.n_out; ++k)
+        vmap[m.out(op, k).v] = map(m.in(y_op, k));
+      continue;
+    }
+    const OpId no = clone_op_specialize(
+        m, oi, vmap, cond, arm, fold_select, root_loop, root_depth, depths,
+        family_copies, cloned_nested_fids, cloned_ops);
+    if (no.valid()) m.region(dst).ops.push_back(no);
   }
 }
 
-int unswitch_round(Module& m, uint32_t fn_idx, int64_t* budget,
-                   std::unordered_map<uint32_t, int>* loop_depth) {
+int unswitch_round(Module& m, uint32_t fn_idx, const PassOptions& opt,
+                   int64_t* byte_budget, int64_t* clone_budget,
+                   std::unordered_map<uint32_t, UnswitchDepth>* loop_depth,
+                   std::vector<int>* family_copies) {
   int n = 0;
   // A copy's condition is a constant defined outside the loop; it is folded,
   // not unswitched again.
   DenseBitSet consts;
-  walk_region(m, m.functions[fn_idx].body, [&](OpId oi, RegionId) {
-    const Op x = m.op(oi);
-    if (x.kind == OpKind::Const && x.n_out == 1) consts.insert(m.out(x, 0).v);
-  });
+  DenseBitSet all_fn_defs;
+  auto collect_args_and_defs = [&](auto&& self, RegionId r) -> void {
+    for (ValueId a : m.region(r).args) all_fn_defs.insert(a.v);
+    for (OpId oi : m.region(r).ops) {
+      const Op x = m.op(oi);
+      if (x.kind == OpKind::Const && x.n_out == 1) consts.insert(m.out(x, 0).v);
+      for (int k = 0; k < x.n_out; ++k) all_fn_defs.insert(m.out(x, k).v);
+      for (int k = 0; k < x.n_regions; ++k) self(self, x.region_id(k));
+    }
+  };
+  collect_args_and_defs(collect_args_and_defs, m.functions[fn_idx].body);
+  for (ValueId p : m.functions[fn_idx].params) all_fn_defs.insert(p.v);
+
   const auto try_loop = [&](OpId li) -> OpId {
     const Op loop = m.op(li);
     if (loop.kind != OpKind::For ||
         (loop.law & (kForReverse | kLoopPushTrip)) || loop.n_regions != 1)
       return OpId{};
     const auto dit = loop_depth->find(li.v);
-    const int cur_depth = dit != loop_depth->end() ? dit->second : 0;
-    if (cur_depth >= kLoopCost.unswitch_max_depth) return OpId{};
-    const RegionId body = loop.region_id(0);
-    const int64_t body_ops = unswitch_count_region_ops(m, body);
-    if (body_ops > kLoopCost.unswitch_max_loop_ops) return OpId{};
-    const int64_t body_bytes =
-        estimated_code_bytes(m, body) + estimated_op_bytes(m, loop);
-    if (body_bytes > kLoopCost.unswitch_max_loop_bytes ||
-        2 * body_bytes > *budget)
+    const UnswitchDepth cur_depth =
+        dit != loop_depth->end() ? dit->second : UnswitchDepth{};
+    const int cur_family_copies =
+        cur_depth.family_id >= 0 ? (*family_copies)[cur_depth.family_id] : 1;
+    if (cur_family_copies >= kLoopCost.unswitch_max_total_copies) return OpId{};
+    if (cur_depth.general >= kLoopCost.unswitch_max_depth &&
+        cur_depth.peel >= kLoopCost.unswitch_max_peel_depth)
       return OpId{};
+    const RegionId body = loop.region_id(0);
+    int64_t scanned_ops = 0;
+    if (!unswitch_count_region_ops_capped(
+            m, body, kLoopCost.unswitch_max_scan_ops, &scanned_ops))
+      return OpId{};
+    int64_t body_nonconst_ops = 0;
+    int64_t body_only_bytes = 0;
+    unswitch_count_body_stats(m, body, &body_nonconst_ops, &body_only_bytes);
+
     DenseBitSet inside;
     lp_collect_region_defs(m, body, inside);
+
     DenseBitSet tried_conds;
-    ValueId cond{kNone};
-    for (OpId oi : m.region(body).ops) {
-      const Op x = m.op(oi);
-      const bool branch = x.kind == OpKind::If && x.n_regions == 2;
-      const bool select = x.kind == OpKind::Select && x.n_in == 3;
-      if ((!branch && !select) || x.n_in < 1) continue;
-      const ValueId c = m.in(x, 0);
+    int candidates = 0;
+    ValueId best_cond{kNone};
+    UnswitchCost best_cost;
+
+    const auto consider = [&](ValueId c) {
       if (inside.count(c.v) || consts.count(c.v) || tried_conds.count(c.v) ||
           len(m, c) != 1 || m.type(c).elem != Elem::I1)
-        continue;
+        return;
+      if (candidates >= kLoopCost.unswitch_max_candidates) return;
       tried_conds.insert(c.v);
-      if (unswitch_cond_is_profitable(m, body, c, body_ops)) {
-        cond = c;
-        break;
+      ++candidates;
+      const UnswitchCost cost =
+          estimate_unswitch(m, loop, body, c, opt.const_fold, all_fn_defs,
+                            inside, consts, body_nonconst_ops, body_only_bytes);
+      if (!unswitch_cost_eligible(cost, cur_depth, cur_family_copies,
+                                  opt.const_fold, *byte_budget, *clone_budget))
+        return;
+      if (best_cond.v == kNone ||
+          unswitch_better_candidate(c, cost, best_cond, best_cost)) {
+        best_cond = c;
+        best_cost = cost;
+      }
+    };
+    for (OpId oi : m.region(body).ops) {
+      const Op x = m.op(oi);
+      const bool branch =
+          x.kind == OpKind::If && x.n_regions == 2 && !(x.law & kIfPushBit);
+      const bool select = opt.const_fold && x.kind == OpKind::Select &&
+                          x.n_in == 3 && x.n_out == 1;
+      if ((!branch && !select) || x.n_in < 1) continue;
+      consider(m.in(x, 0));
+      if (candidates >= kLoopCost.unswitch_max_candidates) break;
+    }
+    if (best_cond.v == kNone) return OpId{};
+
+    // Preflight nested loop families: duplicating this loop doubles every
+    // nested For inside its body.
+    std::unordered_map<int, int> nested_fam_add;
+    std::vector<RegionId> stack = {body};
+    while (!stack.empty()) {
+      const RegionId r = stack.back();
+      stack.pop_back();
+      for (OpId oi : m.region(r).ops) {
+        const Op op = m.op(oi);
+        if (op.kind == OpKind::For && oi.v != li.v) {
+          const auto dit2 = loop_depth->find(oi.v);
+          if (dit2 != loop_depth->end() && dit2->second.family_id >= 0) {
+            nested_fam_add[dit2->second.family_id] += 1;
+          }
+        }
+        for (int k = 0; k < op.n_regions; ++k) stack.push_back(op.region_id(k));
       }
     }
-    if (cond.v == kNone) return OpId{};
-    *budget -= 2 * body_bytes;
+    for (const auto& [fid, add_n] : nested_fam_add) {
+      if ((*family_copies)[fid] + add_n > kLoopCost.unswitch_max_total_copies)
+        return OpId{};
+    }
+    for (const auto& [fid, add_n] : nested_fam_add) {
+      (*family_copies)[fid] += add_n;
+    }
+
+    UnswitchDepth next_depth = cur_depth;
+    if (next_depth.family_id < 0) {
+      next_depth.family_id = static_cast<int>(family_copies->size());
+      family_copies->push_back(2);
+    } else {
+      (*family_copies)[next_depth.family_id] += 1;
+    }
+    if (best_cost.is_trivial_peel)
+      next_depth.peel += 1;
+    else
+      next_depth.general += 1;
+
+    *byte_budget -= best_cost.net_growth_bytes;
+    int64_t cloned_ops = 0;
+    std::unordered_map<uint32_t, int> cloned_nested_fids;
     const RegionId arms{(uint32_t)m.regions.size()};
     m.regions.resize(m.regions.size() + 2);
     vector<ValueId> loop_outs = outs_of(m, loop);
     for (uint32_t arm = 0; arm < 2; ++arm) {
       const double x = arm == 0 ? 1.0 : 0.0;
-      const auto [cop, c] = new_const(m, m.type(cond), &x);
+      const auto [cop, c] = new_const(m, m.type(best_cond), &x);
       DenseValueMap vmap;
-      vmap.set(cond.v, c);
-      const OpId copy = clone_op(m, li, vmap);
-      unswitch_bump_cloned_depths(m, li, copy, cur_depth + 1, loop_depth);
+      vmap.set(best_cond.v, c);
+      const OpId copy = clone_op_specialize(
+          m, li, vmap, best_cond, (int)arm, opt.const_fold, li.v, next_depth,
+          loop_depth, family_copies, &cloned_nested_fids, &cloned_ops);
       vector<ValueId> ys;
       for (ValueId y : loop_outs) ys.push_back(vmap.at(y.v));
       m.region(RegionId{arms.v + arm}).ops = {
           cop, copy, lp_add_op(m, OpKind::Yield, 0, ys, {})};
     }
+    // Account for the 2 Const(I1) + 2 Yields + 1 outer If wrapper ops.
+    *clone_budget -= (cloned_ops + 5);
     vector<ValueId> outs;
     for (ValueId y : loop_outs) outs.push_back(add_value(m, m.type(y)));
-    const OpId branch = lp_add_op(m, OpKind::If, 0, {cond}, outs);
+    const OpId branch = lp_add_op(m, OpKind::If, 0, {best_cond}, outs);
     m.set_op_region(branch, arms, 2);
     // At once: a loop around this one may be copied later in this round,
     // and its copies must read the If's results.
@@ -5303,18 +5662,19 @@ int unswitch_round(Module& m, uint32_t fn_idx, int64_t* budget,
 
 int pass_unswitch_loops(Module& m, uint32_t fn_idx, const PassOptions& opt,
                         PassStats* stats) {
-  int64_t budget = kLoopCost.unswitch_budget_bytes;
-  std::unordered_map<uint32_t, int> loop_depth;
+  int64_t byte_budget = kLoopCost.unswitch_budget_bytes;
+  int64_t clone_budget = kLoopCost.unswitch_clone_budget_ops;
+  std::unordered_map<uint32_t, UnswitchDepth> loop_depth;
+  std::vector<int> family_copies;
   int total = 0;
   for (int round = 0; round < kUnswitchMaxRounds; ++round) {
-    const int n = unswitch_round(m, fn_idx, &budget, &loop_depth);
+    const int n = unswitch_round(m, fn_idx, opt, &byte_budget, &clone_budget,
+                                 &loop_depth, &family_copies);
     if (!n) break;
     total += n;
-    // One light step per round: fold the branch in each copy, then its
-    // flags (an inlined function's early returns), and let LICM move the
-    // conditions that they decided out of the loop for the next round. A
-    // chain of early returns takes one round per return, so the full
-    // cleanup, which costs several times as much, runs once at the end.
+    // One light step per round: fold the remaining flags (an inlined
+    // function's early returns), and let LICM move the conditions that they
+    // decided out of the loop for the next round.
     AnalysisCache C(m, fn_idx);
     C.changed(fold_control(m, fn_idx, C, stats));
     copy_propagate(m, fn_idx, C);

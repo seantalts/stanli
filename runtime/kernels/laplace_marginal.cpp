@@ -323,10 +323,21 @@ ModeEstimate find_mode(const Eigen::MatrixXd& K, LikelihoodPrimal& lik,
   bool converged = false;
   double obj_prev = -std::numeric_limits<double>::infinity();
 
+  Factor cached_fac;
+  bool have_cached_fac = false;
+  auto ensure_factor = [&]() -> const Factor& {
+    if (!have_cached_fac) {
+      cached_fac = Factor{};
+      const Eigen::SparseMatrix<double> W =
+          eval_neg_hessian(lik, theta, opts.hessian_block_size);
+      cached_fac = factorize_with_fallback(K, W, opts);
+      have_cached_fac = true;
+    }
+    return cached_fac;
+  };
+
   for (int step = 0; step < opts.max_num_steps; ++step) {
-    const Eigen::SparseMatrix<double> W =
-        eval_neg_hessian(lik, theta, opts.hessian_block_size);
-    const Factor fac = factorize_with_fallback(K, W, opts);
+    const Factor& fac = ensure_factor();
     const Eigen::VectorXd a_new = newton_target_a(K, fac, theta, g_theta);
     if (!a_new.allFinite()) break;
 
@@ -358,20 +369,20 @@ ModeEstimate find_mode(const Eigen::MatrixXd& K, LikelihoodPrimal& lik,
       prev_a = a;
       prev_grad_a = grad_a;
       have_prev_step = true;
+      if (next_theta != theta) have_cached_fac = false;
       a = std::move(cand_a);
       theta = std::move(next_theta);
       g_theta = std::move(next_g);
       obj_curr = next_obj;
       if (std::fabs(obj_curr - obj_prev) < opts.tolerance) {
-        const Eigen::SparseMatrix<double> W_pol =
-            eval_neg_hessian(lik, theta, opts.hessian_block_size);
-        const Factor fac_pol = factorize_with_fallback(K, W_pol, opts);
+        const Factor& fac_pol = ensure_factor();
         const Eigen::VectorXd a_pol =
             newton_target_a(K, fac_pol, theta, g_theta);
         if (a_pol.allFinite()) {
           Eigen::VectorXd th_pol(n), g_pol(n);
           double obj_pol = -std::numeric_limits<double>::infinity();
           if (eval_obj_safe(K, lik, a_pol, th_pol, g_pol, obj_pol)) {
+            if (th_pol != theta) have_cached_fac = false;
             a = a_pol;
             theta = std::move(th_pol);
             g_theta = std::move(g_pol);
@@ -466,6 +477,7 @@ ModeEstimate find_mode(const Eigen::MatrixXd& K, LikelihoodPrimal& lik,
     prev_a = a;
     prev_grad_a = grad_a;
     have_prev_step = true;
+    if (best_theta != theta) have_cached_fac = false;
     a = std::move(best_a);
     theta = std::move(best_theta);
     g_theta = std::move(best_g);
@@ -473,9 +485,7 @@ ModeEstimate find_mode(const Eigen::MatrixXd& K, LikelihoodPrimal& lik,
     if (std::fabs(obj_curr - obj_prev) < opts.tolerance) {
       // Take one final full Newton polish step to match Stan Math's
       // final_loop quadratic convergence at the mode.
-      const Eigen::SparseMatrix<double> W_pol =
-          eval_neg_hessian(lik, theta, opts.hessian_block_size);
-      const Factor fac_pol = factorize_with_fallback(K, W_pol, opts);
+      const Factor& fac_pol = ensure_factor();
       const Eigen::VectorXd a_pol = newton_target_a(K, fac_pol, theta, g_theta);
       if (a_pol.allFinite()) {
         Eigen::VectorXd th_pol(n), g_pol(n);
@@ -484,6 +494,7 @@ ModeEstimate find_mode(const Eigen::MatrixXd& K, LikelihoodPrimal& lik,
             obj_pol + 16.0 * std::numeric_limits<double>::epsilon() *
                           std::max(1.0, std::fabs(obj_curr)) >=
                 obj_curr) {
+          if (th_pol != theta) have_cached_fac = false;
           a = a_pol;
           theta = std::move(th_pol);
           g_theta = std::move(g_pol);
@@ -495,10 +506,9 @@ ModeEstimate find_mode(const Eigen::MatrixXd& K, LikelihoodPrimal& lik,
     }
   }
 
-  // Final factorization refresh at accepted mode.
-  const Eigen::SparseMatrix<double> W_final =
-      eval_neg_hessian(lik, theta, opts.hessian_block_size);
-  Factor fac_final = factorize_with_fallback(K, W_final, opts);
+  // Reuse cached factorization when theta did not change after it was built.
+  ensure_factor();
+  Factor fac_final = std::move(cached_fac);
 
   ModeEstimate est;
   est.lmd = obj_curr - 0.5 * fac_final.log_det_B;

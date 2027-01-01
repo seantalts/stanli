@@ -56,6 +56,7 @@ constexpr int32_t adj = (int32_t)offsetof(IrFrame, adj);
 constexpr int32_t data = (int32_t)offsetof(IrFrame, data);
 constexpr int32_t ctxs = (int32_t)offsetof(IrFrame, ctxs);
 constexpr int32_t lp = (int32_t)offsetof(IrFrame, lp);
+constexpr int32_t lp_prefix = (int32_t)offsetof(IrFrame, lp_prefix);
 constexpr int32_t lp_adj = (int32_t)offsetof(IrFrame, lp_adj);
 constexpr int32_t lp_comp = (int32_t)offsetof(IrFrame, lp_comp);
 constexpr int32_t mode = (int32_t)offsetof(IrFrame, mode);
@@ -245,7 +246,8 @@ class Emitter {
 
  public:
   Emitter(const Module& m, uint32_t fn_idx, Code& code, Stats& st,
-          const std::vector<uint8_t>& skip, const mj::Target& target);
+          const std::vector<uint8_t>& skip, const mj::Target& target,
+          bool udf_budget = false);
 
   // Builds the function into `out`; false with err_ set when the module
   // has something that the emitter cannot express (the caller then keeps
@@ -705,7 +707,9 @@ class Emitter {
   // explicit non-contracted TernaryOp::Fma).
   bool explicit_fma_ok() const;
 
+  void emit_udf_poll(mj::Value iter);
   // Developer switches (debug_env).
+  bool udf_budget_ = false;
   bool no_block_ = false, list_ops_ = false, why_ = false;
   bool count_fb_ = false;
   bool force_slow_ = false;  // push_bit_or_trip takes its helper path

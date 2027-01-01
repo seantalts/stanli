@@ -1717,6 +1717,7 @@ void suite_kernels(EvidenceReporter& rep) {
       stanli::OP_SD,
       stanli::OP_VARIANCE,
       stanli::OP_CHOLESKY,
+      stanli::OP_LDLT_D,
       stanli::OP_DETERMINANT,
       stanli::OP_NORM2,
       stanli::OP_MULTI_NORMAL_CHOL_LPDF,
@@ -2270,11 +2271,16 @@ void suite_kernels(EvidenceReporter& rep) {
   // T2 #11: bind_dyn_kernel_site validates whitelist & derives placeholders.
   {
     KernelSite bad;
-    rep.record_check(!bind_dyn_kernel_site(stanli::OP_LDLT_D, 0, 1, 0, &bad),
+    rep.record_check(!bind_dyn_kernel_site(stanli::OP_EXPV, 0, 1, 0, &bad),
                      "bind_dyn_kernel_site rejects non-whitelisted opcode");
     rep.record_check(!bind_dyn_kernel_site(stanli::OP_CHOLESKY, 0, 2, 1, &bad),
                      "bind_dyn_kernel_site rejects wrong n_in");
-    KernelSite chol, tri, dot, mean_s;
+    KernelSite chol, ldlt, tri, dot, mean_s;
+    rep.record_check(bind_dyn_kernel_site(stanli::OP_LDLT_D, 0, 1, 0, &ldlt) &&
+                         ldlt.opcode == stanli::OP_LDLT_D && ldlt.n_in == 1 &&
+                         ldlt.idata.size() == 1 && ldlt.adjoint_mask == 0 &&
+                         ldlt.forward != nullptr,
+                     "bind_dyn_kernel_site binds OP_LDLT_D");
     rep.record_check(
         bind_dyn_kernel_site(stanli::OP_CHOLESKY, 0, 1, 1, &chol) &&
             chol.opcode == stanli::OP_CHOLESKY && chol.n_in == 1 &&

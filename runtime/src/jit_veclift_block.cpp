@@ -3099,6 +3099,7 @@ struct BlockGen {
         b().br_cond(b().cmp(Cond::Le, b().add(s, ci(B)), trip), go, {},
                     after_full, {s});
         b().set_block(go);
+        if (e.udf_budget_) e.emit_udf_poll(e.ci(0));
         b().br(tiles, {s, ci(B), e.ci32(1)});
       }
       // The partial block (a multiple of 4 lanes) after full 64-lane

@@ -273,35 +273,16 @@ void info_walk(const Module& m, FnInfo& in, RegionId r, RegionId parent,
 
 // The edges of derivative_edges, flooded from the active parameters.
 void info_activity(const Module& m, uint32_t fn_idx, FnInfo& in) {
-  const size_t nv = m.types.size();
-  // The edges grouped by source value (a counting sort; two walks).
-  vector<uint32_t> start(nv + 1, 0);
-  derivative_edges(m, in, [&](ValueId a, ValueId) { ++start[a.v + 1]; });
-  for (size_t v = 0; v < nv; ++v) start[v + 1] += start[v];
-  vector<uint32_t> to(start[nv]);
-  {
-    vector<uint32_t> at(start.begin(), start.end() - 1);
-    derivative_edges(m, in, [&](ValueId a, ValueId b) { to[at[a.v]++] = b.v; });
-  }
+  const DerivativeGraph graph = DerivativeGraph::build(m, in);
   const Function& fn = m.functions[fn_idx];
-  vector<uint32_t> stack;
+  vector<uint32_t> seeds;
+  seeds.reserve(fn.params.size());
   for (size_t k = 0; k < fn.params.size(); ++k) {
     const bool on = fn.param_active.empty() || fn.param_active.at(k) != 0;
     const ValueId p = fn.params[k];
-    if (on && f64(m, p) && !in.active[p.v]) {
-      in.active[p.v] = 1;
-      stack.push_back(p.v);
-    }
+    if (on && f64(m, p)) seeds.push_back(p.v);
   }
-  while (!stack.empty()) {
-    const uint32_t v = stack.back();
-    stack.pop_back();
-    for (uint32_t e = start[v]; e < start[v + 1]; ++e)
-      if (const uint32_t w = to[e]; !in.active[w]) {
-        in.active[w] = 1;
-        stack.push_back(w);
-      }
-  }
+  in.active = graph.flood_fwd(seeds);
 }
 }  // namespace
 namespace pass_detail {

@@ -33,9 +33,7 @@ namespace {
 
 using pass_detail::inline_const_i1;
 using pass_detail::ins_of;
-using pass_detail::is_loop;
 using pass_detail::len;
-using pass_detail::stateful_kernel;
 using pass_detail::walk_region;
 using std::vector;
 
@@ -1006,21 +1004,10 @@ void emit_speculative_checked_block_loop(
 
   auto mark_if_block_ok = [&](OpId loop_oi) {
     const Op loop = b.module().op(loop_oi);
-    bool block_ok = loop.kind == OpKind::For && loop.n_out == 0 &&
-                    loop.n_regions == 1 &&
-                    b.module().region(loop, 0).args.size() == 1;
-    if (block_ok) {
-      walk_region(b.module(), loop.region_id(0), [&](OpId oi, RegionId) {
-        const Op op = b.module().op(oi);
-        if (is_loop(op.kind) || op.kind == OpKind::Print ||
-            op.kind == OpKind::Rng || op.kind == OpKind::FatalError ||
-            (op.kind == OpKind::CallKernel && stateful_kernel(b.module(), op)))
-          block_ok = false;
-        for (int k = 0; k < op.n_out; ++k)
-          block_ok = block_ok && len(b.module(), b.module().out(op, k)) == 1;
-      });
-    }
-    if (block_ok) b.module().or_op_law(loop_oi, kForBlock);
+    if (loop.kind == OpKind::For && loop.n_out == 0 && loop.n_regions == 1 &&
+        b.module().region(loop, 0).args.size() == 1 &&
+        check_block_body_legality(b.module(), loop.region_id(0)))
+      b.module().or_op_law(loop_oi, kForBlock);
   };
 
   // Loop 2:

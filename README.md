@@ -91,7 +91,7 @@ parallel runs are byte-identical to sequential runs. See the
   `nes_logit_model` by **59.5×**; inline small-matrix lowering speeds up
   `ctsem_ctsm_400` by **16.2×** single-threaded
   ([docs/optimizations.md](docs/optimizations.md)).
-- **A standard library written in Stan:** <!--gen:stdlib_files-->145<!--/gen--> `.stanfunctions` files in
+- **A standard library written in Stan:** <!--gen:stdlib_files-->146<!--/gen--> `.stanfunctions` files in
   [runtime/stdlib/](runtime/stdlib/README.md) implement distributions and
   helpers in plain readable Stan (for example,
   [normal_lpdf.stanfunctions](runtime/stdlib/scalar/normal_lpdf.stanfunctions)
@@ -138,7 +138,7 @@ correlated random effects (opt-in via `stanli.laplace_whiten` in Python or
 - **Speed:** Across <!--gen:benchmark_models-->415<!--/gen--> models, the
   median gradient is <!--gen:corpus_median-->4.80x<!--/gen--> faster than
   CmdStan's ([benchmarks](docs/benchmarks.md)).
-- **Model coverage:** We compare <!--gen:corpus_reference_models-->436<!--/gen-->
+- **Model coverage:** We compare <!--gen:corpus_reference_models-->437<!--/gen-->
   models against CmdStan's recorded log densities and gradients at three
   points each. In the posteriordb subset,
   the <!--gen:corpus_verified-->118/120<!--/gen--> verified models match
@@ -190,7 +190,7 @@ correlated random effects (opt-in via `stanli.laplace_whiten` in Python or
   executes immediately over preallocated slots with no compilation wait and
   serves as the reference oracle verified bit-identical to the JIT (which
   covers 100% of StanLIR-Core ops) on finite values.
-- **Stan-Math-in-Stan (`runtime/stdlib/`):** <!--gen:stdlib_files-->145<!--/gen--> `.stanfunctions` files are
+- **Stan-Math-in-Stan (`runtime/stdlib/`):** <!--gen:stdlib_files-->146<!--/gen--> `.stanfunctions` files are
   written in plain Stan (getting staging, automatic `propto` pruning, SIMD, and
   JIT compilation for free) on top of pure-double BLAS/LAPACK primitives (with
   zero `stan::math::var` in the runtime, and Apple Accelerate enabled by
@@ -219,3 +219,31 @@ Browse the full map in [docs/README.md](docs/README.md).
   [Optimization passes](docs/optimizations.md),
   [Lowering walkthrough](docs/lowering-walkthrough.md),
   [Hacking on stanli](docs/hacking.md), [Releasing](RELEASING.md)
+
+## Courses & tutorials using stanli
+
+- **[Applied Modelling in Drug Development (BAMDD) — Browser Workshop](https://bamdd.lukaswidmer.dev/)**
+  ([source](https://github.com/luwidmer/bamdd-webr)) — Lukas Widmer & Sebastian
+  Weber (Novartis, Bayes 2026 Leiden). Runs all seven pharma case studies and
+  workshop exercises (`brms`, `RBesT`, `OncoBayes2`, `rbmi`, and direct Stan)
+  offline in the browser via webR and stanli.
+- **[Hierarchical Linear Models foR Psychologists](https://github.com/mattansb/Hierarchical-Linear-Models-foR-Psychologists)**
+  — Mattan S. Ben-Shachar (Ben-Gurion University of the Negev & Tel-Aviv
+  University). Open-licensed graduate multilevel modeling course using `brms`
+  with `backend = "stanli"`.
+- **[Statistical Rethinking (`rethinking`, `Experimental` branch)](https://github.com/rmcelreath/rethinking/tree/Experimental)**
+  — Richard McElreath (MPI for Evolutionary Anthropology). Adds experimental
+  `ulam(..., stanli = TRUE)` support for the *Statistical Rethinking* book and
+  course package.
+- **[UCSB PSTAT 215 (Bayesian Inference) Course Environment](https://github.com/UCSB-PSTAT/pstat215-container-image)**
+  — UC Santa Barbara Dept. of Statistics & Applied Probability. Course container
+  image preinstalling `stanli` alongside `cmdstanr` and `rstan`.
+- **Walkthroughs:**
+  [Nonlinear modeling workflow for the ChickWeight dataset](https://benjamin-rosenbaum.github.io/posts/nonlinear-workflow/index.html)
+  (Benjamin Rosenbaum, `brms` + `stanli`) and
+  [A Review of the Heat Equation](https://dpananos.github.io/posts/2026-12-13-heat/)
+  (Demetri Pananos, direct `stanli` PDE fit).
+
+Using stanli in a public course or workshop? See
+[docs/teaching.md](docs/teaching.md) for classroom setup notes, or open a PR to
+add your course here.

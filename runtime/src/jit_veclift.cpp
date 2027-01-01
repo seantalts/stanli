@@ -328,6 +328,20 @@ struct InstallGuard {
   ~InstallGuard() noexcept { mu().unlock(); }
 };
 #endif
+template <typename Fn>
+void walk_region_ops(const Module& m, RegionId root, Fn&& fn) {
+  std::vector<RegionId> stack{root};
+  while (!stack.empty()) {
+    const Region& g = m.region(stack.back());
+    stack.pop_back();
+    if (!fn(g)) return;
+    for (OpId k : g.ops) {
+      const Op& o = m.op(k);
+      for (uint16_t q = 0; q < o.n_regions; ++q)
+        stack.push_back(o.region_id(q));
+    }
+  }
+}
 }  // namespace
 
 const ExecMem* Code::current() const noexcept {
@@ -350,17 +364,23 @@ const ExecMem* Code::current() const noexcept {
       last = k;
       ++count;
     }
-    if (count > 0) {
-      // Pack all present entries into a single W^X slab (one OS mapping,
-      // mprotect / RtlAddFunctionTable, and icache flush). Avoid copying
-      // Code buffers when the present entries occupy a contiguous range.
-      if (last - first + 1 == static_cast<int>(count)) {
+    size_t udf_count = 0;
+    for (size_t s = 0; s < udf_fn.size(); ++s)
+      if (s < udf_has.size() && udf_has[s]) ++udf_count;
+    if (count > 0 || udf_count > 0) {
+      // Pack all present entries and compiled callable_udfs into a single W^X
+      // slab (one OS mapping, mprotect / RtlAddFunctionTable, and icache
+      // flush). Avoid copying Code buffers in the common no-UDF contiguous
+      // case.
+      if (udf_count == 0 && last - first + 1 == static_cast<int>(count)) {
         if (!fresh->slab.install(&fn[first], count, &err)) return nullptr;
       } else {
         std::vector<mj::Code> batch;
-        batch.reserve(count);
+        batch.reserve(count + udf_count);
         for (int k = 0; k < STANLI_JIT_FUNCTION_ENTRY_COUNT; ++k)
           if (has[k]) batch.push_back(fn[k]);
+        for (size_t s = 0; s < udf_fn.size(); ++s)
+          if (s < udf_has.size() && udf_has[s]) batch.push_back(udf_fn[s]);
         if (!fresh->slab.install(batch, &err)) return nullptr;
       }
       fresh->epoch = fresh->slab.get().epoch;
@@ -373,6 +393,16 @@ const ExecMem* Code::current() const noexcept {
         if (debug_env("STANLI_CPP_JIT_DUMP_CODE"))
           std::fprintf(stderr, "cpp_jit entry %d at %p, %zu bytes\n", k,
                        fresh->fn[k], fn[k].bytes.size());
+#endif
+      }
+      fresh->udf_fn.assign(udf_fn.size(), nullptr);
+      for (size_t s = 0; s < udf_fn.size(); ++s) {
+        if (s >= udf_has.size() || !udf_has[s]) continue;
+        fresh->udf_fn[s] = fresh->slab.entry(idx++);
+#ifndef STANLI_NO_STDIO
+        if (debug_env("STANLI_CPP_JIT_DUMP_CODE"))
+          std::fprintf(stderr, "cpp_jit udf slot %zu at %p, %zu bytes\n", s,
+                       fresh->udf_fn[s], udf_fn[s].bytes.size());
 #endif
       }
     }
@@ -404,7 +434,9 @@ Compiled compile(const Module& m,
   // interpreter instead.
   constexpr int64_t kMaxFrameElems = (INT32_MAX - 4096) / 8;
   bool too_big = m.n_vals > kMaxFrameElems;
-  for (const Function& f : m.functions) too_big |= f.n_adj > kMaxFrameElems;
+  for (int e = 0; e < STANLI_JIT_FUNCTION_ENTRY_COUNT; ++e)
+    if (want[e] != kNone && want[e] < m.functions.size())
+      too_big |= m.functions[want[e]].n_adj > kMaxFrameElems;
   if (too_big) {
     c.error = "frame too large for 32-bit displacements";
     return c;
@@ -417,8 +449,22 @@ Compiled compile(const Module& m,
     const bool has_state_stack =
         std::any_of(m.sites.begin(), m.sites.end(),
                     [](const KernelSite& s) { return s.state_stack; });
+    auto has_call_udf = [&](uint32_t fi) {
+      if (fi >= m.functions.size()) return false;
+      bool found = false;
+      walk_region_ops(m, m.functions[fi].body, [&](const Region& g) {
+        for (OpId oi : g.ops)
+          if (m.op(oi).kind == OpKind::CallUdf) {
+            found = true;
+            return false;
+          }
+        return true;
+      });
+      return found;
+    };
     if (jacobian && !has_state_stack && want[0] != kNone && want[1] != kNone &&
-        !has_dyn_types(m, want[0]) && !has_dyn_types(m, want[1])) {
+        !has_dyn_types(m, want[0]) && !has_dyn_types(m, want[1]) &&
+        !has_call_udf(want[0]) && !has_call_udf(want[1])) {
       auto plan = std::make_unique<JacPlan>();
       const Function& fwd = m.functions[want[0]];
       const Function& bwd = m.functions[want[1]];
@@ -558,9 +604,95 @@ Compiled compile(const Module& m,
       c.stats.code_bytes = code->wasm.size();
       c.stats.wasm_locals = mod.locals;
       c.stats.wasm_dispatched = mod.dispatched;
-    } else if (!code->current()) {
-      c.error = "no executable memory";
-      return c;
+    } else {
+      // Discover and compile all reachable callable_udf forward/backward
+      // functions using an all-zero skip mask (UdfActivation does not run
+      // InterpRunner's fill_once_ops prefill). Per-callee failures leave
+      // udf_has[slot] == 0 so only that callee falls back to the trampoline.
+      const size_t n_fns = m.functions.size();
+      std::vector<uint8_t> queued(n_fns, 0);
+      std::vector<uint32_t> work;
+      auto enqueue_callees = [&](uint32_t fi) {
+        if (fi >= n_fns) return;
+        walk_region_ops(m, m.functions[fi].body, [&](const Region& g) {
+          for (OpId oi : g.ops) {
+            const Op op = m.op(oi);
+            if (op.kind != OpKind::CallUdf) continue;
+            if (op.sub != static_cast<uint16_t>(CallUdfMode::Forward) &&
+                op.sub != static_cast<uint16_t>(CallUdfMode::Backward))
+              continue;
+            if (op.aux >= n_fns || !m.functions[op.aux].callable_udf) continue;
+            const uint32_t target_fn =
+                op.sub == static_cast<uint16_t>(CallUdfMode::Backward)
+                    ? m.functions[op.aux].udf_bwd_fn
+                    : op.aux;
+            if (target_fn < n_fns && !queued[target_fn]) {
+              queued[target_fn] = 1;
+              work.push_back(target_fn);
+            }
+          }
+          return true;
+        });
+      };
+      for (int e = 0; e < STANLI_JIT_FUNCTION_ENTRY_COUNT; ++e)
+        if (want[e] != kNone) enqueue_callees(want[e]);
+      if (!work.empty()) {
+        const std::vector<uint8_t> udf_skip(m.num_ops(), 0);
+        code->udf_slot.assign(n_fns, kNone);
+        for (size_t wi = 0; wi < work.size(); ++wi) {
+          const uint32_t ufn = work[wi];
+          enqueue_callees(ufn);
+          const uint32_t slot = static_cast<uint32_t>(code->udf_fn.size());
+          code->udf_slot[ufn] = slot;
+          code->udf_fn.emplace_back();
+          code->udf_has.push_back(0);
+          if (m.functions[ufn].n_adj > kMaxFrameElems) continue;
+          const auto tb = std::chrono::steady_clock::now();
+          Emitter em(m, ufn, *code, c.stats, udf_skip, target,
+                     /*udf_budget=*/true);
+          mj::Function fn;
+          if (!em.build(fn)) continue;
+          const double build_us = std::chrono::duration<double, std::micro>(
+                                      std::chrono::steady_clock::now() - tb)
+                                      .count();
+#ifndef STANLI_NO_STDIO
+          if (dump) std::fprintf(stderr, "%s\n", mj::dump(fn).c_str());
+          if (dump_opt) {
+            mj::Function o = fn;
+            mj::optimize(o, copts.passes);
+            std::fprintf(stderr, "%s\n", mj::dump(o).c_str());
+          }
+#else
+          (void)dump;
+          (void)dump_opt;
+#endif
+          std::string err;
+          mj::CompileTimes times;
+          if (!native_compile(fn, target, code->udf_fn[slot], &err, copts,
+                              &times)) {
+            code->udf_fn[slot] = mj::Code{};
+            continue;
+          }
+          code->udf_has[slot] = 1;
+          c.stats.code_bytes += code->udf_fn[slot].bytes.size();
+#ifndef STANLI_NO_STDIO
+          if (print_times)
+            std::fprintf(
+                stderr,
+                "cpp_jit udf %u: %zu insts, %zu blocks; us: build %.0f "
+                "verify %.0f opt %.0f regalloc %.0f emit %.0f\n",
+                ufn, fn.insts.size(), fn.blocks.size(), build_us, times.verify,
+                times.opt, times.regalloc, times.emit);
+#else
+          (void)print_times;
+          (void)build_us;
+#endif
+        }
+      }
+      if (!code->current()) {
+        c.error = "no executable memory";
+        return c;
+      }
     }
     c.code = std::move(code);
   } catch (const std::exception& e) {
@@ -605,7 +737,8 @@ int32_t run(const Code& code, int entry, IrFrame& frame) noexcept {
 // ===========================================================================
 
 Emitter::Emitter(const Module& m, uint32_t fn_idx, Code& code, Stats& st,
-                 const std::vector<uint8_t>& skip, const mj::Target& target)
+                 const std::vector<uint8_t>& skip, const mj::Target& target,
+                 bool udf_budget)
     : m_(m),
       fn_(m.functions[fn_idx]),
       fn_idx_(fn_idx),
@@ -613,7 +746,8 @@ Emitter::Emitter(const Module& m, uint32_t fn_idx, Code& code, Stats& st,
       st_(st),
       skip_(skip),
       target_(target),
-      W_(target.f64_lanes()) {
+      W_(target.f64_lanes()),
+      udf_budget_(udf_budget) {
   // Developer switches (STANLI_DEBUG_SWITCHES builds only).
   no_block_ = debug_env("STANLI_CPP_JIT_NO_BLOCK") != nullptr;
   list_ops_ = debug_env("STANLI_CPP_JIT_LIST") != nullptr;
@@ -782,21 +916,6 @@ bool changed_at_edge(const Env::value_type& kv, const Env& at_head,
     return false;
   const auto h = at_head.find(kv.first);
   return h == at_head.end() || !(h->second.v == kv.second.v);
-}
-
-template <typename Fn>
-void walk_region_ops(const Module& m, RegionId root, Fn&& fn) {
-  std::vector<RegionId> stack{root};
-  while (!stack.empty()) {
-    const Region& g = m.region(stack.back());
-    stack.pop_back();
-    if (!fn(g)) return;
-    for (OpId k : g.ops) {
-      const Op& o = m.op(k);
-      for (uint16_t q = 0; q < o.n_regions; ++q)
-        stack.push_back(o.region_id(q));
-    }
-  }
 }
 }  // namespace
 // See kAliasFrame (jit_veclift_emit.hpp) for why these classes are
@@ -1908,6 +2027,7 @@ bool Emitter::lower_while(const Op& op, int depth) {
   const Env at_cond = env_;
   b().br_cond(c, body, {}, exit, {});
   b().set_block(body);
+  if (udf_budget_) emit_udf_poll(n);
   tape_credit_ = {};
   if (na > 0) copy_values_parallel(yb_vals, after.args.data(), na);
   emit_region(op.region_id(1), &y, depth + 1);
@@ -1960,6 +2080,7 @@ void Emitter::plain_loop(const Op& op, int depth, Value from, Value end) {
   const Env at_head = env_;
   b().br_cond(b().cmp(mj::Cond::Lt, ctr, end), bb, {}, exit, {});
   b().set_block(bb);
+  if (udf_budget_) emit_udf_poll(ctr);
   LoopIv iv{body.args[0].v, ctr, false, 0, 0};
   if (const_bounds(fn_consts_, m_, op, iv.lo, iv.hi))
     iv.known = iv.hi >= iv.lo;  // counter runs in [lo, lo + max(0, hi-lo+1))
@@ -2103,6 +2224,18 @@ bool Emitter::lower_unrolled_for(const Op& op, int depth) {
   return true;
 }
 
+void Emitter::emit_udf_poll(Value iter) {
+  const mj::Block slow = block({}, true), cont = block();
+  b().br_cond(b().cmp(mj::Cond::Eq, b().band(iter, ci(63)), ci(0)), slow, {},
+              cont, {});
+  b().set_block(slow);
+  const Value rc =
+      b().call((const void*)&h_udf_poll, mj::sig_of(&h_udf_poll), {F_});
+  check_rc(rc);
+  b().br(cont, {});
+  b().set_block(cont);
+}
+
 bool Emitter::lower_for(OpId oi, const Op& op, int depth) {
   if (op.n_regions != 1) return false;
   const Region& body = m_.region(op.region_id(0));
@@ -2116,6 +2249,7 @@ bool Emitter::lower_for(OpId oi, const Op& op, int depth) {
     const Env at_head = env_;
     b().br_cond(b().cmp(mj::Cond::Gt, t, ci(0)), bb, {}, exit, {});
     b().set_block(bb);
+    if (udf_budget_) emit_udf_poll(t);
     const Value t1 = b().sub(t, ci(1));
     OpId y;
     tape_credit_ = {};
@@ -2143,7 +2277,10 @@ bool Emitter::lower_for(OpId oi, const Op& op, int depth) {
       plain_shape && (op.law & kForBlock) &&
       (!region_touches_dyn(op.region_id(0)) || for_only_1d_dyn_loads(m_, op)) &&
       find_or_plan_block_loop(m_, fn_, oi, op, block_plans_).eligible;
-  if (block_ok && !no_block_ && lower_block_for(oi, op, depth)) return true;
+  if (block_ok && !no_block_) {
+    if (udf_budget_) emit_udf_poll(ci(0));
+    if (lower_block_for(oi, op, depth)) return true;
+  }
   if (block_ok && (op.law & kForChunkReduce)) {
     // Preserve 64-lane chunk-reduce semantics: fall back to the interpreter
     // rather than lowering sequentially when block lowering is disabled or

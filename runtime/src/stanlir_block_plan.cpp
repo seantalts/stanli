@@ -670,9 +670,7 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
           case AdjMode::Lp:
           case AdjMode::SelectRoute: {
             const auto mode = (AdjMode)x.sub;
-            const int ni = mode == AdjMode::Lp            ? 1
-                           : mode == AdjMode::SelectRoute ? 3
-                                                          : 2;
+            const int ni = adj_mode_schema(mode).min_in;
             if (x.n_in != ni || !lens(x, 1, ni - 1) || !reg_dst(m.in(x, 0), 0))
               return false;
             break;
