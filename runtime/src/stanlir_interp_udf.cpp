@@ -808,6 +808,8 @@ int32_t exec_call_udf_native(const Module& m, uint32_t caller_fn,
       caller_frame.exception = act->frame.exception;
       return 1;
     }
+    if (pool.interrupt_check && pool.interrupt_check())
+      throw std::runtime_error("StanLIR: recursive UDF execution interrupted");
     if (!is_bwd)
       udf_finish_forward(m, pool, op, *act, owned, caller_frame, 0);
     else

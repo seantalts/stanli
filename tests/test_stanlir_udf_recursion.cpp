@@ -1052,14 +1052,24 @@ void test_native_jit_calludf_matrix() {
     const uint32_t huge_bwd = b.begin_function(FunctionRole::Bwd);
     dm.m.functions[huge_bwd].n_adj = (INT32_MAX / 8) + 1024;
     dm.m.functions[huge_fn].udf_bwd_fn = huge_bwd;
-    // Also add a second call to huge_fn in a dead if(0) branch inside main so
-    // the compiler discovers it and proves per-callee fallback does not fail
-    // the whole module!
+    // Make both huge_fn (Forward) and huge_bwd (Backward) syntactically
+    // reachable in dead if(0) branches so enqueue_callees actually discovers
+    // huge_bwd and rejects it per-callee without failing the whole module!
     b.set_region(dm.m.functions[dm.main_ad.fwd_fn].body);
     b.if_else(
         b.cmp(CmpOp::Gt, b.constant(0.0), b.constant(1.0)),
         [&]() -> std::vector<ValueId> {
           (void)emit_call_udf(b, huge_fn, {b.constant(0.0)}, {Type::scalar()});
+          return {};
+        },
+        [&]() -> std::vector<ValueId> { return {}; });
+    b.set_region(dm.m.functions[dm.main_ad.bwd_fn].body);
+    b.if_else(
+        b.cmp(CmpOp::Gt, b.constant(0.0), b.constant(1.0)),
+        [&]() -> std::vector<ValueId> {
+          const ValueId z = b.constant(0.0);
+          b.emit(OpKind::CallUdf, static_cast<uint16_t>(CallUdfMode::Backward),
+                 {z, z}, {}, huge_fn, 0, kEffect | kMayThrow);
           return {};
         },
         [&]() -> std::vector<ValueId> { return {}; });
@@ -1078,6 +1088,8 @@ void test_native_jit_calludf_matrix() {
             "reachable callable_udf forward compiled natively");
       check(jit->runs_native_udf(dm.m.functions[dm.udf_fn].udf_bwd_fn),
             "reachable callable_udf backward compiled natively");
+      check(jit->runs_native_udf(huge_fn),
+            "huge_fn forward still compiled natively");
       check(!jit->runs_native_udf(huge_bwd),
             "huge n_adj udf backward falls back per-callee cleanly");
     }
@@ -1266,6 +1278,10 @@ void test_native_jit_calludf_matrix() {
     JitPolicy policy;
     policy.mode = JitMode::Force;
     auto jit = JitRunner::compile(m, entries, policy, "ms_unwind");
+    check(jit && jit->compiled(), "ms_unwind compiled");
+    check(jit && jit->runs_native_udf(uad.fwd_fn) &&
+              jit->runs_native_udf(uad.bwd_fn),
+          "ms_unwind udf fwd/bwd compiled natively");
     jitted.set_jit(jit);
     auto* pool = static_cast<UdfActivationPool*>(jitted.frame().udf_ctx);
 
@@ -1303,15 +1319,34 @@ void test_native_jit_calludf_matrix() {
     }
   }
 
-  // 4. Activation reuse with adj growth (small kernel UDF -> huge-adj UDF ->
-  //    small kernel UDF): clearing ctx_bound prevents stale adj pointers.
+  // 4. Activation reuse with an actual CallKernel + adj growth (small kernel
+  //    UDF -> huge-adj UDF -> small kernel UDF, run twice): clearing ctx_bound
+  //    prevents stale adj pointers in cached KernelCtx.
   {
+    static auto sq_fwd = [](stanli::KernelCtx& ctx) {
+      const double x = ctx.in[0].data[0];
+      ctx.out.data[0] = x * x;
+    };
+    static auto sq_bwd = [](stanli::KernelCtx& ctx) {
+      const double x = ctx.in[0].data[0];
+      if (ctx.in_adj[0].data) ctx.in_adj[0].data[0] += 2.0 * x * ctx.out_adj;
+    };
     Module m;
     Builder b(m);
+    KernelSite site;
+    site.forward = sq_fwd;
+    site.backward = sq_bwd;
+    site.n_in = 1;
+    site.out_len = 1;
+    site.in_len = {1};
+    site.adjoint_mask = 1;
+    site.may_throw = false;
+    const uint32_t sid = b.add_site(std::move(site));
+
     const uint32_t small_fn = b.begin_function(FunctionRole::LogProb);
     m.functions[small_fn].callable_udf = true;
     const ValueId sx = b.param(Type::scalar(Elem::F64), true, true);
-    const ValueId sy = b.binary(BinaryOp::Mul, sx, sx);
+    const ValueId sy = b.call_kernel(sid, {sx}, {Type::scalar(Elem::F64)})[0];
     b.target_add(sy);
     b.set_results({sy});
 
@@ -1364,16 +1399,24 @@ void test_native_jit_calludf_matrix() {
     entries.fwd = mad.fwd_fn;
     entries.bwd = mad.bwd_fn;
     entries.plain = mfn;
-    JitPolicy policy;
-    policy.mode = JitMode::Force;
-    auto jit = JitRunner::compile(m, entries, policy, "adj_reuse");
+    auto jit = JitRunner::compile(m, entries, force_policy, "adj_reuse");
+    check(jit && jit->compiled(), "adj_reuse compiled");
+    check(jit && jit->runs_native_udf(sad.fwd_fn) &&
+              jit->runs_native_udf(sad.bwd_fn) &&
+              jit->runs_native_udf(bad.fwd_fn) &&
+              jit->runs_native_udf(bad.bwd_fn),
+          "adj_reuse udf fwd/bwd compiled natively");
     jitted.set_jit(jit);
-    const double p[1] = {1.5};
-    double gi[1] = {}, gj[1] = {};
-    const double lpi = interp.gradient(p, 1.0, gi);
-    const double lpj = jitted.gradient(p, 1.0, gj);
-    check(lpi == lpj, "adj growth reuse lp bit-exact");
-    check(gi[0] == gj[0], "adj growth reuse grad bit-exact");
+    // Run twice so eval 2 reuses the exact same free_list activation after
+    // adj reallocation inside big_fn.
+    for (double xv : {1.5, 2.25}) {
+      const double p[1] = {xv};
+      double gi[1] = {}, gj[1] = {};
+      const double lpi = interp.gradient(p, 1.0, gi);
+      const double lpj = jitted.gradient(p, 1.0, gj);
+      check(lpi == lpj, "adj growth reuse lp bit-exact");
+      check(gi[0] == gj[0], "adj growth reuse grad bit-exact");
+    }
   }
 
   // 5. Inline ReadTarget exact left-associative (lp_prefix + lp) + lp_comp
@@ -1452,6 +1495,8 @@ void test_native_jit_calludf_matrix() {
     JitPolicy policy;
     policy.mode = JitMode::Force;
     auto jit = JitRunner::compile(m, entries, policy, "nonrec_tape");
+    check(jit && jit->compiled() && jit->runs_native_udf(ufn),
+          "nonrec_tape udf compiled natively");
     jitted.set_jit(jit);
     auto* pool = static_cast<UdfActivationPool*>(jitted.frame().udf_ctx);
     pool->byte_limit = 8192;
@@ -1495,6 +1540,8 @@ void test_native_jit_calludf_matrix() {
     JitEntries entries2;
     entries2.fwd = mfn2;
     auto jit2 = JitRunner::compile(m2, entries2, policy, "nonrec_scalar_poll");
+    check(jit2 && jit2->compiled() && jit2->runs_native_udf(ufn2),
+          "nonrec_scalar_poll udf compiled natively");
     jitted2.set_jit(jit2);
     auto* pool2 = static_cast<UdfActivationPool*>(jitted2.frame().udf_ctx);
     int polls = 0;
@@ -1511,6 +1558,55 @@ void test_native_jit_calludf_matrix() {
     check(threw_int, "non-recursive native scalar loop hits interrupt_check");
     check(pool2->active_depth == 0 && pool2->active_stack.empty(),
           "non-recursive scalar interrupt restores active_depth");
+
+    // 6c: Block-lowered For loop (kForBlock) inside a non-recursive native
+    //     callee interrupted mid-loop by h_udf_poll inside BlockGen::full_head.
+    Module m3;
+    Builder b3(m3);
+    const uint32_t ufn3 = b3.begin_function(FunctionRole::LogProb);
+    m3.functions[ufn3].callable_udf = true;
+    const ValueId pn3 = b3.param(Type::scalar(Elem::I32), false, false);
+    std::vector<double> ones(512, 1.0);
+    const ValueId arr3 = b3.constant_vec(ones);
+    b3.for_loop(b3.constant_i32(0), pn3, {},
+                [&](ValueId iv, const std::vector<ValueId>&) {
+                  b3.target_add(b3.extract(arr3, {iv}));
+                  return std::vector<ValueId>{};
+                });
+    const OpId for3 = m3.region(m3.functions[ufn3].body).ops.back();
+    m3.set_op_law(for3, kForBlock);
+    b3.set_results({b3.constant(0.0)});
+    const uint32_t mfn3 = b3.begin_function(FunctionRole::LogProb);
+    const ValueId mn3 = b3.param(Type::scalar(Elem::I32), false, false);
+    const ValueId out3 =
+        emit_call_udf(b3, ufn3, {mn3}, {Type::scalar()}, kCallUdfLp);
+    b3.set_results({out3});
+    layout_values(m3);
+    AdResult ad3;
+    ad3.fwd_fn = mfn3;
+    InterpRunner jitted3(m3, ad3, mfn3);
+    JitEntries entries3;
+    entries3.fwd = mfn3;
+    auto jit3 = JitRunner::compile(m3, entries3, policy, "nonrec_block_poll");
+    check(jit3 && jit3->compiled() && jit3->runs_native_udf(ufn3),
+          "nonrec_block_poll udf compiled natively");
+    jitted3.set_jit(jit3);
+    auto* pool3 = static_cast<UdfActivationPool*>(jitted3.frame().udf_ctx);
+    int bpolls = 0;
+    pool3->interrupt_check = [&]() { return ++bpolls >= 3; };
+    bool threw_bint = false;
+    try {
+      const double p3[1] = {511.0};
+      (void)jitted3.forward_double(p3);
+    } catch (const std::runtime_error& e) {
+      threw_bint =
+          std::string(e.what()).find("interrupted") != std::string::npos;
+    }
+    pool3->interrupt_check = nullptr;
+    check(threw_bint, "non-recursive native block loop hits interrupt_check");
+    check(bpolls == 3, "block loop interrupted mid-loop (not only at exit)");
+    check(pool3->active_depth == 0 && pool3->active_stack.empty(),
+          "non-recursive block interrupt restores active_depth");
   }
 
   // 7. Bare IrFrame (udf_ctx == nullptr) invoking native CallUdf to depth 80:
@@ -1522,7 +1618,8 @@ void test_native_jit_calludf_matrix() {
     JitEntries entries;
     entries.fwd = dm.main_ad.fwd_fn;
     auto jit = JitRunner::compile(dm.m, entries, force_policy, "bare_frame");
-    check(jit && jit->compiled(), "bare frame model compiled");
+    check(jit && jit->compiled() && jit->runs_native_udf(dm.udf_fn),
+          "bare frame model and udf compiled natively");
     if (jit && jit->compiled()) {
       std::vector<double> vals(static_cast<size_t>(dm.m.n_vals), 0.0);
       IrFrame frame{};
@@ -1573,6 +1670,7 @@ void test_native_jit_calludf_matrix() {
     const ValueId observed = emit_call_udf(b, ufn, {mn, mx}, {Type::scalar()},
                                            kCallUdfLp | kCallUdfCompensated);
     b.target_add(b.constant(-1e16));
+    b.target_add(observed);  // ensure observed is seeded in reverse too
     b.set_results({observed});
 
     AdOptions opt;
@@ -1591,24 +1689,59 @@ void test_native_jit_calludf_matrix() {
     const AdResult mad = build_reverse_ad(m, mfn, opt);
     layout_values(m);
 
-    InterpRunner interp(m, mad, mfn);
-    InterpRunner jitted(m, mad, mfn);
-    JitEntries entries;
-    entries.fwd = mad.fwd_fn;
-    entries.bwd = mad.bwd_fn;
-    entries.plain = mfn;
-    auto jit = JitRunner::compile(m, entries, force_policy, "comp_target");
-    check(jit && jit->compiled(), "nested compensated target() compiled");
-    if (jit && jit->compiled()) jitted.set_jit(jit);
-    for (int depth : {63, 64, 65}) {
-      const double p[2] = {static_cast<double>(depth), 1.0};
-      double gi[2] = {}, gj[2] = {};
-      const double lpi = interp.gradient(p, 1.0, gi);
-      const double lpj = jitted.gradient(p, 1.0, gj);
-      check(lpi == lpj, "nested compensated target() lp bit-exact");
-      check(gi[1] == gj[1], "nested compensated target() grad bit-exact");
-      check_near(lpj, static_cast<double>(depth + 1), 1e-12,
-                 "nested compensated target() preserves small sum");
+    for (bool multi_sweep : {false, true}) {
+      m.functions[mad.bwd_fn].multi_sweep = multi_sweep;
+      InterpRunner interp(m, mad, mfn);
+      InterpRunner jitted(m, mad, mfn);
+      JitEntries entries;
+      entries.fwd = mad.fwd_fn;
+      entries.bwd = mad.bwd_fn;
+      entries.plain = mfn;
+      auto jit = JitRunner::compile(m, entries, force_policy, "comp_target");
+      check(jit && jit->compiled() && jit->runs_native_udf(uad.fwd_fn) &&
+                jit->runs_native_udf(uad.bwd_fn),
+            "nested compensated target() udf fwd/bwd compiled natively");
+      if (jit && jit->compiled()) jitted.set_jit(jit);
+      for (int depth : {63, 64, 65}) {
+        const double p[2] = {static_cast<double>(depth), 1.0};
+        const int sweeps = multi_sweep ? 2 : 1;
+        for (int sw = 0; sw < sweeps; ++sw) {
+          double gi[2] = {}, gj[2] = {};
+          double obs_i = 0.0, obs_j = 0.0;
+          double lpi = 0.0, lpj = 0.0;
+          if (multi_sweep && sw > 0) {
+            lpi = interp.forward(p);
+            lpj = jitted.forward(p);
+            interp.read_results(mad.fwd_fn, &obs_i);
+            jitted.read_results(mad.fwd_fn, &obs_j);
+            interp.backward(gi);
+            jitted.backward(gj);
+            // Second sweep rewinds cursor and replays exact same activations.
+            auto* ip = static_cast<UdfActivationPool*>(interp.frame().udf_ctx);
+            auto* jp = static_cast<UdfActivationPool*>(jitted.frame().udf_ctx);
+            ip->rewind_cursor();
+            jp->rewind_cursor();
+            double gi2[2] = {}, gj2[2] = {};
+            interp.backward(gi2);
+            jitted.backward(gj2);
+            check(gi2[1] == gj2[1] && gi2[1] == gi[1],
+                  "nested compensated target() multi_sweep replay bit-exact");
+          } else {
+            lpi = interp.gradient(p, 1.0, gi);
+            lpj = jitted.gradient(p, 1.0, gj);
+            interp.read_results(mad.fwd_fn, &obs_i);
+            jitted.read_results(mad.fwd_fn, &obs_j);
+          }
+          check(lpi == lpj, "nested compensated target() lp bit-exact");
+          check(obs_i == obs_j,
+                "nested compensated target() observed bit-exact");
+          check(gi[1] == gj[1], "nested compensated target() grad bit-exact");
+          check_near(lpj, 1e16 + 2.0 * static_cast<double>(depth + 1), 1e-12,
+                     "nested compensated target() preserves small sum");
+          check_near(gi[1], 2.0 * static_cast<double>(depth + 1), 1e-12,
+                     "nested compensated target() grad includes observed");
+        }
+      }
     }
   }
   std::printf("PASS test_native_jit_calludf_matrix\n");
