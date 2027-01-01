@@ -1,5 +1,74 @@
 # Changelog
 
+## 0.48.1
+
+`0.48.1` fixes the staged CRAN source package build (missing SUNDIALS ARKODE
+headers and cross-platform compiler warnings), falls back automatically from
+older incompatible `V8` builds to `QuickJSR` for `stanc.js` (#1014), recovers
+post-`v0.48.0` runtime performance across RK45/CKRK ODE solves, AArch64 NB2
+GLMs, and Joseph-form `gaussian_dlm_obs`, adds dynamic container callback
+support to `ode_adjoint_tol_ctl`, closes all 922 conformance `generator_gap`
+entries, and automates changelog-based GitHub release notes.
+
+### Packaging & R
+
+- **Staged CRAN source package ARKODE support & strict `R CMD check` clean-up (#1055):**
+  - Staged a minimal SUNDIALS 6.1.1 ARKODE ERKStep subset in the CRAN source
+    tarball (`3.12 MB`) with staged-copy C-lexer stdio sanitization,
+    `PKG_CFLAGS = $(C_VISIBILITY)` and `attribute_visible` on `R_init_stanli`,
+    `SUNDIALS_STATIC_DEFINE` plus a 6.1 version guard, `COPYRIGHTS` /
+    `r/cran-comments.md`, and `trace()` / `unstaged_includes()` hardening.
+  - Wired `cran-check` into `pr-gate` with object-level `nm -u` symbol audits
+    and value-only (`log_prob_batch`), gradient (`log_prob_grad`), and
+    error/fallback (`max_steps = 1`) R ODE smoke tests.
+  - Fixed five compiler warnings flagged by `R CMD check --as-cran` on macOS
+    and Windows (`-Wbitwise-instead-of-logical`, `-Wclass-memaccess`, and
+    `-Waddress`) with zero behavioral change.
+- **Automatic `V8` → `QuickJSR` fallback for `stanc.js` (#1014, #1055):**
+  - Validates newly initialized JS compiler contexts with a trivial init-time
+    compilation probe returning valid `STANLI6:` MIR (retaining
+    `Object.hasOwn` as a diagnostic hint), caches permanent incompatibilities
+    per session while keeping transient stack/memory failures retryable,
+    propagates the resolved engine through `mir_from_js()`, and emits clear
+    errors with engine version and `QuickJSR` advice on explicit failures or
+    missing `stanc.js`.
+- **Automated release notes (#1055):**
+  - Updated `runtime-release` and `r-release` to extract `## <version>` from
+    `CHANGELOG.md` with full tag history (`fetch-depth: 0`) and
+    stream-isolated SemVer predecessor comparison links.
+
+### Performance & Numerical Precision
+
+- **Direct RK45/CKRK caching & 0-ULP inlined `ERKStep` fast path (#1055):**
+  - Added `DirectArkodeCache` reuse and an inlined zero-allocation `ERKStep`
+    fast path (`-41.6%` to `-49.4%` on RK45 models), matching SUNDIALS 0-ULP
+    arithmetic (`-ffp-contract=off` on `sundials`, matching evaluation order,
+    direct initial-step clipping during `arkInitialSetup`, and pre-eta `h_prev`
+    `tstop` scaling on subsequent steps).
+- **AArch64 `veclift`, bounds-check dedup, and sorted `lgamma` recurrence (#1055):**
+  - Elided `F64ToI64` `INT64_MIN` fixups on guarded index checks,
+    rematerialized constant `Vsplat`s via a 128-bit PC-relative literal pool,
+    deduplicated static block index bounds checks, and routed small sorted
+    `lgamma`/`digamma` recurrences through `h_velem` for JIT/interp bit parity.
+- **Joseph-form `gaussian_dlm_obs` optimization (#1055):**
+  - Optimized via the envelope theorem (`safe_scalar` identity), canonical
+    `op_effects` zero-pullback pruning, scalar adjoint coalescing, and post-AD
+    scalar `contract_fma_impl`.
+
+### Features & Conformance
+
+- **Dynamic container callback arguments in `ode_adjoint_tol_ctl` (#1055):**
+  - Completed dynamic container callback support across all 6 solvers plus
+    Laplace (`is_dyn_solver_opcode`, `DirectAdjoint` owned buffers, shape-aware
+    `holds()`, `hdr_len` scatter, and throw recovery).
+- **Closed all 922 conformance `generator_gap` entries (#1055):**
+  - Added 912 structured probes live-verified against CmdStan `--O1`
+    (preserving 155/155 legacy shards bit-for-bit) plus 10 verified
+    all-`DataOnly` signatures, scoped the container `log_mix` gate to
+    `max_arity = 2`, enforced a `1e4 * gate.abs_tol` reference gradient floor,
+    unified 4/5-input legacy `integrate_ode*` lowering, emptied
+    `unsupported_allowlist`, and synced `docs/coverage.md`.
+
 ## 0.48.0
 
 `0.48.0` replaces legacy bounded containers with first-class dynamic containers

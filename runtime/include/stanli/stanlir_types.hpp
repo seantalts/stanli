@@ -259,7 +259,7 @@ static_assert(DynBuf::check_frozen_layout(),
 
 inline DynBuf load_dyn_buf(const double* slot) noexcept {
   DynBuf b;
-  std::memcpy(&b, slot, sizeof(DynBuf));
+  std::memcpy(static_cast<void*>(&b), slot, sizeof(DynBuf));
   return b;
 }
 inline void store_dyn_buf(double* slot, const DynBuf& b) noexcept {

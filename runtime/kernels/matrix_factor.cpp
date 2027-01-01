@@ -520,7 +520,8 @@ void chol_bwd_murray_col(const double* __restrict L, const double* __restrict G,
     wc[c] = gc_diag;
     for (int64_t r = c + 1; r < n; ++r) {
       const double gr = gc[r];
-      nonfinite |= !std::isfinite(gr) | !std::isfinite(lc[r]);
+      nonfinite |= static_cast<uint32_t>(!std::isfinite(gr)) |
+                   static_cast<uint32_t>(!std::isfinite(lc[r]));
       wc[r] = gr;
     }
   }

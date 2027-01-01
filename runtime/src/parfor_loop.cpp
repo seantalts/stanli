@@ -1478,8 +1478,10 @@ bool analyze_scatter_sum_slot(const Module& m, const FnInfo& fn_info,
   };
   auto add_for_slot = [&](OpId f_id, const Op& f_op, int sidx) -> bool {
     if (sidx < 0 || sidx >= f_op.n_out) return false;
-    changed |= add_carrier(m.out(f_op, sidx).v) |
-               add_carrier(m.region(f_op, 0).args[1 + (size_t)sidx].v);
+    const bool added_out = add_carrier(m.out(f_op, sidx).v);
+    const bool added_arg =
+        add_carrier(m.region(f_op, 0).args[1 + (size_t)sidx].v);
+    changed = changed || added_out || added_arg;
     mark_drop(plan->drop_for_slots, f_id, f_op.n_out, sidx);
     return true;
   };
