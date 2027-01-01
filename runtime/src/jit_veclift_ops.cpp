@@ -1334,8 +1334,9 @@ Value Emitter::unary_pullback_into(UnaryOp u, Value s, const ValueFn& acc,
   }
   if (u == UnaryOp::InvPhi) {
     const Value ry = y();
-    const Value ex = emit_exp_scalar(b().mul(b().mul(cf(0.5), ry), ry));
-    return b().add(acc(), b().mul(s, b().mul(cf(block_math::kSqrtTwoPi), ex)));
+    const Value e_half = emit_exp_scalar(b().mul(cf(0.25), b().mul(ry, ry)));
+    const Value scale = b().mul(cf(block_math::kSqrtTwoPi), e_half);
+    return b().add(acc(), b().mul(b().mul(s, scale), e_half));
   }
   if (u == UnaryOp::InvLogit) {
     const Value a = acc(), rx = x(), ry = y();

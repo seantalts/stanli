@@ -4402,6 +4402,88 @@ void test_stage3_ssot_invariants() {
     runner.write_array(params_zero, &res_zero);
     expect(res_zero == 0.0,
            "tangent InvPhi p=1e-310 d=0.0 returns 0.0 without NaN");
+
+    // Reverse-mode InvPhi on both interpreter and veclift JIT must match the
+    // exact same split-exponent formula bitwise across p = 1e-310 (d = 1e-310
+    // and d = 0.0) and p < 8e-311.
+    auto mk_rev = []() {
+      auto rm = std::make_shared<Module>();
+      Builder rb(*rm);
+      const uint32_t rfn = rb.begin_function(FunctionRole::Callback);
+      const ValueId rp = rb.param(Type::scalar());
+      rb.set_results({rb.unary(UnaryOp::InvPhi, rp)});
+      auto prog = std::make_shared<StanLirProgram>();
+      prog->plain_fn = rfn;
+      prog->multi_sweep = true;
+      AdOptions aopt;
+      aopt.multi_sweep = true;
+      prog->ad = build_reverse_ad(*rm, rfn, aopt);
+      lower_to_core(*rm);
+      prog->module = std::move(rm);
+      prog->ins = {LiveIn{"p", 1, true, true}};
+      prog->outs = {LiveOut{"y", 1, false}};
+      return prog;
+    };
+    const auto rev_prog = mk_rev();
+    expect_valid(*rev_prog->module, IrStage::Core, "reverse InvPhi valid");
+    StanLirRunner interp_rev(rev_prog, /*use_jit=*/false);
+    double out_i = 0.0, grad_i = 0.0;
+    interp_rev.forward(&p_tiny, &out_i);
+    interp_rev.reverse(&p_tiny, 0.0, &grad_i);
+    const double rel_rev =
+        std::fabs(grad_i - want_tiny) / std::max(1.0, std::fabs(want_tiny));
+    expect(std::isfinite(grad_i) && rel_rev < 1e-12 && grad_i == res_tiny,
+           "reverse InvPhi p=1e-310 d=1e-310 matches tangent bitwise");
+    double zero_seed = 0.0, grad_zero_i = 1.0;
+    interp_rev.reverse(&zero_seed, 0.0, &grad_zero_i);
+    expect(grad_zero_i == 0.0,
+           "reverse InvPhi p=1e-310 d=0.0 returns 0.0 without NaN");
+    const double p_under = 1e-311;
+    double out_u = 0.0, grad_u_i = 0.0, one_seed = 1.0;
+    interp_rev.forward(&p_under, &out_u);
+    interp_rev.reverse(&one_seed, 0.0, &grad_u_i);
+    expect(std::isinf(out_u) && out_u < 0.0 && std::isinf(grad_u_i) &&
+               grad_u_i > 0.0,
+           "reverse InvPhi p=1e-311 (<8e-311) clamps to -inf with +inf grad");
+    if (jit_available()) {
+      StanLirRunner jit_rev(rev_prog, /*use_jit=*/true);
+      double out_j = 0.0, grad_j = 0.0, grad_zero_j = 1.0, out_uj = 0.0,
+             grad_u_j = 0.0;
+      jit_rev.forward(&p_tiny, &out_j);
+      jit_rev.reverse(&p_tiny, 0.0, &grad_j);
+      expect(out_j == out_i && grad_j == grad_i,
+             "reverse InvPhi JIT matches interp bitwise at p=1e-310 d=1e-310");
+      jit_rev.reverse(&zero_seed, 0.0, &grad_zero_j);
+      expect(grad_zero_j == 0.0,
+             "reverse InvPhi JIT p=1e-310 d=0.0 returns 0.0 without NaN");
+      jit_rev.forward(&p_under, &out_uj);
+      jit_rev.reverse(&one_seed, 0.0, &grad_u_j);
+      expect(out_uj == out_u && grad_u_j == grad_u_i,
+             "reverse InvPhi JIT matches interp at p=1e-311 (<8e-311)");
+    }
+  }
+
+  // 3b. Shared solver_kernel_work_elements / solver_kernel_work_ns SSOT.
+  {
+    const uint16_t solver_ops[] = {stanli::OP_ODE,
+                                   stanli::OP_ODE_ADJOINT,
+                                   stanli::OP_DAE,
+                                   stanli::OP_LAPLACE_MARGINAL,
+                                   stanli::OP_LAPLACE_LATENT_SOLVE,
+                                   stanli::OP_LAPLACE_LATENT_RNG,
+                                   stanli::OP_ALGEBRA_SOLVER,
+                                   stanli::OP_QUADRATURE,
+                                   stanli::OP_WIENER_LPDF,
+                                   stanli::OP_WIENER_PACKED_LPDF};
+    for (uint16_t op : solver_ops) {
+      const double elems = solver_kernel_work_elements(op);
+      const double ns = solver_kernel_work_ns(op);
+      expect(elems > 0.0 && ns == elems * kWorkNsPerElement,
+             "solver_kernel_work_ns SSOT matches elements * kWorkNsPerElement");
+    }
+    expect(solver_kernel_work_elements(stanli::OP_ADD) == 0.0 &&
+               solver_kernel_work_ns(stanli::OP_MATVEC) == 0.0,
+           "non-solver kernels return 0.0 work floor");
   }
 
   // 4. build_tangent_ir Div & Square overflow/0*Inf edge cases.

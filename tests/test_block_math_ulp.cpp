@@ -953,6 +953,46 @@ void check_digamma_and_specials() {
               same_bits(inv_Phi_unchecked_scalar(1.0), kInf));
   expect_true("inv_Phi(0.5) == 0",
               same_bits(inv_Phi_unchecked_scalar(0.5), 0.0));
+
+  // inv_Phi_pullback_scalar: extreme-tail split-exponent accuracy & guards.
+  {
+    const double p_tiny = 1e-310;
+    const double y_tiny = inv_Phi_unchecked_scalar(p_tiny);
+    expect_true("inv_Phi(1e-310) finite", std::isfinite(y_tiny));
+    const double pdf_tiny = kPhiInvSqrtTwoPi * std::exp(-0.5 * y_tiny * y_tiny);
+    const double want_tiny = p_tiny / pdf_tiny;
+    const double got_tiny = inv_Phi_pullback_scalar(y_tiny, p_tiny);
+    const double rel_tiny =
+        std::fabs(got_tiny - want_tiny) / std::max(1.0, std::fabs(want_tiny));
+    expect_true("inv_Phi_pullback(1e-310, 1e-310) finite and accurate",
+                std::isfinite(got_tiny) && rel_tiny < 1e-12);
+    expect_true("inv_Phi_pullback(1e-310, 0.0) == 0.0 without NaN",
+                same_bits(inv_Phi_pullback_scalar(y_tiny, 0.0), 0.0));
+
+    // Below kInvPhiTinyMin (8e-311): inv_Phi clamps to -inf; pullback follows
+    // IEEE-754 sign / NaN rules matching Stan Math.
+    for (double p_under : {0.0, 1e-311, 5e-311, std::nextafter(8e-311, 0.0)}) {
+      const double y_under = inv_Phi_unchecked_scalar(p_under);
+      expect_true("inv_Phi(< 8e-311) == -inf", same_bits(y_under, -kInf));
+      expect_true("inv_Phi_pullback(-inf, +1) == +inf",
+                  same_bits(inv_Phi_pullback_scalar(y_under, 1.0), kInf));
+      expect_true("inv_Phi_pullback(-inf, -1) == -inf",
+                  same_bits(inv_Phi_pullback_scalar(y_under, -1.0), -kInf));
+      expect_true("inv_Phi_pullback(-inf, 0) is NaN",
+                  std::isnan(inv_Phi_pullback_scalar(y_under, 0.0)));
+    }
+    // Upper mirror boundary p = 1.0 -> +inf, nextafter(1.0, 0.0) -> finite.
+    expect_true(
+        "inv_Phi_pullback(+inf, +1) == +inf",
+        same_bits(inv_Phi_pullback_scalar(inv_Phi_unchecked_scalar(1.0), 1.0),
+                  kInf));
+    const double y_hi = inv_Phi_unchecked_scalar(std::nextafter(1.0, 0.0));
+    const double pb_hi = inv_Phi_pullback_scalar(y_hi, 1.0);
+    const double want_hi = kSqrtTwoPi * std::exp(0.5 * y_hi * y_hi);
+    expect_true("inv_Phi_pullback(nextafter(1,0), 1) accurate",
+                std::isfinite(y_hi) && std::isfinite(pb_hi) &&
+                    std::fabs(pb_hi - want_hi) <= 1e-12 * want_hi);
+  }
 }
 
 void check_block_libm_and_pow() {

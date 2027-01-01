@@ -8,6 +8,7 @@
 #include <stanli/algebra.hpp>
 #include <stanli/compile.hpp>
 #include <stanli/data.hpp>
+#include <stanli/laplace_marginal.hpp>
 #include <stanli/ode.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/reduce_sum.hpp>
@@ -1077,6 +1078,200 @@ model {
   }
 }
 
+void test_direct_callback_matvec_and_callback_loop_roll() {
+  // 1. OP_MATVEC (data matrix * active vector) qualifies for direct_rk,
+  //    matches central FD, and agrees bitwise between interpreter and JIT.
+  {
+    const CompiledModel cm = compile_source(
+        "ode_direct_matvec", R"(
+functions {
+  vector rhs(real t, vector y, real beta, matrix C) {
+    vector[4] r = beta * (C * y);
+    return -r;
+  }
+}
+data {
+  matrix[4, 4] C;
+}
+parameters { real<lower=0.05, upper=3.0> beta; }
+model {
+  array[2] vector[4] sol = ode_bdf_tol(rhs, [1.0, 0.5, 0.25, 0.1]', 0.0,
+                                       {0.3, 0.7}, 1e-10, 1e-10, 10000, beta, C);
+  target += sum(sol[2]);
+})",
+        R"({"C":[[0.4,0.1,0.0,0.0],[0.1,0.3,0.1,0.0],[0.0,0.1,0.2,0.1],[0.0,0.0,0.1,0.3]]})");
+    const ir::StanLirProgram& prog = *cm.program.program;
+    bool saw_direct_rk = false;
+    for (const ir::KernelSite& site : prog.module->sites) {
+      if (site.opcode == OP_ODE && site.udata) {
+        const auto* sp = static_cast<const OdeSpec*>(site.udata.get());
+        if (sp && sp->direct_rk_enabled) saw_direct_rk = true;
+      }
+    }
+    expect_true("OP_MATVEC ODE enables direct_rk", saw_direct_rk);
+    const std::vector<double> p{0.1};
+    const Eval interp = eval_interp(prog, p);
+    const std::vector<double> fd = central_fd(prog, p);
+    expect_true("OP_MATVEC direct_rk interp finite",
+                std::isfinite(interp.lp) && interp.grad.size() == 1 &&
+                    std::isfinite(interp.grad[0]));
+    expect_true("OP_MATVEC direct_rk grad matches central FD",
+                fd.size() == 1 && std::fabs(interp.grad[0] - fd[0]) <=
+                                      1e-5 * std::max(1.0, std::fabs(fd[0])));
+    if (ir::jit_available()) {
+      const Eval jit = eval_jit(prog, p, "ode_direct_matvec");
+      expect_true("OP_MATVEC direct_rk jit==interp lp", interp.lp == jit.lp);
+      expect_true("OP_MATVEC direct_rk jit==interp grad",
+                  jit.grad.size() == 1 && interp.grad[0] == jit.grad[0]);
+    }
+  }
+
+  // 2. 1-column OP_GEMM (active matrix * active vector) also qualifies for
+  //    direct_rk, while multi-column OP_GEMM still refuses cleanly.
+  {
+    const CompiledModel cm = compile_source("ode_direct_gemv_active", R"(
+functions {
+  vector rhs(real t, vector y, real a) {
+    matrix[2, 2] A = [[a, 0.2], [0.1, a + 0.3]];
+    return -(A * y);
+  }
+}
+parameters { real<lower=0.05, upper=3.0> a; }
+model {
+  array[2] vector[2] sol = ode_rk45_tol(rhs, [1.0, 0.5]', 0.0, {0.2, 0.6},
+                                        1e-10, 1e-10, 10000, a);
+  target += sum(sol[2]);
+})");
+    const ir::StanLirProgram& prog = *cm.program.program;
+    bool saw_direct_rk = false;
+    for (const ir::KernelSite& site : prog.module->sites) {
+      if (site.opcode == OP_ODE && site.udata) {
+        const auto* sp = static_cast<const OdeSpec*>(site.udata.get());
+        if (sp && sp->direct_rk_enabled) saw_direct_rk = true;
+      }
+    }
+    expect_true("1-column OP_GEMM ODE enables direct_rk", saw_direct_rk);
+    const std::vector<double> p{0.2};
+    const Eval interp = eval_interp(prog, p);
+    const std::vector<double> fd = central_fd(prog, p);
+    expect_true("1-column OP_GEMM direct_rk grad matches FD",
+                fd.size() == 1 && std::fabs(interp.grad[0] - fd[0]) <=
+                                      1e-5 * std::max(1.0, std::fabs(fd[0])));
+    if (ir::jit_available()) {
+      const Eval jit = eval_jit(prog, p, "ode_direct_gemv_active");
+      expect_true("1-column OP_GEMM direct_rk jit==interp",
+                  interp.lp == jit.lp && jit.grad.size() == 1 &&
+                      interp.grad[0] == jit.grad[0]);
+    }
+  }
+  {
+    const CompiledModel cm = compile_source("ode_gemm_2col_refuses_direct", R"(
+functions {
+  vector rhs(real t, vector y, real a) {
+    matrix[2, 2] A = [[a, 0.1], [0.2, a]];
+    matrix[2, 2] B = [[y[1], 0.0], [0.0, y[2]]];
+    matrix[2, 2] C = A * B;
+    return [-(C[1, 1] + C[1, 2]), -(C[2, 1] + C[2, 2])]';
+  }
+}
+parameters { real<lower=0.05, upper=3.0> a; }
+model {
+  array[2] vector[2] sol = ode_rk45_tol(rhs, [1.0, 0.5]', 0.0, {0.2, 0.6},
+                                        1e-10, 1e-10, 10000, a);
+  target += sum(sol[2]);
+})");
+    const ir::StanLirProgram& prog = *cm.program.program;
+    bool saw_direct_rk = false;
+    for (const ir::KernelSite& site : prog.module->sites) {
+      if (site.opcode == OP_ODE && site.udata) {
+        const auto* sp = static_cast<const OdeSpec*>(site.udata.get());
+        if (sp && sp->direct_rk_enabled) saw_direct_rk = true;
+      }
+    }
+    expect_true("multi-column OP_GEMM refuses direct_rk", !saw_direct_rk);
+  }
+
+  // 3. Nested covariance callback loops (18x18x2x2 Kronecker assembly) stay
+  //    rolled instead of exploding to ~15,000 ops, while staying accurate and
+  //    bitwise identical between interpreter and JIT.
+  {
+    const CompiledModel cm = compile_source(
+        "laplace_cov_nested_loop_compact", R"(
+functions {
+  matrix K_kron(array[] real x, real alpha, real rho, real r_cat) {
+    int N = size(x);
+    matrix[N, N] K_sp = gp_exp_quad_cov(x, alpha, rho)
+                        + diag_matrix(rep_vector(0.2, N));
+    matrix[2, 2] C = [[1.0, r_cat], [r_cat, 1.0]];
+    matrix[2 * N, 2 * N] K_full;
+    for (i in 1:N) {
+      for (j in 1:N) {
+        real kij = K_sp[i, j];
+        int ri = (i - 1) * 2;
+        int rj = (j - 1) * 2;
+        for (a in 1:2) {
+          for (b in 1:2) {
+            K_full[ri + a, rj + b] = kij * C[a, b];
+          }
+        }
+      }
+    }
+    return K_full;
+  }
+}
+data {
+  int<lower=1> N;
+  array[N] real x;
+  array[2 * N] int<lower=0> y;
+}
+transformed data {
+  array[2 * N] int y_idx;
+  for (k in 1:(2 * N)) y_idx[k] = k;
+}
+parameters {
+  real<lower=0.2, upper=3.0> alpha;
+  real<lower=0.2, upper=3.0> rho;
+  real<lower=-0.5, upper=0.5> r_cat;
+}
+model {
+  target += laplace_marginal_poisson_log_lpmf(
+      y | y_idx, rep_vector(0.0, 2 * N), 1, K_kron, (x, alpha, rho, r_cat));
+})",
+        R"({"N":18,"x":[0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0,1.1,1.2,1.3,1.4,1.5,1.6,1.7,1.8],"y":[1,2,1,0,2,1,3,1,0,2,1,2,1,1,0,2,1,3,2,1,0,1,2,1,1,0,2,1,2,1,1,2,0,1,2,1]})");
+    const ir::StanLirProgram& prog = *cm.program.program;
+    size_t cov_ops = 0;
+    for (const ir::KernelSite& site : prog.module->sites) {
+      if (site.opcode == OP_LAPLACE_MARGINAL && site.udata) {
+        const auto* sp =
+            static_cast<const LaplaceMarginalSpec*>(site.udata.get());
+        if (sp && sp->prog) cov_ops = sp->prog->module->num_ops();
+      }
+    }
+    expect_true(
+        "nested 18x18x2x2 covariance callback stays compact (<1000 ops)",
+        cov_ops > 0 && cov_ops < 1000);
+    const std::vector<double> p{0.0, 0.0, 0.1};
+    const Eval interp = eval_interp(prog, p);
+    const std::vector<double> fd = central_fd(prog, p);
+    expect_true("compact covariance callback interp finite",
+                std::isfinite(interp.lp) && interp.grad.size() == 3);
+    for (size_t i = 0; i < 3; ++i)
+      expect_true("compact covariance callback grad matches FD[" +
+                      std::to_string(i) + "]",
+                  std::fabs(interp.grad[i] - fd[i]) <=
+                      1e-4 * std::max(1.0, std::fabs(fd[i])));
+    if (ir::jit_available()) {
+      const Eval jit = eval_jit(prog, p, "laplace_cov_nested_loop_compact");
+      expect_true("compact covariance callback jit==interp lp",
+                  interp.lp == jit.lp);
+      for (size_t i = 0; i < 3; ++i)
+        expect_true("compact covariance callback jit==interp grad[" +
+                        std::to_string(i) + "]",
+                    interp.grad[i] == jit.grad[i]);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1091,5 +1286,6 @@ int main() {
   test_dae_direct_jac_and_parity();
   test_direct_callback_expansion_and_runtime_data_cache();
   test_ode_bdf_sparse_16_state_and_adjoint_10_state();
+  test_direct_callback_matvec_and_callback_loop_roll();
   return finish("test_solver_runtime");
 }

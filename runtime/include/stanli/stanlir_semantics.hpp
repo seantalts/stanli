@@ -373,8 +373,7 @@ STANLI_FOLD_OP inline void unary_pullback_of(uint32_t aux, double x, double y,
     acc += (t * stanli::block_math::kPhiInvSqrtTwoPi) *
            stanli::block_math::exp_scalar(-0.5 * x * x);
   } else if constexpr (op == UnaryOp::InvPhi) {
-    acc += t * (stanli::block_math::kSqrtTwoPi *
-                stanli::block_math::exp_scalar(0.5 * y * y));
+    acc += stanli::block_math::inv_Phi_pullback_scalar(y, t);
   } else if constexpr (op == UnaryOp::InvLogit) {
     acc += t * logistic_slope(x, y);
   } else if constexpr (op == UnaryOp::Logit) {
