@@ -6107,37 +6107,83 @@ model {
     }
   }
 
-  // 3. value_if() where the `then` arm always rejects and the `else` arm has
-  //    a dynamic vector shape (regression: original Yield must be popped
-  //    BEFORE emitting dyn_filler so the filler stays live in rt).
+  // 3. value_if() where the `then` arm always rejects with an incompatible
+  //    scalar int placeholder shape (`1 %/% 0`) and the `else` arm is a
+  //    dynamic vector slice `u[1:k]` (regression: original Yield must be popped
+  //    BEFORE emitting dyn_filler so the DynAlloc stays live in rt and is
+  //    yielded).
   {
-    const std::string throw_then_dyn_src = R"(
-parameters {
-  vector[4] u;
-  real c;
-}
-model {
-  int k = c > 0.0 ? 2 : 3;
-  vector[k] v = c < -10.0 ? u[1:10] : u[1:k];
-  target += sum(v);
-}
-)";
-    const std::vector<double> q_ok = {1.0, 2.0, 4.0, 8.0, 1.0};
-    for (int native = 0; native < 2; ++native) {
-      if (native && !jit_available()) break;
-      const std::string tag = std::string("value_if_then_reject_dyn") +
-                              (native ? " (native)" : " (interp)");
-      const SourceRun r =
-          run_source(tag.c_str(), throw_then_dyn_src, "{}", q_ok, native != 0);
-      expect_true(tag + " ok: " + r.error, r.error.empty());
-      close(tag + " lp", r.lp, 3.0, 1e-12);
-      close(tag + " grad[0]", r.grad[0], 1.0, 1e-12);
-      close(tag + " grad[1]", r.grad[1], 1.0, 1e-12);
-      close(tag + " grad[2]", r.grad[2], 0.0, 1e-12);
-      const SourceRun rej =
-          run_source(tag.c_str(), throw_then_dyn_src, "{}",
-                     {1.0, 2.0, 4.0, 8.0, -20.0}, native != 0);
-      expect_true(tag + " rejects when c < -10", !rej.error.empty());
+    Expr k_expr;
+    k_expr.kind = Expr::TernaryIf;
+    k_expr.args = {cmp("Greater__", var("c"), lit_real(0.0)), lit_int(2),
+                   lit_int(3)};
+    k_expr.unsized = kInt;
+    Expr slice_ix;
+    slice_ix.kind = Expr::IndexBetween;
+    slice_ix.args = {lit_int(1), k_expr};
+    Expr else_vec = index(var("u", kVec), {slice_ix}, kVec);
+    Expr then_rej = fun("IntDivide__", {lit_int(1), lit_int(0)}, kInt);
+    Expr tern;
+    tern.kind = Expr::TernaryIf;
+    tern.args = {cmp("Less__", var("c"), lit_real(-10.0)), then_rej, else_vec};
+    tern.unsized = kVec;
+    const Stmt body = target(fun("sum", {tern}));
+    const std::map<std::string, OuterValue> ext{{"u", vector_in(4)},
+                                                {"c", scalar_in()}};
+    ModelPasses passes;
+    passes.enabled = false;
+    Island is = lower_model_body({body}, ext,
+                                 {{"u", {1.0, 2.0, 4.0, 8.0}}, {"c", {1.0}}},
+                                 {}, nullptr, passes);
+    if (lowered("value_if_then_reject_dyn", is)) {
+      const Module& m = *is.res.program->module;
+      bool saw_dyn_filler_before_yield = false;
+      auto walk_ifs = [&](auto&& self, RegionId r) -> void {
+        for (OpId oi : m.region(r).ops) {
+          const ir::Op op = m.op(oi);
+          if (op.kind == OpKind::If && op.n_out > 0) {
+            const auto& tops = m.region(op.region_id(0)).ops;
+            if (tops.size() >= 2 && m.op(tops.back()).kind == OpKind::Yield) {
+              for (size_t i = 0; i + 1 < tops.size(); ++i) {
+                const ir::Op cand = m.op(tops[i]);
+                if (cand.kind == OpKind::DynAlloc && cand.n_out == 1 &&
+                    m.in(m.op(tops.back()), 0) == m.out(cand, 0))
+                  saw_dyn_filler_before_yield = true;
+              }
+            }
+          }
+          for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
+        }
+      };
+      walk_ifs(walk_ifs, m.functions[0].body);
+      expect_true("value_if_then_reject_dyn keeps dyn_filler before Yield",
+                  saw_dyn_filler_before_yield);
+      const size_t u0 = (size_t)is.param_spans.at("u").first;
+      const size_t c0_idx = (size_t)is.param_spans.at("c").first;
+      std::vector<double> ok_in(5, 0.0), bad_in(5, 0.0);
+      ok_in[u0 + 0] = bad_in[u0 + 0] = 1.0;
+      ok_in[u0 + 1] = bad_in[u0 + 1] = 2.0;
+      ok_in[u0 + 2] = bad_in[u0 + 2] = 4.0;
+      ok_in[u0 + 3] = bad_in[u0 + 3] = 8.0;
+      ok_in[c0_idx] = 1.0;
+      bad_in[c0_idx] = -20.0;
+      for (int native = 0; native < 2; ++native) {
+        if (native && !jit_available()) break;
+        const std::string tag = std::string("value_if_then_reject_dyn") +
+                                (native ? " (native)" : " (interp)");
+        const Run r = run(is, ok_in, {}, native != 0);
+        close(tag + " lp", r.lp, 3.0, 1e-12);
+        close(tag + " grad[0]", r.grad[u0 + 0], 1.0, 1e-12);
+        close(tag + " grad[1]", r.grad[u0 + 1], 1.0, 1e-12);
+        close(tag + " grad[2]", r.grad[u0 + 2], 0.0, 1e-12);
+        bool threw = false;
+        try {
+          (void)run(is, bad_in, {}, native != 0);
+        } catch (const std::exception&) {
+          threw = true;
+        }
+        expect_true(tag + " rejects when c < -10", threw);
+      }
     }
   }
 }
