@@ -679,7 +679,7 @@ struct PlanIr {
     for (int k = 0; k < o.n_in; ++k) res.push_back(in(o, k));
     return res;
   }
-  ValueId add_value(const Type& t) {
+  ValueId add_value(Type t) {
     if (mut) return pass_detail::add_value(*mut, t);
     const ValueId id{(uint32_t)(base_types + extra_types.size())};
     extra_types.push_back(t);
@@ -711,7 +711,7 @@ struct PlanIr {
     extra_ops.push_back(o);
     return id;
   }
-  ValueId emit_const(vector<OpId>& out, const Type& t, const double* ptr) {
+  ValueId emit_const(vector<OpId>& out, Type t, const double* ptr) {
     if (mut) return pass_detail::emit_const(*mut, out, t, ptr);
     const ValueId y = add_value(t);
     out.push_back(add_op(OpKind::Const, 0, {}, {&y, 1}, 0));
@@ -723,7 +723,7 @@ struct PlanIr {
     return emit_const(out, Type::scalar(Elem::I32), &d);
   }
   ValueId emit_val_op(vector<OpId>& out, OpKind kind, uint16_t sub, ValSpan ins,
-                      const Type& ot, uint32_t aux = 0, uint8_t law = 0,
+                      Type ot, uint32_t aux = 0, uint8_t law = 0,
                       uint8_t flags = 0) {
     if (mut)
       return lp_emit_val_op(*mut, out, kind, sub, ins, ot, aux, law, flags);
@@ -735,7 +735,7 @@ struct PlanIr {
     return emit_val_op(out, OpKind::Binary, (uint16_t)bop, {a, b},
                        Type::scalar(Elem::I32));
   }
-  ValueId emit_reshape_if(vector<OpId>& out, ValueId v, const Type& dst) {
+  ValueId emit_reshape_if(vector<OpId>& out, ValueId v, Type dst) {
     return same_shape(type(v), dst)
                ? v
                : emit_val_op(out, OpKind::Reshape, 0, {v}, dst);
@@ -748,7 +748,7 @@ struct PlanIr {
   }
   ValueId emit_const_table(vector<OpId>& pre_ops, vector<OpId>& out, bool tiled,
                            int64_t dyn_total, ValueId dyn_base, Elem e,
-                           const double* ptr, const Type& out_t) {
+                           const double* ptr, Type out_t) {
     if (!tiled) return emit_const(out, out_t, ptr);
     const ValueId all_c = emit_const(pre_ops, lp_vec_type(dyn_total, e), ptr);
     return emit_val_op(out, OpKind::Gather, 0, {all_c, dyn_base}, out_t, 0,
@@ -756,7 +756,7 @@ struct PlanIr {
   }
   ValueId emit_spread_scalar(vector<OpId>& idx_out, vector<OpId>& out,
                              DenseValueMap& spread, ValueId& zero_index,
-                             ValueId v, int64_t width, const Type& dst_t,
+                             ValueId v, int64_t width, Type dst_t,
                              bool reshape) {
     if (mut)
       return lp_emit_spread_scalar(*mut, idx_out, out, spread, zero_index, v,
@@ -773,13 +773,13 @@ struct PlanIr {
     return g;
   }
   ValueId emit_kernel_call(vector<OpId>& out, KernelSite s, uint16_t sub,
-                           const vector<ValueId>& ins, const Type& ot,
-                           uint8_t law = 0, uint8_t flags = 0) {
+                           const vector<ValueId>& ins, Type ot, uint8_t law = 0,
+                           uint8_t flags = 0) {
     const uint32_t sid = push_site(std::move(s));
     return emit_val_op(out, OpKind::CallKernel, sub, ins, ot, sid, law, flags);
   }
   template <typename OperandFn, typename IsLaneFn>
-  ValueId emit_elem_op(vector<OpId>& out, const Op& op, const Type& out_t,
+  ValueId emit_elem_op(vector<OpId>& out, const Op& op, Type out_t,
                        bool lane_op, uint8_t flags, OperandFn&& operand,
                        IsLaneFn&& is_lane) {
     vector<ValueId> ins;
@@ -856,17 +856,17 @@ struct PlanIr {
   }
   ValueId row_concat(int64_t rows, vector<OpId>& out, vector<OpId>& hoisted,
                      const vector<ValueId>& pieces,
-                     const vector<int64_t>& widths, const Type& ot) {
+                     const vector<int64_t>& widths, Type ot) {
     return row_concat_rows(
         rows, out, hoisted,
         emit_val_op(out, OpKind::Concat, 0, pieces, ot, 0, 0, 0), widths);
   }
   ValueId row_elementwise(vector<OpId>& out, const Op& o,
-                          const vector<ValueId>& ins, const Type& ot) {
+                          const vector<ValueId>& ins, Type ot) {
     return emit_val_op(out, o.kind, o.sub, ins, ot, o.aux, o.law, o.flags);
   }
   ValueId row_call(vector<OpId>& out, const Op& o, KernelSite s,
-                   const vector<ValueId>& ins, const Type& ot) {
+                   const vector<ValueId>& ins, Type ot) {
     const bool throws = s.may_throw;
     const uint32_t sid = push_site(std::move(s));
     return emit_val_op(out, OpKind::CallKernel, o.sub, ins, ot, sid, o.law,
@@ -1427,6 +1427,19 @@ bool extract_loop_slice(const Module& m, uint32_t fn_idx,
     return at;
   };
 
+  auto copy_message = [&](uint32_t old_mid) -> uint32_t {
+    auto it = msg_map.find(old_mid);
+    if (it != msg_map.end()) return it->second;
+    const uint32_t mid = (uint32_t)out->messages.size();
+    out->messages.push_back(m.messages[old_mid]);
+    if (old_mid < m.message_specs.size()) {
+      if (out->message_specs.size() <= mid) out->message_specs.resize(mid + 1);
+      out->message_specs[mid] = m.message_specs[old_mid];
+    }
+    msg_map.emplace(old_mid, mid);
+    return mid;
+  };
+
   auto clone_op = [&](auto&& self_region, OpId old_oi,
                       OpId* new_oi_out) -> bool {
     const Op old_op = m.op(old_oi);
@@ -1442,6 +1455,7 @@ bool extract_loop_slice(const Module& m, uint32_t fn_idx,
     for (int k = 0; k < old_op.n_out; ++k)
       outs.push_back(alloc_val(m.out(old_op, k)));
 
+    uint16_t new_sub = old_op.sub;
     uint32_t new_aux = old_op.aux;
     if (old_op.kind == OpKind::CallKernel && old_op.aux < m.sites.size()) {
       auto it = site_map.find(old_op.aux);
@@ -1465,18 +1479,10 @@ bool extract_loop_slice(const Module& m, uint32_t fn_idx,
     } else if ((old_op.kind == OpKind::Print || old_op.kind == OpKind::Reject ||
                 old_op.kind == OpKind::FatalError) &&
                old_op.aux < m.messages.size()) {
-      auto it = msg_map.find(old_op.aux);
-      if (it == msg_map.end()) {
-        const uint32_t mid = (uint32_t)out->messages.size();
-        out->messages.push_back(m.messages[old_op.aux]);
-        if (old_op.aux < m.message_specs.size()) {
-          if (out->message_specs.size() <= mid)
-            out->message_specs.resize(mid + 1);
-          out->message_specs[mid] = m.message_specs[old_op.aux];
-        }
-        it = msg_map.emplace(old_op.aux, mid).first;
-      }
-      new_aux = it->second;
+      new_aux = copy_message(old_op.aux);
+    } else if (old_op.kind == OpKind::CheckIndex && old_op.sub != 0 &&
+               (size_t)(old_op.sub - 1) < m.messages.size()) {
+      new_sub = (uint16_t)(copy_message((uint32_t)(old_op.sub - 1)) + 1);
     } else if (old_op.kind == OpKind::CallUdf &&
                old_op.aux < m.functions.size()) {
       auto it = fn_map.find(old_op.aux);
@@ -1510,6 +1516,7 @@ bool extract_loop_slice(const Module& m, uint32_t fn_idx,
     }
 
     Op nop = old_op;
+    nop.sub = new_sub;
     nop.aux = new_aux;
     nop.first_in = (uint32_t)out->operands.size();
     out->operands.insert(out->operands.end(), ins.begin(), ins.end());
@@ -1567,17 +1574,22 @@ bool extract_loop_slice(const Module& m, uint32_t fn_idx,
     const uint32_t old_fid = pending_fns[i];
     const uint32_t new_fid = fn_map[old_fid];
     const Function& sf = m.functions[old_fid];
-    Function& df = out->functions[new_fid];
-    df.role = sf.role;
-    df.multi_sweep = sf.multi_sweep;
-    df.callable_udf = sf.callable_udf;
-    df.param_active = sf.param_active;
-    df.params.reserve(sf.params.size());
-    for (ValueId p : sf.params) df.params.push_back(alloc_val(p));
     const RegionId r{(uint32_t)out->regions.size()};
     out->regions.emplace_back();
-    df.body = r;
+    {
+      Function& df = out->functions[new_fid];
+      df.role = sf.role;
+      df.multi_sweep = sf.multi_sweep;
+      df.callable_udf = sf.callable_udf;
+      df.param_active = sf.param_active;
+      df.params.reserve(sf.params.size());
+      for (ValueId p : sf.params) df.params.push_back(alloc_val(p));
+      df.body = r;
+    }
+    // clone_region may append to out->functions on transitive CallUdf ops,
+    // reallocating it; reacquire df afterwards.
     if (!clone_region(clone_region, sf.body, r)) return false;
+    Function& df = out->functions[new_fid];
     df.results.reserve(sf.results.size());
     for (ValueId res : sf.results) {
       const auto it = val_map.find(res.v);

@@ -1,6 +1,7 @@
 // Loop vectorization, block loops, strip mining, row reductions, and
 // elementwise fusion tests.
 #include "stanlir_pass_test_helpers.hpp"
+#include <stanli/stanlir_cost_model.hpp>
 
 namespace {
 
@@ -6304,7 +6305,103 @@ void test_plan_vectorizable_loops_readonly() {
                         {1, 1, 1}, 1, {}, nullptr, &norm_site))
     throw std::logic_error("no OP_NORMAL_LPDF kernel");
 
-  Prog p = build(
+  auto same_type = [](const Type& a, const Type& b) {
+    return a.elem == b.elem && a.rank == b.rank && a.flags == b.flags &&
+           a.dims == b.dims;
+  };
+  auto same_op = [](const Op& a, const Op& b) {
+    return a.kind == b.kind && a.sub == b.sub && a.law == b.law &&
+           a.flags == b.flags && a.n_in == b.n_in && a.n_out == b.n_out &&
+           a.n_regions == b.n_regions && a.first_in == b.first_in &&
+           a.first_out == b.first_out && a.first_region == b.first_region &&
+           a.aux == b.aux;
+  };
+  auto check_module_identical = [&](const std::string& tag, const Module& a,
+                                    const Module& b) {
+    expect_true(tag + " obs_eff",
+                a.has_observable_effect == b.has_observable_effect);
+    expect_true(tag + " types size", a.types.size() == b.types.size());
+    if (a.types.size() == b.types.size())
+      for (size_t i = 0; i < a.types.size(); ++i)
+        if (!same_type(a.types[i], b.types[i]))
+          expect_true(tag + " type[" + std::to_string(i) + "]", false);
+    expect_true(tag + " ops size", a.num_ops() == b.num_ops());
+    if (a.num_ops() == b.num_ops())
+      for (size_t i = 0; i < a.num_ops(); ++i)
+        if (!same_op(a.op(OpId{(uint32_t)i}), b.op(OpId{(uint32_t)i})))
+          expect_true(tag + " op[" + std::to_string(i) + "]", false);
+    expect_true(tag + " operands", a.operands == b.operands);
+    expect_true(tag + " pool", a.pool == b.pool);
+    expect_true(tag + " data_pool", a.data_pool == b.data_pool);
+    expect_true(tag + " messages", a.messages == b.messages);
+    expect_true(tag + " regions size", a.regions.size() == b.regions.size());
+    if (a.regions.size() == b.regions.size())
+      for (size_t i = 0; i < a.regions.size(); ++i)
+        if (a.regions[i].args != b.regions[i].args ||
+            a.regions[i].ops != b.regions[i].ops)
+          expect_true(tag + " region[" + std::to_string(i) + "]", false);
+    expect_true(tag + " sites size", a.sites.size() == b.sites.size());
+    if (a.sites.size() == b.sites.size())
+      for (size_t i = 0; i < a.sites.size(); ++i) {
+        const auto& sa = a.sites[i];
+        const auto& sb = b.sites[i];
+        if (sa.opcode != sb.opcode || sa.variant != sb.variant ||
+            sa.unit_seed != sb.unit_seed || sa.n_in != sb.n_in ||
+            sa.idata != sb.idata || sa.stateful != sb.stateful ||
+            sa.may_throw != sb.may_throw ||
+            sa.adjoint_mask != sb.adjoint_mask || sa.in_len != sb.in_len ||
+            sa.out_len != sb.out_len)
+          expect_true(tag + " site[" + std::to_string(i) + "]", false);
+      }
+    expect_true(tag + " functions size",
+                a.functions.size() == b.functions.size());
+    if (a.functions.size() == b.functions.size())
+      for (size_t i = 0; i < a.functions.size(); ++i) {
+        const auto& fa = a.functions[i];
+        const auto& fb = b.functions[i];
+        if (fa.body != fb.body || fa.params != fb.params ||
+            fa.results != fb.results || fa.role != fb.role ||
+            fa.callable_udf != fb.callable_udf ||
+            fa.param_active != fb.param_active)
+          expect_true(tag + " func[" + std::to_string(i) + "]", false);
+      }
+  };
+
+  auto check_plan_matches =
+      [&](const std::string& tag, const Prog& orig, bool block_loops,
+          const std::function<void(const Prog&, const pass_detail::LoopPlan&,
+                                   const std::vector<OpId>&)>& extra =
+              nullptr) {
+        Prog p = orig;
+        const Module before = p.m;
+        const pass_detail::LoopPlan plan =
+            pass_detail::plan_vectorizable_loops(p.m, p.fn, block_loops);
+        check_module_identical(tag + " readonly", before, p.m);
+        std::vector<OpId> loops;
+        pass_detail::walk_region(p.m, p.m.functions[p.fn].body,
+                                 [&](OpId oi, RegionId) {
+                                   if (p.m.op(oi).kind == OpKind::For)
+                                     loops.push_back(oi);
+                                 });
+        if (extra) extra(p, plan, loops);
+        Prog after = p;
+        pass_detail::vectorize_loops(after.m, after.fn, nullptr, block_loops);
+        std::vector<uint8_t> kept(after.m.num_ops(), 0);
+        pass_detail::walk_region(after.m, after.m.functions[after.fn].body,
+                                 [&](OpId oi, RegionId) {
+                                   if (oi.v < kept.size()) kept[oi.v] = 1;
+                                 });
+        for (OpId oi : loops) {
+          const bool removed = oi.v >= kept.size() || !kept[oi.v];
+          expect_true(tag + " matches vectorize_loops",
+                      plan.takes(oi) == removed);
+        }
+      };
+
+  // Case 1: Mixed vectorizable, density block loop (extract_loop_slice with
+  // Const, data_pool Arg, CallKernel), carried Insert loop, and refused loop
+  // (Print side effect), tested under both block_loops=true and false.
+  Prog mixed = build(
       [&](Builder& b) {
         const ValueId th = b.param(Type::vec(3));
         const ValueId mu = b.extract(th, {i32(b, 0)});
@@ -6320,8 +6417,7 @@ void test_plan_vectorizable_loops_readonly() {
                          b.unary(UnaryOp::Exp, b.extract(yv, {i})), mu));
                      return std::vector<ValueId>{};
                    });
-        // Loop 1: hurdle density loop kept for block engines (exercises
-        // extract_loop_slice with Const, data_pool Arg, and CallKernel).
+        // Loop 1: hurdle density loop kept for block engines.
         b.for_loop(i32(b, 0), i32(b, n - 1), {},
                    [&](ValueId i, const std::vector<ValueId>&) {
                      const ValueId lp =
@@ -6341,62 +6437,117 @@ void test_plan_vectorizable_loops_readonly() {
                          return std::vector<ValueId>{b.insert(c[0], {i}, v)};
                        });
         b.target_add(b.reduce(ReduceOp::Sum, outs[0]));
+        // Loop 3: refused loop containing Print effect.
+        b.for_loop(i32(b, 0), i32(b, n - 1), {},
+                   [&](ValueId i, const std::vector<ValueId>&) {
+                     b.print("loop");
+                     b.target_add(b.extract(yv, {i}));
+                     return std::vector<ValueId>{};
+                   });
       },
       data);
-  pass_const_fold_and_licm(p.m, p.fn, PassOptions{});
+  pass_const_fold_and_licm(mixed.m, mixed.fn, PassOptions{});
+  check_plan_matches(
+      "mixed(block=true)", mixed, true,
+      [](const Prog&, const pass_detail::LoopPlan& plan,
+         const std::vector<OpId>& loops) {
+        expect_count("found 4 loops", (int)loops.size(), 4);
+        expect_true("loop 0 planned vectorized", plan.takes(loops[0]));
+        expect_true("loop 1 planned kept for blocks",
+                    !plan.takes(loops[1]) && plan.block_state(loops[1]) == 2);
+        expect_true("loop 2 planned vectorized", plan.takes(loops[2]));
+        expect_true("loop 3 refused", !plan.takes(loops[3]));
+      });
+  check_plan_matches("mixed(block=false)", mixed, false);
 
-  // Snapshot module metadata before read-only planning.
-  const size_t n_types = p.m.types.size();
-  const size_t n_ops = p.m.num_ops();
-  const size_t n_operands = p.m.operands.size();
-  const size_t n_pool = p.m.pool.size();
-  const size_t n_data_pool = p.m.data_pool.size();
-  const size_t n_sites = p.m.sites.size();
-  const size_t n_regions = p.m.regions.size();
-  const size_t n_messages = p.m.messages.size();
-  const bool obs_eff = p.m.has_observable_effect;
+  // Case 2: Strip-mined loop (trip >= 2 * kStripMineTile).
+  constexpr int64_t kTile = default_cost_model().strip_mine_tile;
+  Prog sm = build(
+      [&](Builder& b) {
+        const ValueId mu = b.param(Type::scalar());
+        const ValueId yv = b.data(Type::vec(2 * kTile), 0);
+        b.for_loop(i32(b, 0), i32(b, 2 * kTile - 1), {},
+                   [&](ValueId i, const std::vector<ValueId>&) {
+                     b.target_add(b.binary(
+                         BinaryOp::Pow,
+                         b.unary(UnaryOp::Exp, b.extract(yv, {i})), mu));
+                     return std::vector<ValueId>{};
+                   });
+      },
+      std::vector<double>(2 * kTile, 0.25));
+  pass_const_fold_and_licm(sm.m, sm.fn, PassOptions{});
+  check_plan_matches("strip_mine", sm, true,
+                     [](const Prog&, const pass_detail::LoopPlan& plan,
+                        const std::vector<OpId>& loops) {
+                       expect_count("strip_mine 1 loop", (int)loops.size(), 1);
+                       expect_true("strip_mine planned", plan.takes(loops[0]));
+                     });
 
-  const pass_detail::LoopPlan plan =
-      pass_detail::plan_vectorizable_loops(p.m, p.fn, /*block_loops=*/true);
+  // Case 3: Density loop whose producer slice includes transitive CallUdf
+  // functions (forcing out->functions reallocation during extract_loop_slice)
+  // and a labeled CheckIndex whose original message index exceeds the
+  // compacted slice message count.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t udf_c = b.begin_function(FunctionRole::Callback);
+    {
+      const ValueId x = b.param(Type::scalar());
+      b.set_results({b.unary(UnaryOp::Exp, x)});
+    }
+    const uint32_t udf_b = b.begin_function(FunctionRole::Callback);
+    {
+      const ValueId x = b.param(Type::scalar());
+      const ValueId y = b.emit1(OpKind::CallUdf, (uint16_t)CallUdfMode::Forward,
+                                {x}, Type::scalar(), udf_c);
+      b.set_results({y});
+    }
+    const uint32_t udf_a = b.begin_function(FunctionRole::Callback);
+    {
+      const ValueId x = b.param(Type::scalar());
+      const ValueId y = b.emit1(OpKind::CallUdf, (uint16_t)CallUdfMode::Forward,
+                                {x}, Type::scalar(), udf_b);
+      b.set_results({y});
+    }
+    m.functions[udf_a].callable_udf = true;
+    m.functions[udf_b].callable_udf = true;
+    m.functions[udf_c].callable_udf = true;
 
-  expect_true("plan leaves types unchanged", p.m.types.size() == n_types);
-  expect_true("plan leaves ops unchanged", p.m.num_ops() == n_ops);
-  expect_true("plan leaves operands unchanged",
-              p.m.operands.size() == n_operands);
-  expect_true("plan leaves pool unchanged", p.m.pool.size() == n_pool);
-  expect_true("plan leaves data_pool unchanged",
-              p.m.data_pool.size() == n_data_pool);
-  expect_true("plan leaves sites unchanged", p.m.sites.size() == n_sites);
-  expect_true("plan leaves regions unchanged", p.m.regions.size() == n_regions);
-  expect_true("plan leaves messages unchanged",
-              p.m.messages.size() == n_messages);
-  expect_true("plan leaves has_observable_effect unchanged",
-              p.m.has_observable_effect == obs_eff);
-
-  // Compare plan decisions 1-for-1 against mutating vectorize_loops().
-  std::vector<OpId> loops;
-  pass_detail::walk_region(p.m, p.m.functions[p.fn].body,
-                           [&](OpId oi, RegionId) {
-                             if (p.m.op(oi).kind == OpKind::For)
-                               loops.push_back(oi);
-                           });
-  expect_count("found 3 loops", (int)loops.size(), 3);
-  expect_true("loop 0 planned vectorized", plan.takes(loops[0]));
-  expect_true("loop 1 planned kept for blocks",
-              !plan.takes(loops[1]) && plan.block_state(loops[1]) == 2);
-  expect_true("loop 2 planned vectorized", plan.takes(loops[2]));
-
-  Prog after = p;
-  pass_detail::vectorize_loops(after.m, after.fn, nullptr,
-                               /*block_loops=*/true);
-  std::vector<uint8_t> kept(after.m.num_ops(), 0);
-  pass_detail::walk_region(after.m, after.m.functions[after.fn].body,
-                           [&](OpId oi, RegionId) {
-                             if (oi.v < kept.size()) kept[oi.v] = 1;
-                           });
-  for (OpId oi : loops) {
-    const bool removed = oi.v >= kept.size() || !kept[oi.v];
-    expect_true("plan matches vectorize_loops", plan.takes(oi) == removed);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    m.data_pool = data;
+    // Push unrelated dummy messages so the CheckIndex label sits past index 0.
+    m.messages.push_back("unused_0");
+    m.messages.push_back("unused_1");
+    m.messages.push_back("unused_2");
+    const ValueId th = b.param(Type::vec(3));
+    const ValueId mu = b.extract(th, {i32(b, 0)});
+    const ValueId sigma_raw = b.extract(th, {i32(b, 1)});
+    const ValueId sigma =
+        b.emit1(OpKind::CallUdf, (uint16_t)CallUdfMode::Forward, {sigma_raw},
+                Type::scalar(), udf_a);
+    const ValueId hu = b.unary(UnaryOp::Exp, b.extract(th, {i32(b, 2)}));
+    const ValueId yv = b.data(Type::vec(n), 0);
+    const uint32_t s = b.add_site(norm_site);
+    b.for_loop(i32(b, 0), i32(b, n - 1), {},
+               [&](ValueId i, const std::vector<ValueId>&) {
+                 b.check_index(b.binary(BinaryOp::IAdd, i, i32(b, 1)), n,
+                               "high_index_label");
+                 const ValueId lp = b.call_kernel(
+                     s, {b.extract(yv, {i}), mu, sigma}, {Type::scalar()})[0];
+                 b.target_add(add(b, lp, b.unary(UnaryOp::Log, hu)));
+                 return std::vector<ValueId>{};
+               });
+    Prog udf_prog;
+    udf_prog.m = std::move(m);
+    udf_prog.fn = fn;
+    pass_const_fold_and_licm(udf_prog.m, udf_prog.fn, PassOptions{});
+    check_plan_matches("slice_udf_and_label", udf_prog, true,
+                       [](const Prog&, const pass_detail::LoopPlan& plan,
+                          const std::vector<OpId>& loops) {
+                         expect_count("slice_udf 1 loop", (int)loops.size(), 1);
+                         expect_true("slice_udf block state set",
+                                     plan.block_state(loops[0]) != 0);
+                       });
   }
 }
 
