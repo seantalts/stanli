@@ -7957,14 +7957,16 @@ void test_stage2b_lowering_contracts_source() {
                                     {0.1, -0.2, 0.3, -0.4, 0.5}, false);
     expect_true("stage2b_dyn_stdlib_dist interp: " + ri.error,
                 ri.error.empty());
+    expect_eq("stage2b_dyn_stdlib_dist interp grad len", ri.grad.size(),
+              size_t{5});
     if (jit_available()) {
       const SourceRun rn = run_source("stage2b_dyn_stdlib_dist", code, data,
                                       {0.1, -0.2, 0.3, -0.4, 0.5}, true);
       expect_true("stage2b_dyn_stdlib_dist native: " + rn.error,
                   rn.error.empty());
       close("stage2b_dyn_stdlib_dist lp parity", rn.lp, ri.lp, 1e-12);
-      expect_eq("stage2b_dyn_stdlib_dist grad len", rn.grad.size(),
-                ri.grad.size());
+      expect_eq("stage2b_dyn_stdlib_dist native grad len", rn.grad.size(),
+                size_t{5});
       for (size_t i = 0; i < std::min(rn.grad.size(), ri.grad.size()); ++i)
         close("stage2b_dyn_stdlib_dist grad parity", rn.grad[i], ri.grad[i],
               1e-11);
