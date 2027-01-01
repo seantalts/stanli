@@ -1,6 +1,9 @@
 // End-to-end StanLIR pass tests that compile Stan source via embedded stanc3.
 #include "stanlir_pass_test_helpers.hpp"
+#include <stanli/reduce_sum.hpp>
+#include <stanli/threading.hpp>
 #include <stan/math.hpp>
+#include <set>
 
 namespace {
 
@@ -539,7 +542,8 @@ model {
 
 void check_model_vm_jit_bitwise(const std::string& tag,
                                 const std::shared_ptr<const StanLirProgram>& p,
-                                const std::vector<double>& q) {
+                                const std::vector<double>& q,
+                                bool require_native = false) {
   auto bit_eq = [](double a, double b) {
     if (std::isnan(a) && std::isnan(b)) return true;
     if (a == 0.0 && b == 0.0) return true;
@@ -564,12 +568,24 @@ void check_model_vm_jit_bitwise(const std::string& tag,
     }
   }
   {
+    const JitCompile prev_compile = jit_compile_default();
+    if (require_native) set_jit_compile_default(JitCompile::Inline);
     StanLirRunner rjit(p, /*allow_native=*/true);
     std::vector<double> out(n_out, 0.0);
+    const int runs = (require_native && jit_available()) ? 16 : 1;
     try {
-      lp_jit = rjit.gradient(nullptr, q.data(), out.data(), g_jit.data());
+      for (int r = 0; r < runs; ++r) {
+        lp_jit = rjit.gradient(nullptr, q.data(), out.data(), g_jit.data());
+        if (rjit.gradient_engine() == Engine::Native) break;
+      }
     } catch (const std::exception&) {
       jit_threw = true;
+    }
+    if (require_native) {
+      set_jit_compile_default(prev_compile);
+      if (jit_available() && !jit_threw)
+        expect_true(tag + ": ran on native JIT",
+                    rjit.gradient_engine() == Engine::Native);
     }
   }
   expect_true(tag + ": throw parity", vm_threw == jit_threw);
@@ -1532,6 +1548,394 @@ model {
   }
 }
 
+void test_hof_reducesum_and_maprect() {
+  // 1) ODE reduce_sum parallelizes out of the box under default min_chunk_ns
+  //    (30,000 ns) and produces bit-identical lp & gradients across 1T and 4T.
+  if (thread_safe_build()) {
+    const std::string ode_rs = R"(
+functions {
+  vector decay_rhs(real t, vector y, real k) {
+    return [-k * y[1]]';
+  }
+  real partial_ode(array[] int ids, int start, int end,
+                   array[] real y_obs, vector k_vec) {
+    real lp = 0.0;
+    array[2] real ts = {0.5, 1.0};
+    for (m in 1:size(ids)) {
+      int s = ids[m];
+      array[2] vector[1] sol = ode_rk45(decay_rhs, [1.0]', 0.0, ts, k_vec[s]);
+      lp += normal_lpdf(y_obs[s] | sol[2, 1], 0.2);
+    }
+    return lp;
+  }
+}
+data {
+  array[4] int ids;
+  array[4] real y_obs;
+}
+parameters {
+  vector<lower=0.05>[4] k;
+}
+model {
+  target += reduce_sum(partial_ode, ids, 1, y_obs, k);
+}
+)";
+    const StancResult sr = embedded_stanc_compile(
+        ode_rs.c_str(), "ode_reduce_sum_work.stan", nullptr, 0, 0);
+    expect_true("ode_rs: stanc3 ok", sr.mir.has_value());
+    const std::string djson = R"({"ids":[1,2,3,4],"y_obs":[0.6,0.5,0.4,0.35]})";
+    CompileOptions opts;
+    opts.reduce_sum_threads = 4;  // default reduce_sum_min_chunk_ns = 30000
+    CompiledModel cm =
+        compile_model(*sr.mir, DataMap::from_json(djson), 1, opts);
+    expect_true("ode_rs: default min_chunk_ns selects 4 chunks",
+                cm.reduce_sum_chunks == std::vector<int64_t>{4});
+    expect_true("ode_rs: zero fallbacks under default min_chunk_ns",
+                cm.reduce_sum_fallbacks.empty());
+    Executor ex1(cm.program), ex4(std::move(cm.program));
+    ReduceExecutionContext t1(1), t4(4);
+    ex1.set_reduce_context(&t1);
+    ex4.set_reduce_context(&t4);
+    std::vector<double> g1(4, 0.0), g4(4, 0.0);
+    for (int i = 0; i < 4; ++i) {
+      ex1.params_data()[i] = -0.3 + 0.15 * i;
+      ex4.params_data()[i] = -0.3 + 0.15 * i;
+    }
+    const double lp1 = ex1.gradient(g1.data());
+    const double lp4 = ex4.gradient(g4.data());
+    expect_true("ode_rs: 4T lp bitwise == 1T", lp4 == lp1);
+    expect_true("ode_rs: 4T grad bitwise == 1T", g4 == g1);
+    // Analytic oracle for dy/dt = -k*y, y(0)=1 => y(1)=exp(-k).
+    double want_lp = 0.0;
+    const double yobs[4] = {0.6, 0.5, 0.4, 0.35};
+    for (int i = 0; i < 4; ++i) {
+      const double u = -0.3 + 0.15 * i;
+      const double k = 0.05 + std::exp(u);
+      const double pred = std::exp(-k);
+      want_lp += stan::math::normal_lpdf(yobs[i], pred, 0.2) + u;
+      const double dlp_dk = ((yobs[i] - pred) / (0.2 * 0.2)) * (-pred);
+      const double want_g = dlp_dk * std::exp(u) + 1.0;
+      expect_match("ode_rs: grad[" + std::to_string(i) + "]", g4[i], want_g,
+                   1e-5);
+    }
+    expect_match("ode_rs: lp matches analytic", lp4, want_lp, 1e-6);
+  }
+
+  // 2) >6-operand reduce_sum_static smart smallest-first packing:
+  //    1 large active vector (128) + 6 active scalars packs only 2 scalars
+  //    (concat len == 2, NOT 129!), preserving bit-exact 1T == 4T and oracle.
+  if (thread_safe_build()) {
+    const std::string pack_rs = R"(
+functions {
+  real ps_pack(array[] int ids, int start, int end,
+               vector big_v, real s1, real s2, real s3,
+               real s4, real s5, real s6) {
+    real acc = 0.0;
+    for (k in 1:size(ids)) {
+      int i = ids[k];
+      acc += big_v[i] * (s1 + 2.0 * s2 + 3.0 * s3 + 4.0 * s4 + 5.0 * s5 + 6.0 * s6);
+    }
+    return acc;
+  }
+}
+data {
+  array[128] int ids;
+}
+parameters {
+  vector[128] big_v;
+  real s1; real s2; real s3; real s4; real s5; real s6;
+}
+model {
+  target += reduce_sum_static(ps_pack, ids, 32, big_v, s1, s2, s3, s4, s5, s6);
+}
+)";
+    std::string djson = "{\"ids\":[";
+    for (int i = 1; i <= 128; ++i)
+      djson += (i > 1 ? "," : "") + std::to_string(i);
+    djson += "]}";
+    const StancResult sr = embedded_stanc_compile(
+        pack_rs.c_str(), "rs_pack_gt6.stan", nullptr, 0, 0);
+    expect_true("rs_pack_gt6: stanc3 ok", sr.mir.has_value());
+    CompileOptions opts;
+    opts.reduce_sum_threads = 4;
+    opts.reduce_sum_min_chunk_ns = 0;
+    CompiledModel cm =
+        compile_model(*sr.mir, DataMap::from_json(djson), 1, opts);
+    expect_true("rs_pack_gt6: 4 chunks",
+                cm.reduce_sum_chunks == std::vector<int64_t>{4});
+    const Module& pm = *cm.program.program->module;
+    int64_t rs_n_in = 0, max_rs_concat = 0;
+    for (const KernelSite& ks : pm.sites) {
+      if (ks.opcode == OP_REDUCE_SUM) {
+        rs_n_in = ks.n_in;
+        // One packed slot of length 2 + 4 scalars + 1 big_v(128).
+        for (int j = 0; j < ks.n_in; ++j)
+          if (ks.in_len[j] > 1 && ks.in_len[j] < 128)
+            max_rs_concat = std::max(max_rs_concat, ks.in_len[j]);
+      }
+    }
+    expect_true("rs_pack_gt6: n_in == 6", rs_n_in == 6);
+    expect_true("rs_pack_gt6: packed concat len == 2 (not 129)",
+                max_rs_concat == 2);
+    Executor ex1(cm.program), ex4(std::move(cm.program));
+    ReduceExecutionContext t1(1), t4(4);
+    ex1.set_reduce_context(&t1);
+    ex4.set_reduce_context(&t4);
+    const size_t np = static_cast<size_t>(ex1.n_params());
+    expect_true("rs_pack_gt6: 134 params", np == 134);
+    double sum_v = 0.0;
+    for (size_t i = 0; i < 128; ++i) {
+      const double v = 0.01 * static_cast<double>(i + 1);
+      ex1.params_data()[i] = ex4.params_data()[i] = v;
+      sum_v += v;
+    }
+    const double sv[6] = {0.5, -0.3, 0.7, -0.2, 0.4, 0.1};
+    double wsum = 0.0;
+    for (int k = 0; k < 6; ++k) {
+      ex1.params_data()[128 + k] = ex4.params_data()[128 + k] = sv[k];
+      wsum += (k + 1) * sv[k];
+    }
+    std::vector<double> g1(np, 0.0), g4(np, 0.0);
+    const double lp1 = ex1.gradient(g1.data());
+    const double lp4 = ex4.gradient(g4.data());
+    expect_true("rs_pack_gt6: 4T lp == 1T bitwise", lp4 == lp1);
+    expect_true("rs_pack_gt6: 4T grad == 1T bitwise", g4 == g1);
+    expect_match("rs_pack_gt6: lp analytic", lp4, sum_v * wsum, 1e-11);
+    for (size_t i = 0; i < 128; ++i)
+      expect_match("rs_pack_gt6: big_v grad", g4[i], wsum, 1e-11);
+    for (int k = 0; k < 6; ++k)
+      expect_match("rs_pack_gt6: scalar grad", g4[128 + k], (k + 1) * sum_v,
+                   1e-11);
+  }
+
+  // 3) Equal-length chunk program deduplication (share_by_len) + negative
+  //    control when callback reads `start`.
+  if (thread_safe_build()) {
+    const std::string share_ok = R"(
+functions {
+  real ps_nobound(array[] real y_slice, int start, int end, real scale) {
+    real acc = 0.0;
+    for (k in 1:size(y_slice)) acc += scale * square(y_slice[k]);
+    return acc;
+  }
+}
+parameters {
+  array[32] real y;
+  real scale;
+}
+model {
+  target += reduce_sum_static(ps_nobound, y, 4, scale);
+}
+)";
+    const std::string share_neg = R"(
+functions {
+  real ps_withstart(array[] real y_slice, int start, int end, real scale) {
+    real acc = 0.0;
+    for (k in 1:size(y_slice)) acc += (scale + 0.1 * start) * y_slice[k];
+    return acc;
+  }
+}
+parameters {
+  array[32] real y;
+  real scale;
+}
+model {
+  target += reduce_sum_static(ps_withstart, y, 4, scale);
+}
+)";
+    CompileOptions opts;
+    opts.reduce_sum_threads = 4;
+    opts.reduce_sum_min_chunk_ns = 0;
+
+    auto distinct_programs = [](const CompiledModel& cm) {
+      std::set<const StanLirProgram*> ptrs;
+      for (const KernelSite& ks : cm.program.program->module->sites) {
+        if (ks.opcode != OP_REDUCE_SUM || !ks.udata) continue;
+        const auto& sp = *static_cast<const ReduceSumSpec*>(ks.udata.get());
+        for (const auto& ch : sp.children) ptrs.insert(ch.program.get());
+      }
+      return ptrs.size();
+    };
+
+    const StancResult sr_ok = embedded_stanc_compile(
+        share_ok.c_str(), "rs_share_ok.stan", nullptr, 0, 0);
+    expect_true("rs_share_ok: stanc3 ok", sr_ok.mir.has_value());
+    CompiledModel cm_ok = compile_model(*sr_ok.mir, DataMap{}, 1, opts);
+    expect_true("rs_share_ok: 8 chunks",
+                cm_ok.reduce_sum_chunks == std::vector<int64_t>{8});
+    expect_true("rs_share_ok: all 8 equal-length chunks share 1 program",
+                distinct_programs(cm_ok) == 1);
+    Executor ex1(cm_ok.program), ex4(std::move(cm_ok.program));
+    ReduceExecutionContext t1(1), t4(4);
+    ex1.set_reduce_context(&t1);
+    ex4.set_reduce_context(&t4);
+    double sum_sq = 0.0;
+    for (int i = 0; i < 32; ++i) {
+      const double v = 0.1 * (i - 15);
+      ex1.params_data()[i] = ex4.params_data()[i] = v;
+      sum_sq += v * v;
+    }
+    ex1.params_data()[32] = ex4.params_data()[32] = 2.5;
+    std::vector<double> g1(33, 0.0), g4(33, 0.0);
+    const double lp1 = ex1.gradient(g1.data());
+    const double lp4 = ex4.gradient(g4.data());
+    expect_true("rs_share_ok: 4T lp == 1T bitwise", lp4 == lp1);
+    expect_true("rs_share_ok: 4T grad == 1T bitwise", g4 == g1);
+    expect_match("rs_share_ok: lp analytic", lp4, 2.5 * sum_sq, 1e-11);
+    expect_match("rs_share_ok: scale grad analytic", g4[32], sum_sq, 1e-11);
+
+    const StancResult sr_neg = embedded_stanc_compile(
+        share_neg.c_str(), "rs_share_neg.stan", nullptr, 0, 0);
+    expect_true("rs_share_neg: stanc3 ok", sr_neg.mir.has_value());
+    CompiledModel cm_neg = compile_model(*sr_neg.mir, DataMap{}, 1, opts);
+    expect_true("rs_share_neg: 8 chunks",
+                cm_neg.reduce_sum_chunks == std::vector<int64_t>{8});
+    expect_true("rs_share_neg: start-dependent chunks keep 8 distinct programs",
+                distinct_programs(cm_neg) == 8);
+    Executor nx1(cm_neg.program), nx4(std::move(cm_neg.program));
+    nx1.set_reduce_context(&t1);
+    nx4.set_reduce_context(&t4);
+    double want_lp = 0.0, sum_y = 0.0;
+    for (int i = 0; i < 32; ++i) {
+      const double v = 0.2 * (i + 1);
+      nx1.params_data()[i] = nx4.params_data()[i] = v;
+      const int ch_start = (i / 4) * 4 + 1;
+      want_lp += (1.25 + 0.1 * ch_start) * v;
+      sum_y += v;
+    }
+    nx1.params_data()[32] = nx4.params_data()[32] = 1.25;
+    std::vector<double> ng1(33, 0.0), ng4(33, 0.0);
+    const double nlp1 = nx1.gradient(ng1.data());
+    const double nlp4 = nx4.gradient(ng4.data());
+    expect_true("rs_share_neg: 4T lp == 1T bitwise", nlp4 == nlp1);
+    expect_true("rs_share_neg: 4T grad == 1T bitwise", ng4 == ng1);
+    expect_match("rs_share_neg: lp analytic", nlp4, want_lp, 1e-11);
+    expect_match("rs_share_neg: scale grad analytic", ng4[32], sum_y, 1e-11);
+  }
+
+  // 4) map_rect O(S) dynamic concat:
+  //    (a) Dynamic-S geometric capacity doubling (G = 40 crossing 0->16->32->64
+  //        and G = 0 empty) with active phi & theta + VM/JIT bitwise parity.
+  //    (b) Static-S two-pass pre-sized ragged output (S = 20 including k = 0
+  //        empty shards) + VM/JIT bitwise parity.
+  {
+    const std::string mr_dyn_s = R"(
+functions {
+  vector shard_fn(vector phi, vector theta, data array[] real xr,
+                  data array[] int xi) {
+    int k = xi[1] + (phi[1] > -1e9 ? 0 : 0);
+    vector[k] out;
+    for (i in 1:k) out[i] = (theta[1] + i) * phi[1] + xr[1];
+    return out;
+  }
+}
+data { int<lower=0> G; }
+transformed data {
+  array[G, 1] real xr;
+  array[G, 1] int xi;
+  for (g in 1:G) {
+    xr[g, 1] = 0.1 * g;
+    xi[g, 1] = g % 4;  // 0, 1, 2, 3 (includes empty shards)
+  }
+}
+parameters { vector[1] phi; real a; }
+model {
+  int m = G;
+  if (a < -100.0) m = G + 1;
+  array[m] vector[1] theta;
+  for (g in 1:m) theta[g] = [a + 0.25 * g]';
+  if (m == G) {
+    target += sum(square(map_rect(shard_fn, phi, theta, xr, xi)));
+  }
+}
+)";
+    const StancResult sr_d = embedded_stanc_compile(
+        mr_dyn_s.c_str(), "mr_dyn_s_grow.stan", nullptr, 0, 0);
+    expect_true("mr_dyn_s: stanc3 ok", sr_d.mir.has_value());
+    for (int G : {0, 40}) {
+      CompiledModel cm = compile_model(
+          *sr_d.mir, DataMap::from_json("{\"G\":" + std::to_string(G) + "}"),
+          1);
+      const std::vector<double> q = {0.7, -0.4};
+      check_model_vm_jit_bitwise("mr_dyn_s_G" + std::to_string(G),
+                                 cm.program.program, q,
+                                 /*require_native=*/true);
+      Executor ex(std::move(cm.program));
+      ex.params_data()[0] = q[0];
+      ex.params_data()[1] = q[1];
+      std::vector<double> g(2, 0.0);
+      const double lp = ex.gradient(g.data());
+      double want_lp = 0.0, want_g0 = 0.0, want_g1 = 0.0;
+      for (int s = 1; s <= G; ++s) {
+        const int k = s % 4;
+        const double th = q[1] + 0.25 * s;
+        for (int i = 1; i <= k; ++i) {
+          const double v = (th + i) * q[0] + 0.1 * s;
+          want_lp += v * v;
+          want_g0 += 2.0 * v * (th + i);
+          want_g1 += 2.0 * v * q[0];
+        }
+      }
+      expect_match("mr_dyn_s lp G=" + std::to_string(G), lp, want_lp, 1e-10);
+      expect_match("mr_dyn_s g0 G=" + std::to_string(G), g[0], want_g0, 1e-10);
+      expect_match("mr_dyn_s g1 G=" + std::to_string(G), g[1], want_g1, 1e-10);
+    }
+
+    const std::string mr_static_rag = R"(
+functions {
+  vector shard_rag(vector phi, vector theta, data array[] real xr,
+                   data array[] int xi) {
+    int k = xi[1] + (phi[1] > -1e9 ? 0 : 0);
+    vector[k] out;
+    for (i in 1:k) out[i] = (theta[1] + i) * phi[1] + xr[1];
+    return out;
+  }
+}
+transformed data {
+  int S = 20;
+  array[S, 1] real xr;
+  array[S, 1] int xi;
+  for (s in 1:S) {
+    xr[s, 1] = 0.1 * s;
+    xi[s, 1] = s % 4;  // includes empty k=0 shards
+  }
+}
+parameters { vector[1] phi; real a; }
+model {
+  array[20] vector[1] theta;
+  for (s in 1:20) theta[s] = [a + 0.25 * s]';
+  target += sum(square(map_rect(shard_rag, phi, theta, xr, xi)));
+}
+)";
+    const StancResult sr_r = embedded_stanc_compile(
+        mr_static_rag.c_str(), "mr_static_rag.stan", nullptr, 0, 0);
+    expect_true("mr_static_rag: stanc3 ok", sr_r.mir.has_value());
+    CompiledModel cm_r = compile_model(*sr_r.mir, DataMap{}, 1);
+    const std::vector<double> q = {0.7, -0.4};
+    check_model_vm_jit_bitwise("mr_static_rag", cm_r.program.program, q,
+                               /*require_native=*/true);
+    Executor ex(std::move(cm_r.program));
+    ex.params_data()[0] = q[0];
+    ex.params_data()[1] = q[1];
+    std::vector<double> g(2, 0.0);
+    const double lp = ex.gradient(g.data());
+    double want_lp = 0.0, want_g0 = 0.0, want_g1 = 0.0;
+    for (int s = 1; s <= 20; ++s) {
+      const int k = s % 4;
+      const double th = q[1] + 0.25 * s;
+      for (int i = 1; i <= k; ++i) {
+        const double v = (th + i) * q[0] + 0.1 * s;
+        want_lp += v * v;
+        want_g0 += 2.0 * v * (th + i);
+        want_g1 += 2.0 * v * q[0];
+      }
+    }
+    expect_match("mr_static_rag lp", lp, want_lp, 1e-10);
+    expect_match("mr_static_rag g0", g[0], want_g0, 1e-10);
+    expect_match("mr_static_rag g1", g[1], want_g1, 1e-10);
+  }
+}
+
 #endif  // STANLI_EMBED_STANC
 
 }  // namespace
@@ -1554,6 +1958,7 @@ int main() {
            test_wave2b_producer_consumer_fusion},
           {"wave2b_streaming_lse_k12", test_wave2b_streaming_lse_k12},
           {"binomial_propto_drops_lchoose", test_binomial_propto_drops_lchoose},
+          {"hof_reducesum_and_maprect", test_hof_reducesum_and_maprect},
       });
 #else
   return finish("test_stanlir_passes_stanc");

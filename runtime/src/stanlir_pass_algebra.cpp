@@ -2078,11 +2078,347 @@ bool rebind(const KernelSite& old, uint16_t opcode, uint8_t variant,
 }  // namespace pass_detail
 
 namespace pass_detail {
+// Folds DynDim(v, axis) to its known dimension SSA value (propagating through
+// shape-preserving DynStore/DynScatter/Copy/For/If/While chains to the defining
+// DynAlloc/DynView/DynMaterialize) and collapses redundant full-length 1D
+// DynView(DynView(base, lo, len, ...), 0, len) -> DynView(base, lo, len).
+int fold_dyn_dims_and_views(Module& m, uint32_t fn_idx, AnalysisCache& C) {
+  const FnInfo& I = C.info(false);
+  if (I.ops.empty()) return 0;
+  bool any_dyn_op = false;
+  for (OpId oi : I.ops) {
+    const OpKind k = m.op(oi).kind;
+    if (k == OpKind::DynDim || k == OpKind::DynView) {
+      any_dyn_op = true;
+      break;
+    }
+  }
+  if (!any_dyn_op) return 0;
+
+  const size_t nv = m.types.size();
+  vector<ValueId> anchor(nv);
+  for (size_t v = 0; v < nv; ++v) anchor[v] = ValueId{(uint32_t)v};
+  auto region_inside = [&](RegionId r, RegionId anc) {
+    while (r.valid()) {
+      if (r == anc) return true;
+      r = I.region_parent[r.v];
+    }
+    return false;
+  };
+  auto dominates_val = [&](ValueId a, ValueId v) -> bool {
+    if (a == v) return true;
+    const RegionId ra = I.def_region[a.v], rv = I.def_region[v.v];
+    if (!ra.valid() || !rv.valid() || !region_inside(rv, ra)) return false;
+    if (ra == rv) {
+      if (I.is_arg[a.v]) return !I.is_arg[v.v];
+      if (I.is_arg[v.v]) return false;
+      return I.def_op[a.v].valid() && I.def_op[v.v].valid() &&
+             I.op_pos[I.def_op[a.v].v] < I.op_pos[I.def_op[v.v].v];
+    }
+    RegionId cur = rv;
+    OpId enclosing;
+    while (cur.valid() && cur != ra) {
+      enclosing = I.region_owner[cur.v];
+      if (!enclosing.valid()) return false;
+      cur = I.op_region[enclosing.v];
+    }
+    if (cur != ra || !enclosing.valid()) return false;
+    if (I.is_arg[a.v]) return true;
+    return I.def_op[a.v].valid() &&
+           I.op_pos[I.def_op[a.v].v] < I.op_pos[enclosing.v];
+  };
+  auto dominates_op = [&](ValueId a, OpId at) -> bool {
+    const RegionId ra = I.def_region[a.v], ro = I.op_region[at.v];
+    if (!ra.valid() || !ro.valid() || !region_inside(ro, ra)) return false;
+    if (ra == ro) {
+      if (I.is_arg[a.v]) return true;
+      return I.def_op[a.v].valid() &&
+             I.op_pos[I.def_op[a.v].v] < I.op_pos[at.v];
+    }
+    RegionId cur = ro;
+    OpId enclosing;
+    while (cur.valid() && cur != ra) {
+      enclosing = I.region_owner[cur.v];
+      if (!enclosing.valid()) return false;
+      cur = I.op_region[enclosing.v];
+    }
+    if (cur != ra || !enclosing.valid()) return false;
+    if (I.is_arg[a.v]) return true;
+    return I.def_op[a.v].valid() &&
+           I.op_pos[I.def_op[a.v].v] < I.op_pos[enclosing.v];
+  };
+  auto same_dyn = [&](ValueId a, ValueId b) {
+    const Type &ta = m.type(a), &tb = m.type(b);
+    return ta.is_dyn() && tb.is_dyn() && ta.rank == tb.rank &&
+           ta.elem == tb.elem && ta.has(kMatrixLeaf) == tb.has(kMatrixLeaf);
+  };
+  auto set_anchor = [&](ValueId v, ValueId cand) -> bool {
+    if (!cand.valid() || cand == anchor[v.v]) return false;
+    if (!same_dyn(cand, v) || !dominates_val(cand, v)) return false;
+    anchor[v.v] = cand;
+    return true;
+  };
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (OpId oi : I.ops) {
+      const Op op = m.op(oi);
+      if (op.kind == OpKind::DynStore || op.kind == OpKind::DynScatterAdd ||
+          op.kind == OpKind::DynScatterAssign || op.kind == OpKind::Copy) {
+        if (op.n_in >= 1 && op.n_out == 1) {
+          const ValueId x = m.in(op, 0), y = m.out(op, 0);
+          if (m.type(x).is_dyn() && m.type(y).is_dyn())
+            changed |= set_anchor(y, anchor[x.v]);
+        }
+      } else if (op.kind == OpKind::For && !(op.law & kForReverse) &&
+                 op.n_regions == 1) {
+        const Region& body = m.region(op, 0);
+        const std::optional<Op> yld = yield_of(m, body);
+        if (!yld) continue;
+        for (int k = 0; k < op.n_out && (size_t)(k + 1) < body.args.size() &&
+                        2 + k < op.n_in && k < yld->n_in;
+             ++k) {
+          const ValueId init = m.in(op, 2 + k);
+          const ValueId arg = body.args[(size_t)k + 1];
+          const ValueId out = m.out(op, k);
+          const ValueId yv = m.in(*yld, k);
+          if (!m.type(init).is_dyn() || !same_dyn(init, arg) ||
+              !same_dyn(init, out) || !same_dyn(init, yv))
+            continue;
+          const ValueId ia = anchor[init.v], aa = anchor[arg.v],
+                        ya = anchor[yv.v];
+          if (ya == arg || ya == aa || ya == ia) {
+            changed |= set_anchor(arg, ia);
+            changed |= set_anchor(out, ia);
+          }
+        }
+      } else if (op.kind == OpKind::If && op.n_regions == 2) {
+        const std::optional<Op> yt = yield_of(m, m.region(op, 0));
+        const std::optional<Op> ye = yield_of(m, m.region(op, 1));
+        if (!yt || !ye) continue;
+        for (int k = 0; k < op.n_out && k < yt->n_in && k < ye->n_in; ++k) {
+          const ValueId out = m.out(op, k);
+          if (!m.type(out).is_dyn()) continue;
+          const ValueId ta = anchor[m.in(*yt, k).v];
+          const ValueId ea = anchor[m.in(*ye, k).v];
+          if (ta == ea) changed |= set_anchor(out, ta);
+        }
+      } else if (op.kind == OpKind::While && op.n_regions == 2) {
+        const Region& before = m.region(op, 0);
+        const Region& after = m.region(op, 1);
+        const std::optional<Op> yb = yield_of(m, before);
+        const std::optional<Op> ya = yield_of(m, after);
+        if (!yb || !ya) continue;
+        for (int k = 0; k < op.n_in && (size_t)k < before.args.size() &&
+                        1 + k < yb->n_in && k < ya->n_in;
+             ++k) {
+          const ValueId init = m.in(op, k);
+          const ValueId barg = before.args[(size_t)k];
+          if (!m.type(init).is_dyn() || !same_dyn(init, barg)) continue;
+          const ValueId ia = anchor[init.v], ba = anchor[barg.v],
+                        yba = anchor[m.in(*yb, 1 + k).v];
+          if (yba != barg && yba != ba && yba != ia) continue;
+          if ((size_t)k < after.args.size()) {
+            const ValueId aarg = after.args[(size_t)k];
+            const ValueId aa = anchor[aarg.v], yaa = anchor[m.in(*ya, k).v];
+            if (yaa == aarg || yaa == aa || yaa == barg || yaa == ba ||
+                yaa == ia) {
+              changed |= set_anchor(barg, ia);
+              changed |= set_anchor(aarg, ia);
+              if (k < op.n_out) changed |= set_anchor(m.out(op, k), ia);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  Remap rm;
+  vector<uint8_t> drop(m.num_ops(), 0);
+  vector<std::pair<OpId, OpId>> repl;
+  vector<int> remaining_uses(nv, 0);
+  for (size_t v = 0; v < nv; ++v)
+    remaining_uses[v] = static_cast<int>(I.users[v].size());
+  for (ValueId r : m.functions[fn_idx].results)
+    if (r.v < nv) ++remaining_uses[r.v];
+  struct ViewRoot {
+    ValueId base{};
+    ValueId lo{};
+    ValueId len{};
+    uint8_t may_throw = 0;
+  };
+  vector<ViewRoot> view_root(nv);
+  struct DropCand {
+    OpId inner_op{};
+    OpId outer_op{};
+    ValueId inner_val{};
+    bool dims_subsumed = false;
+  };
+  vector<DropCand> drop_cands;
+  vector<OpId> subsumer(m.num_ops());
+  int n = 0;
+  for (OpId oi : I.ops) {
+    const Op op = m.op(oi);
+    if (op.kind == OpKind::DynDim && op.n_in == 1 && op.n_out == 1) {
+      const ValueId base = m.in(op, 0);
+      const ValueId y = m.out(op, 0);
+      if (!m.type(base).is_dyn()) {
+        if (op.aux < m.type(base).rank) {
+          const double d = static_cast<double>(m.type(base).dims[op.aux]);
+          put_at(repl, oi.v, std::make_pair(const_op_for(m, y, &d), OpId{}));
+          --remaining_uses[base.v];
+          ++n;
+        }
+        continue;
+      }
+      const ValueId anc = anchor[base.v];
+      const OpId dop_id = I.def(anc);
+      if (!dop_id.valid()) continue;
+      const Op dop = m.op(dop_id);
+      ValueId dim_v{};
+      if (dop.kind == OpKind::DynAlloc && op.aux < dop.law &&
+          (int)op.aux < dop.n_in) {
+        dim_v = m.in(dop, (int)op.aux);
+      } else if (dop.kind == OpKind::DynView) {
+        if (dop.n_in == 3 && op.aux == 0)
+          dim_v = m.in(dop, 2);
+        else if (dop.n_in >= 5 && 3 + (int)op.aux < dop.n_in)
+          dim_v = m.in(dop, 3 + (int)op.aux);
+      } else if (dop.kind == OpKind::DynMaterialize && dop.n_in == 1) {
+        const Type& st = m.type(m.in(dop, 0));
+        if (!st.is_dyn() && op.aux < st.rank) {
+          const double d = static_cast<double>(st.dims[op.aux]);
+          put_at(repl, oi.v, std::make_pair(const_op_for(m, y, &d), OpId{}));
+          --remaining_uses[base.v];
+          ++n;
+        }
+        continue;
+      }
+      if (dim_v.valid() && same_shape(m.type(y), m.type(dim_v)) &&
+          dominates_op(dim_v, oi)) {
+        rm.set(y, dim_v);
+        drop[oi.v] = 1;
+        --remaining_uses[base.v];
+        ++n;
+      }
+      continue;
+    }
+    if (op.kind == OpKind::DynView && op.n_in == 3 && op.n_out == 1) {
+      // Collapse full-range 1D DynView(DynView(base, lo1, len1, ...), 0, len2)
+      // transitively when len2 == len1 into DynView(base, lo1, len1).
+      const ValueId inner = m.in(op, 0);
+      const ValueId lo2 = m.in(op, 1), len2 = m.in(op, 2);
+      if (!const_all(m, I, lo2, 0.0)) continue;
+      const OpId id = I.def(inner);
+      if (!id.valid()) continue;
+      const Op iop = m.op(id);
+      if (iop.kind != OpKind::DynView || iop.n_in < 3 || iop.n_out != 1)
+        continue;
+      ValueId rbase = m.in(iop, 0), rlo = m.in(iop, 1), rlen = m.in(iop, 2);
+      uint8_t r_may_throw = static_cast<uint8_t>(iop.flags & kMayThrow);
+      if (inner.v < view_root.size() && view_root[inner.v].base.valid()) {
+        rbase = view_root[inner.v].base;
+        rlo = view_root[inner.v].lo;
+        rlen = view_root[inner.v].len;
+        r_may_throw = view_root[inner.v].may_throw;
+      }
+      bool same_len = (len2 == rlen);
+      if (!same_len) {
+        double c1 = 0.0, c2 = 0.0;
+        same_len = const_scalar(m, I, rlen, &c1) &&
+                   const_scalar(m, I, len2, &c2) && c1 == c2;
+      }
+      if (!same_len || m.type(rbase).elem != m.type(m.out(op, 0)).elem ||
+          !dominates_op(rbase, oi) || !dominates_op(rlo, oi) ||
+          !dominates_op(rlen, oi))
+        continue;
+      const uint8_t nv_flags = static_cast<uint8_t>(op.flags | r_may_throw);
+      const OpId nv_op = add_op(m, OpKind::DynView, 0, {rbase, rlo, rlen},
+                                {m.out(op, 0)}, op.aux, op.law, nv_flags);
+      put_at(repl, oi.v, std::make_pair(nv_op, OpId{}));
+      const ValueId y = m.out(op, 0);
+      view_root[y.v] = {rbase, rlo, rlen,
+                        static_cast<uint8_t>(nv_flags & kMayThrow)};
+      --remaining_uses[inner.v];
+      ++remaining_uses[rbase.v];
+      ++remaining_uses[rlo.v];
+      ++remaining_uses[rlen.v];
+      bool dims_subsumed = (iop.n_in == 3);
+      if (!dims_subsumed && iop.n_in == 5) {
+        const ValueId len1 = m.in(iop, 2);
+        const ValueId d0 = m.in(iop, 3), d1 = m.in(iop, 4);
+        dims_subsumed = (d0 == len1 && const_all(m, I, d1, 1.0)) ||
+                        (d1 == len1 && const_all(m, I, d0, 1.0));
+      }
+      drop_cands.push_back({id, oi, inner, dims_subsumed});
+      ++n;
+    }
+  }
+  auto op_may_throw_or_effect = [&](OpId k) -> bool {
+    const Op& kop = m.op(k);
+    if (kop.n_regions > 0) return true;
+    if ((kop.flags & (kMayThrow | kEffect)) != 0) return true;
+    return op_effects(m, k) != kEffNone;
+  };
+  // Process inner-view drops in reverse order so chained views (a -> b -> c)
+  // resolve to the final kept subsuming DynView in the same region without
+  // crossing any throwing or effectful op.
+  for (size_t idx = drop_cands.size(); idx-- > 0;) {
+    const DropCand& dc = drop_cands[idx];
+    if (drop[dc.inner_op.v] || remaining_uses[dc.inner_val.v] != 0) continue;
+    const Op iop = m.op(dc.inner_op);
+    if ((iop.flags & (kMayThrow | kEffect)) == 0) {
+      drop[dc.inner_op.v] = 1;
+      continue;
+    }
+    if (!dc.dims_subsumed) continue;
+    OpId sub = dc.outer_op;
+    while (sub.valid() && drop[sub.v]) sub = subsumer[sub.v];
+    if (!sub.valid()) continue;
+    const RegionId r = I.op_region[dc.inner_op.v];
+    if (r != I.op_region[sub.v]) continue;
+    const uint32_t p0 = I.op_pos[dc.inner_op.v];
+    const uint32_t p1 = I.op_pos[sub.v];
+    if (p0 >= p1) continue;
+    const auto& rops = m.region(r).ops;
+    bool safe = true;
+    for (uint32_t p = p0 + 1; p < p1; ++p) {
+      const OpId mid = rops[p];
+      if (mid.v < drop.size() && drop[mid.v]) continue;
+      if (op_may_throw_or_effect(mid)) {
+        safe = false;
+        break;
+      }
+    }
+    if (safe) {
+      drop[dc.inner_op.v] = 1;
+      subsumer[dc.inner_op.v] = sub;
+    }
+  }
+  if (!n) return 0;
+  for (RegionId r : collect_regions(m, fn_idx)) {
+    vector<OpId> out;
+    out.reserve(m.region(r).ops.size());
+    for (OpId oi : m.region(r).ops) {
+      if (oi.v < drop.size() && drop[oi.v]) continue;
+      if (oi.v < repl.size() && repl[oi.v].first.valid()) {
+        out.push_back(repl[oi.v].first);
+        continue;
+      }
+      out.push_back(oi);
+    }
+    m.region(r).ops = std::move(out);
+  }
+  if (!rm.empty()) apply_remap(m, fn_idx, rm);
+  return n;
+}
+
 int const_fold_and_licm(Module& m, uint32_t fn_idx, AnalysisCache& C,
                         const PassOptions& opt, PassStats* stats) {
   int total = 0;
   for (int round = 0; round < 4; ++round) {
     int changed = 0;
+    if (opt.const_fold)
+      changed += C.changed(fold_dyn_dims_and_views(m, fn_idx, C));
     changed += C.changed(prove_no_throw(m, fn_idx, C, stats));
     if (opt.const_fold) {
       changed += C.changed(algebraic_identities(m, fn_idx, C, opt, stats));

@@ -96,6 +96,8 @@ uint16_t opcode_of(GlmFamily f) {
       return OP_NORMAL_ID_GLM_LPDF;
     case GlmFamily::PoissonLog:
       return OP_POISSON_LOG_GLM_LPMF;
+    case GlmFamily::BinomialLogit:
+      return OP_BINOMIAL_LOGIT_LPMF;
   }
   return 0;
 }
@@ -494,6 +496,9 @@ double term_scale(const Case& c, const Values& v) {
         S += 0.5 * z * z + std::fabs(std::log(aux)) + 0.92;
         break;
       }
+      case GlmFamily::BinomialLogit:
+        S += std::fabs(eta) + std::log1p(std::exp(-std::fabs(eta)));
+        break;
     }
   }
   return S;
@@ -2798,6 +2803,84 @@ void check_mixed_static_and_dyn() {
   expect_close(c.name, got, ref, (double)c.N);
 }
 
+void check_binomial_logit_lift() {
+  using namespace irglm;
+  for (bool scalar_trials : {false, true}) {
+    for (bool propto : {false, true}) {
+      const int64_t N = 200, K = 4, G = 8;
+      GlmFn f;
+      ir::Builder b(f.m);
+      f.fn = b.begin_function(ir::FunctionRole::LogProb);
+      const ir::ValueId X =
+          b.param(ir::Type::mat((int32_t)N, (int32_t)K), false);
+      const ir::ValueId beta = b.param(ir::Type::vec((int32_t)K), true);
+      const ir::ValueId a0 = b.param(ir::Type::scalar(), true);
+      const ir::ValueId r = b.param(ir::Type::vec((int32_t)G), true);
+      std::vector<int32_t> grp((size_t)N), y((size_t)N), tr((size_t)N);
+      for (int64_t n = 0; n < N; ++n) {
+        grp[(size_t)n] = (int32_t)(n % G);
+        tr[(size_t)n] = scalar_trials ? 12 : (int32_t)(5 + (n % 15));
+        y[(size_t)n] = (int32_t)(n % (tr[(size_t)n] + 1));
+      }
+      ir::KernelSite mv_site;
+      expect_true(
+          "binom lift bind matvec",
+          ir::bind_kernel_site(OP_MATVEC, 0, {N * K, K}, N,
+                               {(int32_t)N, (int32_t)K}, nullptr, &mv_site));
+      mv_site.adjoint_mask = 0x2;
+      const ir::ValueId mv =
+          b.call_kernel(b.add_site(std::move(mv_site)), {X, beta},
+                        {ir::Type::vec((int32_t)N)})[0];
+      ir::Type rt = ir::Type::vec((int32_t)N);
+      rt.flags = ir::kStaticVar;
+      const ir::ValueId gr =
+          b.emit1(ir::OpKind::Gather, 0, {r, b.constant_ivec(grp)}, rt);
+      const ir::ValueId alpha = b.binary(ir::BinaryOp::Add, a0, gr);
+      const ir::ValueId eta = b.binary(ir::BinaryOp::Add, mv, alpha);
+      std::vector<int32_t> idata;
+      append_int_group(idata, y.data(), N);
+      if (scalar_trials) {
+        const int32_t t0 = tr[0];
+        append_int_group(idata, &t0, 1);
+        idata.push_back(2);  // scalar trials bit
+      } else {
+        append_int_group(idata, tr.data(), N);
+        idata.push_back(0);
+      }
+      ir::KernelSite bl_site;
+      expect_true("binom lift bind lpmf",
+                  ir::bind_kernel_site(OP_BINOMIAL_LOGIT_LPMF,
+                                       DensityMode{0x1, false, propto}.byte(),
+                                       {N}, 1, idata, nullptr, &bl_site));
+      bl_site.adjoint_mask = 0x1;
+      const ir::ValueId lp = b.call_kernel(b.add_site(std::move(bl_site)),
+                                           {eta}, {ir::Type::scalar()})[0];
+      b.target_add(lp);
+      b.set_results({});
+
+      f.x.reserve((size_t)(N * K + K + 1 + G));
+      for (int64_t i = 0; i < N * K; ++i)
+        f.x.push_back(0.3 * std::sin(0.17 * (double)i));
+      // Push some extreme |eta| > 20 observations into the block tail path.
+      for (int64_t k = 0; k < K; ++k) f.x.push_back(k == 0 ? 0.6 : -0.2);
+      f.x.push_back(0.15);
+      for (int64_t g = 0; g < G; ++g)
+        f.x.push_back(g == 0 ? 25.0 : (g == 1 ? -25.0 : 0.2 * (double)g));
+
+      const std::string tag = std::string("binom_logit lift ") +
+                              (scalar_trials ? "scalar_N " : "vec_N ") +
+                              (propto ? "propto" : "full");
+      const IrRun ref = run_ir(program_of(f), f.x, false);
+      expect_true(tag + ": fused count == 1",
+                  pass_fuse_glm_gather(f.m, f.fn, FuseGlmOptions{}) == 1);
+      expect_true(tag + ": OP_FUSED_GLM_GATHER emitted",
+                  count_sites(f, OP_FUSED_GLM_GATHER) == 1);
+      const IrRun got = run_ir(program_of(f), f.x, false);
+      expect_close(tag, got, ref, (double)N);
+    }
+  }
+}
+
 int main() {
   family_matrix(GlmFamily::BernoulliLogit);
   family_matrix(GlmFamily::PoissonLog);
@@ -2815,6 +2898,7 @@ int main() {
   check_mixed_static_and_dyn();
   irglm::check_vectorize_then_fuse();
   check_linear_density_lift();
+  check_binomial_logit_lift();
   check_rating_scale_models();
   check_elementwise_categorical_glm_long_sums();
   check_elementwise_categorical_glm_rows();

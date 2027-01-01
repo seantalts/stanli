@@ -44,6 +44,31 @@ real hmm_marginal(matrix log_omegas, matrix Gamma, vector rho) {
   // ~ 2.2e-300), where dividing by stop_grad(norm) would overflow 1 / norm
   // in reverse-mode AD.
   if (min(log_omegas) < -690.0 || max(log_omegas) > 690.0) {
+    // Shift each column by stop_grad(max(log_omegas[, t])) in a single
+    // branch-free fast loop so finite outlier columns (e.g. <-690 or >690)
+    // do not force the whole sequence into support-aware recovery.
+    row_vector[T] col_shifts;
+    for (t in 1:T) col_shifts[t] = stop_grad(max(log_omegas[, t]));
+    real min_s = min(col_shifts);
+    real max_s = max(col_shifts);
+    if (!is_inf(min_s) && !is_nan(min_s) && !is_inf(max_s) && !is_nan(max_s)) {
+      vector[K] a0_fast = exp(log_omegas[, 1] - col_shifts[1]) .* rho;
+      real n0_fast = stop_grad(max(a0_fast));
+      real min_norm = n0_fast;
+      real safe_n0 = fmax(n0_fast, 1e-300);
+      vector[K] alpha_fast = a0_fast / safe_n0;
+      real log_norm_fast = col_shifts[1] + log(safe_n0);
+      for (t in 2:T) {
+        alpha_fast =
+            exp(log_omegas[, t] - col_shifts[t]) .* (Gt * alpha_fast);
+        real cn = stop_grad(max(alpha_fast));
+        min_norm = fmin(min_norm, cn);
+        real safe_cn = fmax(cn, 1e-300);
+        alpha_fast = alpha_fast / safe_cn;
+        log_norm_fast = col_shifts[t] + log(safe_cn) + log_norm_fast;
+      }
+      if (min_norm > 1e-300) return log(sum(alpha_fast)) + log_norm_fast;
+    }
     real init_s = stop_grad(max(log_omegas[, 1]));
     if (is_inf(init_s) || is_nan(init_s)) init_s = 0.0;
     vector[K] a0 = exp(log_omegas[, 1] - init_s) .* rho;

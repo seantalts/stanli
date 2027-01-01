@@ -3462,6 +3462,94 @@ int main() {
                     std::fabs(r.grad[1] - c.ref.dphis) <= bound);
       }
     }
+    // Extreme-tail neg_binomial_2_lccdf: complementary inc_beta avoids
+    // catastrophic 1.0 - I cancellation when I is near 1.0 (where Stan Math
+    // overflows to -inf/nan), and handles rows whose q.p = phi/(phi+mu)
+    // rounds to 1.0 using q_c = mu/(phi+mu) directly.
+    {
+      auto comp_lp = [](int y, double mu, double phi) {
+        const double sc = std::max(phi, mu);
+        const double qc = (mu / sc) / ((phi / sc) + (mu / sc));
+        return std::log(
+            stan::math::inc_beta(static_cast<double>(y) + 1.0, phi, qc));
+      };
+      const double mu = 0.5, phi = 2.0;
+      const int y = 60;
+      auto r_tail = stanli::testutil::run_density(
+          OP_NEG_BINOMIAL_2_LCCDF, {{mu}, {phi}}, {true, true}, {y});
+      const double ref_lp = comp_lp(y, mu, phi);
+      expect_true("nb2_lccdf extreme tail finite", std::isfinite(r_tail.value));
+      expect_true("nb2_lccdf extreme tail value",
+                  std::fabs(r_tail.value - ref_lp) <=
+                      1e-12 * (1.0 + std::fabs(ref_lp)));
+      const double h = 1e-6;
+      const double fd_mu =
+          (comp_lp(y, mu + h, phi) - comp_lp(y, mu - h, phi)) / (2.0 * h);
+      const double fd_phi =
+          (comp_lp(y, mu, phi + h) - comp_lp(y, mu, phi - h)) / (2.0 * h);
+      expect_true(
+          "nb2_lccdf extreme tail dmu",
+          std::isfinite(r_tail.grad[0]) && std::fabs(r_tail.grad[0] - fd_mu) <=
+                                               1e-6 * (1.0 + std::fabs(fd_mu)));
+      expect_true("nb2_lccdf extreme tail dphi",
+                  std::isfinite(r_tail.grad[1]) &&
+                      std::fabs(r_tail.grad[1] - fd_phi) <=
+                          1e-6 * (1.0 + std::fabs(fd_phi)));
+      // Mixed batch: normal row alongside a row whose q.p rounds to 1.0.
+      const std::vector<double> mm = {2.0, 1e-14};
+      const std::vector<double> mp = {1.5, 100.0};
+      auto r_mix = stanli::testutil::run_density(
+          OP_NEG_BINOMIAL_2_LCCDF, {mm, mp}, {true, true}, {3, 5});
+      const double ref_mix =
+          comp_lp(3, mm[0], mp[0]) + comp_lp(5, mm[1], mp[1]);
+      expect_true("nb2_lccdf mixed batch finite", std::isfinite(r_mix.value));
+      expect_true("nb2_lccdf mixed batch value",
+                  std::fabs(r_mix.value - ref_mix) <=
+                      1e-12 * (1.0 + std::fabs(ref_mix)));
+      expect_true(
+          "nb2_lccdf mixed batch grads finite",
+          std::isfinite(r_mix.grad[0]) && std::isfinite(r_mix.grad[1]) &&
+              std::isfinite(r_mix.grad[2]) && std::isfinite(r_mix.grad[3]));
+      // mu >> phi regime (q_c -> 1): must use q_p = phi/(phi+mu) with log1p(-I)
+      // to retain full precision on both value and gradient.
+      const double hmu = 1e12, hphi = 0.01;
+      auto r_hi = stanli::testutil::run_density(
+          OP_NEG_BINOMIAL_2_LCCDF, {{hmu}, {hphi}}, {true, true}, {0});
+      const double ref_hi = stan::math::neg_binomial_2_lccdf(0, hmu, hphi);
+      stan::math::var hmu_v = hmu, hphi_v = hphi;
+      stan::math::var hlp_v =
+          stan::math::neg_binomial_2_lccdf(0, hmu_v, hphi_v);
+      hlp_v.grad();
+      expect_true(
+          "nb2_lccdf mu>>phi value",
+          std::isfinite(r_hi.value) && std::fabs(r_hi.value - ref_hi) <=
+                                           1e-11 * (1.0 + std::fabs(ref_hi)));
+      expect_true("nb2_lccdf mu>>phi dmu",
+                  std::isfinite(r_hi.grad[0]) &&
+                      std::fabs(r_hi.grad[0] - hmu_v.adj()) <=
+                          1e-10 * (1e-15 + std::fabs(hmu_v.adj())));
+      expect_true("nb2_lccdf mu>>phi dphi",
+                  std::isfinite(r_hi.grad[1]) &&
+                      std::fabs(r_hi.grad[1] - hphi_v.adj()) <=
+                          1e-10 * (1.0 + std::fabs(hphi_v.adj())));
+      stan::math::recover_memory();
+      // Mixed batch combining upper-tail (y=60, mu=0.5, phi=2.0) and
+      // q_c == 1.0 (y=0, mu=1e14, phi=0.01) with gradients enabled.
+      const std::vector<double> xm = {0.5, 1e14};
+      const std::vector<double> xp = {2.0, 0.01};
+      auto r_xmix = stanli::testutil::run_density(
+          OP_NEG_BINOMIAL_2_LCCDF, {xm, xp}, {true, true}, {60, 0});
+      const double ref_xmix = comp_lp(60, xm[0], xp[0]) +
+                              stan::math::neg_binomial_2_lccdf(0, xm[1], xp[1]);
+      expect_true(
+          "nb2_lccdf extreme mixed grad finite",
+          std::isfinite(r_xmix.value) && std::isfinite(r_xmix.grad[0]) &&
+              std::isfinite(r_xmix.grad[1]) && std::isfinite(r_xmix.grad[2]) &&
+              std::isfinite(r_xmix.grad[3]));
+      expect_true("nb2_lccdf extreme mixed grad value",
+                  std::fabs(r_xmix.value - ref_xmix) <=
+                      1e-11 * (1.0 + std::fabs(ref_xmix)));
+    }
     // Extreme-scale neg_binomial_2_lcdf must not overflow/underflow
     // (phi + mu)^2 in the chain rule.
     {

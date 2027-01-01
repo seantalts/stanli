@@ -5,6 +5,7 @@
 #include <stanli/debug_switch.hpp>
 #include <stanli/laplace_marginal.hpp>
 #include <stanli/threading.hpp>
+#include <cstring>
 
 namespace stanli {
 namespace lower_detail {
@@ -119,17 +120,79 @@ ir::HigherOrderFn standalone_higher_order_hook(const ir::FunMap& funs) {
   };
 }
 
+namespace {
+
+bool rhs_args_equal_bitwise(const std::vector<RhsArg>& a,
+                            const std::vector<RhsArg>& b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    const RhsArg& x = a[i];
+    const RhsArg& y = b[i];
+    if (x.is_int != y.is_int || x.is_param != y.is_param ||
+        x.is_runtime_data != y.is_runtime_data || x.is_dyn != y.is_dyn ||
+        x.rank != y.rank || x.matrix_leaf != y.matrix_leaf || x.len != y.len ||
+        x.rows != y.rows || x.cols != y.cols || x.dims != y.dims ||
+        x.ints != y.ints || x.reals.size() != y.reals.size())
+      return false;
+    if (!x.reals.empty() && std::memcmp(x.reals.data(), y.reals.data(),
+                                        x.reals.size() * sizeof(double)) != 0)
+      return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+LSH_COLD bool Lowering::compile_cached_callback(RetainedCallback& spec,
+                                                CallbackFamily family,
+                                                const mir::FunDef& f, int n_y,
+                                                const std::vector<RhsArg>& args,
+                                                bool values_only) {
+  if (callback_depth_ == 1) {
+    for (const CachedCallbackEntry& entry : callback_cache_) {
+      if (entry.fn == &f && entry.family == family && entry.n_y == n_y &&
+          entry.values_only == values_only &&
+          rhs_args_equal_bitwise(entry.args, args)) {
+        if (entry.prog) {
+          std::vector<double> x_r;
+          std::string why;
+          if (!filter_callback_xr(args, spec.x_r, nullptr, nullptr, &x_r, &why))
+            throw std::logic_error(why);
+          if (x_r.size() != static_cast<size_t>(entry.prog->callback.n_xr))
+            throw std::logic_error("callback x_r does not match its program");
+          spec.prog = entry.prog;
+          spec.prog_why.clear();
+          spec.x_r = std::move(x_r);
+        } else {
+          spec.prog.reset();
+          spec.prog_why = entry.why;
+        }
+        return spec.prog != nullptr;
+      }
+    }
+  }
+  const bool ok = compile_callback_program(spec, family, f, fun_defs, n_y, args,
+                                           values_only, higher_order_hook());
+  if (callback_depth_ == 1) {
+    callback_cache_.push_back(CachedCallbackEntry{
+        &f, family, n_y, values_only, args, spec.prog, spec.prog_why});
+  }
+  return ok;
+}
+
 LSH_COLD ir::RegionValue Lowering::region_callback_theta(
     ir::RegionCalls& c, const mir::Expr& e, size_t begin, size_t end,
-    RetainedCallback& spec, int* parameter_count) {
+    RetainedCallback& spec, int* parameter_count, int* active_parameter_count) {
   // A real argument that is data at the call and that the host can
   // evaluate becomes a constant of the callback. One that is data only
   // through an inlined function's formal and that the host cannot evaluate
-  // still travels in theta.
+  // still travels in theta, marked is_runtime_data so it never produces
+  // spurious sensitivity lanes or AD tape nodes.
   std::map<size_t, DataMap::Entry> constants;
   // Reuse any RegionValue lowered by get_ints when falling back to get_active
   // so effectful integer callback arguments (e.g. _lp functions) execute once.
   std::map<size_t, ir::RegionValue> lowered_values;
+  std::vector<bool> active_is_diff;
   const auto is_data = [&](size_t i) {
     const mir::Expr& arg = e.args[i];
     if (arg.unsized.leaf == mir::UnsizedLeaf::Int) return true;
@@ -152,11 +215,14 @@ LSH_COLD ir::RegionValue Lowering::region_callback_theta(
             } else {
               value = c.value(e.args[i]);
             }
+            const bool is_diff = !value.view.is_int && c.autodiff(e.args[i]);
+            binding.is_runtime_data = !is_diff;
+            active_is_diff.push_back(is_diff);
             if (value.view.is_dyn) {
               binding.is_dyn = true;
               binding.rank = value.view.dyn_rank;
               binding.matrix_leaf = value.view.matrix_leaf;
-              binding.is_param = !value.view.is_int && c.autodiff(e.args[i]);
+              binding.is_param = is_diff;
               return std::make_pair(std::move(value), int64_t{0});
             }
             if (e.args[i].unsized.depth) binding.dims = value.view.dims;
@@ -235,9 +301,14 @@ LSH_COLD ir::RegionValue Lowering::region_callback_theta(
     std::vector<const ir::RegionValue*> dyn_vals;
     std::vector<ir::ValueId> dyn_lens;
     ir::ValueId total_i32 = b.constant_i32(0);
+    bool has_dyn_arg = false;
     bool has_active_dyn = false;
-    for (const ir::RegionValue& value : active) {
+    int64_t active_static_total = 0;
+    for (size_t ai = 0; ai < active.size(); ++ai) {
+      const ir::RegionValue& value = active[ai];
+      const bool is_diff = active_is_diff[ai];
       if (value.view.is_dyn) {
+        has_dyn_arg = true;
         hdr_len += value.view.dyn_rank;
         dyn_vals.push_back(&value);
         ir::ValueId dlen = b.constant_i32(1);
@@ -245,12 +316,13 @@ LSH_COLD ir::RegionValue Lowering::region_callback_theta(
           dlen = b.binary(ir::BinaryOp::IMul, dlen, b.dyn_dim(value.v, d));
         dyn_lens.push_back(dlen);
         total_i32 = b.binary(ir::BinaryOp::IAdd, total_i32, dlen);
-        if (!value.view.is_int) has_active_dyn = true;
+        if (is_diff) has_active_dyn = true;
         continue;
       }
       if (value.view.len > std::numeric_limits<int>::max() - static_total)
         c.refuse(e.name + ": active callback arguments are too large");
       static_total += value.view.len;
+      if (is_diff) active_static_total += value.view.len;
       if (value.view.len == 0) continue;
       ir::ValueId x = c.materialize(value);
       if (value.view.is_int) x = b.cast(ir::CastOp::ToF64, x);
@@ -307,28 +379,37 @@ LSH_COLD ir::RegionValue Lowering::region_callback_theta(
       off = b.binary(ir::BinaryOp::IAdd, off, dlen);
     }
     *parameter_count =
-        has_active_dyn || static_total > 0 ? std::max(1, (int)static_total) : 0;
+        has_dyn_arg || static_total > 0 ? std::max(1, (int)static_total) : 0;
+    if (active_parameter_count) {
+      *active_parameter_count = has_active_dyn || active_static_total > 0
+                                    ? std::max(1, (int)active_static_total)
+                                    : 0;
+    }
     ir::RegionValue out_rv;
     out_rv.v = packed;
     out_rv.view.kind = ViewKind::Vector;
     out_rv.view.is_dyn = true;
     out_rv.view.dyn_rank = 1;
     out_rv.view.len = -1;
-    out_rv.view.active = has_active_dyn || static_total > 0;
+    out_rv.view.active = has_active_dyn || active_static_total > 0;
     return out_rv;
   }
   int64_t total = 0;
+  int64_t active_total = 0;
   std::vector<ir::ValueId> parts;
-  for (const ir::RegionValue& value : active) {
+  for (size_t ai = 0; ai < active.size(); ++ai) {
+    const ir::RegionValue& value = active[ai];
     if (value.view.len > std::numeric_limits<int>::max() - total)
       c.refuse(e.name + ": active callback arguments are too large");
     total += value.view.len;
+    if (active_is_diff[ai]) active_total += value.view.len;
     if (value.view.len == 0) continue;
     ir::ValueId x = c.materialize(value);
     if (value.view.is_int) x = c.builder().cast(ir::CastOp::ToF64, x);
     parts.push_back(x);
   }
   *parameter_count = (int)total;
+  if (active_parameter_count) *active_parameter_count = (int)active_total;
   if (total == 0) {
     ir::RegionValue zero;
     zero.known = true;
@@ -373,21 +454,23 @@ LSH_COLD bool Lowering::region_variadic_algebra(const mir::Expr& e,
   }
 
   int parameter_count = 0;
-  const ir::RegionValue theta = region_callback_theta(
-      c, e, call->callback_args_begin, e.args.size(), *spec, &parameter_count);
+  int active_count = 0;
+  const ir::RegionValue theta =
+      region_callback_theta(c, e, call->callback_args_begin, e.args.size(),
+                            *spec, &parameter_count, &active_count);
   const ir::RegionValue x = c.value(e.args[1]);
   if (x.view.kind != ViewKind::Vector)
     c.refuse(e.name + ": initial guess must be a vector");
-  const uint8_t active = in_write_array || parameter_count == 0 ? 0u : 0x1u;
+  const uint8_t active = in_write_array || active_count == 0 ? 0u : 0x1u;
   const ActiveCallbackGuard cb_guard(active_callbacks_, system,
                                      (int)CallbackFamily::Algebra);
   if (!cb_guard.inserted) {
     spec->prog.reset();
     spec->prog_why = "deferred recursive solver callback";
   } else {
-    compile_callback_program(
-        *spec, CallbackFamily::Algebra, *system, fun_defs, (int)x.view.len,
-        spec->args, active == 0 || c.values_only(), higher_order_hook());
+    compile_cached_callback(*spec, CallbackFamily::Algebra, *system,
+                            (int)x.view.len, spec->args,
+                            active == 0 || c.values_only());
     if (!spec->prog)
       refuse_callback("the algebraic system " + spec->system_name,
                       spec->prog_why);
@@ -451,24 +534,24 @@ LSH_COLD bool Lowering::region_quadrature(const mir::Expr& e,
         region_scalar_int(c, e.args[5], "quadrature maximum steps"));
   }
 
+  int active_count = 0;
   const ir::RegionValue theta =
       region_callback_theta(c, e, call->callback_args_begin, callback_end,
-                            *spec, &spec->parameter_count);
+                            *spec, &spec->parameter_count, &active_count);
   const uint8_t variant =
       in_write_array
           ? 0u
           : static_cast<uint8_t>((c.autodiff(e.args[1]) ? 0x1u : 0u) |
                                  (c.autodiff(e.args[2]) ? 0x2u : 0u) |
-                                 (spec->parameter_count != 0 ? 0x4u : 0u));
+                                 (active_count != 0 ? 0x4u : 0u));
   const ActiveCallbackGuard cb_guard(active_callbacks_, integrand,
                                      (int)CallbackFamily::Quadrature);
   if (!cb_guard.inserted) {
     spec->prog.reset();
     spec->prog_why = "deferred recursive solver callback";
   } else {
-    compile_callback_program(
-        *spec, CallbackFamily::Quadrature, *integrand, fun_defs, 1, spec->args,
-        variant == 0 || c.values_only(), higher_order_hook());
+    compile_cached_callback(*spec, CallbackFamily::Quadrature, *integrand, 1,
+                            spec->args, variant == 0 || c.values_only());
     if (!spec->prog) {
       refuse_callback("the quadrature integrand " + spec->callback_name,
                       spec->prog_why);
@@ -571,10 +654,9 @@ LSH_COLD bool Lowering::region_laplace(const mir::Expr& e, ir::RegionCalls& c,
         spec->prog.reset();
         spec->prog_why = "deferred recursive solver callback";
       } else {
-        compile_callback_program(*spec, CallbackFamily::Covariance, *k_fun,
-                                 fun_defs, n_theta > 0 ? (int)n_theta : 0,
-                                 spec->args, cov_act == 0u || values_only,
-                                 higher_order_hook());
+        compile_cached_callback(*spec, CallbackFamily::Covariance, *k_fun,
+                                n_theta > 0 ? (int)n_theta : 0, spec->args,
+                                cov_act == 0u || values_only);
         if (!spec->prog)
           refuse_callback("the covariance function " + spec->callback_name,
                           spec->prog_why);
@@ -760,9 +842,9 @@ LSH_COLD bool Lowering::region_laplace(const mir::Expr& e, ir::RegionCalls& c,
     spec->prog.reset();
     spec->prog_why = "deferred recursive solver callback";
   } else {
-    compile_callback_program(*spec, CallbackFamily::Covariance, *k_fun,
-                             fun_defs, (int)spec->n_theta, spec->args,
-                             variant == 0u || values_only, higher_order_hook());
+    compile_cached_callback(*spec, CallbackFamily::Covariance, *k_fun,
+                            (int)spec->n_theta, spec->args,
+                            variant == 0u || values_only);
     if (!spec->prog)
       refuse_callback("the covariance function " + spec->callback_name,
                       spec->prog_why);
@@ -939,9 +1021,11 @@ LSH_COLD bool Lowering::region_ode(const mir::Expr& e, ir::RegionCalls& c,
       spec->max_steps = region_scalar_int(c, e.args[6], "ODE maximum steps");
     }
     int parameter_count = 0;
-    theta = region_callback_theta(c, e, call->callback_args_begin,
-                                  e.args.size(), *spec, &parameter_count);
-    theta_active = parameter_count != 0;
+    int active_count = 0;
+    theta =
+        region_callback_theta(c, e, call->callback_args_begin, e.args.size(),
+                              *spec, &parameter_count, &active_count);
+    theta_active = active_count != 0;
   }
   const uint8_t activity =
       in_write_array
@@ -956,9 +1040,8 @@ LSH_COLD bool Lowering::region_ode(const mir::Expr& e, ir::RegionCalls& c,
     spec->prog.reset();
     spec->prog_why = "deferred recursive solver callback";
   } else {
-    compile_callback_program(*spec, CallbackFamily::Ode, *rhs, fun_defs, (int)S,
-                             spec->args, activity == 0 || c.values_only(),
-                             higher_order_hook());
+    compile_cached_callback(*spec, CallbackFamily::Ode, *rhs, (int)S,
+                            spec->args, activity == 0 || c.values_only());
     if (!spec->prog)
       refuse_callback("the ODE right-hand side " + spec->rhs_name,
                       spec->prog_why);
@@ -1062,24 +1145,25 @@ LSH_COLD bool Lowering::region_ode_adjoint(const mir::Expr& e,
   }
 
   int parameter_count = 0;
-  const ir::RegionValue theta = region_callback_theta(
-      c, e, call->callback_args_begin, e.args.size(), *spec, &parameter_count);
+  int active_count = 0;
+  const ir::RegionValue theta =
+      region_callback_theta(c, e, call->callback_args_begin, e.args.size(),
+                            *spec, &parameter_count, &active_count);
   const uint8_t activity =
       in_write_array
           ? 0u
           : static_cast<uint8_t>((c.autodiff(e.args[1]) ? 0x1u : 0u) |
                                  (c.autodiff(e.args[2]) ? 0x2u : 0u) |
                                  (c.autodiff(e.args[3]) ? 0x4u : 0u) |
-                                 (parameter_count != 0 ? 0x8u : 0u));
+                                 (active_count != 0 ? 0x8u : 0u));
   const ActiveCallbackGuard cb_guard(active_callbacks_, rhs,
                                      (int)CallbackFamily::Ode);
   if (!cb_guard.inserted) {
     spec->prog.reset();
     spec->prog_why = "deferred recursive solver callback";
   } else {
-    compile_callback_program(*spec, CallbackFamily::Ode, *rhs, fun_defs, (int)S,
-                             spec->args, activity == 0 || c.values_only(),
-                             higher_order_hook());
+    compile_cached_callback(*spec, CallbackFamily::Ode, *rhs, (int)S,
+                            spec->args, activity == 0 || c.values_only());
     if (!spec->prog)
       refuse_callback("the adjoint ODE right-hand side " + spec->rhs_name,
                       spec->prog_why);
@@ -1144,23 +1228,24 @@ LSH_COLD bool Lowering::region_dae(const mir::Expr& e, ir::RegionCalls& c,
     c.refuse(e.name + ": result is too large");
 
   int parameter_count = 0;
-  const ir::RegionValue theta = region_callback_theta(
-      c, e, call->callback_args_begin, e.args.size(), *spec, &parameter_count);
+  int active_count = 0;
+  const ir::RegionValue theta =
+      region_callback_theta(c, e, call->callback_args_begin, e.args.size(),
+                            *spec, &parameter_count, &active_count);
   const uint8_t activity =
       in_write_array
           ? 0u
           : static_cast<uint8_t>((c.autodiff(e.args[1]) ? 0x1u : 0u) |
                                  (c.autodiff(e.args[2]) ? 0x2u : 0u) |
-                                 (parameter_count != 0 ? 0x4u : 0u));
+                                 (active_count != 0 ? 0x4u : 0u));
   const ActiveCallbackGuard cb_guard(active_callbacks_, residual,
                                      (int)CallbackFamily::Dae);
   if (!cb_guard.inserted) {
     spec->prog.reset();
     spec->prog_why = "deferred recursive solver callback";
   } else {
-    compile_callback_program(
-        *spec, CallbackFamily::Dae, *residual, fun_defs, (int)S, spec->args,
-        activity == 0 || c.values_only(), higher_order_hook());
+    compile_cached_callback(*spec, CallbackFamily::Dae, *residual, (int)S,
+                            spec->args, activity == 0 || c.values_only());
     if (!spec->prog)
       refuse_callback("the DAE residual " + spec->residual_name,
                       spec->prog_why);
@@ -1252,9 +1337,9 @@ LSH_COLD bool Lowering::region_higher_order(const mir::Expr& e,
     spec->prog.reset();
     spec->prog_why = "deferred recursive solver callback";
   } else {
-    compile_callback_program(
-        *spec, CallbackFamily::Algebra, *system, fun_defs, (int)x.view.len,
-        args, active == 0 || c.values_only(), higher_order_hook());
+    compile_cached_callback(*spec, CallbackFamily::Algebra, *system,
+                            (int)x.view.len, args,
+                            active == 0 || c.values_only());
     if (!spec->prog)
       refuse_callback("the algebraic system " + spec->system_name,
                       spec->prog_why);

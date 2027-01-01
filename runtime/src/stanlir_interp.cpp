@@ -1861,6 +1861,17 @@ struct ColdCtx {
       throw std::domain_error("StanLIR: dynamic index/dim is not a finite i32");
     return static_cast<int64_t>(raw);
   }
+  int64_t checked_flat_offset_scalar(double raw, Elem elem) const {
+    if (elem == Elem::I32) return checked_i32_scalar(raw);
+    // Strict < 2^53 guarantees monotonicity of IEEE-754 rounding never lets
+    // any exact offset >= 2^53 (such as 2^53 + 1 rounding down to 2^53) pass.
+    constexpr double kMaxExactInt = 9007199254740992.0;  // 2^53
+    if (!std::isfinite(raw) || raw != std::trunc(raw) || raw < 0.0 ||
+        raw >= kMaxExactInt)
+      throw std::domain_error(
+          "StanLIR: dynamic flat offset is not a finite exact integer");
+    return static_cast<int64_t>(raw);
+  }
   int64_t dyn_linear_index0(const DynBuf& b, const Op& op, int first_idx,
                             int n_idx, bool matrix_leaf) const {
     if (n_idx != static_cast<int>(b.rank()))
@@ -1951,7 +1962,9 @@ struct ColdCtx {
       const ValueId base_v = in(op, 0), base_p = in(op, 1);
       const DynBuf sb = load_dyn_buf(K(in(op, 2)));
       if (sb.is_empty()) return;
-      const int64_t lo0 = checked_i32_scalar(V(in(op, 3))[0]);
+      const ValueId lo_v = in(op, 3);
+      const int64_t lo0 =
+          checked_flat_offset_scalar(V(lo_v)[0], m_.type(lo_v).elem);
       const int64_t len = sb.len();
       if (len == 0) return;
       double* dp = nullptr;
@@ -5214,7 +5227,9 @@ struct DirectEval : ColdCtx {
         const int64_t blen = m_.type(base_v).is_dyn()
                                  ? load_dyn_buf(K(base_v)).len()
                                  : L(base_v);
-        const int64_t lo0 = checked_i32_scalar(V(in(op, 1))[0]);
+        const ValueId lo_v = in(op, 1);
+        const int64_t lo0 =
+            checked_flat_offset_scalar(V(lo_v)[0], m_.type(lo_v).elem);
         const int64_t len0 = checked_i32_scalar(V(in(op, 2))[0]);
         if (lo0 < 0 || len0 < 0 || lo0 > blen || len0 > blen - lo0)
           throw std::out_of_range("StanLIR: DynView range out of bounds");

@@ -1154,6 +1154,30 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
       }
       return false;
     }
+    if (bop == BinaryOp::IAdd || bop == BinaryOp::ISub) {
+      // Exact integer shift by a small constant when the base is provably in
+      // [-1e9, 1e9] (so 32-bit integer arithmetic cannot wrap).
+      const double* cp = nullptr;
+      ValueId base{};
+      double sign = (bop == BinaryOp::IAdd) ? 1.0 : -1.0;
+      if (const double* bp = const_data(m, I, b); bp && len(m, b) == 1) {
+        cp = bp;
+        base = a;
+      } else if (bop == BinaryOp::IAdd) {
+        if (const double* ap = const_data(m, I, a); ap && len(m, a) == 1) {
+          cp = ap;
+          base = b;
+        }
+      }
+      if (cp && std::isfinite(*cp) && *cp == std::trunc(*cp) &&
+          std::abs(*cp) <= 1e6 && std::isfinite(bound) &&
+          std::abs(bound) <= 1e6 && rec(base, true, -1e9, false) &&
+          rec(base, false, 1e9, false)) {
+        const double shifted = bound - sign * (*cp);
+        return rec(base, is_lower, shifted, strict);
+      }
+      return false;
+    }
     if (bop == BinaryOp::Mul) {
       // Never strict > 0.0 due to underflow/zero.
       if (ge(0.0) && value_never_inf(m, I, a) && value_never_inf(m, I, b) &&
@@ -1187,6 +1211,10 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
   }
   if (op.kind == OpKind::Cast && (CastOp)op.sub == CastOp::ToF64 &&
       op.n_in == 1) {
+    if (m.type(m.in(op, 0)).elem == Elem::I32 &&
+        in_range(static_cast<double>(INT32_MIN),
+                 static_cast<double>(INT32_MAX)))
+      return true;
     return rec(m.in(op, 0), is_lower, bound, strict);
   }
   if (ps_is_passthrough_op(m, I, op, true)) {
@@ -1548,12 +1576,25 @@ bool cond_implies_goal_impl(const Module& m, const FnInfo& I, ValueId cond,
         }
         if (!cp || std::isnan(*cp)) return false;
         const double c = *cp;
+        const bool is_i32 = m.type(x).elem == Elem::I32 && c == std::trunc(c) &&
+                            std::abs(c) <= 1e9;
         const auto check_bound = [&](bool is_lo, double bnd, CmpOp c_op,
                                      double c_val, bool wt) {
           if (!is_lo) {
             c_op = flip_cmp(c_op);
             c_val = -c_val;
             bnd = -bnd;
+          }
+          if (is_i32) {
+            // Tighten strict integer inequalities: x > c <=> x >= c + 1 and
+            // !(x <= c) <=> x >= c + 1.
+            if (wt && c_op == CmpOp::Gt) {
+              c_op = CmpOp::Ge;
+              c_val += 1.0;
+            } else if (!wt && c_op == CmpOp::Le) {
+              c_op = CmpOp::Lt;
+              c_val += 1.0;
+            }
           }
           if (g.strict)
             return wt ? ((c_op == CmpOp::Gt && c_val >= bnd) ||
@@ -2344,6 +2385,26 @@ bool prove_at_ctx(const Module& m, const FnInfo& I, OpId at, ValueId x,
       const ValueId cond = m.in(oop, 0);
       if (cur_r == oop.region_id(0) && by_cond(cond, true)) return true;
       if (cur_r == oop.region_id(1) && by_cond(cond, false)) return true;
+    } else if (oop.kind == OpKind::For && !(oop.law & kForReverse) &&
+               oop.n_in >= 2 && oop.n_regions == 1 &&
+               cur_r == oop.region_id(0) && !m.region(cur_r).args.empty()) {
+      const ValueId iv = m.region(cur_r).args[0];
+      const ValueId lo = m.in(oop, 0), hi = m.in(oop, 1);
+      if (g.kind == Goal::LeVal) {
+        const ValueId ux = unwrap_lossless_f64(m, I, x);
+        const ValueId un = unwrap_lossless_f64(m, I, g.rhs_val);
+        if (ux == iv && un == unwrap_lossless_f64(m, I, hi)) return true;
+        if (ux == unwrap_lossless_f64(m, I, lo) && un == iv) return true;
+      } else if (g.kind == Goal::Bound && unwrap_lossless_f64(m, I, x) == iv) {
+        if (g.is_lower &&
+            prove_bound_ctx(m, I, owner, lo, true, g.bound, g.strict, depth + 1,
+                            hoist_root, hoist_to, ctx))
+          return true;
+        if (!g.is_lower &&
+            prove_bound_ctx(m, I, owner, hi, false, g.bound, g.strict,
+                            depth + 1, hoist_root, hoist_to, ctx))
+          return true;
+      }
     }
     if (hoist_root.valid() && hoist_to.valid() && owner == hoist_root) {
       cur_r = I.op_region[hoist_to.v];
@@ -2506,8 +2567,72 @@ int prove_no_throw(Module& m, uint32_t fn_idx, AnalysisCache& C,
   vector<std::pair<OpId, OpId>> const_replace;
   Remap rm;
   int changed = 0;
+  auto cmp_feeds_only_reject_guard = [&](ValueId v) -> bool {
+    auto rec = [&](auto&& self, ValueId cur, int depth) -> bool {
+      if (depth > 4 || I.users[cur.v].empty()) return false;
+      for (const auto& u : I.users[cur.v]) {
+        const Op uop = m.op(u.first);
+        if (uop.kind == OpKind::If && u.second == 0 && uop.n_regions == 2) {
+          if (!region_always_rejects(m, uop.region_id(0)) &&
+              !region_always_rejects(m, uop.region_id(1)))
+            return false;
+          continue;
+        }
+        if ((uop.kind == OpKind::Unary && (UnaryOp)uop.sub == UnaryOp::Not &&
+             uop.n_out == 1) ||
+            (uop.kind == OpKind::Binary &&
+             ((BinaryOp)uop.sub == BinaryOp::Or ||
+              (BinaryOp)uop.sub == BinaryOp::And) &&
+             uop.n_out == 1)) {
+          if (!self(self, m.out(uop, 0), depth + 1)) return false;
+          continue;
+        }
+        return false;
+      }
+      return true;
+    };
+    return rec(rec, v, 0);
+  };
   for (OpId oi : I.ops) {
     const Op op = m.op(oi);
+    if (op.kind == OpKind::DynAlloc) {
+      if ((op.flags & kMayThrow) && !(op.flags & kKeepUnread) && op.law >= 1 &&
+          op.law <= kMaxDynRank && (int)op.law <= op.n_in) {
+        bool all_nonneg = true;
+        int le1_dims = 0;
+        bool prod_bounded = true;
+        int64_t hi_prod = 1;
+        for (uint32_t k = 0; k < op.law; ++k) {
+          const ValueId dk = m.in(op, (int)k);
+          if (!prove_bound_at(m, I, oi, dk, true, 0.0, false)) {
+            all_nonneg = false;
+            break;
+          }
+          if (prove_bound_at(m, I, oi, dk, false, 1.0, false)) ++le1_dims;
+          double lo = 0.0, hi = 0.0;
+          bool all_fin = false, no_nan = false;
+          if (prod_bounded &&
+              const_min_max(m, I, dk, &lo, &hi, &all_fin, &no_nan) && all_fin &&
+              hi >= 0.0 && hi <= (double)kMaxDynElems) {
+            const int64_t h = (int64_t)hi;
+            if (h > 0 && hi_prod > kMaxDynElems / h)
+              prod_bounded = false;
+            else
+              hi_prod *= h;
+          } else {
+            prod_bounded = false;
+          }
+        }
+        const bool safe_prod =
+            prod_bounded || (sizeof(size_t) >= sizeof(int64_t) &&
+                             (op.law == 1 || (op.law == 2 && le1_dims >= 1)));
+        if (all_nonneg && safe_prod) {
+          m.clear_op_flags(oi, kMayThrow);
+          ++changed;
+        }
+      }
+      continue;
+    }
     if (op_has_dyn(m, op)) continue;
     DomainBound dom[2];
     if (domain_of(op, dom) > 0 || is_lchoose_kernel(m, op)) {
@@ -2606,19 +2731,39 @@ int prove_no_throw(Module& m, uint32_t fn_idx, AnalysisCache& C,
         const ValueId lhs = m.in(op, 0), rhs = m.in(op, 1);
         CmpOp cmp = (CmpOp)op.sub;
         int folded = -1;  // 0 = false, 1 = true
-        if (lhs == rhs && (cmp == CmpOp::Ne || cmp == CmpOp::Eq)) {
-          if (prove_prop_at(m, I, oi, lhs, ValProp::NotNan))
-            folded = (cmp == CmpOp::Eq) ? 1 : 0;
+        if (lhs == rhs) {
+          if (cmp == CmpOp::Lt || cmp == CmpOp::Gt) {
+            folded = 0;
+          } else if (prove_prop_at(m, I, oi, lhs, ValProp::NotNan)) {
+            folded = (cmp == CmpOp::Ne) ? 0 : 1;
+          }
         } else {
+          const bool guard_i32 = m.type(lhs).elem == Elem::I32 &&
+                                 m.type(rhs).elem == Elem::I32 &&
+                                 cmp_feeds_only_reject_guard(y);
           ValueId ix{};
           if (match_is_inf_cmp(m, I, op, &ix) &&
               prove_prop_at(m, I, oi, ix, ValProp::Finite)) {
             folded = 0;
+          } else if (guard_i32 && cmp == CmpOp::Gt &&
+                     prove_at(m, I, oi, lhs, Goal::le_val(rhs), 0, {}, {})) {
+            folded = 0;
+          } else if (guard_i32 && cmp == CmpOp::Lt &&
+                     prove_at(m, I, oi, rhs, Goal::le_val(lhs), 0, {}, {})) {
+            folded = 0;
+          } else if (guard_i32 && cmp == CmpOp::Le &&
+                     prove_at(m, I, oi, lhs, Goal::le_val(rhs), 0, {}, {})) {
+            folded = 1;
+          } else if (guard_i32 && cmp == CmpOp::Ge &&
+                     prove_at(m, I, oi, rhs, Goal::le_val(lhs), 0, {}, {})) {
+            folded = 1;
           } else {
             ValueId x{};
             double c = 0.0;
             if (extract_var_cmp_const(m, I, lhs, rhs, &cmp, &x, &c) &&
-                const_data(m, I, x) == nullptr) {
+                const_data(m, I, x) == nullptr &&
+                (m.type(x).elem != Elem::I32 ||
+                 cmp_feeds_only_reject_guard(y))) {
               if (cmp == CmpOp::Ge || cmp == CmpOp::Gt || cmp == CmpOp::Le ||
                   cmp == CmpOp::Lt) {
                 bool is_lower = false, strict = false;

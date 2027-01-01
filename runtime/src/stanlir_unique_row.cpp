@@ -181,6 +181,12 @@ class UniqueRows {
     if (m_.type(v).is_dyn() || m_.type(v).elem != Elem::F64) return nullptr;
     return pass_detail::const_or_data_pool_ptr(m_, def(v), v);
   }
+  const double* const_i32_values(ValueId v) const {
+    if (m_.type(v).is_dyn() || m_.type(v).elem != Elem::I32) return nullptr;
+    const OpId d = def(v);
+    if (!d.valid() || m_.op(d).kind != OpKind::Const) return nullptr;
+    return &m_.pool[m_.op(d).aux];
+  }
   static bool all_finite(const double* p, int64_t n) {
     for (int64_t k = 0; k < n; ++k)
       if (!std::isfinite(p[k])) return false;
@@ -209,13 +215,37 @@ class UniqueRows {
            (BinaryOp)op.sub == BinaryOp::Add;
   }
 
-  // Whether a, an operand of the location's chain, is a scalar or a finite
-  // data vector of N elements (then a key column).
+  // Whether a, an operand of the location's chain, is a scalar, a finite
+  // data vector of N elements (then a key column), or a single-use Gather of
+  // a parameter/data vector by a constant in-range index vector (its index
+  // vector becomes a key column).
   bool leaf(ValueId a, Term* t) const {
     if (len(a) == 1) return m_.type(a).elem == Elem::F64;
-    const double* p = len(a) == t->N ? values(a) : nullptr;
-    if (!p || !all_finite(p, t->N)) return false;
-    t->key.push_back(p);
+    if (len(a) != t->N) return false;
+    if (const double* p = values(a)) {
+      if (!all_finite(p, t->N)) return false;
+      t->key.push_back(p);
+      return true;
+    }
+    const OpId ad = def(a);
+    if (!ad.valid() || !movable(ad, *t) || uses_[a.v] != 1) return false;
+    const Op aop = m_.op(ad);
+    if (aop.kind != OpKind::Gather || aop.law != 0 || aop.n_in != 2 ||
+        aop.n_out != 1 || m_.type(a).elem != Elem::F64)
+      return false;
+    const ValueId r = m_.in(aop, 0), idx = m_.in(aop, 1);
+    if (m_.type(r).rank != 1 || m_.type(r).elem != Elem::F64 || len(r) < 1 ||
+        len(idx) != t->N)
+      return false;
+    const double* jp = const_i32_values(idx);
+    if (!jp) return false;
+    for (int64_t k = 0; k < t->N; ++k) {
+      const double x = jp[k];
+      if (!(x >= 0.0) || x >= (double)len(r) || x != std::trunc(x))
+        return false;
+    }
+    t->key.push_back(jp);
+    t->moved.push_back(ad);
     return true;
   }
 
@@ -453,6 +483,16 @@ class UniqueRows {
     const OpId d = def(v);
     if (d == t.product) return pu;
     const Op op = m_.op(d);
+    if (op.kind == OpKind::Gather) {
+      const ValueId r = m_.in(op, 0);
+      const double* jp = const_i32_values(m_.in(op, 1));
+      std::vector<int32_t> ju;
+      ju.reserve((size_t)g.count());
+      for (int32_t n : g.first) ju.push_back((int32_t)jp[n]);
+      Type gt = Type::vec((int32_t)g.count(), Elem::F64);
+      gt.flags = m_.type(m_.out(op, 0)).flags;
+      return b.emit1(OpKind::Gather, 0, {r, b.constant_ivec(ju)}, gt);
+    }
     ValueId x[2];
     for (int k = 0; k < 2; ++k) {
       const ValueId a = m_.in(op, k);

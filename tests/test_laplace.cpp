@@ -2861,6 +2861,199 @@ void test_p2b_tangent_ir() {
   }
 }
 
+void test_block_and_diag_factorization_and_reuse() {
+  using namespace stanli::laplace_marginal;
+
+  // Dense coupled Gaussian likelihood: ll(theta) = -0.5*(theta-mu)^T H
+  // (theta-mu) so negative Hessian is constant symmetric matrix H.
+  struct DenseQuadLik final : LikelihoodPrimal, LikelihoodContractions {
+    Eigen::MatrixXd H;
+    Eigen::VectorXd mu;
+    bool emit_off_block = false;
+    DenseQuadLik(Eigen::MatrixXd h, Eigen::VectorXd m, bool off = false)
+        : H(std::move(h)), mu(std::move(m)), emit_off_block(off) {}
+    double value_and_grad(const Eigen::VectorXd& th,
+                          Eigen::VectorXd& g) override {
+      const Eigen::VectorXd d = th - mu;
+      g = -(H * d);
+      return -0.5 * d.dot(H * d);
+    }
+    void neg_hessian_diag(const Eigen::VectorXd&, Eigen::VectorXd& W) override {
+      W = H.diagonal();
+    }
+    void neg_hessian_blocks(const Eigen::VectorXd&, int block_size,
+                            Eigen::SparseMatrix<double>& W) override {
+      const Eigen::Index n = H.rows();
+      W.resize(n, n);
+      std::vector<Eigen::Triplet<double>> trips;
+      for (Eigen::Index j = 0; j < n; ++j) {
+        for (Eigen::Index i = 0; i < n; ++i) {
+          if (!emit_off_block && (i / block_size) != (j / block_size)) continue;
+          if (H(i, j) != 0.0) trips.emplace_back(i, j, H(i, j));
+        }
+      }
+      W.setFromTriplets(trips.begin(), trips.end());
+      W.makeCompressed();
+    }
+    void contract_s2_and_arg_hess(const Eigen::VectorXd& th,
+                                  const Eigen::MatrixXd& A, int, double out_adj,
+                                  Eigen::VectorXd& s2,
+                                  double* arg_adj_out) override {
+      s2.resize(th.size());
+      for (Eigen::Index i = 0; i < th.size(); ++i) {
+        s2[i] = 0.05 * A(i, i) * (th[i] - mu[i]);
+        if (arg_adj_out) arg_adj_out[i] += out_adj * (-0.1 * s2[i]);
+      }
+    }
+    void contract_arg_direct_and_implicit(const Eigen::VectorXd& th,
+                                          const Eigen::VectorXd& v,
+                                          double out_adj,
+                                          double* arg_adj_out) override {
+      if (!arg_adj_out) return;
+      const Eigen::VectorXd g = H * (th - mu);
+      for (Eigen::Index i = 0; i < v.size(); ++i)
+        arg_adj_out[i] += out_adj * (g[i] + 0.25 * v[i]);
+    }
+  };
+
+  struct ConstCov final : CovarianceProvider {
+    Eigen::MatrixXd K;
+    Eigen::MatrixXd K_adj;
+    explicit ConstCov(Eigen::MatrixXd k) : K(std::move(k)) {}
+    void eval(Eigen::MatrixXd& out) override { out = K; }
+    void vjp(const Eigen::MatrixXd& adj) override { K_adj = adj; }
+  };
+
+  const Eigen::Index n = 8;
+  Eigen::MatrixXd K(n, n);
+  for (Eigen::Index i = 0; i < n; ++i)
+    for (Eigen::Index j = 0; j < n; ++j)
+      K(i, j) = 0.9 * std::exp(-0.25 * std::fabs(static_cast<double>(i - j))) +
+                (i == j ? 0.2 : 0.0);
+  Eigen::VectorXd mu(n);
+  for (Eigen::Index i = 0; i < n; ++i) mu[i] = 0.2 * (i - 3.5);
+
+  // 1. Diagonal (block_size=1), small blocks (2, 4) across solvers 1, 2, 3,
+  //    including has_init_theta=true to exercise cached K_root reuse.
+  for (int bs : {1, 2, 4}) {
+    Eigen::MatrixXd H = Eigen::MatrixXd::Zero(n, n);
+    for (Eigen::Index blk = 0; blk < n / bs; ++blk) {
+      const Eigen::Index base = blk * bs;
+      for (Eigen::Index r = 0; r < bs; ++r) {
+        H(base + r, base + r) = 0.6 + 0.1 * static_cast<double>(base + r);
+        for (Eigen::Index c = r + 1; c < bs; ++c) {
+          const double v = 0.15 / static_cast<double>(c - r);
+          H(base + r, base + c) = v;
+          H(base + c, base + r) = v;
+        }
+      }
+    }
+    DenseQuadLik lik(H, mu);
+    // Analytical marginal: log N(mu | 0, K + H^{-1}).
+    const Eigen::MatrixXd S = K + H.inverse();
+    const Eigen::LLT<Eigen::MatrixXd> S_llt(S);
+    const double exact_lmd =
+        -0.5 * mu.dot(S_llt.solve(mu)) -
+        S_llt.matrixL().toDenseMatrix().diagonal().array().log().sum() -
+        0.5 * static_cast<double>(n) * std::log(2.0 * M_PI);
+    (void)exact_lmd;
+    // Exact Laplace objective omits -n/2 log(2pi):
+    const Eigen::MatrixXd I_KW = Eigen::MatrixXd::Identity(n, n) + K * H;
+    const Eigen::VectorXd th_star = I_KW.partialPivLu().solve(K * (H * mu));
+    const Eigen::VectorXd a_star = H * (mu - th_star);
+    const double exact_laplace = -0.5 * a_star.dot(th_star) -
+                                 0.5 * (th_star - mu).dot(H * (th_star - mu)) -
+                                 0.5 * std::log(I_KW.determinant());
+
+    double ref_lmd = 0.0;
+    Eigen::MatrixXd ref_K_adj;
+    Eigen::VectorXd ref_arg_adj = Eigen::VectorXd::Zero(n);
+    for (int solver : {1, 2, 3}) {
+      Options opts;
+      opts.solver = solver;
+      opts.hessian_block_size = bs;
+      opts.allow_fallthrough = false;
+      opts.tolerance = 1e-12;
+      opts.max_num_steps = 100;
+      opts.has_init_theta = (solver == 2);
+      opts.theta_0 = Eigen::VectorXd::Constant(n, 0.3);
+      ConstCov cov(K);
+      Eigen::VectorXd arg_adj = Eigen::VectorXd::Zero(n);
+      const double lmd = laplace_marginal_value_and_grad(
+          cov, lik, &lik, opts, 1.0, arg_adj.data(), nullptr);
+      const std::string tag =
+          "bs=" + std::to_string(bs) + " solver=" + std::to_string(solver);
+      expect_true(tag + " matches analytical lmd",
+                  std::fabs(lmd - exact_laplace) < 1e-9);
+      expect_true(tag + " arg_adj non-zero",
+                  arg_adj.cwiseAbs().maxCoeff() > 1e-3);
+      if (solver == 1) {
+        ref_lmd = lmd;
+        ref_K_adj = cov.K_adj;
+        ref_arg_adj = arg_adj;
+      } else {
+        expect_true(tag + " lmd matches solver 1",
+                    std::fabs(lmd - ref_lmd) < 1e-9);
+        expect_true(tag + " K_adj matches solver 1",
+                    (cov.K_adj - ref_K_adj).cwiseAbs().maxCoeff() < 1e-9);
+        expect_true(tag + " arg_adj matches solver 1",
+                    (arg_adj - ref_arg_adj).cwiseAbs().maxCoeff() < 1e-9);
+      }
+    }
+  }
+
+  // 2. Non-PSD diagonal Hessian under solvers 2 and 3 (I + K W stays SPD).
+  {
+    Eigen::MatrixXd H = Eigen::MatrixXd::Zero(n, n);
+    for (Eigen::Index i = 0; i < n; ++i) H(i, i) = (i == 0) ? -0.15 : 0.7;
+    DenseQuadLik lik(H, mu);
+    const Eigen::MatrixXd I_KW = Eigen::MatrixXd::Identity(n, n) + K * H;
+    const Eigen::VectorXd th_star = I_KW.partialPivLu().solve(K * (H * mu));
+    const Eigen::VectorXd a_star = H * (mu - th_star);
+    const double exact_lmd = -0.5 * a_star.dot(th_star) -
+                             0.5 * (th_star - mu).dot(H * (th_star - mu)) -
+                             0.5 * std::log(I_KW.determinant());
+    for (int solver : {2, 3}) {
+      Options opts;
+      opts.solver = solver;
+      opts.hessian_block_size = 1;
+      opts.allow_fallthrough = false;
+      opts.tolerance = 1e-12;
+      const ModeEstimate est = find_mode(K, lik, opts);
+      expect_true(
+          "non-PSD diag solver=" + std::to_string(solver) + " matches exact",
+          std::fabs(est.lmd - exact_lmd) < 1e-9);
+    }
+  }
+
+  // 3. Off-block nonzero entry forces dense fallback for solvers 2 and 3
+  //    without dropping entries (solver 1's compute_w_sqrt is block-diagonal
+  //    by contract and only reads diagonal blocks).
+  {
+    Eigen::MatrixXd H = Eigen::MatrixXd::Identity(n, n) * 0.8;
+    H(0, 5) = 0.25;
+    H(5, 0) = 0.25;
+    DenseQuadLik lik(H, mu, /*off=*/true);
+    const Eigen::MatrixXd I_KW = Eigen::MatrixXd::Identity(n, n) + K * H;
+    const Eigen::VectorXd th_star = I_KW.partialPivLu().solve(K * (H * mu));
+    const Eigen::VectorXd a_star = H * (mu - th_star);
+    const double exact_lmd = -0.5 * a_star.dot(th_star) -
+                             0.5 * (th_star - mu).dot(H * (th_star - mu)) -
+                             0.5 * std::log(I_KW.determinant());
+    for (int solver : {2, 3}) {
+      Options opts;
+      opts.solver = solver;
+      opts.hessian_block_size = 2;
+      opts.allow_fallthrough = false;
+      opts.tolerance = 1e-12;
+      const ModeEstimate est = find_mode(K, lik, opts);
+      expect_true("off-block fallback bs=2 solver=" + std::to_string(solver) +
+                      " matches exact",
+                  std::fabs(est.lmd - exact_lmd) < 1e-9);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2892,5 +3085,6 @@ int main() {
   test_bad_arguments_are_refused();
   test_p2a_laplace_marginal_core();
   test_p2b_tangent_ir();
+  test_block_and_diag_factorization_and_reuse();
   return finish("test_laplace");
 }

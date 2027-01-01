@@ -440,7 +440,7 @@ for (i in 1:N_subjects)
 | `brms_com_poisson` | Stan function inlining + hoisting + static AD + `veclift` JIT (vs. CmdStan, 1T) | **31×** |
 | `ctsem_ctsm_400` | Loop-table specialization + inline small-matrix lowering + `veclift` JIT (vs. CmdStan, 1T) | **18×** |
 | `ctsem_ctsm_post4_100` | Data-segmented `OP_PAR_FOR` (1T → 8T on Mac ARM64) | **5.8×** |
-| `ctsem_ctsm_400` | Data-segmented `OP_PAR_FOR` (1T → 8T on Mac ARM64; currently serial under `kSegMaxCarried = 64`, `n_out = 76`) | **5.6×** |
+| `ctsem_ctsm_400` | Data-segmented `OP_PAR_FOR` (1T → 8T on Mac ARM64; `n_out = 76` within `kSegMaxCarried = 256`) | **5.6×** |
 | `ctsem_ctsm` | Data-segmented `OP_PAR_FOR` (1T → 8T on Mac ARM64) | **3.7×** |
 
 Single-threaded vs. CmdStan ratios come from [benchmarks.md](benchmarks.md);

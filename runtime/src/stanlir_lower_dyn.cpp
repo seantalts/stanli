@@ -9,6 +9,16 @@ namespace {
 // First-class kDyn container lowering (Option 2 Phase 3)
 // ============================================================================
 
+// Compute column-major flat element offset ci * rows (+ ri) in F64 so valid
+// 64-bit matrices whose flat extent exceeds INT32_MAX never wrap modulo 2^32.
+ValueId dyn_mat_col_off(Builder& b, ValueId ci, ValueId rows,
+                        ValueId ri = ValueId{}) {
+  ValueId off = b.binary(BinaryOp::Mul, b.cast(CastOp::ToF64, ci),
+                         b.cast(CastOp::ToF64, rows));
+  if (ri.valid()) off = b.binary(BinaryOp::Add, off, b.cast(CastOp::ToF64, ri));
+  return off;
+}
+
 ValueId Lowerer::dyn_dim(const Val& v, uint32_t axis) {
   if (!v.is_dyn()) return axis == 0 ? runtime_rows(v) : runtime_cols(v);
   return b_.dyn_dim(v.v, axis);
@@ -691,7 +701,6 @@ vector<Val> Lowerer::eval_args_checked_dyn(const Expr& e, bool* any_dyn) {
 
 bool Lowerer::try_dyn_declare(const Stmt& s) {
   if (in_prepare_data_) return false;
-  if (should_prefer_unroll(UnrollSite::DynDeclare)) return false;
   const mir::SizedType& type = s.decl_type;
   const bool is_vec = type.base == "SVector" || type.base == "SRowVector";
   const bool is_mat = type.base == "SMatrix";
@@ -702,10 +711,32 @@ bool Lowerer::try_dyn_declare(const Stmt& s) {
   if (std::all_of(type.dims.begin(), type.dims.end(),
                   [&](const Expr& d) { return is_pure_static_known_int(d); }))
     return false;
+  if (should_prefer_unroll(UnrollSite::DynDeclare)) {
+    // Only defer to unrolling if unrolling the enclosing rolled loop could
+    // actually make every dynamic dimension statically known. If any dimension
+    // is already an unknown integer variable defined outside and invariant
+    // across the loop, unrolling would only duplicate dynamic code.
+    auto is_invariant_unknown_dim = [&](const Expr& d) -> bool {
+      if (d.kind != Expr::Var || !unroll_.loop) return false;
+      if (d.name == unroll_.loop->loopvar) return false;
+      if (unroll_.assigned &&
+          std::find(unroll_.assigned->begin(), unroll_.assigned->end(),
+                    d.name) != unroll_.assigned->end())
+        return false;
+      size_t lvl = 0;
+      const Binding* b = find_local(d.name, &lvl, false);
+      return b && lvl < unroll_.scope_depth && b->val.scalar() &&
+             b->val.is_int && !b->val.known;
+    };
+    const bool stays_dyn = std::any_of(type.dims.begin(), type.dims.end(),
+                                       is_invariant_unknown_dim);
+    if (!stays_dyn) return false;
+  }
   LoweringTransaction tx(*this);
   vector<ValueId> dims;
   dims.reserve(type.dims.size());
   bool any_runtime = false;
+  int known_le1_dims = 0;
   for (const Expr& d : type.dims) {
     const Val dv = eval_extent_int(d);
     if (!is_int_scalar(dv)) {
@@ -717,6 +748,7 @@ bool Lowerer::try_dyn_declare(const Stmt& s) {
       if (kv < 0)
         emit_reject(b_, MessageError::Domain,
                     {"container size is ", ", but must be >= 0"});
+      if (kv <= 1) ++known_le1_dims;
       dims.push_back(i32_k(b_, std::max<int64_t>(0, kv)));
     } else {
       dims.push_back(materialize(dv));
@@ -739,7 +771,9 @@ bool Lowerer::try_dyn_declare(const Stmt& s) {
   const bool is_int = is_arr && type.elem_base == "SInt";
   const bool var_type =
       !s.decl_data_only && frame().locals && !opts.in_write_array && !is_int;
-  if (sizeof(size_t) >= sizeof(int64_t) && dims.size() == 1 && s.has_init &&
+  const bool no_product_overflow =
+      dims.size() == 1 || (dims.size() == 2 && known_le1_dims >= 1);
+  if (sizeof(size_t) >= sizeof(int64_t) && no_product_overflow && s.has_init &&
       s.init.kind != Expr::Unsupported) {
     // On 64-bit size_t with 1D declarations (no product-overflow hazard since
     // INT32_MAX <= kMaxDynElems), validate the declared dimension before
@@ -1168,6 +1202,30 @@ optional<Val> Lowerer::try_dyn_indexed(const Val& base, const vector<Expr>& idx,
       const ValueId ci =
           i32_sub1(b_, check_idx_1_to(b_, materialize(cv), cc,
                                       "matrix[...,uni] column indexing"));
+      if (idx[0].kind == Expr::IndexAll) {
+        const ValueId lo0 = dyn_mat_col_off(b_, ci, rr);
+        return make_dyn_val(b_.dyn_view(db.v, lo0, rr, Elem::F64),
+                            ViewKind::Vector, ViewKind::Flat, 1, false);
+      }
+      if ((idx[0].kind == Expr::IndexBetween && idx[0].args.size() == 2) ||
+          (idx[0].kind == Expr::IndexUpfrom && idx[0].args.size() == 1)) {
+        const Val lo_v = expr(idx[0].args[0]);
+        const Val hi_v = idx[0].kind == Expr::IndexBetween
+                             ? expr(idx[0].args[1])
+                             : make_val(rr, true);
+        if (!is_int_scalar(lo_v) || !is_int_scalar(hi_v))
+          refuse("range bounds must be integers");
+        const auto [lo_c, hi_c] =
+            check_range_1_to(b_, materialize(lo_v), materialize(hi_v), rr,
+                             "matrix[min_max, uni] min row indexing",
+                             "matrix[min_max, uni] max row indexing");
+        const ValueId nr = i32_range_len(b_, lo_c, hi_c);
+        const ValueId r_lo0 =
+            b_.select(b_.cmp(CmpOp::Gt, nr, c0()), i32_sub1(b_, lo_c), c0());
+        const ValueId lo0 = dyn_mat_col_off(b_, ci, rr, r_lo0);
+        return make_dyn_val(b_.dyn_view(db.v, lo0, nr, Elem::F64),
+                            ViewKind::Vector, ViewKind::Flat, 1, false);
+      }
       const Val row_idx =
           dyn_eval_axis_idx0(idx[0], rr, "matrix[multi, uni] row indexing",
                              "matrix[min_max, uni] min row indexing",
@@ -2274,6 +2332,14 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e, CallArgScope& arg_scope) {
                    b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Lt, c_end, c1()),
                              b_.cmp(CmpOp::Gt, c_end, c)),
                    MessageError::OutOfRange, {"block: j+ncols-1 out of range"});
+    // Single-column block on a column-major matrix is contiguous in storage.
+    if (args[4].known && static_cast<int64_t>(args[4].kv[0]) == 1) {
+      const ValueId lo0 = dyn_mat_col_off(b_, ci, r, ri);
+      return make_dyn_val(
+          b_.dyn_view_nd(M.v, lo0, nr, {nr, c1()},
+                         is_int ? Elem::I32 : Elem::F64, /*matrix_leaf=*/true),
+          ViewKind::Matrix, ViewKind::Flat, 2, is_int);
+    }
     Val out = dyn_alloc_val(ViewKind::Matrix, ViewKind::Flat, {nr, nc}, is_int,
                             DynInitKind::Zero);
     out.v = dyn_mat_2d_loop(
@@ -2312,12 +2378,16 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e, CallArgScope& arg_scope) {
                   b_.cmp(CmpOp::Gt, len, rem)),
         MessageError::OutOfRange,
         {string(is_row ? "sub_row" : "sub_col") + ": length out of range"});
-    Val out = dyn_alloc_val(is_row ? ViewKind::RowVector : ViewKind::Vector,
-                            ViewKind::Flat, {len}, is_int, DynInitKind::Zero);
+    if (!is_row) {
+      const ValueId lo0 = dyn_mat_col_off(b_, ci, r, ri);
+      return make_dyn_val(
+          b_.dyn_view(M.v, lo0, len, is_int ? Elem::I32 : Elem::F64),
+          ViewKind::Vector, ViewKind::Flat, 1, is_int);
+    }
+    Val out = dyn_alloc_val(ViewKind::RowVector, ViewKind::Flat, {len}, is_int,
+                            DynInitKind::Zero);
     out.v = dyn_1d_loop(b_, out.v, len, [&](ValueId k, ValueId acc) {
-      return b_.dyn_store(acc, {k},
-                          b_.dyn_load(M.v, {is_row ? ri : i32_add(b_, ri, k),
-                                            is_row ? i32_add(b_, ci, k) : ci}));
+      return b_.dyn_store(acc, {k}, b_.dyn_load(M.v, {ri, i32_add(b_, ci, k)}));
     });
     return out;
   }
@@ -3119,6 +3189,33 @@ optional<Val> Lowerer::try_dyn_rep_append(const Expr& e,
       return out;
     }
   }
+  if (slice.slice == BuiltinSlice::Col && e.args.size() == 2 &&
+      a.kind == ViewKind::Matrix && a.dyn_rank() == 2) {
+    const ValueId r = b_.dyn_dim(a.v, 0), c = b_.dyn_dim(a.v, 1);
+    const Val jv = eval_extent_int(e.args[1]);
+    if (!is_int_scalar(jv)) refuse("col: column index must be an integer");
+    const ValueId j_chk =
+        check_idx_1_to(b_, materialize(jv), c, "col: column index");
+    const ValueId lo0 = dyn_mat_col_off(b_, i32_sub1(b_, j_chk), r);
+    return make_dyn_val(
+        b_.dyn_view(a.v, lo0, r, a.is_int ? Elem::I32 : Elem::F64),
+        ViewKind::Vector, ViewKind::Flat, 1, a.is_int);
+  }
+  if (slice.slice == BuiltinSlice::Row && e.args.size() == 2 &&
+      a.kind == ViewKind::Matrix && a.dyn_rank() == 2) {
+    const ValueId r = b_.dyn_dim(a.v, 0), c = b_.dyn_dim(a.v, 1);
+    const Val iv = eval_extent_int(e.args[1]);
+    if (!is_int_scalar(iv)) refuse("row: row index must be an integer");
+    const ValueId i_chk =
+        check_idx_1_to(b_, materialize(iv), r, "row: row index");
+    const ValueId ri = i32_sub1(b_, i_chk);
+    Val out = dyn_alloc_val(ViewKind::RowVector, ViewKind::Flat, {c}, a.is_int,
+                            DynInitKind::Zero);
+    out.v = dyn_1d_loop(b_, out.v, c, [&](ValueId j, ValueId acc) {
+      return b_.dyn_store(acc, {j}, b_.dyn_load(a.v, {ri, j}));
+    });
+    return out;
+  }
   if (e.name == "to_vector" || e.name == "to_row_vector" ||
       e.name == "to_array_1d") {
     const ViewKind ok = e.name == "to_vector"       ? ViewKind::Vector
@@ -3134,7 +3231,20 @@ optional<Val> Lowerer::try_dyn_rep_append(const Expr& e,
     }
     if (a.dyn_rank() == 2 && a.kind == ViewKind::Matrix) {
       const ValueId rr = b_.dyn_dim(a.v, 0), cc = b_.dyn_dim(a.v, 1);
+      const ValueId f_tot = b_.binary(BinaryOp::Mul, b_.cast(CastOp::ToF64, rr),
+                                      b_.cast(CastOp::ToF64, cc));
+      reject_if_args(
+          b_,
+          b_.cmp(CmpOp::Gt, f_tot,
+                 b_.constant(
+                     static_cast<double>(std::numeric_limits<int32_t>::max()))),
+          MessageError::Domain, {e.name + ": matrix size exceeds int32 range"});
       const ValueId tot = b_.binary(BinaryOp::IMul, rr, cc);
+      if (a.is_int == integer) {
+        return make_dyn_val(
+            b_.dyn_view(a.v, c0(), tot, integer ? Elem::I32 : Elem::F64), ok,
+            ViewKind::Flat, 1, integer, ok == ViewKind::Array ? 1 : 0);
+      }
       Val out =
           dyn_alloc_val(ok, ViewKind::Flat, {tot}, integer, DynInitKind::Zero,
                         ValueId{}, ok == ViewKind::Array ? 1 : 0);

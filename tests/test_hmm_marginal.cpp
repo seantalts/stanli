@@ -273,6 +273,50 @@ void test_extreme_and_nonfinite() {
       c.log_omega[static_cast<size_t>(t * 3)] = -1000.0;
     run_oracle_check("mixed_underflow_1000", c, 7u);
   }
+  // Outlier columns (<-690 and >690) among normal columns must stay exact via
+  // the per-column shifted branch-free fast path.
+  {
+    HmmCase c = make_random_hmm(3, 12, 503, -2.5, -0.5);
+    c.log_omega[2 * 3 + 0] = -1000.0;
+    c.log_omega[2 * 3 + 1] = -999.0;
+    c.log_omega[2 * 3 + 2] = -998.0;
+    c.log_omega[7 * 3 + 0] = 1000.0;
+    c.log_omega[7 * 3 + 1] = 1001.5;
+    c.log_omega[7 * 3 + 2] = 1000.5;
+    HmmCase shifted = c;
+    for (int k = 0; k < 3; ++k) {
+      shifted.log_omega[2 * 3 + k] += 998.0;
+      shifted.log_omega[7 * 3 + k] -= 1000.0;
+    }
+    const std::string src = hmm_model_src(c.K, c.T, 7u);
+    CompiledModel cm = compile_model(stanc("outlier_cols", src), DataMap{}, 1);
+    Executor ex(std::move(cm.program));
+    double* p = ex.params_data();
+    std::copy(c.log_omega.begin(), c.log_omega.end(), p);
+    std::copy(c.Gamma.begin(), c.Gamma.end(), p + c.K * c.T);
+    std::copy(c.rho.begin(), c.rho.end(), p + c.K * c.T + c.K * c.K);
+    std::vector<double> got_grad(static_cast<size_t>(ex.n_params()), 0.0);
+    const double got_val = ex.gradient(got_grad.data());
+    stan::math::nested_rev_autodiff nested;
+    VarMat lo_v(c.K, c.T), G_v(c.K, c.K);
+    VarVec r_v(c.K);
+    for (int i = 0; i < c.K * c.T; ++i) lo_v.data()[i] = shifted.log_omega[i];
+    for (int i = 0; i < c.K * c.K; ++i) G_v.data()[i] = shifted.Gamma[i];
+    for (int i = 0; i < c.K; ++i) r_v.data()[i] = shifted.rho[i];
+    Var out = stan::math::hmm_marginal(lo_v, G_v, r_v);
+    stan::math::grad(out.vi_);
+    check_hmm_val("outlier_cols: val", got_val, out.val() - 998.0 + 1000.0);
+    int off = 0;
+    for (int i = 0; i < c.K * c.T; ++i, ++off)
+      check_hmm_val("outlier_cols: g_lo[" + std::to_string(i) + "]",
+                    got_grad[off], lo_v.data()[i].adj());
+    for (int i = 0; i < c.K * c.K; ++i, ++off)
+      check_hmm_val("outlier_cols: g_G[" + std::to_string(i) + "]",
+                    got_grad[off], G_v.data()[i].adj());
+    for (int i = 0; i < c.K; ++i, ++off)
+      check_hmm_val("outlier_cols: g_r[" + std::to_string(i) + "]",
+                    got_grad[off], r_v.data()[i].adj());
+  }
   {
     HmmCase c = make_random_hmm(3, 4, 503, -1002.0, -1000.0);
     run_oracle_check("all_underflow_1000", c, 7u);

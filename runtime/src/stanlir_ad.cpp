@@ -1491,6 +1491,12 @@ class ReverseAd {
  private:
   // --- analysis
   void plan_in_place();
+  void plan_dyn_shape_anchors();
+  ValueId dyn_shape_anchor(ValueId v) const {
+    return (v.v < dyn_shape_anchor_.size() && dyn_shape_anchor_[v.v].valid())
+               ? dyn_shape_anchor_[v.v]
+               : v;
+  }
   void plan_cells();
   void plan_versions();
   void plan_unit_seeds();
@@ -1829,6 +1835,7 @@ class ReverseAd {
       adjv_;  // value -> its adjoint so far in the Bwd being emitted
   // Cross-forward/reverse reciprocal CSE (non-Callback only).
   std::vector<ValueId> op_recip_;
+  std::vector<ValueId> dyn_shape_anchor_;
   std::vector<uint32_t> inplace_linear_site_;
   struct PendingRecip {
     ValueId factor;
@@ -2670,6 +2677,128 @@ void ReverseAd::plan_reciprocals_region(RegionId r, ValueMap& ancestor_inv) {
   }
 }
 
+void ReverseAd::plan_dyn_shape_anchors() {
+  const size_t nv = m_.types.size();
+  dyn_shape_anchor_.resize(nv);
+  for (size_t v = 0; v < nv; ++v) dyn_shape_anchor_[v] = ValueId{(uint32_t)v};
+  if (!has_dyn_) return;
+  auto same_dyn_type = [&](ValueId a, ValueId b) {
+    const Type &ta = m_.type(a), &tb = m_.type(b);
+    return ta.is_dyn() && tb.is_dyn() && ta.rank == tb.rank &&
+           ta.elem == tb.elem && ta.has(kMatrixLeaf) == tb.has(kMatrixLeaf);
+  };
+  auto dominates_value = [&](ValueId a, ValueId v) -> bool {
+    if (a == v) return true;
+    const RegionId ra = info_.def_region[a.v], rv = info_.def_region[v.v];
+    if (!ra.valid() || !rv.valid() || !inside(rv, ra)) return false;
+    if (ra == rv) {
+      if (info_.is_arg[a.v]) return !info_.is_arg[v.v];
+      if (info_.is_arg[v.v]) return false;
+      return info_.def_op[a.v].valid() && info_.def_op[v.v].valid() &&
+             info_.op_pos[info_.def_op[a.v].v] <
+                 info_.op_pos[info_.def_op[v.v].v];
+    }
+    RegionId cur = rv;
+    OpId enclosing;
+    while (cur.valid() && cur != ra) {
+      enclosing = info_.region_owner[cur.v];
+      if (!enclosing.valid()) return false;
+      cur = info_.op_region[enclosing.v];
+    }
+    if (cur != ra || !enclosing.valid()) return false;
+    if (info_.is_arg[a.v]) return true;
+    return info_.def_op[a.v].valid() &&
+           info_.op_pos[info_.def_op[a.v].v] < info_.op_pos[enclosing.v];
+  };
+  auto set_anchor = [&](ValueId v, ValueId cand) -> bool {
+    if (!cand.valid() || cand == dyn_shape_anchor_[v.v]) return false;
+    if (overwriter_[cand.v].valid()) return false;
+    if (!same_dyn_type(cand, v) || !dominates_value(cand, v)) return false;
+    dyn_shape_anchor_[v.v] = cand;
+    return true;
+  };
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (OpId oi : info_.ops) {
+      const Op op = m_.op(oi);
+      if (op.kind == OpKind::DynStore || op.kind == OpKind::DynScatterAdd ||
+          op.kind == OpKind::DynScatterAssign || op.kind == OpKind::Copy) {
+        if (op.kind == OpKind::DynStore && in_place_[oi.v]) continue;
+        if (op.n_in >= 1 && op.n_out == 1) {
+          const ValueId x = m_.in(op, 0), y = m_.out(op, 0);
+          if (m_.type(x).is_dyn() && m_.type(y).is_dyn())
+            changed |= set_anchor(y, dyn_shape_anchor_[x.v]);
+        }
+      } else if (op.kind == OpKind::For && !(op.law & kForReverse) &&
+                 op.n_regions == 1) {
+        const Region& body = m_.region(op.region_id(0));
+        const std::optional<Op> yld = yield_of(m_, body);
+        if (!yld) continue;
+        for (int k = 0; k < op.n_out && (size_t)(k + 1) < body.args.size() &&
+                        2 + k < op.n_in && k < yld->n_in;
+             ++k) {
+          const ValueId init = m_.in(op, 2 + k);
+          const ValueId arg = body.args[(size_t)k + 1];
+          const ValueId out = m_.out(op, k);
+          const ValueId yv = m_.in(*yld, k);
+          if (!m_.type(init).is_dyn() || !same_dyn_type(init, arg) ||
+              !same_dyn_type(init, out) || !same_dyn_type(init, yv))
+            continue;
+          const ValueId init_a = dyn_shape_anchor_[init.v];
+          const ValueId arg_a = dyn_shape_anchor_[arg.v];
+          const ValueId yv_a = dyn_shape_anchor_[yv.v];
+          if (yv_a == arg || yv_a == arg_a || yv_a == init_a) {
+            changed |= set_anchor(arg, init_a);
+            changed |= set_anchor(out, init_a);
+          }
+        }
+      } else if (op.kind == OpKind::If && op.n_regions == 2) {
+        const std::optional<Op> yt = yield_of(m_, m_.region(op, 0));
+        const std::optional<Op> ye = yield_of(m_, m_.region(op, 1));
+        if (!yt || !ye) continue;
+        for (int k = 0; k < op.n_out && k < yt->n_in && k < ye->n_in; ++k) {
+          const ValueId out = m_.out(op, k);
+          if (!m_.type(out).is_dyn()) continue;
+          const ValueId ta = dyn_shape_anchor_[m_.in(*yt, k).v];
+          const ValueId ea = dyn_shape_anchor_[m_.in(*ye, k).v];
+          if (ta == ea) changed |= set_anchor(out, ta);
+        }
+      } else if (op.kind == OpKind::While && op.n_regions == 2) {
+        const Region& before = m_.region(op.region_id(0));
+        const Region& after = m_.region(op.region_id(1));
+        const std::optional<Op> yb = yield_of(m_, before);
+        const std::optional<Op> ya = yield_of(m_, after);
+        if (!yb || !ya) continue;
+        for (int k = 0; k < op.n_in && (size_t)k < before.args.size() &&
+                        1 + k < yb->n_in && k < ya->n_in;
+             ++k) {
+          const ValueId init = m_.in(op, k);
+          const ValueId barg = before.args[(size_t)k];
+          const ValueId ybv = m_.in(*yb, 1 + k);
+          const ValueId yav = m_.in(*ya, k);
+          if (!m_.type(init).is_dyn() || !same_dyn_type(init, barg)) continue;
+          const ValueId init_a = dyn_shape_anchor_[init.v];
+          const ValueId barg_a = dyn_shape_anchor_[barg.v];
+          const ValueId yba = dyn_shape_anchor_[ybv.v];
+          const bool b_ok = (yba == barg || yba == barg_a || yba == init_a);
+          if (!b_ok) continue;
+          if ((size_t)k < after.args.size()) {
+            const ValueId aarg = after.args[(size_t)k];
+            const ValueId aarg_a = dyn_shape_anchor_[aarg.v];
+            const ValueId yaa = dyn_shape_anchor_[yav.v];
+            if (yaa == aarg || yaa == aarg_a || yaa == barg || yaa == barg_a ||
+                yaa == init_a) {
+              changed |= set_anchor(barg, init_a);
+              changed |= set_anchor(aarg, init_a);
+              if (k < op.n_out) changed |= set_anchor(m_.out(op, k), init_a);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 void ReverseAd::mark_reads(OpId oi) {
   const Op op = m_.op(oi);
   auto need = [&](ValueId v) { needed_[v.v] = 1; };
@@ -2720,28 +2849,28 @@ void ReverseAd::mark_reads(OpId oi) {
     case OpKind::DynAlloc:
       break;
     case OpKind::DynView:
-      if (m_.type(m_.in(op, 0)).is_dyn()) need(m_.in(op, 0));
+      if (m_.type(m_.in(op, 0)).is_dyn()) need(dyn_shape_anchor(m_.in(op, 0)));
       need(m_.in(op, 1));
       need(m_.in(op, 2));
       break;
     case OpKind::DynLoad:
-      need(m_.in(op, 0));
+      need(dyn_shape_anchor(m_.in(op, 0)));
       for (int k = 1; k < op.n_in; ++k) need(m_.in(op, k));
       break;
     case OpKind::DynStore:
       for (int k = 1; k + 1 < op.n_in; ++k) need(m_.in(op, k));
       break;
     case OpKind::DynGather:
-      if (m_.type(m_.in(op, 0)).is_dyn()) need(m_.in(op, 0));
+      if (m_.type(m_.in(op, 0)).is_dyn()) need(dyn_shape_anchor(m_.in(op, 0)));
       need(m_.in(op, 1));
       break;
     case OpKind::DynScatterAdd:
-      if (m_.type(m_.in(op, 2)).is_dyn()) need(m_.in(op, 2));
+      if (m_.type(m_.in(op, 2)).is_dyn()) need(dyn_shape_anchor(m_.in(op, 2)));
       need(m_.in(op, 1));
       break;
     case OpKind::DynScatterAssign:
-      if (m_.type(m_.in(op, 0)).is_dyn()) need(m_.in(op, 0));
-      if (m_.type(m_.in(op, 2)).is_dyn()) need(m_.in(op, 2));
+      if (m_.type(m_.in(op, 0)).is_dyn()) need(dyn_shape_anchor(m_.in(op, 0)));
+      if (m_.type(m_.in(op, 2)).is_dyn()) need(dyn_shape_anchor(m_.in(op, 2)));
       need(m_.in(op, 1));
       break;
     case OpKind::DotRun:
@@ -4253,28 +4382,39 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
   }
   if (op.kind == OpKind::DynAlloc)
     return accum(AdjMode::DynFillPull, {in(op.n_in - 1), adj_read(y)});
-  if (op.kind == OpKind::DynView)
-    return accum(AdjMode::DynViewPull,
-                 {in(0), P(in(0)), adj_read(y), P(in(1))});
+  if (op.kind == OpKind::DynView) {
+    const ValueId bp =
+        m_.type(in(0)).is_dyn() ? dyn_shape_anchor(in(0)) : in(0);
+    return accum(AdjMode::DynViewPull, {in(0), P(bp), adj_read(y), P(in(1))});
+  }
   if (op.kind == OpKind::DynLoad) {
-    std::vector<ValueId> ins{in(0), P(in(0)), seed};
+    std::vector<ValueId> ins{in(0), P(dyn_shape_anchor(in(0))), seed};
     for (int k = 1; k < op.n_in; ++k) ins.push_back(P(in(k)));
     return accum(AdjMode::DynLoadPull, ins);
   }
-  if (op.kind == OpKind::DynGather)
-    return accum(AdjMode::DynGatherPull,
-                 {in(0), P(in(0)), adj_read(y), P(in(1))});
+  if (op.kind == OpKind::DynGather) {
+    const ValueId bp =
+        m_.type(in(0)).is_dyn() ? dyn_shape_anchor(in(0)) : in(0);
+    return accum(AdjMode::DynGatherPull, {in(0), P(bp), adj_read(y), P(in(1))});
+  }
   if (op.kind == OpKind::DynScatterAdd) {
     const ValueId sy = adj_read(y);
     if (act(in(0))) accum(AdjMode::Whole, {in(0), sy});
-    if (act(in(2)))
-      accum(AdjMode::DynScatterAddPull, {in(2), P(in(2)), sy, P(in(1))});
+    if (act(in(2))) {
+      const ValueId vp =
+          m_.type(in(2)).is_dyn() ? dyn_shape_anchor(in(2)) : in(2);
+      accum(AdjMode::DynScatterAddPull, {in(2), P(vp), sy, P(in(1))});
+    }
     return;
   }
   if (op.kind == OpKind::DynScatterAssign) {
     const bool aa = act(in(0)), ab = act(in(2));
+    const ValueId bp =
+        m_.type(in(0)).is_dyn() ? dyn_shape_anchor(in(0)) : in(0);
+    const ValueId vp =
+        m_.type(in(2)).is_dyn() ? dyn_shape_anchor(in(2)) : in(2);
     return accum(AdjMode::DynScatterAssignPull,
-                 {in(0), in(2), P(in(0)), P(in(2)), adj_read(y), P(in(1))}, 0,
+                 {in(0), in(2), P(bp), P(vp), adj_read(y), P(in(1))}, 0,
                  static_cast<uint8_t>((aa ? 1u : 0u) | (ab ? 2u : 0u)));
   }
   if (op.kind == OpKind::DynMaterialize ||
@@ -5213,6 +5353,7 @@ AdResult ReverseAd::run() {
   plan_in_place();
   plan_cells();
   for (OpId oi : info_.ops) pb_[oi.v] = pullback(m_.op(oi)) ? 1 : 0;
+  plan_dyn_shape_anchors();
   plan_reciprocals();
   plan_values();
   plan_fused_loops();

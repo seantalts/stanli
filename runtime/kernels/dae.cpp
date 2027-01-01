@@ -42,6 +42,7 @@ constexpr const char* kDaeFunction = "dae_tol";
 struct DaeUserData {
   const DaeSpec* spec = nullptr;
   CallbackRunner* cb = nullptr;
+  ir::FastCallbackFn fast_cb;
   const double* theta = nullptr;
   int64_t N = 0;
   int64_t M = 0;
@@ -50,6 +51,7 @@ struct DaeUserData {
   bool yp_lanes = false;
   bool theta_var = false;
   std::vector<double> f, yy_adj, yp_adj, g;
+  std::vector<double> J_yy, J_yp, J_th;
   CallbackError cb_err;
 };
 
@@ -67,6 +69,8 @@ struct DaeCache {
   int n_sens = 0;
   bool initialized = false;
   bool sens_initialized = false;
+  bool jac_set = false;
+  bool jac_enabled = false;
 
   DaeCache() = default;
   DaeCache(const DaeCache&) = delete;
@@ -103,6 +107,8 @@ struct DaeCache {
     n_sens = 0;
     initialized = false;
     sens_initialized = false;
+    jac_set = false;
+    jac_enabled = false;
   }
 };
 
@@ -134,6 +140,7 @@ class DaeSolve {
     DaeUserData& ud = cache_.user_data;
     ud.spec = &spec;
     ud.cb = &cb;
+    ud.fast_cb = cb.fast();
     ud.theta = theta;
     ud.N = N_;
     ud.M = M_;
@@ -210,9 +217,19 @@ class DaeSolve {
         CHECK_IDAS_CALL(IDAReInit(mem, t0, yy, yp));
       }
       // IDASensInit snapshots ida_user_data once, so pass the stable address
-      // inside DaeCache.
+      // inside DaeCache. Register the analytical Jacobian whenever the callback
+      // supports reverse AD on static args so interpreted and native runs take
+      // the exact same solver path (bit-identical results).
       CHECK_IDAS_CALL(
           IDASetUserData(mem, static_cast<void*>(&cache_.user_data)));
+      const bool want_jac =
+          cache_.user_data.spec->prog->callback.dyn_args.empty() &&
+          cache_.user_data.spec->prog->ad.bwd_fn != ir::kNone;
+      if (!cache_.jac_set || cache_.jac_enabled != want_jac) {
+        CHECK_IDAS_CALL(IDASetJacFn(mem, want_jac ? idas_jac : nullptr));
+        cache_.jac_set = true;
+        cache_.jac_enabled = want_jac;
+      }
       if (ns > 0) {
         for (int is = 0; is < ns; ++is) {
           N_VConst(RCONST(0.0), yys[is]);
@@ -287,8 +304,40 @@ class DaeSolve {
   static int idas_res(double t, N_Vector yy, N_Vector yp, N_Vector rr,
                       void* user) {
     return guarded(user, [&](DaeUserData& d) {
+      if (CallbackRunner::call_values_flat(
+              d.fast_cb, d.spec->prog->callback, t, NV_DATA_S(yy),
+              NV_DATA_S(yp), d.theta, d.spec->x_r.data(), NV_DATA_S(rr)))
+        return;
       run_callback(*d.cb, t, NV_DATA_S(yy), NV_DATA_S(yp), d.theta,
                    d.spec->x_r.data(), NV_DATA_S(rr));
+    });
+  }
+
+  // Analytical residual Jacobian J = dF/dyy + cj * dF/dyp via the callback's
+  // compiled Jacobian entry, avoiding IDAS finite-difference residual calls.
+  static int idas_jac(double t, double cj, N_Vector yy, N_Vector yp, N_Vector,
+                      SUNMatrix J, void* user, N_Vector, N_Vector, N_Vector) {
+    return guarded(user, [&](DaeUserData& d) {
+      const int n = (int)d.N;
+      const ir::CallbackLayout& L = d.spec->prog->callback;
+      d.f.resize((size_t)n);
+      d.J_yy.resize((size_t)n * (size_t)n);
+      d.J_yp.resize((size_t)n * (size_t)n);
+      const double* inputs[5] = {&t, NV_DATA_S(yy), NV_DATA_S(yp), nullptr,
+                                 nullptr};
+      double* cols[5] = {nullptr, d.J_yy.data(), d.J_yp.data(), nullptr,
+                         nullptr};
+      const int64_t stride[5] = {0, n, n, 0, 0};
+      size_t n_in = 3;
+      if (L.n_theta > 0) inputs[n_in++] = d.theta;
+      if (L.n_xr > 0) inputs[n_in++] = d.spec->x_r.data();
+      const ir::JacobianIo io{inputs, d.f.data(), cols, stride};
+      CallbackRunner::call_jac_flat(d.fast_cb, io, *d.cb);
+      for (int c = 0; c < n; ++c)
+        for (int r = 0; r < n; ++r)
+          SM_ELEMENT_D(J, r, c) =
+              d.J_yy[(size_t)r * (size_t)n + (size_t)c] +
+              cj * d.J_yp[(size_t)r * (size_t)n + (size_t)c];
     });
   }
 
@@ -303,12 +352,56 @@ class DaeSolve {
       const int n = (int)d.N;
       const int m = (int)d.M;
       for (int i = 0; i < ns; ++i) N_VConst(0.0, ress[i]);
+      const ir::CallbackLayout& L = d.spec->prog->callback;
+      const int64_t n_theta = L.n_theta;
+      if (d.fast_cb.has_jac()) {
+        d.f.resize((size_t)n);
+        d.J_yy.resize((size_t)n * (size_t)n);
+        d.J_yp.resize((size_t)n * (size_t)n);
+        const bool want_th = d.theta_var && n_theta > 0;
+        if (want_th) d.J_th.resize((size_t)n * (size_t)n_theta);
+        const double* inputs[5] = {&t, NV_DATA_S(yy), NV_DATA_S(yp), nullptr,
+                                   nullptr};
+        double* cols[5] = {nullptr, d.J_yy.data(), d.J_yp.data(), nullptr,
+                           nullptr};
+        int64_t stride[5] = {0, n, n, 0, 0};
+        size_t n_in = 3;
+        if (n_theta > 0) {
+          if (want_th) {
+            cols[n_in] = d.J_th.data();
+            stride[n_in] = n_theta;
+          }
+          inputs[n_in++] = d.theta;
+        }
+        if (L.n_xr > 0) inputs[n_in++] = d.spec->x_r.data();
+        const ir::JacobianIo io{inputs, d.f.data(), cols, stride};
+        CallbackRunner::call_jac_flat(d.fast_cb, io, *d.cb);
+        for (int i = 0; i < n; ++i) {
+          const double* jy_row = d.J_yy.data() + (size_t)i * (size_t)n;
+          const double* jp_row = d.J_yp.data() + (size_t)i * (size_t)n;
+          for (int j = 0; j < ns; ++j) {
+            const auto yysp = N_VGetArrayPointer(yys[j]);
+            const auto ypsp = N_VGetArrayPointer(yps[j]);
+            auto ressp = N_VGetArrayPointer(ress[j]);
+            for (int k = 0; k < n; ++k)
+              ressp[i] += jy_row[k] * yysp[k] + jp_row[k] * ypsp[k];
+          }
+          if (d.theta_var) {
+            const double* jt_row =
+                want_th ? d.J_th.data() + (size_t)i * (size_t)n_theta : nullptr;
+            for (int j = 0; j < m; ++j) {
+              auto ressp = N_VGetArrayPointer(ress[ns - m + j]);
+              ressp[i] += (j < n_theta) ? jt_row[j] : 0.0;
+            }
+          }
+        }
+        return;
+      }
       d.cb->pack(t, NV_DATA_S(yy), NV_DATA_S(yp), d.theta, d.spec->x_r.data());
       d.f.resize((size_t)d.spec->prog->n_outputs());
       d.yy_adj.resize((size_t)n);
       d.yp_adj.resize((size_t)n);
       d.g.resize((size_t)m);
-      const int64_t n_theta = d.spec->prog->callback.n_theta;
       d.cb->jacobian_rows(d.f.data(), [&](size_t row, const double* grad) {
         const int i = (int)row;
         for (int k = 0; k < n; ++k) {

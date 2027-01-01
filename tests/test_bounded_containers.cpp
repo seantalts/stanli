@@ -2735,6 +2735,296 @@ void test_option2_acceptance() {
                   std::isinf(e.lp) && e.lp < 0.0);
     }
   });
+
+  // 21. Dynamic col/row, contiguous 2D column views (block/sub_col/slice/
+  // to_vector), nested 2D recurrence shape-anchor coalescing, and multi-carry
+  // JIT assign parity.
+  opt2_check_case("opt2__dyn_2d_col_row_views_and_recurrence", [] {
+    // 21a. col(M, j) and row(M, i) on runtime-sized matrix with runtime indices
+    // (values + exact reverse-AD pullback + JIT parity).
+    const std::string col_row_src = R"(
+      data { int nr; int nc; int j_pick; int i_pick; }
+      parameters { matrix[4, 4] A; vector[4] w_col; row_vector[4] w_row; real fk; }
+      model {
+        int r = 0;
+        int c = 0;
+        while (r < nr && fk > -1e9) r += 1;
+        while (c < nc && fk > -1e9) c += 1;
+        matrix[r, c] M = A[1:r, 1:c];
+        vector[r] cj = col(M, j_pick);
+        row_vector[c] ri = row(M, i_pick);
+        real acc = 0.0;
+        for (k in 1:r) acc += w_col[k] * cj[k];
+        for (k in 1:c) acc += w_row[k] * ri[k];
+        for (j in 1:c) acc += 0.25 * dot_self(col(M, j));
+        target += acc;
+      }
+    )";
+    std::vector<double> p_cr;
+    for (int k = 1; k <= 16; ++k) p_cr.push_back(0.15 * k - 1.1);
+    for (int k = 1; k <= 4; ++k) p_cr.push_back(0.3 * k);
+    for (int k = 1; k <= 4; ++k) p_cr.push_back(-0.2 * k);
+    p_cr.push_back(0.0);  // fk
+    check_eval("dyn_col_row_3x4", col_row_src,
+               R"({"nr": 3, "nc": 4, "j_pick": 3, "i_pick": 2})", p_cr,
+               [](const Eval& e) {
+                 expect_true("dyn_col_row_3x4 finite", std::isfinite(e.lp));
+               });
+
+    // 21b. Empty-axis edge cases: 0 x C col(M, j) and R x 0 row(M, i).
+    check_eval("dyn_col_0x3", R"(
+      data { int nr; int nc; }
+      parameters { real x; real fk; }
+      model {
+        int r = 0;
+        int c = 0;
+        while (r < nr && fk > -1e9) r += 1;
+        while (c < nc && fk > -1e9) c += 1;
+        matrix[r, c] M = rep_matrix(x, r, c);
+        vector[r] cj = col(M, 2);
+        target += sum(cj) + rows(cj);
+      }
+    )",
+               R"({"nr": 0, "nc": 3})", {1.25, 0.0}, [](const Eval& e) {
+                 check_close("dyn_col_0x3 lp", e.lp, 0.0, 1e-12);
+                 check_close("dyn_col_0x3 g0", e.grad[0], 0.0, 1e-12);
+               });
+    check_eval("dyn_row_3x0", R"(
+      data { int nr; int nc; }
+      parameters { real x; real fk; }
+      model {
+        int r = 0;
+        int c = 0;
+        while (r < nr && fk > -1e9) r += 1;
+        while (c < nc && fk > -1e9) c += 1;
+        matrix[r, c] M = rep_matrix(x, r, c);
+        row_vector[c] ri = row(M, 2);
+        target += sum(ri) + cols(ri);
+      }
+    )",
+               R"({"nr": 3, "nc": 0})", {1.25, 0.0}, [](const Eval& e) {
+                 check_close("dyn_row_3x0 lp", e.lp, 0.0, 1e-12);
+                 check_close("dyn_row_3x0 g0", e.grad[0], 0.0, 1e-12);
+               });
+
+    // 21c. Out-of-range checks for dynamic col / row (Stan-style messages).
+    auto expect_err_tok = [](const std::string& label, const std::string& src,
+                             const std::string& data_json,
+                             const std::vector<double>& params,
+                             const std::string& tok) {
+      check_throws(label, src, data_json, params);
+      const CompiledModel cm = compile_source(label + "_msg", src, data_json);
+      std::string msg;
+      try {
+        (void)eval_interp(*cm.program.program, params);
+      } catch (const std::exception& e) {
+        msg = e.what();
+      }
+      expect_true(
+          label + " message: " + msg,
+          msg.find(tok) != std::string::npos &&
+              msg.find("DynView range out of bounds") == std::string::npos);
+    };
+    const std::string col_oob_src = R"(
+      data { int nr; int nc; int j; }
+      parameters { real x; real fk; }
+      model {
+        int r = 0;
+        int c = 0;
+        while (r < nr && fk > -1e9) r += 1;
+        while (c < nc && fk > -1e9) c += 1;
+        matrix[r, c] M = rep_matrix(x, r, c);
+        target += sum(col(M, j));
+      }
+    )";
+    expect_err_tok("dyn_col_oob_zero", col_oob_src,
+                   R"({"nr": 3, "nc": 2, "j": 0})", {1.0, 0.0}, "col:");
+    expect_err_tok("dyn_col_oob_hi", col_oob_src,
+                   R"({"nr": 3, "nc": 2, "j": 3})", {1.0, 0.0}, "col:");
+    expect_err_tok("dyn_col_oob_empty_cols", col_oob_src,
+                   R"({"nr": 3, "nc": 0, "j": 1})", {1.0, 0.0}, "col:");
+    const std::string row_oob_src = R"(
+      data { int nr; int nc; int i; }
+      parameters { real x; real fk; }
+      model {
+        int r = 0;
+        int c = 0;
+        while (r < nr && fk > -1e9) r += 1;
+        while (c < nc && fk > -1e9) c += 1;
+        matrix[r, c] M = rep_matrix(x, r, c);
+        target += sum(row(M, i));
+      }
+    )";
+    expect_err_tok("dyn_row_oob_zero", row_oob_src,
+                   R"({"nr": 2, "nc": 3, "i": 0})", {1.0, 0.0}, "row:");
+    expect_err_tok("dyn_row_oob_hi", row_oob_src,
+                   R"({"nr": 2, "nc": 3, "i": 3})", {1.0, 0.0}, "row:");
+    expect_err_tok("dyn_row_oob_empty_rows", row_oob_src,
+                   R"({"nr": 0, "nc": 3, "i": 1})", {1.0, 0.0}, "row:");
+
+    // 21d. Contiguous column views: block(M, i0, j0, nr, 1), sub_col, M[:, j],
+    // M[a:b, j], to_vector(M), to_row_vector(M), to_array_1d(M).
+    const std::string views_src = R"(
+      data { int nr; int nc; }
+      parameters { matrix[4, 4] A; real fk; }
+      model {
+        int r = 0;
+        int c = 0;
+        while (r < nr && fk > -1e9) r += 1;
+        while (c < nc && fk > -1e9) c += 1;
+        matrix[r, c] M = A[1:r, 1:c];
+        matrix[r - 1, 1] bm = block(M, 2, 2, r - 1, 1);
+        vector[r - 1] bmv = to_vector(bm);
+        vector[r - 1] sc = sub_col(M, 2, 3, r - 1);
+        vector[r] mc = M[:, 1];
+        vector[r - 1] mr = M[2:r, 2];
+        vector[r * c] tv = to_vector(M);
+        row_vector[r * c] trv = to_row_vector(M);
+        array[r * c] real ta = to_array_1d(M);
+        real acc = dot_self(bmv) + 2.0 * sum(sc) + 3.0 * sum(mc)
+                 - 1.5 * sum(mr) + 0.5 * dot_self(tv) + 0.25 * sum(trv)
+                 + 0.1 * sum(ta);
+        target += acc;
+      }
+    )";
+    std::vector<double> p_v;
+    for (int k = 1; k <= 16; ++k) p_v.push_back(-0.9 + 0.13 * k);
+    p_v.push_back(0.0);
+    check_eval("dyn_2d_contig_views", views_src, R"({"nr": 4, "nc": 3})", p_v,
+               [](const Eval& e) {
+                 expect_true("dyn_2d_contig_views finite", std::isfinite(e.lp));
+               });
+    check_throws("dyn_2d_sub_col_oob", R"(
+      data { int nr; int nc; }
+      parameters { matrix[3, 3] A; real fk; }
+      model {
+        int r = 0;
+        int c = 0;
+        while (r < nr && fk > -1e9) r += 1;
+        while (c < nc && fk > -1e9) c += 1;
+        matrix[r, c] M = A[1:r, 1:c];
+        target += sum(sub_col(M, 2, 1, r));
+      }
+    )",
+                 R"({"nr": 3, "nc": 2})", std::vector<double>(10, 0.5));
+    check_throws("dyn_2d_col_slice_oob", R"(
+      data { int nr; int nc; }
+      parameters { matrix[3, 3] A; real fk; }
+      model {
+        int r = 0;
+        int c = 0;
+        while (r < nr && fk > -1e9) r += 1;
+        while (c < nc && fk > -1e9) c += 1;
+        matrix[r, c] M = A[1:r, 1:c];
+        target += sum(M[1:(r + 1), 1]);
+      }
+    )",
+                 R"({"nr": 3, "nc": 2})", std::vector<double>(10, 0.5));
+
+    // 21e. Nested 2D dynamic recurrence with block+to_vector+col: verifies
+    // exact AD/FD/JIT parity AND that shape-anchor coalescing eliminates
+    // DynSkipIdx and DynDim in FwdBwd.
+    const std::string rec_src = R"(
+      data { int N; int T; matrix[N, T] Y; }
+      parameters { real alpha; real rho; real sigma; real fk; }
+      model {
+        int nr = 0;
+        while (nr < N && fk > -1e9) nr += 1;
+        real lp = 0.0;
+        if (nr > 0) {
+          matrix[nr, T] F;
+          matrix[nr, T] Ys;
+          for (r in 1:nr) {
+            for (t in 1:T) Ys[r, t] = Y[r, t];
+          }
+          for (r in 1:nr) {
+            F[r, 1] = alpha;
+            for (t in 2:T) {
+              F[r, t] = alpha + rho * (Ys[r, t - 1] - F[r, t - 1]);
+            }
+          }
+          for (t in 1:T) {
+            matrix[nr, 1] fm = block(F, 1, t, nr, 1);
+            vector[nr] fv = to_vector(fm);
+            vector[nr] yv = col(Ys, t);
+            for (r in 1:nr) {
+              real d = yv[r] - fv[r];
+              lp += -0.5 * square(d / exp(sigma));
+            }
+          }
+        }
+        target += lp;
+      }
+    )";
+    const std::string rec_data =
+        R"({"N": 5, "T": 4, "Y": [[0.2, -0.3, 0.5, 0.1], [-0.4, 0.6, -0.2, 0.8], [0.1, 0.2, 0.3, 0.4], [-0.5, -0.1, 0.2, -0.3], [0.7, -0.6, 0.4, -0.2]]})";
+    check_eval("dyn_2d_recurrence_ma1", rec_src, rec_data,
+               {0.3, 0.45, -0.2, 0.0}, [](const Eval& e) {
+                 expect_true("dyn_2d_recurrence_ma1 finite",
+                             std::isfinite(e.lp));
+               });
+    {
+      const CompiledModel cm =
+          compile_source("dyn_2d_recurrence_ir_check", rec_src, rec_data);
+      const auto& prog = *cm.program.program;
+      const ir::Module& m = *prog.module;
+      const ir::Function& fn = m.functions[prog.ad.fwdbwd_fn];
+      int n_skip = 0, n_dyndim = 0;
+      auto count_rec = [&](auto&& self, ir::RegionId rid) -> void {
+        for (ir::OpId oi : m.region(rid).ops) {
+          const ir::Op& op = m.op(oi);
+          if (op.kind == ir::OpKind::DynDim) ++n_dyndim;
+          if (op.kind == ir::OpKind::AdjAccum &&
+              static_cast<ir::AdjMode>(op.sub) == ir::AdjMode::DynSkipIdx)
+            ++n_skip;
+          for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
+        }
+      };
+      count_rec(count_rec, fn.body);
+      expect_true("dyn_2d_recurrence zero DynSkipIdx", n_skip == 0);
+      expect_true("dyn_2d_recurrence zero DynDim", n_dyndim == 0);
+    }
+
+    // 21f. Negative bounds-folding guard: r + 1 inside for (r in 1:nr) must
+    // still throw out of range.
+    check_throws("dyn_2d_loop_oob_not_folded", R"(
+      data { int N; int T; }
+      parameters { real a; real fk; }
+      model {
+        int nr = 0;
+        while (nr < N && fk > -1e9) nr += 1;
+        matrix[nr, T] M = rep_matrix(a, nr, T);
+        real s = 0.0;
+        for (r in 1:nr) s += M[r + 1, 1];
+        target += s;
+      }
+    )",
+                 R"({"N": 3, "T": 2})", {0.5, 0.0});
+
+    // 21g. Multi-carry dynamic swap loop: exercises JIT copy_values_parallel
+    // with both fast path and home-mismatch fallback.
+    check_eval("dyn_2d_multi_carry_swap", R"(
+      data { int N; }
+      parameters { real a; real b; real fk; }
+      model {
+        int n = 0;
+        while (n < N && fk > -1e9) n += 1;
+        matrix[n, 2] A = rep_matrix(a, n, 2);
+        matrix[n, 2] B = rep_matrix(b, n, 2);
+        for (k in 1:3) {
+          matrix[n, 2] tmp = A;
+          A = B;
+          B = tmp;
+          for (i in 1:n) A[i, 1] = A[i, 1] + 0.5 * B[i, 2];
+        }
+        target += sum(col(A, 1)) + 2.0 * sum(col(B, 2));
+      }
+    )",
+               R"({"N": 4})", {0.7, -0.3, 0.0}, [](const Eval& e) {
+                 expect_true("dyn_2d_multi_carry_swap finite",
+                             std::isfinite(e.lp));
+               });
+  });
 }
 
 }  // namespace

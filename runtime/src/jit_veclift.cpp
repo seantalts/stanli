@@ -1765,11 +1765,12 @@ void Emitter::copy_values(const ValueId* src, const ValueId* dst, size_t n) {
 
 bool Emitter::sequential_ok(const ValueId* src, const ValueId* dst,
                             size_t n) const {
+  auto slen = [&](ValueId v) { return m_.type(v).storage_doubles(); };
   for (size_t i = 0; i < n; ++i) {
-    if (voff(src[i]) == voff(dst[i]) && L(src[i]) == L(dst[i])) continue;
-    const int64_t d0 = voff(dst[i]), d1 = d0 + L(dst[i]);
+    if (voff(src[i]) == voff(dst[i]) && slen(src[i]) == slen(dst[i])) continue;
+    const int64_t d0 = voff(dst[i]), d1 = d0 + slen(dst[i]);
     for (size_t j = i + 1; j < n; ++j) {
-      const int64_t s0 = voff(src[j]), s1 = s0 + L(src[j]);
+      const int64_t s0 = voff(src[j]), s1 = s0 + slen(src[j]);
       if (d0 < s1 && s0 < d1) return false;
     }
   }
@@ -1781,11 +1782,64 @@ bool Emitter::sequential_ok(const ValueId* src, const ValueId* dst,
 // longer overlapping values go through h_copy_parallel.
 void Emitter::copy_values_parallel(const ValueId* src, const ValueId* dst,
                                    size_t n) {
-  for (size_t k = 0; k < n; ++k) {
-    if (is_dyn(src[k]) || is_dyn(dst[k])) {
+  bool any_dyn = false;
+  for (size_t k = 0; k < n; ++k)
+    if (is_dyn(src[k]) || is_dyn(dst[k])) any_dyn = true;
+  if (any_dyn) {
+    auto root_of = [&](ValueId v) {
+      uint32_t r = v.v;
+      while (r < m_.storage_of.size() && m_.storage_of[r] != r)
+        r = m_.storage_of[r];
+      return r;
+    };
+    bool fast_ok = n > 0 && sequential_ok(src, dst, n);
+    for (size_t k = 0; fast_ok && k < n; ++k) {
+      if (is_dyn(src[k]) || is_dyn(dst[k])) {
+        if (!is_dyn(src[k]) || !is_dyn(dst[k]) ||
+            m_.type(src[k]).rank != m_.type(dst[k]).rank ||
+            root_of(src[k]) != root_of(dst[k]))
+          fast_ok = false;
+      } else if (voff(src[k]) != voff(dst[k])) {
+        fast_ok = false;
+      }
+    }
+    if (!fast_ok) {
       emit_dyn_assign(src, dst, n, true);
       return;
     }
+    Value ok = ci32(1);
+    for (size_t k = 0; k < n; ++k) {
+      if (!is_dyn(dst[k])) continue;
+      const Value slot = b().add(V_, ci(voff(src[k]) * 8));
+      const Value rank = b().load(Type::I32, slot, 24, {});
+      const Value home = b().load(Type::I32, slot, 28, {});
+      const uint32_t dst_home = root_of(dst[k]) + 1;
+      ok = b().band(
+          ok, b().band(b().cmp(mj::Cond::Eq, rank,
+                               ci32((int32_t)m_.type(dst[k]).rank)),
+                       b().cmp(mj::Cond::Eq, home, ci32((int32_t)dst_home))));
+    }
+    const mj::Block slow = block({}, true), fast = block(), done = block();
+    b().br_cond(ok, fast, {}, slow, {});
+    b().set_block(slow);
+    const Env saved = env_;
+    emit_dyn_assign(src, dst, n, true);
+    b().br(done, {});
+    b().set_block(fast);
+    env_ = saved;
+    for (size_t k = 0; k < n; ++k) {
+      if (!is_dyn(dst[k]) || voff(src[k]) == voff(dst[k])) continue;
+      const Value sslot = b().add(V_, ci(voff(src[k]) * 8));
+      const Value dslot = b().add(V_, ci(voff(dst[k]) * 8));
+      for (int32_t q = 0; q < 8; ++q)
+        b().store(b().load(Type::I64, sslot, q * 8, {}), dslot, q * 8, {});
+    }
+    b().br(done, {});
+    b().set_block(done);
+    env_ = saved;
+    for (size_t k = 0; k < n; ++k)
+      if (is_dyn(dst[k])) forget_value(dst[k]);
+    return;
   }
   if (sequential_ok(src, dst, n)) {
     copy_values(src, dst, n);

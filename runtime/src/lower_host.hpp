@@ -357,6 +357,23 @@ struct Lowering {
   // Active (FunDef*, CallbackFamily) pairs currently compiling, used to defer
   // recursive solver callbacks to runtime instead of failing at compile time.
   std::set<std::pair<const mir::FunDef*, int>> active_callbacks_;
+  // Deduplication cache for compiled top-level solver callbacks within one
+  // Lowering session (never shared across threads; fork_region_trial gets a
+  // fresh cache).
+  struct CachedCallbackEntry {
+    const mir::FunDef* fn = nullptr;
+    CallbackFamily family = CallbackFamily::Ode;
+    int n_y = 0;
+    bool values_only = false;
+    std::vector<RhsArg> args;
+    std::shared_ptr<const ir::StanLirProgram> prog;
+    std::string why;
+  };
+  std::vector<CachedCallbackEntry> callback_cache_;
+  bool compile_cached_callback(RetainedCallback& spec, CallbackFamily family,
+                               const mir::FunDef& f, int n_y,
+                               const std::vector<RhsArg>& args,
+                               bool values_only);
 
   explicit Lowering(
       const DataMap& d, PrepTrace& p, PassDumper& dump_to,
@@ -562,7 +579,8 @@ struct Lowering {
   ir::RegionValue region_callback_theta(ir::RegionCalls& c, const mir::Expr& e,
                                         size_t begin, size_t end,
                                         RetainedCallback& spec,
-                                        int* parameter_count);
+                                        int* parameter_count,
+                                        int* active_parameter_count = nullptr);
   // A data argument of a call, evaluated by the host once the lowering has
   // substituted its known integer locals; nothing when the argument reads
   // another name that the lowering binds.

@@ -7,6 +7,7 @@
 
 #include <stanli/jit_env.hpp>
 #include <stanli/message_sink.hpp>
+#include <stanli/optable.hpp>
 #include <stanli/poison_scratch.hpp>
 #include <stanli/stanli_jit.h>
 
@@ -404,6 +405,31 @@ uint64_t sat_mul(uint64_t a, uint64_t b) {
   return a > kWorkCap / b ? kWorkCap : a * b;
 }
 
+// Conservative per-call equivalent element floor for solver and expensive
+// special-function kernels whose runtime is dominated by internal iterations
+// rather than operand/output length (program_work_ns scales kernel_elements by
+// 0.8 ns/elem).
+double solver_kernel_work_elements(uint16_t opcode) {
+  switch (opcode) {
+    case OP_ODE:
+    case OP_ODE_ADJOINT:
+    case OP_DAE:
+    case OP_LAPLACE_MARGINAL:
+    case OP_LAPLACE_LATENT_SOLVE:
+    case OP_LAPLACE_LATENT_RNG:
+      return 125000.0;  // ~100 us conservative floor
+    case OP_ALGEBRA_SOLVER:
+      return 62500.0;  // ~50 us conservative floor
+    case OP_QUADRATURE:
+      return 50000.0;  // ~40 us conservative floor
+    case OP_WIENER_LPDF:
+    case OP_WIENER_PACKED_LPDF:
+      return 3125.0;  // ~2.5 us (matches parfor_loop.cpp)
+    default:
+      return 0.0;
+  }
+}
+
 struct WorkWalker {
   const Module& m;
   std::vector<OpId> def;  // value -> the op that defines it, or invalid
@@ -459,10 +485,14 @@ struct WorkWalker {
     }
     if (op.kind == OpKind::CallKernel && op.aux < m.sites.size()) {
       const KernelSite& s = m.sites[op.aux];
-      double n = (double)s.out_len;
+      double n = (double)std::max<int64_t>(0, s.out_len);
       for (uint8_t j = 0; j < s.n_in && j < s.in_len.size(); ++j)
-        n += (double)s.in_len[j];
-      elements += trips * n;
+        n += (double)std::max<int64_t>(0, s.in_len[j]);
+      n += solver_kernel_work_elements(s.opcode);
+      const double cap = static_cast<double>(kWorkCap);
+      const double add = trips * n;
+      elements =
+          (!std::isfinite(add) || add >= cap - elements) ? cap : elements + add;
     }
     if (op.kind == OpKind::While) dynamic = true;
     uint64_t w = 1;

@@ -2499,6 +2499,52 @@ void check_tanh_slope_saturation_tails() {
   expect_eq("block_tanh_slope saturation tails exact", (double)bad, 0.0);
 }
 
+void check_block_lbeta_regimes() {
+  int bad = 0;
+  for (int n : {16, 24, 32, 35, 40, 64}) {
+    std::vector<double> a(n), b(n), out(n);
+    auto verify = [&](const char* tag) {
+      block_lbeta(a.data(), b.data(), out.data(), n);
+      for (int i = 0; i < n; ++i) {
+        const double want = (a[i] < 0.0 || b[i] < 0.0)
+                                ? std::numeric_limits<double>::quiet_NaN()
+                                : lbeta_unchecked_scalar_fn(a[i], b[i]);
+        if (std::isnan(want)) {
+          bad += !std::isnan(out[i]);
+        } else if (!std::isfinite(want)) {
+          bad += (out[i] != want);
+        } else {
+          bad += (ulps(out[i], want) > 2);
+        }
+      }
+      (void)tag;
+    };
+    for (int i = 0; i < n; ++i) {
+      a[i] = 1.2 + 0.15 * (i % 9);
+      b[i] = 1.8 + 0.2 * (i % 7);
+    }
+    verify("all_small");
+    a[n - 1] = 25.0;
+    b[n - 1] = 30.0;
+    verify("mix_1big");
+    for (int i = 0; i < n; ++i) {
+      a[i] = (i % 2 == 0) ? 2.5 : 18.0;
+      b[i] = (i % 2 == 0) ? 3.0 : 25.0;
+    }
+    verify("mix_half");
+    a[0] = -1.0;
+    a[1] = 1e308;
+    b[1] = 1e308;
+    verify("mix_neg_ovf");
+    for (int i = 0; i < n; ++i) {
+      a[i] = 12.0 + 0.5 * i;
+      b[i] = 15.0 + 0.3 * i;
+    }
+    verify("all_big");
+  }
+  expect_eq("block_lbeta regimes exact", (double)bad, 0.0);
+}
+
 int main() {
   check_exp_tab();
   check_exp_log1p_scalar();
@@ -2513,5 +2559,6 @@ int main() {
   check_log_mix_high_arg_and_logit();
   check_lockstep_block_math_dispatch();
   check_tanh_slope_saturation_tails();
+  check_block_lbeta_regimes();
   return finish("test_block_math_ulp");
 }

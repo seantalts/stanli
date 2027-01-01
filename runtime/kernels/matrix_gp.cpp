@@ -844,9 +844,179 @@ void gp_cov_replay_bwd(KernelCtx& ctx) {
   if (sigma_active) ctx.in_adj[1].data[0] += s_adj * 2.0 * sigma;
 }
 
+// Vectorized analytic fixed-location ARD pullback for square non-periodic
+// kernels, reusing the forward output matrix K (off-diagonal entries have no
+// jitter) and unit-stride SoA scaled points so no std::exp replay runs.
+// Returns false if preconditions fail or any accumulated adjoint is non-finite.
+bool gp_cov_ard_bwd(KernelCtx& ctx, GpCovMode mode, bool has_jitter,
+                    int jitter_input) {
+  const int64_t N = ctx.idata[0], D = ctx.idata[1];
+  if (N <= 0 || D <= 0 || ctx.in[2].len != D) return false;
+  const double sigma = ctx.in[1].data[0];
+  if (!std::isfinite(sigma) || sigma <= 0.0) return false;
+  const double sigma_sq = sigma * sigma;
+  if (!std::isnormal(sigma_sq)) return false;
+  const double* rho_ptr = ctx.in[2].data;
+  for (int64_t k = 0; k < D; ++k) {
+    if (!std::isfinite(rho_ptr[k]) || rho_ptr[k] <= 0.0 ||
+        !std::isnormal(rho_ptr[k]))
+      return false;
+  }
+  const double* x_raw = ctx.in[0].data;
+  const int64_t x_len = N * D;
+  if (mode.family == kGpExpQuad) {
+    for (int64_t k = 0; k < x_len; ++k)
+      if (!std::isfinite(x_raw[k])) return false;
+  } else {
+    for (int64_t k = 0; k < x_len; ++k)
+      if (std::isnan(x_raw[k])) return false;
+  }
+
+  const bool sigma_active = ctx.in_adj[1].data != nullptr;
+  const bool rho_active = ctx.in_adj[2].data != nullptr;
+  const bool jitter_active = has_jitter && ctx.in_adj[jitter_input].data;
+  if (!sigma_active && !rho_active && !jitter_active) return true;
+
+  ScratchMark scratch(ctx_scratch(ctx));
+  // SoA scaled points x_s[k * N + i] = x_raw[i * D + k] / rho_ptr[k] so inner
+  // loops over rows i run unit-stride across every dimension k.
+  double* x_s = rho_active
+                    ? scratch.arena()->alloc<double>(static_cast<size_t>(x_len))
+                    : nullptr;
+  double* rho_acc =
+      rho_active ? scratch.arena()->alloc_zero<double>(static_cast<size_t>(D))
+                 : nullptr;
+  if (rho_active) {
+    for (int64_t i = 0; i < N; ++i) {
+      for (int64_t k = 0; k < D; ++k) {
+        const double v = x_raw[i * D + k] / rho_ptr[k];
+        if (!std::isfinite(v)) return false;
+        x_s[k * N + i] = v;
+      }
+    }
+  } else if (sigma_active) {
+    for (int64_t i = 0; i < N; ++i) {
+      for (int64_t k = 0; k < D; ++k) {
+        const double v = x_raw[i * D + k] / rho_ptr[k];
+        if (!std::isfinite(v)) return false;
+      }
+    }
+  }
+
+  const double* __restrict out = ctx.out.data;
+  const double* __restrict adj = ctx.out_adj_vec.data;
+  double cov_sum = 0.0;
+
+  if (rho_active || sigma_active) {
+    constexpr int64_t kChunk = 256;
+    alignas(64) double d2_buf[kChunk];
+    alignas(64) double coeff_buf[kChunk];
+    const double root_3 = std::sqrt(3.0);
+    const double root_5 = std::sqrt(5.0);
+    auto run_ard = [&](auto fam_tag) -> bool {
+      constexpr GpCov Fam = decltype(fam_tag)::value;
+      for (int64_t j = 0; j < N; ++j) {
+        const double* __restrict out_j = out + j * N;
+        const double* __restrict adj_j = adj + j * N;
+        for (int64_t i0 = j + 1; i0 < N; i0 += kChunk) {
+          const int64_t m = std::min<int64_t>(N - i0, kChunk);
+          if constexpr (Fam != kGpExpQuad) {
+            if (rho_active) {
+              {
+                const double x0j = x_s[j];
+                const double* __restrict x0 = x_s + i0;
+                for (int64_t t = 0; t < m; ++t) {
+                  const double u = x0[t] - x0j;
+                  d2_buf[t] = u * u;
+                }
+              }
+              for (int64_t k = 1; k < D; ++k) {
+                const double xkj = x_s[k * N + j];
+                const double* __restrict xk = x_s + k * N + i0;
+                for (int64_t t = 0; t < m; ++t) {
+                  const double u = xk[t] - xkj;
+                  d2_buf[t] += u * u;
+                }
+              }
+            }
+          }
+          double chunk_cov = 0.0;
+          for (int64_t t = 0; t < m; ++t) {
+            const int64_t i = i0 + t;
+            const double k_ij = out_j[i];
+            const double adj_sym = adj[i * N + j] + adj_j[i];
+            const double w = k_ij * adj_sym;
+            if (sigma_active && adj_sym != 0.0 &&
+                (!std::isnormal(k_ij) || !std::isnormal(w)))
+              return false;
+            chunk_cov += w;
+            if (rho_active) {
+              if constexpr (Fam == kGpExpQuad) {
+                coeff_buf[t] = w;
+              } else if constexpr (Fam == kGpExponential) {
+                const double d = std::sqrt(d2_buf[t]);
+                coeff_buf[t] = d > 0.0 ? (w / d) : 0.0;
+              } else if constexpr (Fam == kGpMatern32) {
+                const double r = root_3 * std::sqrt(d2_buf[t]);
+                coeff_buf[t] = w * (3.0 / (1.0 + r));
+              } else {
+                const double r = root_5 * std::sqrt(d2_buf[t]);
+                coeff_buf[t] = w * (5.0 * (1.0 + r) / (3.0 + 3.0 * r + r * r));
+              }
+            }
+          }
+          cov_sum += chunk_cov;
+          if (rho_active) {
+            for (int64_t k = 0; k < D; ++k) {
+              const double xkj = x_s[k * N + j];
+              const double* __restrict xk = x_s + k * N + i0;
+              double rk = 0.0;
+              for (int64_t t = 0; t < m; ++t) {
+                const double u = xk[t] - xkj;
+                rk += coeff_buf[t] * (u * u);
+              }
+              rho_acc[k] += rk;
+            }
+          }
+        }
+      }
+      return true;
+    };
+    const bool ok =
+        mode.family == kGpExpQuad
+            ? run_ard(std::integral_constant<GpCov, kGpExpQuad>{})
+        : mode.family == kGpExponential
+            ? run_ard(std::integral_constant<GpCov, kGpExponential>{})
+        : mode.family == kGpMatern32
+            ? run_ard(std::integral_constant<GpCov, kGpMatern32>{})
+            : run_ard(std::integral_constant<GpCov, kGpMatern52>{});
+    if (!ok) return false;
+  }
+
+  double diag_adj_sum = 0.0;
+  for (int64_t j = N - 1; j >= 0; --j) diag_adj_sum += adj[j * N + j];
+  // Match gp_cov_replay_bwd's diagonal term (diag_adj_sum * 2 * sigma) so
+  // n == 1 and diagonal-dominated ARD calls agree bit-for-bit.
+  const double sigma_adj = (cov_sum * 2.0 / sigma) + diag_adj_sum * 2.0 * sigma;
+  if ((sigma_active && !std::isfinite(sigma_adj)) ||
+      (jitter_active && !std::isfinite(diag_adj_sum)))
+    return false;
+  if (rho_active) {
+    for (int64_t k = 0; k < D; ++k) {
+      rho_acc[k] /= rho_ptr[k];
+      if (!std::isfinite(rho_acc[k])) return false;
+    }
+    for (int64_t k = 0; k < D; ++k) ctx.in_adj[2].data[k] += rho_acc[k];
+  }
+  if (sigma_active) ctx.in_adj[1].data[0] += sigma_adj;
+  if (jitter_active) ctx.in_adj[jitter_input].data[0] += diag_adj_sum;
+  return true;
+}
+
 // Analytic fixed-location pullbacks for exp_quad, exponential, matern32, and
 // matern52 (with optional fused diagonal jitter), reusing cached pairwise
-// squared distances / distances from GpCovState.
+// squared distances / distances from GpCovState for isotropic calls and a
+// vectorized SoA pullback for ARD calls.
 void gp_cov_bwd(KernelCtx& ctx) {
   const GpCovMode mode = GpCovMode::of(ctx.variant);
   if (mode.cross || mode.family == kGpPeriodic)
@@ -855,8 +1025,14 @@ void gp_cov_bwd(KernelCtx& ctx) {
   const bool has_jitter = gp_cov_has_jitter(mode, ctx.n_in);
   const int jitter_input = gp_cov_jitter_input(mode.family);
   const double sigma = ctx.in[1].data[0];
-  if (mode.per_dimension || ctx.in_adj[0].data ||
-      !std::isnormal(sigma * sigma)) {
+  if (mode.per_dimension) {
+    if (!ctx.in_adj[0].data &&
+        gp_cov_ard_bwd(ctx, mode, has_jitter, jitter_input))
+      return;
+    gp_cov_replay_bwd(ctx);
+    return;
+  }
+  if (ctx.in_adj[0].data || !std::isnormal(sigma * sigma)) {
     gp_cov_replay_bwd(ctx);
     return;
   }

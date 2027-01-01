@@ -138,7 +138,7 @@ correlated random effects (opt-in via `stanli.laplace_whiten` in Python or
 - **Speed:** Across <!--gen:benchmark_models-->415<!--/gen--> models, the
   median gradient is <!--gen:corpus_median-->4.80x<!--/gen--> faster than
   CmdStan's ([benchmarks](docs/benchmarks.md)).
-- **Model coverage:** We compare <!--gen:corpus_reference_models-->437<!--/gen-->
+- **Model coverage:** We compare <!--gen:corpus_reference_models-->454<!--/gen-->
   models against CmdStan's recorded log densities and gradients at three
   points each. In the posteriordb subset,
   the <!--gen:corpus_verified-->118/120<!--/gen--> verified models match

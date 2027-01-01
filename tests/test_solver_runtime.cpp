@@ -5,8 +5,10 @@
 // STANLI_POISON_SCRATCH=1.
 #include "model_test.hpp"
 
+#include <stanli/algebra.hpp>
 #include <stanli/compile.hpp>
 #include <stanli/data.hpp>
+#include <stanli/ode.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/reduce_sum.hpp>
 #include <stanli/stanc_result.hpp>
@@ -598,6 +600,483 @@ model {
   }
 }
 
+void test_dae_direct_jac_and_parity() {
+  // 1. Nonlinear 3-state Robertson-style DAE: verify interp and JIT are
+  //    bit-identical (both take the analytical IDASetJacFn path).
+  {
+    CompiledModel cm = compile_source("dae_direct_jac_robertson", R"(
+functions {
+  vector robertson_res(real t, vector yy, vector yp, vector k) {
+    vector[3] res;
+    res[1] = yp[1] + k[1] * yy[1] - k[2] * yy[2] * yy[3];
+    res[2] = yp[2] - k[1] * yy[1] + k[2] * yy[2] * yy[3] + k[3] * square(yy[2]);
+    res[3] = yy[1] + yy[2] + yy[3] - 1.0;
+    return res;
+  }
+}
+parameters {
+  vector<lower=-0.5, upper=0.5>[3] log_k;
+}
+model {
+  vector[3] k = [0.04, 1.0e4, 3.0e7]' .* exp(log_k);
+  vector[3] yy0 = [1.0, 0.0, 0.0]';
+  vector[3] yp0 = [-k[1], k[1], 0.0]';
+  array[3] vector[3] sol = dae_tol(robertson_res, yy0, yp0, 0.0,
+                                   {0.4, 4.0, 40.0}, 1e-10, 1e-10, 10000, k);
+  target += sol[1, 1] + 1e4 * sol[2, 2] + sol[3, 3];
+})");
+    const ir::StanLirProgram& prog = *cm.program.program;
+    const std::vector<double> p{0.1, -0.05, 0.08};
+    const Eval interp = eval_interp(prog, p);
+    if (ir::jit_available()) {
+      const Eval jit = eval_jit(prog, p, "dae_direct_jac_robertson");
+      expect_true("dae direct jac interp/jit lp bitwise equal",
+                  interp.lp == jit.lp && std::isfinite(jit.lp));
+      expect_true("dae direct jac interp/jit grad size match",
+                  interp.grad.size() == jit.grad.size());
+      for (size_t i = 0; i < interp.grad.size() && i < jit.grad.size(); ++i) {
+        expect_true(
+            "dae direct jac interp/jit grad[" + std::to_string(i) +
+                "] bitwise equal",
+            interp.grad[i] == jit.grad[i] && std::isfinite(jit.grad[i]));
+      }
+    } else {
+      expect_true("dae direct jac interp lp finite", std::isfinite(interp.lp));
+    }
+  }
+
+  // 2. Callback reject() thrown inside a DAE solve unwinds cleanly as a
+  //    StanliRejectionError / runtime_error without crashing or poisoning
+  //    state.
+  {
+    CompiledModel cm = compile_source("dae_direct_jac_reject", R"(
+functions {
+  vector bad_res(real t, vector yy, vector yp, real k) {
+    if (t > 0.05) reject("boom");
+    vector[1] res;
+    res[1] = yp[1] - k * yy[1];
+    return res;
+  }
+}
+parameters { real k; }
+model {
+  array[2] vector[1] sol = dae_tol(bad_res, [1.0]', [k]', 0.0,
+                                   {0.2, 0.5}, 1e-8, 1e-8, 1000, k);
+  target += sol[2, 1];
+})");
+    const ir::StanLirProgram& prog = *cm.program.program;
+    bool threw_reject = false;
+    try {
+      if (ir::jit_available())
+        (void)eval_jit(prog, {-0.5}, "dae_direct_jac_reject");
+      else
+        (void)eval_interp(prog, {-0.5});
+    } catch (const std::exception& e) {
+      threw_reject = std::string(e.what()).find("boom") != std::string::npos;
+    }
+    expect_true("dae reject propagates cleanly through IDAS callbacks",
+                threw_reject);
+  }
+
+  // 3. Algebra solver with retained data-only x_r and zero active theta
+  //    (n_theta == 0, n_xr > 0) checks direct Jacobian input slot packing.
+  {
+    CompiledModel cm = compile_source("algebra_no_theta_with_xr", R"(
+functions {
+  vector sys(vector x, vector y, data array[] real x_r, data array[] int x_i) {
+    return [x[1] * x[1] - x_r[1]]';
+  }
+}
+data { real a; }
+transformed data {
+  array[1] real x_r = {a};
+  array[0] int x_i;
+}
+parameters { real z; }
+model {
+  vector[0] y_empty;
+  vector[1] x = algebra_solver(sys, [1.5]', y_empty, x_r, x_i);
+  vector[1] y = algebra_solver_newton(sys, [1.5]', y_empty, x_r, x_i);
+  target += -0.5 * square(z) + x[1] + y[1];
+})",
+                                      R"({"a": 4.0})");
+    const ir::StanLirProgram& prog = *cm.program.program;
+    bool saw_xr_only = false;
+    for (const ir::KernelSite& site : prog.module->sites) {
+      if (site.opcode == OP_ALGEBRA_SOLVER && site.udata) {
+        const auto* sp = static_cast<const AlgebraSpec*>(site.udata.get());
+        if (sp && sp->prog && sp->prog->callback.n_theta == 0 &&
+            sp->prog->callback.n_xr > 0)
+          saw_xr_only = true;
+      }
+    }
+    expect_true("algebra test actually has n_theta == 0 && n_xr > 0",
+                saw_xr_only);
+    const Eval interp = eval_interp(prog, {0.3});
+    // Legacy algebra_solver defaults to function_tolerance = 1e-6.
+    expect_true("algebra n_theta=0 xr>0 interp lp == -0.045 + 4",
+                std::fabs(interp.lp - (-0.5 * 0.09 + 4.0)) < 1e-5);
+    if (ir::jit_available()) {
+      const Eval jit = eval_jit(prog, {0.3}, "algebra_no_theta_with_xr");
+      expect_true("algebra n_theta=0 xr>0 interp/jit lp bitwise equal",
+                  interp.lp == jit.lp);
+      expect_true("algebra n_theta=0 xr>0 interp/jit grad bitwise equal",
+                  interp.grad.size() == 1 && jit.grad.size() == 1 &&
+                      interp.grad[0] == jit.grad[0]);
+    }
+  }
+}
+
+void test_direct_callback_expansion_and_runtime_data_cache() {
+  // 1. Expanded exact_direct_callback whitelist: trig, hyperbolic, inverse
+  //    trig, log1p/expm1, fmax/fmin, atan2, hypot, log_diff_exp, multiply_log.
+  {
+    CompiledModel cm = compile_source("ode_direct_expanded_ops", R"(
+functions {
+  vector rhs(real t, vector y, real a) {
+    real u = 0.2 * y[1];
+    real v = 0.1 * a;
+    real s = sin(u + 0.1 * t) + cos(u + 0.2 * t) + tan(u)
+             + sinh(u) + cosh(u)
+             + asin(u) + acos(u) + atan(u + v)
+             + log1p(u) + expm1(u);
+    real b = fmax(y[1], 0.5) + fmin(y[1], 1.5)
+             + atan2(u + 0.3, v + 0.7) + hypot(u + 0.3, v + 0.4)
+             + log_diff_exp(v + 1.0, u + 0.1) + lmultiply(v + 0.2, y[1] + 0.5);
+    return [-a * (0.01 * s + 0.01 * b) * y[1]]';
+  }
+}
+parameters { real<lower=0> a; }
+model {
+  array[2] vector[1] sol = ode_rk45_tol(rhs, [1.0]', 0.0, {0.2, 0.5},
+                                        1e-10, 1e-10, 10000, a);
+  target += sol[2, 1];
+})");
+    const ir::StanLirProgram& prog = *cm.program.program;
+    bool saw_direct_rk = false;
+    for (const ir::KernelSite& site : prog.module->sites) {
+      if (site.opcode == OP_ODE && site.udata) {
+        const auto* sp = static_cast<const OdeSpec*>(site.udata.get());
+        if (sp && sp->direct_rk_enabled) saw_direct_rk = true;
+      }
+    }
+    expect_true("expanded trig/min/max/etc ODE enables direct_rk",
+                saw_direct_rk);
+    const std::vector<double> p{std::log(0.8)};
+    const Eval interp = eval_interp(prog, p);
+    const std::vector<double> fd = central_fd(prog, p);
+    expect_true("expanded direct_rk interp finite",
+                std::isfinite(interp.lp) && interp.grad.size() == 1 &&
+                    std::isfinite(interp.grad[0]));
+    expect_true("expanded direct_rk grad matches central FD",
+                fd.size() == 1 && std::fabs(interp.grad[0] - fd[0]) <=
+                                      1e-5 * std::max(1.0, std::fabs(fd[0])));
+    if (ir::jit_available()) {
+      const Eval jit = eval_jit(prog, p, "ode_direct_expanded_ops");
+      expect_true("expanded direct_rk interp/jit lp bitwise equal",
+                  interp.lp == jit.lp);
+      expect_true("expanded direct_rk interp/jit grad bitwise equal",
+                  jit.grad.size() == 1 && interp.grad[0] == jit.grad[0]);
+    }
+  }
+
+  // 2. Runtime-varying non-autodiff data inside a rolled ODE loop stays out of
+  //    sensitivity lanes (theta_active == false, is_runtime_data == true).
+  {
+    CompiledModel cm = compile_source("ode_runtime_data_no_sens", R"(
+functions {
+  vector rhs(real t, vector y, real k_data) {
+    return [-k_data * y[1]]';
+  }
+}
+data { int N; array[N] real k_arr; }
+parameters { real z; }
+model {
+  for (i in 1:N) {
+    array[1] vector[1] sol = ode_rk45_tol(rhs, [1.0]', 0.0, {1.0},
+                                          1e-10, 1e-10, 10000, k_arr[i]);
+    target += sol[1, 1];
+  }
+  target += -0.5 * square(z);
+})",
+                                      R"({"N": 2, "k_arr": [0.5, 1.0]})");
+    const ir::StanLirProgram& prog = *cm.program.program;
+    bool checked = false;
+    for (const ir::KernelSite& site : prog.module->sites) {
+      if (site.opcode == OP_ODE && site.udata) {
+        const auto* sp = static_cast<const OdeSpec*>(site.udata.get());
+        expect_true("runtime data ODE marks arg is_runtime_data",
+                    sp && sp->args.size() == 1 && sp->args[0].is_runtime_data);
+        expect_true("runtime data ODE clears theta sensitivity bit",
+                    (site.variant & 0x2u) == 0u);
+        checked = true;
+      }
+    }
+    expect_true("runtime data ODE site inspected", checked);
+    const Eval interp = eval_interp(prog, {0.2});
+    const double want = std::exp(-0.5) + std::exp(-1.0) - 0.5 * 0.04;
+    expect_true("runtime data ODE lp matches exact",
+                std::fabs(interp.lp - want) < 1e-8);
+    expect_true(
+        "runtime data ODE grad == -0.2",
+        interp.grad.size() == 1 && std::fabs(interp.grad[0] - (-0.2)) < 1e-12);
+    if (ir::jit_available()) {
+      const Eval jit = eval_jit(prog, {0.2}, "ode_runtime_data_no_sens");
+      expect_true("runtime data ODE interp/jit bitwise equal",
+                  interp.lp == jit.lp && jit.grad.size() == 1 &&
+                      interp.grad[0] == jit.grad[0]);
+    }
+  }
+
+  // 3. Mixed active param + runtime-varying data: only the active param is
+  //    differentiated inside the callback.
+  {
+    CompiledModel cm = compile_source("ode_mixed_param_and_runtime_data", R"(
+functions {
+  vector rhs(real t, vector y, real k_param, real scale_data) {
+    return [-k_param * scale_data * y[1]]';
+  }
+}
+data { int N; array[N] real scales; }
+parameters { real<lower=0> k; }
+model {
+  for (i in 1:N) {
+    array[1] vector[1] sol = ode_rk45_tol(rhs, [1.0]', 0.0, {1.0},
+                                          1e-10, 1e-10, 10000, k, scales[i]);
+    target += sol[1, 1];
+  }
+})",
+                                      R"({"N": 2, "scales": [0.5, 1.5]})");
+    const ir::StanLirProgram& prog = *cm.program.program;
+    bool checked = false;
+    for (const ir::KernelSite& site : prog.module->sites) {
+      if (site.opcode == OP_ODE && site.udata) {
+        const auto* sp = static_cast<const OdeSpec*>(site.udata.get());
+        expect_true("mixed ODE arg[0] active, arg[1] runtime_data",
+                    sp && sp->args.size() == 2 &&
+                        !sp->args[0].is_runtime_data &&
+                        sp->args[1].is_runtime_data);
+        checked = true;
+      }
+    }
+    expect_true("mixed ODE site inspected", checked);
+    const double k = 0.7;
+    const Eval interp = eval_interp(prog, {std::log(k)});
+    const double want_lp =
+        std::exp(-0.5 * k) + std::exp(-1.5 * k) + std::log(k);
+    const double want_g =
+        k * (-0.5 * std::exp(-0.5 * k) - 1.5 * std::exp(-1.5 * k)) + 1.0;
+    expect_true("mixed ODE lp matches exact",
+                std::fabs(interp.lp - want_lp) < 1e-7);
+    expect_true(
+        "mixed ODE grad matches exact",
+        interp.grad.size() == 1 && std::fabs(interp.grad[0] - want_g) < 1e-6);
+  }
+
+  // 4. Unrolled identical solver calls share one compiled StanLirProgram.
+  {
+    CompiledModel cm = compile_source("ode_callback_dedup_cache", R"(
+functions {
+  vector rhs(real t, vector y, real k) { return [-k * y[1]]'; }
+}
+parameters { real<lower=0> k; }
+model {
+  array[1] vector[1] s1 = ode_rk45_tol(rhs, [1.0]', 0.0, {0.5}, 1e-8, 1e-8, 1000, k);
+  array[1] vector[1] s2 = ode_rk45_tol(rhs, [1.0]', 0.0, {1.0}, 1e-8, 1e-8, 1000, k);
+  array[1] vector[1] s3 = ode_rk45_tol(rhs, [1.0]', 0.0, {1.5}, 1e-8, 1e-8, 1000, k);
+  array[1] vector[1] s4 = ode_rk45_tol(rhs, [1.0]', 0.0, {2.0}, 1e-8, 1e-8, 1000, k);
+  target += s1[1, 1] + s2[1, 1] + s3[1, 1] + s4[1, 1];
+})");
+    const ir::StanLirProgram& prog = *cm.program.program;
+    const ir::StanLirProgram* first = nullptr;
+    int count = 0;
+    for (const ir::KernelSite& site : prog.module->sites) {
+      if (site.opcode == OP_ODE && site.udata) {
+        const auto* sp = static_cast<const OdeSpec*>(site.udata.get());
+        if (sp && sp->prog) {
+          if (!first) first = sp->prog.get();
+          expect_true("unrolled ODE callback shares cached program",
+                      sp->prog.get() == first);
+          ++count;
+        }
+      }
+    }
+    expect_true("found 4 unrolled ODE sites sharing one program", count == 4);
+  }
+
+  // 5. ops_work_ns counts solver kernels conservatively so a serial reduce_sum
+  //    with 2 ODE calls emits the serial-fallback notice.
+  {
+    const std::string src = R"(
+functions {
+  vector rhs(real t, vector y, real k) { return [-k * y[1]]'; }
+  real ps(array[] int ids, int start, int end, real k) {
+    array[1] vector[1] s1 = ode_rk45_tol(rhs, [1.0]', 0.0, {0.5}, 1e-8, 1e-8, 1000, k);
+    array[1] vector[1] s2 = ode_rk45_tol(rhs, [1.0]', 0.0, {1.0}, 1e-8, 1e-8, 1000, k);
+    return s1[1, 1] + s2[1, 1];
+  }
+}
+data { array[4] int ids; }
+parameters { real<lower=0> k; }
+model {
+  target += reduce_sum(ps, ids, 1, k);
+})";
+    CompileOptions opts;
+    opts.reduce_sum_min_chunk_ns = 30000;
+    CompiledModel cm =
+        compile_source("ode_rs_notice", src, R"({"ids": [1, 2, 3, 4]})", opts);
+#if defined(STAN_THREADS) && !defined(__EMSCRIPTEN__)
+    expect_true("serial reduce_sum with 2 ODE calls reports notice",
+                !cm.reduce_sum_notice.empty());
+#else
+    (void)cm;
+#endif
+  }
+}
+
+void test_ode_bdf_sparse_16_state_and_adjoint_10_state() {
+  // 16-state sparse chain via ode_bdf_tol exercises make_fast_dense_linsol
+  // (n=16) and flat sparse sensitivity RHS (nz_cols/nz_vals).
+  {
+    const CompiledModel cm = compile_source("ode_bdf_sparse_16", R"(
+functions {
+  vector chain16(real t, vector y, real k1, real k2) {
+    vector[16] dydt;
+    real drive = k1 * (1.0 + 0.1 * cos(t));
+    dydt[1] = -drive * y[1];
+    for (i in 2:16) {
+      real rate = (i % 2 == 0) ? k2 : k1;
+      dydt[i] = rate * (y[i - 1] - 0.5 * y[i]);
+    }
+    return dydt;
+  }
+}
+parameters {
+  real<lower=0.05, upper=2.0> k1;
+  real<lower=0.05, upper=2.0> k2;
+  real<lower=0.1, upper=5.0> y0_1;
+}
+model {
+  vector[16] y0 = rep_vector(0.0, 16);
+  y0[1] = y0_1;
+  array[3] real ts = {0.5, 1.0, 1.5};
+  array[3] vector[16] sol =
+      ode_bdf_tol(chain16, y0, 0.0, ts, 1e-10, 1e-10, 10000, k1, k2);
+  target += sum(sol[3]) + 0.5 * sol[2, 4] - 0.2 * square(k1 - 0.4)
+            - 0.2 * square(k2 - 0.6) - 0.1 * square(y0_1 - 1.5);
+})");
+    const ir::StanLirProgram& prog = *cm.program.program;
+    const std::vector<double> p{std::log(0.4), std::log(0.6), std::log(1.5)};
+    const Eval interp = eval_interp(prog, p);
+    const std::vector<double> fd = central_fd(prog, p, 1e-6);
+    for (size_t i = 0; i < p.size(); ++i)
+      check_close("ode_bdf_sparse_16 fd[" + std::to_string(i) + "]",
+                  interp.grad[i], fd[i], 1e-4);
+    if (ir::jit_available()) {
+      const Eval jit = eval_jit(prog, p, "ode_bdf_sparse_16");
+      expect_true("ode_bdf_sparse_16 jit==interp lp", jit.lp == interp.lp);
+      for (size_t i = 0; i < p.size(); ++i)
+        expect_true(
+            "ode_bdf_sparse_16 jit==interp grad[" + std::to_string(i) + "]",
+            jit.grad[i] == interp.grad[i]);
+    }
+  }
+  // 10-state (> 8) adjoint ODE with cos/sin forcing exercises lifted
+  // kMaxCachedJacStates=32, make_fast_dense_linsol (n=10), and row-major
+  // adjoint/quadrature RHS products.
+  {
+    const CompiledModel cm = compile_source("ode_adj_10_state", R"(
+functions {
+  vector chain10(real t, vector y, real k1, real k2) {
+    vector[10] dydt;
+    real f = k1 * (1.0 + 0.15 * sin(t) + 0.1 * cos(2.0 * t));
+    dydt[1] = -f * y[1];
+    for (i in 2:10) {
+      dydt[i] = k2 * y[i - 1] - 0.3 * k1 * y[i];
+    }
+    return dydt;
+  }
+}
+parameters {
+  real<lower=0.05, upper=2.0> k1;
+  real<lower=0.05, upper=2.0> k2;
+  real<lower=0.1, upper=5.0> y0_1;
+}
+model {
+  vector[10] y0 = rep_vector(0.0, 10);
+  y0[1] = y0_1;
+  array[3] real ts = {0.4, 0.8, 1.2};
+  array[3] vector[10] sol = ode_adjoint_tol_ctl(
+      chain10, y0, 0.0, ts, 1e-10, rep_vector(1e-10, 10), 1e-10,
+      rep_vector(1e-10, 10), 1e-10, 1e-10, 10000, 100, 1, 2, 2, k1, k2);
+  target += sum(sol[3]) + 0.25 * sol[1, 3];
+})");
+    const ir::StanLirProgram& prog = *cm.program.program;
+    const std::vector<double> p{std::log(0.45), std::log(0.55), std::log(1.3)};
+    const Eval interp = eval_interp(prog, p);
+    const std::vector<double> fd = central_fd(prog, p, 1e-6);
+    for (size_t i = 0; i < p.size(); ++i)
+      check_close("ode_adj_10_state fd[" + std::to_string(i) + "]",
+                  interp.grad[i], fd[i], 1e-4);
+    if (ir::jit_available()) {
+      const Eval jit = eval_jit(prog, p, "ode_adj_10_state");
+      expect_true("ode_adj_10_state jit==interp lp", jit.lp == interp.lp);
+      for (size_t i = 0; i < p.size(); ++i)
+        expect_true(
+            "ode_adj_10_state jit==interp grad[" + std::to_string(i) + "]",
+            jit.grad[i] == interp.grad[i]);
+    }
+  }
+
+  // Throw-then-retry regression: if a callback throws mid-Jacobian, seed[r]
+  // must be reset so a subsequent same-sized solve on a reused runner is exact.
+  {
+    const CompiledModel cm = compile_source("ode_bdf_throw_retry", R"(
+functions {
+  vector rhs_throw(real t, vector y, real k1, real k2) {
+    if (k1 > 1.0 && t > 0.25) reject("boom");
+    vector[3] dydt;
+    real f = k1 * (1.0 + 0.1 * cos(t));
+    dydt[1] = -f * y[1];
+    dydt[2] = k2 * y[1] - 0.5 * y[2];
+    dydt[3] = 0.5 * y[2];
+    return dydt;
+  }
+}
+parameters {
+  real<lower=0.05, upper=3.0> k1;
+  real<lower=0.05, upper=3.0> k2;
+}
+model {
+  vector[3] y0 = [1.0, 0.2, 0.0]';
+  array[2] real ts = {0.5, 1.0};
+  array[2] vector[3] sol =
+      ode_bdf_tol(rhs_throw, y0, 0.0, ts, 1e-10, 1e-10, 10000, k1, k2);
+  target += sum(sol[2]);
+})");
+    const ir::StanLirProgram& prog = *cm.program.program;
+    const std::vector<double> bad{std::log(2.0), std::log(0.5)};
+    const std::vector<double> good{std::log(0.4), std::log(0.5)};
+    const Eval fresh = eval_interp(prog, good);
+    ir::InterpRunner reused(*prog.module, prog.ad, prog.plain_fn);
+    std::vector<double> g(good.size(), 0.0);
+    bool threw = false;
+    try {
+      (void)reused.gradient(bad.data(), 1.0, g.data());
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    expect_true("ode_bdf_throw_retry threw on bad point", threw);
+    g.assign(good.size(), 0.0);
+    const double lp = reused.gradient(good.data(), 1.0, g.data());
+    expect_true("ode_bdf_throw_retry retry lp == fresh", lp == fresh.lp);
+    for (size_t i = 0; i < good.size(); ++i)
+      expect_true(
+          "ode_bdf_throw_retry retry grad == fresh[" + std::to_string(i) + "]",
+          g[i] == fresh.grad[i]);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -609,5 +1088,8 @@ int main() {
   test_truthful_vjp_in_ode();
   test_rk45_step_budget_resets_per_observation();
   test_kinsol_repeated_solves_bitwise_fresh();
+  test_dae_direct_jac_and_parity();
+  test_direct_callback_expansion_and_runtime_data_cache();
+  test_ode_bdf_sparse_16_state_and_adjoint_10_state();
   return finish("test_solver_runtime");
 }

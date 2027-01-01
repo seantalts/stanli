@@ -150,6 +150,8 @@ enum class UnrollSite {
 struct UnrollContext {
   const Stmt* loop = nullptr;
   size_t mark = 0;
+  size_t scope_depth = 0;
+  const vector<string>* assigned = nullptr;
   bool can_unroll = false;
   bool in_rolled_loop() const { return loop != nullptr; }
 };
@@ -991,6 +993,26 @@ bool has_unsupported_check_op(const Module& m) {
 // per instruction and 0.8 ns per element that a kernel reads or writes.
 constexpr double kNsPerInstruction = 0.3;
 constexpr double kNsPerElement = 0.8;
+// Conservative per-call cost for solver kernels matching WorkWalker::op's
+// element floors (kNsPerElement = 0.8 ns/elem) so serial reduce_sum notices
+// reflect real inner solve work.
+double solver_kernel_work_ns(uint16_t opcode) {
+  switch (opcode) {
+    case OP_ODE:
+    case OP_ODE_ADJOINT:
+    case OP_DAE:
+    case OP_LAPLACE_MARGINAL:
+    case OP_LAPLACE_LATENT_RNG:
+    case OP_LAPLACE_LATENT_SOLVE:
+      return 125000.0 * kNsPerElement;  // 100 us
+    case OP_ALGEBRA_SOLVER:
+      return 62500.0 * kNsPerElement;  // 50 us
+    case OP_QUADRATURE:
+      return 50000.0 * kNsPerElement;  // 40 us
+    default:
+      return 0.0;
+  }
+}
 // Of the ops [begin, end) of `m`, each counted once.
 double ops_work_ns(const Module& m, size_t begin, size_t end) {
   double ns = 0;
@@ -1003,7 +1025,7 @@ double ops_work_ns(const Module& m, size_t begin, size_t end) {
     double elements = (double)site.out_len;
     for (uint8_t j = 0; j < site.n_in && j < site.in_len.size(); ++j)
       elements += (double)site.in_len[j];
-    ns += kNsPerElement * elements;
+    ns += kNsPerElement * elements + solver_kernel_work_ns(site.opcode);
   }
   return ns;
 }
@@ -4087,6 +4109,8 @@ void Lowerer::for_stmt(const Stmt& s) {
       rolled_outcomes_ = outcomes_for_self;
       unroll_.loop = self;
       unroll_.mark = int_loops_.size();
+      unroll_.scope_depth = scopes_.size();
+      unroll_.assigned = &assigned;
       unroll_.can_unroll =
           (bool)tx || (unroll_loops_ && refusal_catchers_ == 0 &&
                        unroll_loops_->count(self) == 0 &&
@@ -12663,6 +12687,9 @@ void unpack_callback_args(Builder& b, const mir::FunDef& f, size_t lead,
         v.is_int = a.is_int;
         v.v = dyn_params[dyn_at++];
         vals.push_back(std::move(v));
+        // Keep vars aligned with the backing active IR param buffer so
+        // density lowering and pass_inline_stdlib_densities agree on activity
+        // even when a runtime-data argument shares theta/eta with active args.
         vars.push_back(a.is_param && !a.is_int);
         break;
       }
@@ -12698,6 +12725,9 @@ void unpack_callback_args(Builder& b, const mir::FunDef& f, size_t lead,
         if (x.valid()) v.v = a.is_int ? b.cast(CastOp::ToI32, x) : x;
         at += a.len;
         vals.push_back(std::move(v));
+        // Keep vars aligned with the backing active IR param buffer so
+        // density lowering and pass_inline_stdlib_densities agree on activity
+        // even when a runtime-data argument shares theta/eta with active args.
         vars.push_back(a.is_param && !a.is_int);
         break;
       }
@@ -13708,11 +13738,14 @@ bool exact_direct_callback(const StanLirProgram& program, std::string* why) {
       switch (op.kind) {
         case OpKind::Unary: {
           static constexpr UnaryOp kOk[] = {
-              UnaryOp::Neg,      UnaryOp::Exp,      UnaryOp::Log,
-              UnaryOp::Sqrt,     UnaryOp::Square,   UnaryOp::Inv,
-              UnaryOp::Fabs,     UnaryOp::InvLogit, UnaryOp::Log1m,
-              UnaryOp::Log1pExp, UnaryOp::Tanh,     UnaryOp::INeg,
-              UnaryOp::IAbs,     UnaryOp::Not};
+              UnaryOp::Neg,      UnaryOp::Exp,   UnaryOp::Log,
+              UnaryOp::Log1p,    UnaryOp::Expm1, UnaryOp::Sqrt,
+              UnaryOp::Square,   UnaryOp::Inv,   UnaryOp::Fabs,
+              UnaryOp::InvLogit, UnaryOp::Log1m, UnaryOp::Log1pExp,
+              UnaryOp::Sin,      UnaryOp::Cos,   UnaryOp::Tan,
+              UnaryOp::Sinh,     UnaryOp::Cosh,  UnaryOp::Tanh,
+              UnaryOp::Asin,     UnaryOp::Acos,  UnaryOp::Atan,
+              UnaryOp::INeg,     UnaryOp::IAbs,  UnaryOp::Not};
           const UnaryOp u = (UnaryOp)op.sub;
           if (in_list(kOk, u) ||
               (u == UnaryOp::Table && op.aux == OP_LOG1P_EXP))
@@ -13722,9 +13755,7 @@ bool exact_direct_callback(const StanLirProgram& program, std::string* why) {
                         : "unary op " + std::to_string(op.sub));
         }
         case OpKind::Binary: {
-          static constexpr BinaryOp kBad[] = {
-              BinaryOp::Fmax,  BinaryOp::Fmin,       BinaryOp::Atan2,
-              BinaryOp::Hypot, BinaryOp::LogDiffExp, BinaryOp::MultiplyLog};
+          static constexpr BinaryOp kBad[] = {BinaryOp::Lbeta};
           if (in_list(kBad, (BinaryOp)op.sub))
             return no("binary op " + std::to_string(op.sub));
           break;

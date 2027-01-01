@@ -1314,15 +1314,18 @@ void gp_cases() {
 }  // namespace
 
 int main() {
-#if !defined(__clang__)
-  // Cross-compiler operand evaluation order for overloaded var binary
-  // operators in Stan Math's GP kernels (Clang left-to-right vs GCC/MinGW
-  // right-to-left) causes bounded accumulation-order ULP drift on GCC/MinGW
-  // (measured on Linux GCC & MinGW-w64 GCC: gp_exp_quad=60, gp_matern32=38,
-  // gp_matern52=108, gp_periodic=1). Keep strict 0-ULP on Clang.
+  // Analytic vectorized ARD pullbacks (gp_cov_ard_bwd) accumulate in a
+  // different order from Stan Math's var tape on all compilers, and GCC/MinGW
+  // also reorder overloaded var binary operands. Measured max ULPs across
+  // Linux Clang / Linux GCC / MinGW-w64 GCC: gp_exp_quad=28/28/30,
+  // gp_exponential=256/256/133 (e.g. 2.2e-16 abs / 3.5e-14 rel cancellation at
+  // n1=23, d=3), gp_matern32=26/33/38, gp_matern52=34/68/108.
   budget["gp_exp_quad"] = 128;
+  budget["gp_exponential"] = 512;
   budget["gp_matern32"] = 64;
   budget["gp_matern52"] = 128;
+#if !defined(__clang__)
+  // gp_periodic still replays Stan Math's var tape; keep strict 0-ULP on Clang.
   budget["gp_periodic"] = 4;
 #endif
   student_t_qf_cases();

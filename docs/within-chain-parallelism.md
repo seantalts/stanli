@@ -180,7 +180,7 @@ cores, minimum of 21 interleaved rounds, **`bit_diff = 0`** across
 | --- | --- | ---: | ---: | ---: | ---: |
 | `cm_invgaussian` | Automatic `OP_PAR_FOR` (32 chunks) | 4,624 µs | 672 µs | **6.9×** (`6.88×`) | −85.5% |
 | `ctsem_ctsm_post4_100` | Data-segmented `OP_PAR_FOR` (32 chunks) | 11,204 µs | 1,947 µs | **5.8×** (`5.75×`) | −82.6% |
-| `ctsem_ctsm_400` | Data-segmented `OP_PAR_FOR` (32 chunks; currently serial under `kSegMaxCarried = 64`, `n_out = 76`) | 1,315 µs | 233 µs | **5.6×** (`5.64×`) | −82.3% |
+| `ctsem_ctsm_400` | Data-segmented `OP_PAR_FOR` (32 chunks; `n_out = 76` within `kSegMaxCarried = 256`) | 1,315 µs | 233 µs | **5.6×** (`5.64×`) | −82.3% |
 | `normal_mixture_k` | Automatic `OP_PAR_FOR` (22 chunks) | 157.6 µs | 28.5 µs | **5.5×** (`5.53×`) | −81.9% |
 | `cm_ddm` | Automatic `OP_PAR_FOR` (32 chunks) | 8,472.2 µs | 1,666.4 µs | **5.1×** (`5.08×`) | −80.3% |
 | `ctsem_ctsm` | Data-segmented `OP_PAR_FOR` (6 chunks) | 131.2 µs | 35.2 µs | **3.7×** (`3.73×`) | −73.2% |
