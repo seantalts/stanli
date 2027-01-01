@@ -6349,6 +6349,107 @@ void test_unswitch_bounds() {
     expect_true("effectful dead-arm If unswitches", n >= 1);
     check_parity("effectful dead-arm If parity (flag <= 0)", eff_if, after,
                  {{0.3, -1.0}}, 1e-12, true);
+    // Positive condition must still trigger the live Reject.
+    bool threw_live = false;
+    try {
+      Module jm = after.m;
+      const AdResult ad = build_reverse_ad(jm, after.fn);
+      lower_to_core(jm);
+      InterpRunner run(jm, ad, after.fn);
+      double pt[2] = {0.3, 1.0};
+      double grad[2] = {0.0, 0.0};
+      (void)run.gradient(pt, 1.0, grad);
+    } catch (const std::exception&) {
+      threw_live = true;
+    }
+    expect_true("effectful If still rejects when flag > 0", threw_live);
+  }
+
+  // 6b. Select-only loop with a throwing producer in the unselected arm:
+  //     Select evaluates eagerly, so the throwing op must survive.
+  const Prog sel_eff = build([](Builder& b) {
+    const ValueId x = b.param(Type::scalar());
+    const ValueId flag = b.param(Type::scalar());
+    const ValueId c = b.cmp(CmpOp::Gt, flag, b.constant(0.0));
+    b.for_loop(i32(b, 0), i32(b, 3), {},
+               [&](ValueId i, const std::vector<ValueId>&) {
+                 const ValueId iv = add(b, x, b.cast(CastOp::ToF64, i));
+                 const ValueId t = b.unary(UnaryOp::Exp, iv);
+                 const ValueId bad_prod = b.unary(UnaryOp::Log, iv);
+                 b.target_add(b.select(c, t, bad_prod));
+                 return std::vector<ValueId>{};
+               });
+  });
+  {
+    Prog after = sel_eff;
+    PassOptions opt;
+    (void)pass_unswitch_loops(after.m, after.fn, opt);
+    check_parity("Select throwing producer parity", sel_eff, after,
+                 {{0.5, 1.0}, {0.5, -1.0}}, 1e-12, true);
+  }
+
+  // 6c. Mixed general + peel family cap: 2 general splits x 2 terminal peels
+  //     must stay bounded by unswitch_max_total_copies (<= 8 For copies).
+  const Prog mixed_cap = build([](Builder& b) {
+    const ValueId x = b.param(Type::scalar());
+    const ValueId f0 = b.param(Type::scalar());
+    const ValueId f1 = b.param(Type::scalar());
+    const ValueId f2 = b.param(Type::scalar());
+    const ValueId f3 = b.param(Type::scalar());
+    const ValueId c0 = b.cmp(CmpOp::Gt, f0, b.constant(0.0));
+    const ValueId c1 = b.cmp(CmpOp::Gt, f1, b.constant(0.0));
+    const ValueId c2 = b.cmp(CmpOp::Gt, f2, b.constant(0.0));
+    const ValueId c3 = b.cmp(CmpOp::Gt, f3, b.constant(0.0));
+    b.for_loop(i32(b, 0), i32(b, 3), {},
+               [&](ValueId i, const std::vector<ValueId>&) {
+                 const ValueId v = add(b, x, b.cast(CastOp::ToF64, i));
+                 b.if_else(
+                     c0,
+                     [&] {
+                       b.if_else(
+                           c2,
+                           [&] {
+                             b.target_add(b.unary(UnaryOp::Exp, v));
+                             return std::vector<ValueId>{};
+                           },
+                           [&] {
+                             b.target_add(v);
+                             return std::vector<ValueId>{};
+                           });
+                       return std::vector<ValueId>{};
+                     },
+                     [&] {
+                       b.if_else(
+                           c3,
+                           [&] {
+                             b.target_add(b.unary(UnaryOp::Sin, v));
+                             return std::vector<ValueId>{};
+                           },
+                           [&] {
+                             b.target_add(v);
+                             return std::vector<ValueId>{};
+                           });
+                       return std::vector<ValueId>{};
+                     });
+                 b.if_else(
+                     c1,
+                     [&] {
+                       b.target_add(b.unary(UnaryOp::Cos, v));
+                       return std::vector<ValueId>{};
+                     },
+                     [&] { return std::vector<ValueId>{}; });
+                 return std::vector<ValueId>{};
+               });
+  });
+  {
+    Prog after = mixed_cap;
+    PassOptions opt;
+    (void)pass_unswitch_loops(after.m, after.fn, opt);
+    expect_true("mixed general+peel copies capped at <= 8",
+                count_kind(after, OpKind::For) <= 8);
+    check_parity("mixed general+peel parity", mixed_cap, after,
+                 {{0.2, 1.0, 1.0, 1.0, -1.0}, {0.2, -1.0, -1.0, -1.0, 1.0}},
+                 1e-12, true);
   }
 
   // 7. Nested For carries and external captures survive specialization intact.
