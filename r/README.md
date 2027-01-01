@@ -51,7 +51,7 @@ set `STANLI_RUNTIME` to that library's path before loading `stanli`.
   `tidybayes`, and adapters for `rstan`, `brms`, `rmsb`, and `cmdstanr` code
   ([adapters](#fit-adapters)).
 - **A standard library written in Stan:** distributions live in readable
-  `.stanfunctions` files (<!--gen:stdlib_files-->143<!--/gen--> files), and models can use the `@vjp`, `@grad`,
+  `.stanfunctions` files (<!--gen:stdlib_files-->145<!--/gen--> files), and models can use the `@vjp`, `@grad`,
   and `@vectorize`
   [language extensions](https://github.com/seantalts/stanli/blob/main/docs/language-extensions.md) (plus upstream `stanc3`
   declaration annotations such as `@latent`).
