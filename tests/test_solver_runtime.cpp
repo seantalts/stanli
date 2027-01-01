@@ -1429,6 +1429,109 @@ model {
   }
 }
 
+void test_mixed_active_runtime_data_density_in_solvers() {
+  auto bits_eq = [](double a, double b) {
+    return std::memcmp(&a, &b, sizeof(double)) == 0;
+  };
+  // 1. ODE callback calling an inlinable stdlib density (normal_lpdf) whose
+  //    arguments mix active parameters/state with runtime-data callback args
+  //    (regression for callback activity dropping a.is_runtime_data).
+  {
+    const CompiledModel cm =
+        compile_source("ode_mixed_active_rtdata_density", R"(
+functions {
+  vector rhs_dens(real t, vector y, real mu, real sigma, vector x_obs) {
+    real lp = normal_lpdf(x_obs | mu + 0.1 * y[1], sigma);
+    return [-0.2 * y[1] + 0.05 * lp]';
+  }
+}
+data {
+  vector[3] x_obs;
+}
+parameters {
+  real mu;
+  real<lower=0.1, upper=5.0> sigma;
+}
+model {
+  array[2] vector[1] sol_rk = ode_rk45_tol(
+      rhs_dens, [1.0]', 0.0, {0.4, 0.8}, 1e-10, 1e-10, 10000, mu, sigma, x_obs);
+  array[2] vector[1] sol_bdf = ode_bdf_tol(
+      rhs_dens, [1.0]', 0.0, {0.4, 0.8}, 1e-10, 1e-10, 10000, mu, sigma, x_obs);
+  target += sol_rk[2, 1] + 0.5 * sol_bdf[2, 1];
+})",
+                       R"({"x_obs": [0.2, -0.5, 0.9]})");
+    const ir::StanLirProgram& prog = *cm.program.program;
+    const std::vector<double> pt{0.35, -0.2};
+    const Eval interp = eval_interp(prog, pt);
+    const std::vector<double> fd = central_fd(prog, pt, 1e-6);
+    expect_true("ode_mixed_rtdata_density finite",
+                std::isfinite(interp.lp) && interp.grad.size() == 2 &&
+                    std::isfinite(interp.grad[0]) &&
+                    std::isfinite(interp.grad[1]));
+    for (size_t i = 0; i < pt.size(); ++i)
+      check_close("ode_mixed_rtdata_density fd[" + std::to_string(i) + "]",
+                  interp.grad[i], fd[i], 1e-5);
+    if (ir::jit_available()) {
+      const Eval jit = eval_jit(prog, pt, "ode_mixed_active_rtdata_density");
+      expect_true("ode_mixed_rtdata_density jit==interp lp",
+                  bits_eq(interp.lp, jit.lp));
+      for (size_t i = 0; i < pt.size(); ++i)
+        expect_true("ode_mixed_rtdata_density jit==interp grad[" +
+                        std::to_string(i) + "]",
+                    bits_eq(interp.grad[i], jit.grad[i]));
+    }
+  }
+
+  // 2. Laplace marginal likelihood calling normal_lpdf with mixed active
+  //    latent theta + active sigma + runtime-data vector y_obs and x_off.
+  {
+    const CompiledModel cm = compile_source(
+        "laplace_mixed_active_rtdata_density", R"(
+functions {
+  real lik_fn(vector theta, real sigma, vector y_obs, vector x_off) {
+    return normal_lpdf(y_obs | theta + x_off, sigma);
+  }
+  matrix cov_fn(real alpha, real rho, array[] real x) {
+    return add_diag(gp_exp_quad_cov(x, alpha, rho), 1e-6);
+  }
+}
+data {
+  array[3] real x;
+  vector[3] y_obs;
+  vector[3] x_off;
+}
+parameters {
+  real<lower=0.1, upper=5.0> alpha;
+  real<lower=0.1, upper=5.0> rho;
+  real<lower=0.1, upper=5.0> sigma;
+}
+model {
+  target += laplace_marginal(lik_fn, (sigma, y_obs, x_off), 1,
+                             cov_fn, (alpha, rho, x));
+})",
+        R"({"x": [0.0, 1.0, 2.0], "y_obs": [0.4, -0.2, 0.7], "x_off": [0.1, -0.1, 0.2]})");
+    const ir::StanLirProgram& prog = *cm.program.program;
+    const std::vector<double> pt{0.1, -0.15, -0.3};
+    const Eval interp = eval_interp(prog, pt);
+    const std::vector<double> fd = central_fd(prog, pt, 1e-5);
+    expect_true("laplace_mixed_rtdata_density finite",
+                std::isfinite(interp.lp) && interp.grad.size() == 3);
+    for (size_t i = 0; i < pt.size(); ++i)
+      check_close("laplace_mixed_rtdata_density fd[" + std::to_string(i) + "]",
+                  interp.grad[i], fd[i], 1e-4);
+    if (ir::jit_available()) {
+      const Eval jit =
+          eval_jit(prog, pt, "laplace_mixed_active_rtdata_density");
+      expect_true("laplace_mixed_rtdata_density jit==interp lp",
+                  bits_eq(interp.lp, jit.lp));
+      for (size_t i = 0; i < pt.size(); ++i)
+        expect_true("laplace_mixed_rtdata_density jit==interp grad[" +
+                        std::to_string(i) + "]",
+                    bits_eq(interp.grad[i], jit.grad[i]));
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1444,5 +1547,6 @@ int main() {
   test_direct_callback_expansion_and_runtime_data_cache();
   test_ode_bdf_sparse_16_state_and_adjoint_10_state();
   test_direct_callback_matvec_and_callback_loop_roll();
+  test_mixed_active_runtime_data_density_in_solvers();
   return finish("test_solver_runtime");
 }

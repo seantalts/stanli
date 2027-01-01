@@ -6349,8 +6349,10 @@ void test_unswitch_bounds() {
     expect_true("effectful dead-arm If unswitches", n >= 1);
     check_parity("effectful dead-arm If parity (flag <= 0)", eff_if, after,
                  {{0.3, -1.0}}, 1e-12, true);
-    // Positive condition must still trigger the live Reject.
+    // Positive condition must still trigger the live Reject with exact type &
+    // message.
     bool threw_live = false;
+    std::string live_msg;
     try {
       Module jm = after.m;
       const AdResult ad = build_reverse_ad(jm, after.fn);
@@ -6359,10 +6361,14 @@ void test_unswitch_bounds() {
       double pt[2] = {0.3, 1.0};
       double grad[2] = {0.0, 0.0};
       (void)run.gradient(pt, 1.0, grad);
-    } catch (const std::exception&) {
+    } catch (const std::domain_error& e) {
       threw_live = true;
+      live_msg = e.what();
     }
-    expect_true("effectful If still rejects when flag > 0", threw_live);
+    expect_true(
+        "effectful If still rejects with exact message (" + live_msg + ")",
+        threw_live && live_msg.find("should not run when flag <= 0") !=
+                          std::string::npos);
   }
 
   // 6b. Select-only loop with a throwing CheckIndex producer in the unselected
@@ -6393,8 +6399,9 @@ void test_unswitch_bounds() {
     check_parity("Select throwing producer parity", sel_eff, after,
                  {{0.0, 1.0}, {0.0, -1.0}}, 1e-12, true);
     // When flag > 0 selects arm t, the eager CheckIndex(x+i+1, 4) in the
-    // unselected arm must still throw when x = 10.0.
+    // unselected arm must still throw std::out_of_range with label "sel_oob".
     bool threw_unselected = false;
+    std::string oob_msg;
     try {
       Module jm = after.m;
       const AdResult ad = build_reverse_ad(jm, after.fn);
@@ -6403,10 +6410,154 @@ void test_unswitch_bounds() {
       double pt[2] = {10.0, 1.0};
       double grad[2] = {0.0, 0.0};
       (void)run.gradient(pt, 1.0, grad);
-    } catch (const std::exception&) {
+    } catch (const std::out_of_range& e) {
       threw_unselected = true;
+      oob_msg = e.what();
     }
-    expect_true("Select unselected CheckIndex still throws", threw_unselected);
+    expect_true(
+        "Select unselected CheckIndex throws out_of_range (" + oob_msg + ")",
+        threw_unselected && oob_msg.find("sel_oob") != std::string::npos);
+  }
+
+  // 6b2. Zero-trip loop with invariant cond + throwing branch: unswitching
+  //      must preserve zero-trip semantics so flag > 0 never throws when hi<lo.
+  const Prog zero_trip_throw = build([](Builder& b) {
+    const ValueId x = b.param(Type::scalar());
+    const ValueId flag = b.param(Type::scalar());
+    const ValueId trip = b.param(Type::scalar());
+    const ValueId c = b.cmp(CmpOp::Gt, flag, b.constant(0.0));
+    const ValueId hi =
+        b.select(b.cmp(CmpOp::Gt, trip, b.constant(0.0)), i32(b, 2), i32(b, 0));
+    b.for_loop(i32(b, 1), hi, {}, [&](ValueId i, const std::vector<ValueId>&) {
+      const ValueId iv = b.cast(CastOp::ToF64, i);
+      b.if_else(
+          c,
+          [&] {
+            b.reject("zero_trip_live_reject");
+            return std::vector<ValueId>{};
+          },
+          [&] {
+            b.target_add(b.unary(UnaryOp::Exp, add(b, x, iv)));
+            return std::vector<ValueId>{};
+          });
+      return std::vector<ValueId>{};
+    });
+    b.target_add(x);
+  });
+  {
+    Prog after = zero_trip_throw;
+    PassOptions opt;
+    (void)pass_unswitch_loops(after.m, after.fn, opt);
+    assert_function_valid(after.m, FuncId{after.fn}, IrStage::High,
+                          "zero_trip_throw after unswitch");
+    // trip <= 0 => 0 trips: flag > 0 must NOT throw and must match parity!
+    check_parity("zero-trip throwing branch parity (0 trips + safe trips)",
+                 zero_trip_throw, after,
+                 {{0.5, 1.0, -1.0}, {0.5, -1.0, 1.0}, {0.5, -1.0, -1.0}}, 1e-12,
+                 true);
+    // trip > 0 and flag > 0 => must still throw domain_error with exact text.
+    bool threw_zt = false;
+    std::string zt_msg;
+    try {
+      Module jm = after.m;
+      const AdResult ad = build_reverse_ad(jm, after.fn);
+      lower_to_core(jm);
+      InterpRunner run(jm, ad, after.fn);
+      double pt[3] = {0.5, 1.0, 1.0};
+      double grad[3] = {0.0, 0.0, 0.0};
+      (void)run.gradient(pt, 1.0, grad);
+    } catch (const std::domain_error& e) {
+      threw_zt = true;
+      zt_msg = e.what();
+    }
+    expect_true(
+        "zero-trip throwing branch throws when trip > 0",
+        threw_zt && zt_msg.find("zero_trip_live_reject") != std::string::npos);
+  }
+
+  // 6b3. Two independently invariant flags with overlapping bodies inside a
+  //      single loop stay within charged unswitch_max_total_copies and match
+  //      across all 4 flag combinations.
+  const Prog two_flag_overlap = build([](Builder& b) {
+    const ValueId x = b.param(Type::scalar());
+    const ValueId f0 = b.param(Type::scalar());
+    const ValueId f1 = b.param(Type::scalar());
+    const ValueId c0 = b.cmp(CmpOp::Gt, f0, b.constant(0.0));
+    const ValueId c1 = b.cmp(CmpOp::Gt, f1, b.constant(0.0));
+    b.for_loop(
+        i32(b, 0), i32(b, 3), {}, [&](ValueId i, const std::vector<ValueId>&) {
+          const ValueId v = add(b, x, b.cast(CastOp::ToF64, i));
+          const ValueId a = b.if_else(
+              c0,
+              [&] { return std::vector<ValueId>{b.unary(UnaryOp::Exp, v)}; },
+              [&] {
+                return std::vector<ValueId>{b.unary(UnaryOp::Sin, v)};
+              })[0];
+          const ValueId d = b.if_else(
+              c1,
+              [&] {
+                return std::vector<ValueId>{
+                    add(b, a, b.unary(UnaryOp::Cos, v))};
+              },
+              [&] { return std::vector<ValueId>{mul(b, a, v)}; })[0];
+          b.target_add(d);
+          return std::vector<ValueId>{};
+        });
+  });
+  {
+    Prog after = two_flag_overlap;
+    PassOptions opt;
+    const int n = pass_unswitch_loops(after.m, after.fn, opt);
+    expect_true("two overlapping invariant flags unswitch", n >= 1);
+    expect_true("two overlapping flags respect unswitch cap (<= 8)",
+                count_kind(after, OpKind::For) <= 8);
+    check_parity("two overlapping flags parity (all 4 combos)",
+                 two_flag_overlap, after,
+                 {{0.25, 1.0, 1.0},
+                  {0.25, 1.0, -1.0},
+                  {0.25, -1.0, 1.0},
+                  {0.25, -1.0, -1.0}},
+                 1e-12, true);
+  }
+
+  // 6b4. Borrowed DynView mutated through a loop-carried DynBuf: unswitching
+  //      and dynamic loop fusion must preserve aliasing semantics & parity.
+  const Prog dyn_view_carry = build([](Builder& b) {
+    const ValueId x = b.param(Type::vec(4));
+    const ValueId flag = b.param(Type::scalar());
+    const ValueId c = b.cmp(CmpOp::Gt, flag, b.constant(0.0));
+    const ValueId buf0 = b.dyn_materialize(x);
+    const ValueId view0 = b.dyn_view(buf0, i32(b, 1), i32(b, 2), Elem::F64);
+    const ValueId out_buf = b.for_loop(
+        i32(b, 0), i32(b, 1), {buf0},
+        [&](ValueId i, const std::vector<ValueId>& acc) {
+          const ValueId cur = acc[0];
+          const ValueId read_v = b.dyn_load(view0, {i});
+          const ValueId next_v = b.if_else(
+              c,
+              [&] {
+                return std::vector<ValueId>{add(b, read_v, b.constant(2.0))};
+              },
+              [&] {
+                return std::vector<ValueId>{mul(b, read_v, b.constant(0.5))};
+              })[0];
+          const ValueId idx = b.binary(BinaryOp::IAdd, i, i32(b, 1));
+          return std::vector<ValueId>{b.dyn_store(cur, {idx}, next_v)};
+        })[0];
+    b.target_add(add(b, b.dyn_load(out_buf, {i32(b, 1)}),
+                     b.dyn_load(out_buf, {i32(b, 2)})));
+  });
+  {
+    Prog after = dyn_view_carry;
+    PassOptions opt;
+    (void)pass_unswitch_loops(after.m, after.fn, opt);
+    (void)pass_fuse_loops(after.m, after.fn, opt, kFuseElementwise);
+    assert_function_valid(after.m, FuncId{after.fn}, IrStage::High,
+                          "dyn_view_carry valid after unswitch+fuse");
+    check_parity("borrowed DynView mutated through carried value parity",
+                 dyn_view_carry, after,
+                 {{1.0, 2.0, 3.0, 4.0, 1.0}, {1.0, 2.0, 3.0, 4.0, -1.0}}, 1e-12,
+                 true);
   }
 
   // 6c. Mixed general + peel family cap: 2 sibling general splits + 2 sibling

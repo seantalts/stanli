@@ -3811,5 +3811,178 @@ int main(int argc, char** argv) {
   test_eigen_dgemm_into();
   test_matrix_exp_3x3_block_and_getrs();
 
+  // Wave 4A-5 edge cases:
+  // 1. scale_matrix_exp_multiply across dims 31/32/33/63/64/65, t=0, negative
+  //    t, and multiple RHS columns (forward + pullback).
+  {
+    using namespace stanli;
+    const Kernel& sexpm_k = *find_kernel(OP_SCALE_MATRIX_EXP_MULTIPLY);
+    ScratchArena arena;
+    EvalState es;
+    es.work = &arena;
+    for (int n : {31, 32, 33, 63, 64, 65}) {
+      for (double t_val : {0.0, -0.7, 0.45}) {
+        const int cols = (n == 32 || n == 64) ? 3 : 2;
+        Mat A = Mat::Zero(n, n);
+        for (int i = 0; i < n; ++i) {
+          A(i, i) = -0.15 - 0.003 * i;
+          if (i + 1 < n) A(i + 1, i) = 0.08 * std::sin(0.3 * (i + 1));
+          if (i > 0) A(i - 1, i) = 0.06 * std::cos(0.4 * i);
+        }
+        Mat B(n, cols), Y_adj(n, cols);
+        for (int c = 0; c < cols; ++c)
+          for (int i = 0; i < n; ++i) {
+            B(i, c) = std::sin(0.23 * (i + 1) + 0.7 * c);
+            Y_adj(i, c) = std::cos(0.19 * (i + 2) - 0.5 * c);
+          }
+        Mat out = Mat::Zero(n, cols);
+        double t_adj = 0.0;
+        Mat A_adj = Mat::Zero(n, n), B_adj = Mat::Zero(n, cols);
+        int dims[] = {n, n, n, cols};
+        KernelShape sh{};
+        sh.n_in = 3;
+        sh.in_len[0] = 1;
+        sh.in_len[1] = n * n;
+        sh.in_len[2] = n * cols;
+        sh.out_len = n * cols;
+        sh.idata = dims;
+        sh.n_idata = 4;
+        const int64_t sc_len = sexpm_k.scratch_size(sh);
+        expect_true("sexpm scratch cutoff at n=64",
+                    (n <= 64) ? (sc_len == 1 + n * n) : (sc_len == 0));
+        std::vector<double> sc(
+            static_cast<size_t>(std::max<int64_t>(1, sc_len)), 0.0);
+        KernelCtx ctx{};
+        ctx.n_in = 3;
+        ctx.idata = dims;
+        ctx.n_idata = 4;
+        ctx.eval_state = &es;
+        ctx.scratch = sc_len > 0 ? sc.data() : nullptr;
+        ctx.in[0] = {&t_val, 1};
+        ctx.in[1] = {A.data(), n * n};
+        ctx.in[2] = {B.data(), n * cols};
+        ctx.in_adj[0] = {&t_adj, 1};
+        ctx.in_adj[1] = {A_adj.data(), n * n};
+        ctx.in_adj[2] = {B_adj.data(), n * cols};
+        ctx.out = {out.data(), n * cols};
+        ctx.out_adj_vec = {Y_adj.data(), n * cols};
+        sexpm_k.forward(ctx);
+        sexpm_k.backward(ctx);
+
+        const Mat E_ref = stan::math::matrix_exp(t_val * A);
+        const Mat Y_ref = E_ref * B;
+        const Mat B_adj_ref = E_ref.transpose() * Y_adj;
+        const double y_scale = 1.0 + Y_ref.cwiseAbs().maxCoeff();
+        expect_true("sexpm boundary fwd n=" + std::to_string(n) +
+                        " t=" + std::to_string(t_val),
+                    (out - Y_ref).cwiseAbs().maxCoeff() <= 1e-11 * y_scale);
+        const double b_scale = 1.0 + B_adj_ref.cwiseAbs().maxCoeff();
+        expect_true(
+            "sexpm boundary B_adj n=" + std::to_string(n) +
+                " t=" + std::to_string(t_val),
+            (B_adj - B_adj_ref).cwiseAbs().maxCoeff() <= 1e-11 * b_scale);
+        // Central FD check on t_adj and spot-check on A_adj (including t=0!).
+        const double h = 1e-6;
+        const double fd_t = ((stan::math::matrix_exp((t_val + h) * A) * B -
+                              stan::math::matrix_exp((t_val - h) * A) * B)
+                                 .cwiseProduct(Y_adj)
+                                 .sum()) /
+                            (2.0 * h);
+        expect_true("sexpm boundary t_adj n=" + std::to_string(n) +
+                        " t=" + std::to_string(t_val),
+                    std::fabs(t_adj - fd_t) <= 1e-6 * (1.0 + std::fabs(fd_t)));
+        Mat Ap = A, Am = A;
+        Ap(0, 0) += h;
+        Am(0, 0) -= h;
+        const double fd_a00 = ((stan::math::matrix_exp(t_val * Ap) * B -
+                                stan::math::matrix_exp(t_val * Am) * B)
+                                   .cwiseProduct(Y_adj)
+                                   .sum()) /
+                              (2.0 * h);
+        expect_true("sexpm boundary A_adj(0,0) n=" + std::to_string(n) +
+                        " t=" + std::to_string(t_val),
+                    std::fabs(A_adj(0, 0) - fd_a00) <=
+                        1e-6 * (1.0 + std::fabs(fd_a00)));
+        if (t_val == 0.0) {
+          expect_true("sexpm t=0 gives zero A_adj",
+                      A_adj.cwiseAbs().maxCoeff() == 0.0);
+        }
+      }
+    }
+  }
+
+  // 2. log_det_spd: valid -> non-SPD (throws) -> valid reuse on the SAME
+  //    scratch buffer, plus zero output adjoint leaves input adjoint untouched.
+  {
+    using namespace stanli;
+    const Kernel* kspd = find_kernel(OP_LOG_DETERMINANT_SPD);
+    expect_true("log_det_spd recovery kernel present", kspd != nullptr);
+    if (kspd) {
+      const int n = 4;
+      const int id = n;
+      KernelShape sh{};
+      sh.n_in = 1;
+      sh.in_len[0] = n * n;
+      sh.out_len = 1;
+      sh.idata = &id;
+      sh.n_idata = 1;
+      std::vector<double> scratch(static_cast<size_t>(kspd->scratch_size(sh)),
+                                  0.0);
+      Mat spd1 = Mat::Identity(n, n) * 3.0;
+      spd1(0, 1) = spd1(1, 0) = 0.5;
+      Mat non_spd = Mat::Identity(n, n);
+      non_spd(2, 2) = -2.0;  // indefinite
+      Mat spd2 = Mat::Identity(n, n) * 5.0;
+      spd2(1, 2) = spd2(2, 1) = -0.7;
+
+      double out_v = 0.0;
+      Mat adj = Mat::Zero(n, n);
+      KernelCtx ctx{};
+      ctx.n_in = 1;
+      ctx.idata = &id;
+      ctx.n_idata = 1;
+      ctx.out = {&out_v, 1};
+      ctx.scratch = scratch.data();
+      ctx.in_adj[0] = {adj.data(), n * n};
+
+      // Step 1: valid forward + zero-adjoint backward leaves adj unchanged.
+      ctx.in[0] = {spd1.data(), n * n};
+      kspd->forward(ctx);
+      adj.setConstant(0.375);
+      ctx.out_adj = 0.0;
+      kspd->backward(ctx);
+      expect_true("log_det_spd zero out_adj leaves in_adj unchanged",
+                  (adj.array() == 0.375).all());
+
+      // Step 2: non-SPD throws domain_error.
+      ctx.in[0] = {non_spd.data(), n * n};
+      bool threw_non_spd = false;
+      try {
+        kspd->forward(ctx);
+      } catch (const std::domain_error&) {
+        threw_non_spd = true;
+      }
+      expect_true("log_det_spd rejects non-SPD matrix", threw_non_spd);
+
+      // Step 3: valid forward + backward on same scratch matches Stan Math.
+      ctx.in[0] = {spd2.data(), n * n};
+      out_v = 0.0;
+      adj.setZero();
+      ctx.out_adj = 1.5;
+      kspd->forward(ctx);
+      kspd->backward(ctx);
+      stan::math::nested_rev_autodiff nested;
+      Eigen::Matrix<Var, -1, -1> vm = spd2;
+      Var ref = 1.5 * stan::math::log_determinant_spd(vm);
+      ref.grad();
+      expect_true("log_det_spd post-throw reuse value",
+                  std::fabs(out_v - ref.val() / 1.5) <= 1e-12);
+      double max_d = 0.0;
+      for (int j = 0; j < n * n; ++j)
+        max_d = std::max(max_d, std::fabs(adj.data()[j] - vm.data()[j].adj()));
+      expect_true("log_det_spd post-throw reuse grad", max_d <= 1e-11);
+    }
+  }
+
   return finish("test_native_matrix_pullbacks");
 }

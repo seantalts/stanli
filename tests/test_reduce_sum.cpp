@@ -1338,5 +1338,144 @@ int main() {
     }
   }
 
+  // Wave 4A-5 edge case: heterogeneous packed >6-operand (8 operands)
+  // reduce_sum with concurrent worker rejections followed by clean recovery
+  // on the same reused runner (under 4 threads / TSan).
+  {
+    using namespace stanli::ir;
+    auto spec = std::make_shared<ReduceSumSpec>();
+    const int n_chunks = 6;
+    const int chunk_lens[n_chunks] = {2, 1, 3, 2, 1, 3};
+    const int chunk_offs[n_chunks] = {0, 2, 3, 6, 8, 9};
+    for (int ch = 0; ch < n_chunks; ++ch) {
+      const int clen = chunk_lens[ch];
+      Module cm;
+      Builder cb(cm);
+      const uint32_t cfn = cb.begin_function(FunctionRole::Callback);
+      // 8 distinct operands: 1 sliced vector + 7 shared scalars (> 6 operands!)
+      const ValueId cx = cb.param(Type::vec(clen), true, true);
+      std::vector<ValueId> ps;
+      for (int k = 0; k < 7; ++k)
+        ps.push_back(cb.param(Type::scalar(), true, true));
+      // Trigger concurrent worker rejection when p[6] > 50.0 on odd chunks.
+      if (ch % 2 == 1) {
+        cb.if_else(
+            cb.cmp(CmpOp::Gt, ps[6], cb.constant(50.0)),
+            [&]() {
+              cb.reject("rs_hetero_worker_boom");
+              return std::vector<ValueId>{};
+            },
+            [&]() { return std::vector<ValueId>{}; });
+      }
+      ValueId coeff = cb.constant(0.0);
+      for (int k = 0; k < 7; ++k)
+        coeff = cb.binary(
+            BinaryOp::Add, coeff,
+            cb.binary(BinaryOp::Mul, cb.constant(0.1 * (k + 1)), ps[k]));
+      ValueId acc = cb.constant(0.0);
+      for (int i = 0; i < clen; ++i) {
+        const ValueId xi = cb.extract(cx, {cb.constant_i32(i)});
+        const ValueId term =
+            cb.binary(BinaryOp::Add, cb.binary(BinaryOp::Mul, xi, xi),
+                      cb.binary(BinaryOp::Mul, coeff, xi));
+        acc = cb.binary(BinaryOp::Add, acc, term);
+      }
+      cb.set_results(std::vector<ValueId>{acc});
+      lower_to_core(cm);
+      auto prog = std::make_shared<StanLirProgram>();
+      prog->module = std::make_shared<Module>(std::move(cm));
+      prog->ad =
+          build_reverse_ad(*const_cast<Module*>(prog->module.get()), cfn);
+      prog->kind = ProgramKind::Callback;
+      prog->ins.push_back(LiveIn{"x", clen, true, true});
+      for (int k = 0; k < 7; ++k)
+        prog->ins.push_back(LiveIn{"p" + std::to_string(k), 1, true, true});
+      prog->outs = {LiveOut{"y", 1, false}};
+
+      ReduceSumSpec::Child child;
+      child.program = prog;
+      ReduceSumSpec::DynWindow dw;
+      dw.input = 0;
+      dw.dyn_slot = 0;
+      dw.offset = chunk_offs[ch];
+      dw.len = clen;
+      dw.active = true;
+      child.dyn_windows.push_back(dw);
+      for (int k = 0; k < 7; ++k) {
+        ReduceSumSpec::Window sw;
+        sw.input = 1;
+        sw.offset = k;
+        sw.at = clen + k;
+        sw.len = 1;
+        sw.active = true;
+        child.windows.push_back(sw);
+      }
+      spec->children.push_back(std::move(child));
+    }
+
+    Module pm;
+    Builder pb(pm);
+    const uint32_t pfn = pb.begin_function(FunctionRole::LogProb);
+    const ValueId px = pb.param(Type::vec(12), true, true);
+    const ValueId pshared = pb.param(Type::vec(7), true, true);
+    KernelSite rs;
+    const bool bound =
+        bind_kernel_site(stanli::OP_REDUCE_SUM, 0, {12, 7}, 1, {}, spec, &rs);
+    expect_true("hetero 8-op bind OP_REDUCE_SUM", bound);
+    if (bound) {
+      rs.adjoint_mask = 3u;
+      const uint32_t sid = pb.add_site(rs);
+      pb.target_add(pb.call_kernel(sid, {px, pshared}, {Type::scalar()})[0]);
+      const AdResult pad = build_reverse_ad(pm, pfn);
+      InterpRunner runner(pm, pad, pfn);
+      ReduceExecutionContext ctx(4);
+      runner.set_reduce_context(&ctx);
+
+      const double x_ok[19] = {0.5,  -0.4, 0.8, 1.1,  -0.7, 0.3, 0.9,
+                               -0.2, 0.6,  1.2, -0.5, 0.4,  0.1, -0.2,
+                               0.3,  -0.4, 0.5, -0.6, 0.7};
+      double x_bad[19];
+      std::memcpy(x_bad, x_ok, sizeof(x_ok));
+      x_bad[18] = 100.0;  // triggers concurrent rejections on chunks 1, 3, 5
+
+      double g_bad[19] = {};
+      bool threw = false;
+      std::string err_msg;
+      try {
+        (void)runner.gradient(x_bad, 1.0, g_bad);
+      } catch (const std::domain_error& e) {
+        threw = true;
+        err_msg = e.what();
+      }
+      expect_true(
+          "hetero 8-op concurrent worker rejection throws (" + err_msg + ")",
+          threw && err_msg.find("rs_hetero_worker_boom") != std::string::npos);
+
+      // Reused runner recovers cleanly with exact value and FD gradient.
+      double g_ok[19] = {};
+      const double lp_ok = runner.gradient(x_ok, 1.0, g_ok);
+      double coeff = 0.0;
+      for (int k = 0; k < 7; ++k) coeff += 0.1 * (k + 1) * x_ok[12 + k];
+      double want_lp = 0.0;
+      for (int i = 0; i < 12; ++i)
+        want_lp += x_ok[i] * x_ok[i] + coeff * x_ok[i];
+      expect_true("hetero 8-op recovery lp exact",
+                  std::fabs(lp_ok - want_lp) < 1e-11);
+      const double eps = 1e-6;
+      for (int i = 0; i < 19; ++i) {
+        double xp[19], xm[19];
+        std::memcpy(xp, x_ok, sizeof(x_ok));
+        std::memcpy(xm, x_ok, sizeof(x_ok));
+        xp[i] += eps;
+        xm[i] -= eps;
+        const double fd =
+            (runner.forward_double(xp) - runner.forward_double(xm)) /
+            (2.0 * eps);
+        expect_true("hetero 8-op recovery FD grad[" + std::to_string(i) + "]",
+                    std::fabs(g_ok[i] - fd) < 1e-7);
+      }
+    }
+  }
+
   return finish("test_reduce_sum");
 }

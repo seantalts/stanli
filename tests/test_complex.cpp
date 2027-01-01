@@ -14,11 +14,13 @@
 #include <stanli/stanlir_verify.hpp>
 #include <stanli/stanc_result.hpp>
 
+#include <atomic>
 #include <cmath>
 #include <complex>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace stanli {
@@ -2581,6 +2583,86 @@ void test_nested_indexed_decomp_target_and_int_prod() {
                   msg.find(".real") == std::string::npos);
 }
 
+void test_tls_fft_concurrent_prime_composite() {
+  // Concurrent multi-thread exercise of the thread_local Eigen::FFT cache
+  // alternating prime (7, 5x7) and composite (8, 4x6) 1D/2D transforms
+  // (exercises OP_COMPLEX_FFT fwd + bwd under TSan).
+  const std::string prime_src = R"(
+    parameters {
+      complex_vector[7] x;
+      complex_matrix[5, 7] M;
+    }
+    model {
+      complex_vector[7] rx = inv_fft(fft(x));
+      complex_matrix[5, 7] rM = inv_fft2(fft2(M));
+      target += -0.5 * (dot_self(get_real(rx)) + dot_self(get_imag(rx)))
+              - 0.25 * (sum(square(get_real(rM))) + sum(square(get_imag(rM))));
+    }
+  )";
+  const std::string comp_src = R"(
+    parameters {
+      complex_vector[8] x;
+      complex_matrix[4, 6] M;
+    }
+    model {
+      complex_vector[8] rx = inv_fft(fft(x));
+      complex_matrix[4, 6] rM = inv_fft2(fft2(M));
+      target += -0.5 * (dot_self(get_real(rx)) + dot_self(get_imag(rx)))
+              - 0.25 * (sum(square(get_real(rM))) + sum(square(get_imag(rM))));
+    }
+  )";
+  const CompiledModel cm_p = compile_stan_model("tls_fft_prime", prime_src);
+  const CompiledModel cm_c = compile_stan_model("tls_fft_comp", comp_src);
+  const size_t np = 2 * (7 + 5 * 7);
+  const size_t nc = 2 * (8 + 4 * 6);
+
+  std::atomic<int> bad{0};
+  std::vector<std::thread> threads;
+  threads.reserve(8);
+  for (int tid = 0; tid < 8; ++tid) {
+    threads.emplace_back([&, tid]() {
+      ir::StanLirRunner rp(cm_p.program.program, /*allow_native=*/false);
+      ir::StanLirRunner rc(cm_c.program.program, /*allow_native=*/false);
+      std::vector<double> qp(np), gp(np), qc(nc), gc(nc);
+      for (int iter = 0; iter < 12; ++iter) {
+        const double off = 0.05 * (tid + 1) + 0.02 * iter;
+        double want_lp_p = 0.0;
+        for (size_t i = 0; i < np; ++i) {
+          qp[i] = std::sin(0.31 * (double)(i + 1) + off);
+          const double w = (i < 14) ? 0.5 : 0.25;
+          want_lp_p -= w * qp[i] * qp[i];
+        }
+        const double lp_p = rp.gradient(nullptr, qp.data(), nullptr, gp.data());
+        if (!(std::fabs(lp_p - want_lp_p) <=
+              1e-10 * (1.0 + std::fabs(want_lp_p))))
+          bad.fetch_add(1);
+        for (size_t i = 0; i < np; ++i) {
+          const double w = (i < 14) ? 1.0 : 0.5;
+          if (!(std::fabs(gp[i] - (-w * qp[i])) <= 1e-9)) bad.fetch_add(1);
+        }
+
+        double want_lp_c = 0.0;
+        for (size_t i = 0; i < nc; ++i) {
+          qc[i] = std::cos(0.27 * (double)(i + 1) - off);
+          const double w = (i < 16) ? 0.5 : 0.25;
+          want_lp_c -= w * qc[i] * qc[i];
+        }
+        const double lp_c = rc.gradient(nullptr, qc.data(), nullptr, gc.data());
+        if (!(std::fabs(lp_c - want_lp_c) <=
+              1e-10 * (1.0 + std::fabs(want_lp_c))))
+          bad.fetch_add(1);
+        for (size_t i = 0; i < nc; ++i) {
+          const double w = (i < 16) ? 1.0 : 0.5;
+          if (!(std::fabs(gc[i] - (-w * qc[i])) <= 1e-9)) bad.fetch_add(1);
+        }
+      }
+    });
+  }
+  for (auto& th : threads) th.join();
+  expect_true("tls_fft_concurrent_prime_composite zero failures",
+              bad.load() == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -2606,5 +2688,6 @@ int main() {
   test_p1b_complex_linalg_dispatch();
   test_named_complex_operators_and_high_rank_to_complex();
   test_nested_indexed_decomp_target_and_int_prod();
+  test_tls_fft_concurrent_prime_composite();
   return finish("test_complex");
 }

@@ -11,7 +11,7 @@ using namespace stanli;
 using namespace stanli::ir;
 using namespace stanli_pass_tests;
 
-#ifdef STANLI_EMBED_STANC
+#if defined(STANLI_EMBED_STANC) || defined(STANLI_HAS_TEST_STANC)
 
 // The log density of a Stan model, compiled by the embedded stanc3 and the
 // full pipeline, at the unconstrained point q.
@@ -1914,6 +1914,62 @@ model {
     const std::vector<double> q = {0.7, -0.4};
     check_model_vm_jit_bitwise("mr_static_rag", cm_r.program.program, q,
                                /*require_native=*/true);
+    // Verify ragged static-S lowering emits the f_total > kMaxVecElems Reject
+    // BEFORE i32_add on a runtime-varying shard length (preventing
+    // signed-integer-overflow before the guard).
+    {
+      const std::string mr_rag_guard = R"(
+functions {
+  vector shard_rg(vector phi, vector theta, data array[] real xr,
+                  data array[] int xi) {
+    int k = xi[1] + (phi[1] > 1e9 ? 1500000000 : 0);
+    vector[k] out;
+    for (i in 1:k) out[i] = theta[1] * phi[1] + xr[1];
+    return out;
+  }
+}
+transformed data {
+  array[2, 1] real xr = {{0.1}, {0.2}};
+  array[2, 1] int xi = {{1}, {2}};
+}
+parameters { vector[1] phi; real a; }
+model {
+  array[2] vector[1] theta;
+  for (s in 1:2) theta[s] = [a + 0.5 * s]';
+  target += sum(square(map_rect(shard_rg, phi, theta, xr, xi)));
+}
+)";
+      const StancResult sr_rg = embedded_stanc_compile(
+          mr_rag_guard.c_str(), "mr_rag_guard.stan", nullptr, 0, 0);
+      expect_true("mr_rag_guard: stanc3 ok", sr_rg.mir.has_value());
+      CompiledModel cm_rg = compile_model(*sr_rg.mir, DataMap{}, 1);
+      const Module& rm = *cm_rg.program.program->module;
+      int reject_pos = -1, iadd_pos = -1;
+      const auto& ops =
+          rm.region(rm.functions[cm_rg.program.program->plain_fn].body).ops;
+      for (size_t idx = 0; idx < ops.size(); ++idx) {
+        const Op op = rm.op(ops[idx]);
+        if (op.kind == OpKind::If && reject_pos < 0) {
+          for (int r = 0; r < op.n_regions; ++r) {
+            for (OpId sub_oi : rm.region(op.region_id(r)).ops) {
+              const Op sub = rm.op(sub_oi);
+              if (sub.kind == OpKind::Reject && sub.aux < rm.messages.size() &&
+                  rm.messages[sub.aux].find("output size exceeds dynamic") !=
+                      std::string::npos) {
+                reject_pos = (int)idx;
+                break;
+              }
+            }
+          }
+        }
+        if (reject_pos >= 0 && op.kind == OpKind::Binary &&
+            (BinaryOp)op.sub == BinaryOp::IAdd && iadd_pos < 0) {
+          iadd_pos = (int)idx;
+        }
+      }
+      expect_true("mr_static_rag emits limit Reject before i32_add",
+                  reject_pos >= 0 && iadd_pos > reject_pos);
+    }
     Executor ex(std::move(cm_r.program));
     ex.params_data()[0] = q[0];
     ex.params_data()[1] = q[1];
@@ -1934,14 +1990,136 @@ model {
     expect_match("mr_static_rag g0", g[0], want_g0, 1e-10);
     expect_match("mr_static_rag g1", g[1], want_g1, 1e-10);
   }
+
+  // 5) map_rect edge cases:
+  //    (a) Large shard output (k=64, k=50) after 5 empty shards (k=0), jumping
+  //        past initial capacity 16 in one resize;
+  //    (b) Throw mid-growth (shard 10 rejects after growing 0->16->32) followed
+  //        by clean retry on the SAME reused runner (exact parity with fresh);
+  //    (c) row(M, i) on 0-col matrix and col(M, j) on 0-row matrix with unused
+  //        results still reject invalid indices.
+  {
+    const std::string mr_big_after_empty = R"(
+functions {
+  vector shard_big(vector phi, vector theta, data array[] real xr,
+                   data array[] int xi) {
+    int k = xi[1] + (phi[1] > -1e9 ? 0 : 0);
+    if (theta[1] > 50.0 && xi[2] == 10) reject("mr_mid_growth_boom");
+    vector[k] out;
+    for (i in 1:k) out[i] = (theta[1] + 0.01 * i) * phi[1] + xr[1];
+    return out;
+  }
+}
+data { int<lower=0> G; }
+transformed data {
+  array[G, 1] real xr;
+  array[G, 2] int xi;
+  for (g in 1:G) {
+    xr[g, 1] = 0.05 * g;
+    xi[g, 2] = g;
+    if (g <= 5) xi[g, 1] = 0;
+    else if (g == 6) xi[g, 1] = 64;
+    else if (g == 7) xi[g, 1] = 50;
+    else xi[g, 1] = 4;
+  }
+}
+parameters { vector[1] phi; real a; }
+model {
+  int m = G;
+  if (a < -100.0) m = G + 1;
+  array[m] vector[1] theta;
+  for (g in 1:m) theta[g] = [a + 0.1 * g]';
+  if (m == G) {
+    target += sum(square(map_rect(shard_big, phi, theta, xr, xi)));
+  }
+}
+)";
+    const StancResult sr_b = embedded_stanc_compile(
+        mr_big_after_empty.c_str(), "mr_big_after_empty.stan", nullptr, 0, 0);
+    expect_true("mr_big_after_empty: stanc3 ok", sr_b.mir.has_value());
+    CompiledModel cm_b =
+        compile_model(*sr_b.mir, DataMap::from_json(R"({"G": 12})"), 1);
+    const std::vector<double> q_ok = {0.6, -0.3};
+    check_model_vm_jit_bitwise("mr_big_after_empty", cm_b.program.program, q_ok,
+                               /*require_native=*/true);
+
+    // Mid-growth throw on reused runner -> clean retry matches fresh runner.
+    const auto& prog = *cm_b.program.program;
+    InterpRunner fresh(*prog.module, prog.ad, prog.plain_fn);
+    std::vector<double> gf(2, 0.0);
+    const double lpf = fresh.gradient(q_ok.data(), 1.0, gf.data());
+
+    InterpRunner reused(*prog.module, prog.ad, prog.plain_fn);
+    const std::vector<double> q_bad = {0.6, 100.0};
+    std::vector<double> gb(2, 0.0);
+    bool threw_boom = false;
+    std::string boom_msg;
+    try {
+      (void)reused.gradient(q_bad.data(), 1.0, gb.data());
+    } catch (const std::domain_error& e) {
+      threw_boom = true;
+      boom_msg = e.what();
+    }
+    expect_true(
+        "mr_big_after_empty mid-growth throw (" + boom_msg + ")",
+        threw_boom && boom_msg.find("mr_mid_growth_boom") != std::string::npos);
+    std::vector<double> gr(2, 0.0);
+    const double lpr = reused.gradient(q_ok.data(), 1.0, gr.data());
+    expect_true("mr_big_after_empty reused retry lp == fresh", lpr == lpf);
+    expect_true("mr_big_after_empty reused retry grad == fresh", gr == gf);
+  }
+
+  // 6) Dynamic row(M, i) with 0 cols / invalid i and col(M, j) with 0 rows /
+  //    invalid j (including unused results!) must still throw out_of_range.
+  {
+    const std::string empty_rc = R"(
+data { int<lower=0> r; int<lower=0> c; int idx; }
+parameters { real x; }
+model {
+  int rr = r + (x > 1e9 ? 1 : 0);
+  int cc = c + (x > 1e9 ? 1 : 0);
+  matrix[rr, cc] M = rep_matrix(x, rr, cc);
+  if (c == 0) {
+    row_vector[cc] unused_r = row(M, idx);
+  } else {
+    vector[rr] unused_c = col(M, idx);
+  }
+  target += -0.5 * x * x;
+}
+)";
+    const StancResult sr_rc = embedded_stanc_compile(
+        empty_rc.c_str(), "empty_row_col.stan", nullptr, 0, 0);
+    expect_true("empty_row_col: stanc3 ok", sr_rc.mir.has_value());
+    for (const std::string& dj :
+         {std::string(R"({"r": 3, "c": 0, "idx": 4})"),
+          std::string(R"({"r": 3, "c": 0, "idx": 0})"),
+          std::string(R"({"r": 0, "c": 3, "idx": 4})"),
+          std::string(R"({"r": 0, "c": 3, "idx": 0})"),
+          std::string(R"({"r": 0, "c": 0, "idx": 1})")}) {
+      CompiledModel cm_rc =
+          compile_model(*sr_rc.mir, DataMap::from_json(dj), 1);
+      bool threw = false;
+      try {
+        Executor ex(std::move(cm_rc.program));
+        ex.params_data()[0] = 0.5;
+        double g = 0.0;
+        (void)ex.gradient(&g);
+      } catch (const std::out_of_range&) {
+        threw = true;
+      } catch (const std::domain_error&) {
+        threw = true;
+      }
+      expect_true("empty_row_col unused invalid index throws " + dj, threw);
+    }
+  }
 }
 
-#endif  // STANLI_EMBED_STANC
+#endif  // STANLI_EMBED_STANC || STANLI_HAS_TEST_STANC
 
 }  // namespace
 
 int main() {
-#ifdef STANLI_EMBED_STANC
+#if defined(STANLI_EMBED_STANC) || defined(STANLI_HAS_TEST_STANC)
   return run_pass_cases(
       "test_stanlir_passes_stanc",
       {
@@ -1961,6 +2139,8 @@ int main() {
           {"hof_reducesum_and_maprect", test_hof_reducesum_and_maprect},
       });
 #else
+  expect_true("test_stanlir_passes_stanc requires embedded or portable stanc",
+              false);
   return finish("test_stanlir_passes_stanc");
 #endif
 }

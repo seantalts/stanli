@@ -26,10 +26,12 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <spawn.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+extern char** environ;
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
@@ -256,26 +258,62 @@ ProcessResult run_process_posix(const std::string& exe,
     throw std::runtime_error(std::string("pipe failed: ") +
                              std::strerror(error));
   }
-
-  const pid_t child = fork();
-  if (child == -1) {
-    const int error = errno;
-    close(descriptors[0]);
-    close(descriptors[1]);
-    close(error_descriptors[0]);
-    close(error_descriptors[1]);
-    throw std::runtime_error(std::string("fork failed: ") +
-                             std::strerror(error));
+  // Mark pipe fds close-on-exec so concurrent spawns never inherit them;
+  // posix_spawn_file_actions_adddup2 clears CLOEXEC on STDOUT/STDERR in the
+  // child while avoiding fork() (which is unsafe with JIT W^X pages / ASan /
+  // background threads on macOS).
+  for (int fd : {descriptors[0], descriptors[1], error_descriptors[0],
+                 error_descriptors[1]}) {
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
   }
-  if (child == 0) {
+
+  posix_spawn_file_actions_t actions;
+  if (const int err = posix_spawn_file_actions_init(&actions); err != 0) {
     close(descriptors[0]);
-    if (dup2(descriptors[1], STDOUT_FILENO) == -1) _exit(127);
     close(descriptors[1]);
     close(error_descriptors[0]);
-    if (dup2(error_descriptors[1], STDERR_FILENO) == -1) _exit(127);
     close(error_descriptors[1]);
-    execv(exe.c_str(), argv.data());
-    _exit(127);
+    throw std::runtime_error(
+        std::string("posix_spawn_file_actions_init failed: ") +
+        std::strerror(err));
+  }
+  auto add_action = [&](int rc) {
+    if (rc != 0) {
+      posix_spawn_file_actions_destroy(&actions);
+      close(descriptors[0]);
+      close(descriptors[1]);
+      close(error_descriptors[0]);
+      close(error_descriptors[1]);
+      throw std::runtime_error(
+          std::string("posix_spawn_file_actions failed: ") + std::strerror(rc));
+    }
+  };
+  add_action(posix_spawn_file_actions_adddup2(&actions, descriptors[1],
+                                              STDOUT_FILENO));
+  add_action(posix_spawn_file_actions_adddup2(&actions, error_descriptors[1],
+                                              STDERR_FILENO));
+  add_action(posix_spawn_file_actions_addclose(&actions, descriptors[0]));
+  add_action(posix_spawn_file_actions_addclose(&actions, descriptors[1]));
+  add_action(posix_spawn_file_actions_addclose(&actions, error_descriptors[0]));
+  add_action(posix_spawn_file_actions_addclose(&actions, error_descriptors[1]));
+
+  pid_t child = 0;
+  const int spawn_err =
+      posix_spawn(&child, exe.c_str(), &actions, nullptr, argv.data(), environ);
+  posix_spawn_file_actions_destroy(&actions);
+  if (spawn_err != 0) {
+    close(descriptors[0]);
+    close(descriptors[1]);
+    close(error_descriptors[0]);
+    close(error_descriptors[1]);
+    if (spawn_err == ENOENT || spawn_err == EACCES || spawn_err == ENOTDIR ||
+        spawn_err == ENOEXEC) {
+      ProcessResult failed;
+      failed.status = 127;
+      return failed;
+    }
+    throw std::runtime_error(std::string("posix_spawn failed: ") +
+                             std::strerror(spawn_err));
   }
 
   close(descriptors[1]);

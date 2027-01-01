@@ -773,8 +773,10 @@ function(stanli_test_stanc TGT)
   if(_tgt_type STREQUAL "OBJECT_LIBRARY")
     if(STANLI_EMBED_OBJECT)
       stanli_embed_stanc(${TGT})
+      target_compile_definitions(${TGT} PRIVATE STANLI_HAS_TEST_STANC)
     elseif(STANLI_PORTABLE_COMPILER)
       target_compile_definitions(${TGT} PRIVATE
+        STANLI_HAS_TEST_STANC
         STANLI_PORTABLE_COMPILER_PATH="${STANLI_PORTABLE_COMPILER}")
       set_property(GLOBAL PROPERTY "STANLI_SUITE_PORTABLE_${TGT}" TRUE)
     endif()
@@ -782,10 +784,12 @@ function(stanli_test_stanc TGT)
   endif()
   if(STANLI_EMBED_OBJECT)
     stanli_embed_stanc(${TGT})
+    target_compile_definitions(${TGT} PRIVATE STANLI_HAS_TEST_STANC)
   elseif(STANLI_PORTABLE_COMPILER)
     target_sources(${TGT} PRIVATE tests/stanc_portable_fallback.cpp)
     target_link_libraries(${TGT} PRIVATE stanli_stanc_process)
     target_compile_definitions(${TGT} PRIVATE
+      STANLI_HAS_TEST_STANC
       STANLI_PORTABLE_COMPILER_PATH="${STANLI_PORTABLE_COMPILER}")
   endif()
 endfunction()
@@ -2011,7 +2015,7 @@ set(STANLI_TESTS
   test_stanlir
   test_stanlir_passes_algebra test_stanlir_passes_inline
   test_stanlir_passes_dce test_stanlir_passes_sroa test_stanlir_passes_data
-  test_stanlir_passes_loops test_stanlir_passes_stanc
+  test_stanlir_passes_loops
   test_stanlir_dyn test_stanlir_dyn_fuzzer test_stanlir_dyn_jit test_dyn_threaded test_stanlir_udf_recursion
   test_stanlir_verify test_stanlir_lower test_stanlir_fuse_glm
   test_stanlir_small_matrix
@@ -2066,16 +2070,14 @@ foreach(_shard RANGE ${_stdlib_matrix_last})
                    --shard ${_shard}/${STANLI_STDLIB_MATRIX_SHARDS}
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endforeach()
-# The end-to-end cases of pass_sink_target_add_twosum compile Stan source.
-stanli_embed_stanc(test_stanlir_passes_stanc)
 # test_compiled_model compiles a Stan model with a sparse design matrix.
-stanli_embed_stanc(test_sparse_indicator_mv)
+stanli_test_stanc(test_sparse_indicator_mv)
 # runtime_range_dot_source compiles Stan source.
-stanli_embed_stanc(test_stanlir_lower)
+stanli_test_stanc(test_stanlir_lower)
 # The end-to-end cases compare whole models with Stan Math.
-stanli_embed_stanc(test_stanlir_small_matrix)
-# Issue #1056 E2E CJS multistate models compile Stan source when embedded.
-stanli_embed_stanc(test_parfor_loops)
+stanli_test_stanc(test_stanlir_small_matrix)
+# Issue #1056 E2E CJS multistate models compile Stan source when available.
+stanli_test_stanc(test_parfor_loops)
 # Pure StanLIR IR unit test: links stanli_ir without heavy Stan Math kernels,
 # SUNDIALS, MIR fixtures or the Stan Math test PCH. This is why
 # stanlir_stage.cpp and stanlir_builder.cpp, the two objects that it takes
@@ -2143,65 +2145,45 @@ if(STANLI_EMBED_OBJECT OR STANLI_PORTABLE_COMPILER)
   # Runtime solver controls, callback args, DAE times, map_rect int data,
   # nested/standalone/reduce_sum solvers, and @vjp callbacks.
   stanli_add_test(test_solver_runtime MODEL_TEST STANC VERIFY POISON)
-endif()
-if(STANLI_EMBED_OBJECT)
-  # Register an embedded-stanc C++ test on the interpreter and (when enabled)
-  # on the JIT; pass VERIFY to set STANLI_VERIFY_IR=1 for both runs.
-  function(stanli_add_engine_test name)
-    cmake_parse_arguments(_et "VERIFY" "" "" ${ARGN})
-    stanli_add_test(${name})
-    stanli_embed_stanc(${name})
-    set(_prefix "")
-    if(_et_VERIFY)
-      set(_prefix "STANLI_VERIFY_IR=1;")
-    endif()
-    set_tests_properties(${name} PROPERTIES ENVIRONMENT
-                         "${_prefix}STANLI_DISABLE_JIT=1")
-    if(STANLI_ENABLE_JIT)
-      stanli_test_bucket(${name} _et_bucket)
-      add_test(NAME ${name}_jit COMMAND stanli_tests_${_et_bucket} --suite ${name}
-               WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-      set_tests_properties(${name}_jit PROPERTIES ENVIRONMENT
-                           "${_prefix}STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
-    endif()
-  endfunction()
-  stanli_add_engine_test(test_custom_vjp VERIFY)
+  # End-to-end StanLIR pass tests that compile Stan source.
+  stanli_add_test(test_stanlir_passes_stanc)
+  stanli_test_stanc(test_stanlir_passes_stanc)
+  stanli_add_engine_test_portable(test_custom_vjp VERIFY)
   # End-to-end complex front-door desugaring tests compile Stan source (and
   # exercise both interpreter and JIT in one process).
   stanli_add_test(test_complex)
-  stanli_embed_stanc(test_complex)
-  stanli_add_engine_test(test_stateful_loops VERIFY)
+  stanli_test_stanc(test_complex)
+  stanli_add_engine_test_portable(test_stateful_loops VERIFY)
   # @grad functions: the same two engines, and each model on both engines
   # in one process (engines_match).
-  stanli_add_engine_test(test_grad_annotation VERIFY)
+  stanli_add_engine_test_portable(test_grad_annotation VERIFY)
   # @vectorize functions and densities: the same two engines.
-  stanli_add_engine_test(test_vectorize_annotation VERIFY)
+  stanli_add_engine_test_portable(test_vectorize_annotation VERIFY)
   # Lower-upper parameter bounds checked once at preparation, against the
   # same bounds checked on every gradient, on the interpreter and the JIT.
-  stanli_add_engine_test(test_constrain_constant_bounds VERIFY)
+  stanli_add_engine_test_portable(test_constrain_constant_bounds VERIFY)
   # runtime/stdlib's @vjp functions (std_normal_lcdf, log_inv_logit_diff)
   # against Stan Math and finite differences, on the interpreter and on
   # the JIT.
-  stanli_add_engine_test(test_stdlib_custom_vjp VERIFY)
+  stanli_add_engine_test_portable(test_stdlib_custom_vjp VERIFY)
   # runtime/stdlib GP covariance edge-case and parity tests on interp and JIT.
-  stanli_add_engine_test(test_stdlib_gp VERIFY)
+  stanli_add_engine_test_portable(test_stdlib_gp VERIFY)
   # runtime/stdlib gaussian_dlm_obs_lpdf and hmm_marginal parity tests on
   # interp and JIT.
-  stanli_add_engine_test(test_dlm_obs VERIFY)
-  stanli_add_engine_test(test_hmm_marginal VERIFY)
+  stanli_add_engine_test_portable(test_dlm_obs VERIFY)
+  stanli_add_engine_test_portable(test_hmm_marginal VERIFY)
   # pass_unique_rows: each collapsed likelihood and deduplicated product
   # against the same model compiled without it, and the interpreter's bits
   # on the JIT (the test picks the engine for each program itself).
   stanli_add_test(test_stanlir_unique_row)
-  stanli_embed_stanc(test_stanlir_unique_row)
+  stanli_test_stanc(test_stanlir_unique_row)
   set_tests_properties(test_stanlir_unique_row PROPERTIES ENVIRONMENT
                        "STANLI_VERIFY_IR=1")
   # Metamorphic Producer x Consumer x Context oracle for bounded runtime slices.
-  stanli_add_test(test_bounded_metamorphic MODEL_TEST VERIFY POISON FULL_ACCEPTANCE)
-  stanli_embed_stanc(test_bounded_metamorphic)
+  stanli_add_test(test_bounded_metamorphic MODEL_TEST STANC VERIFY POISON FULL_ACCEPTANCE)
   # First-class --ablate-pass bitmask parsing, pass gating, and gradient parity.
   stanli_add_test(test_ablate_pass)
-  stanli_embed_stanc(test_ablate_pass)
+  stanli_test_stanc(test_ablate_pass)
   set_tests_properties(test_ablate_pass PROPERTIES ENVIRONMENT
                        "STANLI_VERIFY_IR=1;STANLI_POISON_SCRATCH=1")
 endif()
@@ -3030,11 +3012,10 @@ set(STANLI_TSAN_THREADED_TESTS
   test_stanlir_lower test_init_interp test_odevariadic
   test_glm test_densities test_walnuts
   test_jit_unload
-  # Runs reduce_sum on 2 threads. It exists only with STANLI_EMBED_STANC,
-  # which the CI sanitizer jobs do not set, so only a local sanitizer build
-  # with the embedded stanc3 runs it.
   test_custom_vjp
-  test_dyn_threaded)
+  test_dyn_threaded
+  test_stanlir_udf_recursion test_stanlir_dyn_jit test_solver_runtime
+  test_complex test_callback_runner_lifetime)
 foreach(_stanli_tsan_test IN LISTS STANLI_TSAN_THREADED_TESTS)
   if(TEST ${_stanli_tsan_test})
     set_property(TEST ${_stanli_tsan_test} APPEND PROPERTY
@@ -3073,15 +3054,18 @@ set(STANLI_SAN_PR_TESTS
   test_stanli_jit test_row_kernel test_parfor_loops test_reduce_sum
   test_wa_parallel_0 test_wa_parallel_1 test_wa_parallel_2 test_wa_parallel_3
   test_callback_runner_lifetime
-  # These exist only with STANLI_EMBED_STANC (the _jit ones also need the
-  # JIT). The CI sanitizer jobs do not set it, so only a local sanitizer
-  # build with the embedded stanc3 runs them.
+  test_ode_adjoint_direct test_laplace test_block_math_ulp
+  test_native_matrix_pullbacks test_densities test_algebra test_pathfinder
+  # Suites that compile Stan source run via embedded stanc3 or the cached
+  # portable compiler (the _jit entries also require STANLI_ENABLE_JIT).
   test_complex
   test_custom_vjp test_custom_vjp_jit
   test_grad_annotation test_grad_annotation_jit
   test_vectorize_annotation test_vectorize_annotation_jit
   test_stdlib_custom_vjp test_stdlib_custom_vjp_jit
   test_stdlib_gp test_stdlib_gp_jit
+  test_hmm_marginal test_hmm_marginal_jit
+  test_stanlir_unique_row
   test_cf_matrix test_bounded_containers test_bounded_metamorphic
   test_solver_runtime
   test_novar_p3 test_quadrature test_quadrature_jit test_jit_unload
@@ -3117,17 +3101,10 @@ function(stanli_append_exe_target OUT_LIST NAME)
 endfunction()
 
 set(_stanli_tsan_targets)
-foreach(_stanli_target
-        test_capi test_capi_algorithms test_pool test_multichain
-        test_wa_parallel test_wa_parallel_abi test_bridgestan
-        test_stanlir_background_jit test_stanli_jit test_row_kernel
-        test_parfor_loops test_reduce_sum
-        test_stanlir_fuse_glm test_stanlir_lower test_init_interp
-        test_odevariadic test_glm test_densities test_walnuts
-        test_jit_unload test_custom_vjp
-        test_dyn_threaded)
+foreach(_stanli_target IN LISTS STANLI_TSAN_THREADED_TESTS)
   stanli_append_exe_target(_stanli_tsan_targets ${_stanli_target})
 endforeach()
+stanli_append_exe_target(_stanli_tsan_targets test_wa_parallel)
 add_custom_target(stanli_tsan_tests DEPENDS ${_stanli_tsan_targets})
 
 set(_stanli_debug_switch_targets)

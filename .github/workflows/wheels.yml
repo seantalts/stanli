@@ -2893,8 +2893,6 @@ jobs:
   # The threaded and concurrent C++ tests (CTest label tsan_threaded,
   # excluding no_tsan) under ThreadSanitizer. Selecting by CTest label rather
   # than a hand-maintained regex keeps new threaded tests covered automatically.
-  # (test_jit_unload requires STANLI_EMBED_STANC=ON and is run locally; this
-  # job uses the portable compiler without the embedded OCaml runtime.)
   tsan:
     name: threaded tests under ThreadSanitizer
     permissions:

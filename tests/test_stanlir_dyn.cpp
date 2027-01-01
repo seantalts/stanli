@@ -2643,6 +2643,97 @@ void suite_pass_ablation(EvidenceReporter& rep) {
     expect_valid(rep, m, IrStage::High,
                  "dyn IR intact after direct pass calls");
   }
+  // Wave 4A-5 edge cases: DynAlloc DCE must preserve negative-extent and
+  // size-product-overflow throws; empty-dimension row/col DynView bounds must
+  // reject invalid indices even when the resulting view is unused.
+  {
+    auto run_throwing_pipeline = [&](auto build_fn, const char* label,
+                                     bool expect_length_err,
+                                     const char* substr) {
+      Module m;
+      Builder b(m);
+      const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+      build_fn(b);
+      ModelPasses passes;
+      passes.enabled = true;
+      run_model_pipeline(m, fn, passes, /*forward_only=*/false,
+                         /*outline_parfor=*/false);
+      expect_valid(rep, m, IrStage::High, label);
+      const AdResult ad = prepare_ad(rep, m, fn);
+      InterpRunner r(m, ad, fn);
+      double p[1] = {1.0};
+      double g[1] = {0.0};
+      bool matched = false;
+      std::string msg;
+      try {
+        (void)r.gradient(p, 1.0, g);
+      } catch (const std::length_error& e) {
+        msg = e.what();
+        matched = expect_length_err && msg.find(substr) != std::string::npos;
+      } catch (const std::domain_error& e) {
+        msg = e.what();
+        matched = !expect_length_err && msg.find(substr) != std::string::npos;
+      } catch (const std::out_of_range& e) {
+        msg = e.what();
+        matched = !expect_length_err && msg.find(substr) != std::string::npos;
+      } catch (const std::exception& e) {
+        msg = e.what();
+      }
+      rep.record_check(matched, std::string(label) + " (" + msg + ")");
+    };
+
+    // Dead DynAlloc with negative extent must NOT be DCE'd.
+    run_throwing_pipeline(
+        [](Builder& b) {
+          const ValueId x = b.param(Type::scalar());
+          (void)b.dyn_alloc({b.constant_i32(-1)}, Elem::F64, DynInitKind::Zero);
+          b.target_add(x);
+        },
+        "dead DynAlloc(-1) preserves domain_error", false,
+        "negative dimension");
+
+    // Dead 2D DynAlloc whose extent product exceeds kMaxDynElems must NOT be
+    // DCE'd (1073741824 * 1073741824 = 2^60 > kMaxDynElems on 64-bit).
+    run_throwing_pipeline(
+        [](Builder& b) {
+          const ValueId x = b.param(Type::scalar());
+          const ValueId big = b.constant_i32(1073741824);
+          (void)b.dyn_alloc({big, big}, Elem::F64, DynInitKind::Zero);
+          b.target_add(x);
+        },
+        "dead DynAlloc(2^30, 2^30) preserves length_error", true,
+        "element count overflow");
+
+    // Unused row(M, i) on a 3x0 matrix with invalid i (i=4) and unused
+    // col(M, j) on a 0x3 matrix with invalid j (j=4) must still throw OOB.
+    run_throwing_pipeline(
+        [](Builder& b) {
+          const ValueId x = b.param(Type::scalar());
+          const ValueId m3x0 =
+              b.dyn_alloc({b.constant_i32(3), b.constant_i32(0)}, Elem::F64,
+                          DynInitKind::Zero);
+          // Out-of-bounds row view: offset 4 on length-0 flat buffer with len 0
+          // or invalid row index check.
+          (void)b.dyn_view(m3x0, b.constant_i32(4), b.constant_i32(0),
+                           Elem::F64);
+          b.target_add(x);
+        },
+        "unused 3x0 row DynView OOB preserves error", false,
+        "DynView range out of bounds");
+
+    run_throwing_pipeline(
+        [](Builder& b) {
+          const ValueId x = b.param(Type::scalar());
+          const ValueId m0x3 =
+              b.dyn_alloc({b.constant_i32(0), b.constant_i32(3)}, Elem::F64,
+                          DynInitKind::Zero);
+          (void)b.dyn_view(m0x3, b.constant_i32(-1), b.constant_i32(0),
+                           Elem::F64);
+          b.target_add(x);
+        },
+        "unused 0x3 col DynView negative offset preserves error", false,
+        "DynView range out of bounds");
+  }
   rep.end_case();
 }
 

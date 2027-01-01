@@ -2042,6 +2042,108 @@ model {
   }
 }
 
+void test_poisson_binomial_thresholds_and_dp() {
+  // Independent double-precision log-space Poisson-Binomial DP oracle:
+  // returns log P(S = y) for y in [0, n].
+  auto ref_pb_lpmf = [](int y, const std::vector<double>& p) -> double {
+    const int n = static_cast<int>(p.size());
+    const double ninf = -std::numeric_limits<double>::infinity();
+    std::vector<double> dp(static_cast<size_t>(n + 1), ninf);
+    dp[0] = 0.0;
+    auto lse2 = [](double a, double b) -> double {
+      if (std::isinf(a) && a < 0.0) return b;
+      if (std::isinf(b) && b < 0.0) return a;
+      const double m = std::max(a, b);
+      return m + std::log1p(std::exp(-std::fabs(a - b)));
+    };
+    for (int i = 0; i < n; ++i) {
+      const double lp1 = std::log(p[(size_t)i]);
+      const double lp0 = std::log1p(-p[(size_t)i]);
+      for (int j = i + 1; j >= 1; --j) {
+        dp[(size_t)j] = lse2(dp[(size_t)j] + lp0, dp[(size_t)(j - 1)] + lp1);
+      }
+      dp[0] += lp0;
+    }
+    return dp[(size_t)y];
+  };
+
+  // 1. -600 threshold crossing (n = 100):
+  //    eta = -5.0 => theta ~ 0.00669 => sum(log(theta)) ~ -500.7 > -600 (linear
+  //    DP) eta = -6.5 => theta ~ 0.00150 => sum(log(theta)) ~ -650.1 < -600
+  //    (log DP) Test y = 0, y = 1, and y = n (100) across both regimes + interp
+  //    == JIT.
+  {
+    const std::string src = R"(
+parameters { real eta; }
+model {
+  vector[100] theta = rep_vector(inv_logit(eta), 100);
+  target += poisson_binomial_lpmf(0 | theta);
+  target += poisson_binomial_lpmf(1 | theta);
+  target += poisson_binomial_lpmf(100 | theta);
+}
+)";
+    CompiledModel cm = compile_source("pb_thresh_600", src, "{}");
+    const auto& prog = *cm.program.program;
+    for (double eta : {-5.0, -6.5}) {
+      const double p = 1.0 / (1.0 + std::exp(-eta));
+      const std::vector<double> tv(100, p);
+      const double want_lp =
+          ref_pb_lpmf(0, tv) + ref_pb_lpmf(1, tv) + ref_pb_lpmf(100, tv);
+      const double h = 1e-6;
+      const double pp = 1.0 / (1.0 + std::exp(-(eta + h)));
+      const double pm = 1.0 / (1.0 + std::exp(-(eta - h)));
+      const std::vector<double> tvp(100, pp), tvm(100, pm);
+      const double want_grad =
+          ((ref_pb_lpmf(0, tvp) + ref_pb_lpmf(1, tvp) + ref_pb_lpmf(100, tvp)) -
+           (ref_pb_lpmf(0, tvm) + ref_pb_lpmf(1, tvm) +
+            ref_pb_lpmf(100, tvm))) /
+          (2.0 * h);
+      const Eval gi = eval_grad_interp(prog, eta);
+      const Eval gj = eval_grad_jit(prog, eta, "pb_thresh_600");
+      const std::string tag = "pb_thresh_600 eta=" + std::to_string(eta);
+      check_close_scalar(tag + " interp lp", gi.lp, want_lp, 1e-9);
+      check_close_scalar(tag + " interp grad", gi.grad[0], want_grad, 1e-5);
+      check_close_scalar(tag + " jit==interp lp", gj.lp, gi.lp, 1e-11);
+      check_close_scalar(tag + " jit==interp grad", gj.grad[0], gi.grad[0],
+                         1e-11);
+    }
+  }
+
+  // 2. Single tiny probability (p_1 = 1e-6 < 1e-3 triggers log-space DP) with
+  //    endpoints y = 0, y = n (4) and interior y = 2: value & grad vs DP!
+  {
+    const std::string src = R"(
+parameters { real s; }
+model {
+  vector[4] theta = [1e-6 * exp(s), 0.35 + 0.05 * s, 0.55 - 0.05 * s,
+                     0.8 + 0.04 * s]';
+  target += poisson_binomial_lpmf(0 | theta);
+  target += poisson_binomial_lpmf(2 | theta);
+  target += poisson_binomial_lpmf(4 | theta);
+}
+)";
+    CompiledModel cm = compile_source("pb_single_small", src, "{}");
+    const auto& prog = *cm.program.program;
+    const double s = 0.25;
+    auto eval_dp = [&](double sv) {
+      const std::vector<double> tv = {1e-6 * std::exp(sv), 0.35 + 0.05 * sv,
+                                      0.55 - 0.05 * sv, 0.8 + 0.04 * sv};
+      return ref_pb_lpmf(0, tv) + ref_pb_lpmf(2, tv) + ref_pb_lpmf(4, tv);
+    };
+    const double h = 1e-6;
+    const double want_lp = eval_dp(s);
+    const double want_grad = (eval_dp(s + h) - eval_dp(s - h)) / (2.0 * h);
+    const Eval gi = eval_grad_interp(prog, s);
+    const Eval gj = eval_grad_jit(prog, s, "pb_single_small");
+    check_close_scalar("pb_single_small interp lp", gi.lp, want_lp, 1e-10);
+    check_close_scalar("pb_single_small interp grad", gi.grad[0], want_grad,
+                       1e-6);
+    check_close_scalar("pb_single_small jit==interp lp", gj.lp, gi.lp, 1e-12);
+    check_close_scalar("pb_single_small jit==interp grad", gj.grad[0],
+                       gi.grad[0], 1e-12);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2086,5 +2188,6 @@ int main() {
   test_instrumented_reject_discards_pending();
   test_runtime_int_density_in_adaptive_while();
   test_u1_runtime_int_and_data_fixes();
+  test_poisson_binomial_thresholds_and_dp();
   return finish("test_stateful_loops");
 }

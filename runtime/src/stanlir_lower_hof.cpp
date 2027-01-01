@@ -602,6 +602,9 @@ Val Lowerer::map_rect(const Expr& e) {
     offs.reserve(outs.size());
     ValueId total = c0();
     ValueId f_total = b_.constant(0.0);
+    constexpr int64_t kMaxVecElems =
+        std::min<int64_t>(std::numeric_limits<int32_t>::max(), kMaxDynElems);
+    const ValueId f_max = b_.constant(static_cast<double>(kMaxVecElems));
     for (const Val& out : outs) {
       if (!out.is_dyn() && out.static_len() == 0) continue;
       const Val sv = to_dyn(to_real(out), 1, Elem::F64);
@@ -609,17 +612,13 @@ Val Lowerer::map_rect(const Expr& e) {
       offs.push_back(total);
       lens.push_back(len_v);
       svs.push_back(sv);
-      total = i32_add(b_, total, len_v);
       f_total =
           b_.binary(BinaryOp::Add, f_total, b_.cast(CastOp::ToF64, len_v));
+      reject_if_args(b_, b_.cmp(CmpOp::Gt, f_total, f_max),
+                     MessageError::Domain,
+                     {"map_rect: output size exceeds dynamic vector limit"});
+      total = i32_add(b_, total, len_v);
     }
-    constexpr int64_t kMaxVecElems =
-        std::min<int64_t>(std::numeric_limits<int32_t>::max(), kMaxDynElems);
-    reject_if_args(b_,
-                   b_.cmp(CmpOp::Gt, f_total,
-                          b_.constant(static_cast<double>(kMaxVecElems))),
-                   MessageError::Domain,
-                   {"map_rect: output size exceeds dynamic vector limit"});
     ValueId acc =
         b_.dyn_alloc({total}, Elem::F64, DynInitKind::Zero, ValueId{}, false);
     for (size_t j = 0; j < svs.size(); ++j) {

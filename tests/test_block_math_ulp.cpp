@@ -2541,7 +2541,9 @@ void check_tanh_slope_saturation_tails() {
 
 void check_block_lbeta_regimes() {
   int bad = 0;
-  for (int n : {16, 24, 32, 35, 40, 64}) {
+  // Cover 7/8/9 packing boundary, small/medium lengths, scattered big/small
+  // positions, and overlapping input/output buffers.
+  for (int n : {1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 24, 32, 35, 40, 64}) {
     std::vector<double> a(n), b(n), out(n);
     auto verify = [&](const char* tag) {
       block_lbeta(a.data(), b.data(), out.data(), n);
@@ -2557,6 +2559,29 @@ void check_block_lbeta_regimes() {
           bad += (ulps(out[i], want) > 2);
         }
       }
+      // Verify overlapping in-place (out==a, out==b) and shifted overlaps
+      // agree bitwise with out-of-place block_lbeta.
+      std::vector<double> ipa = a;
+      block_lbeta(ipa.data(), b.data(), ipa.data(), n);
+      std::vector<double> ipb = b;
+      block_lbeta(a.data(), ipb.data(), ipb.data(), n);
+      for (int i = 0; i < n; ++i) {
+        bad += !same_bits(ipa[i], out[i]) && !both_nan(ipa[i], out[i]);
+        bad += !same_bits(ipb[i], out[i]) && !both_nan(ipb[i], out[i]);
+      }
+      if (n >= 7) {
+        std::vector<double> buf(static_cast<size_t>(n + 6), 0.0);
+        std::copy(a.begin(), a.end(), buf.begin());
+        block_lbeta(buf.data(), b.data(), buf.data() + 3, n);
+        for (int i = 0; i < n; ++i)
+          bad += !same_bits(buf[static_cast<size_t>(3 + i)], out[i]) &&
+                 !both_nan(buf[static_cast<size_t>(3 + i)], out[i]);
+        std::copy(a.begin(), a.end(), buf.begin() + 3);
+        block_lbeta(buf.data() + 3, b.data(), buf.data(), n);
+        for (int i = 0; i < n; ++i)
+          bad += !same_bits(buf[static_cast<size_t>(i)], out[i]) &&
+                 !both_nan(buf[static_cast<size_t>(i)], out[i]);
+      }
       (void)tag;
     };
     for (int i = 0; i < n; ++i) {
@@ -2566,16 +2591,25 @@ void check_block_lbeta_regimes() {
     verify("all_small");
     a[n - 1] = 25.0;
     b[n - 1] = 30.0;
-    verify("mix_1big");
+    verify("mix_1big_last");
+    // Scattered big entries (first, middle, packing boundary 7/8).
+    for (int i = 0; i < n; ++i) {
+      const bool big = (i == 0 || i == 3 || i == 7 || i == 8 || i == n - 1);
+      a[i] = big ? (15.0 + 0.7 * i) : (1.3 + 0.1 * (i % 5));
+      b[i] = big ? (22.0 + 0.4 * i) : (2.1 + 0.15 * (i % 5));
+    }
+    verify("mix_scattered");
     for (int i = 0; i < n; ++i) {
       a[i] = (i % 2 == 0) ? 2.5 : 18.0;
       b[i] = (i % 2 == 0) ? 3.0 : 25.0;
     }
     verify("mix_half");
-    a[0] = -1.0;
-    a[1] = 1e308;
-    b[1] = 1e308;
-    verify("mix_neg_ovf");
+    if (n >= 2) {
+      a[0] = -1.0;
+      a[1] = 1e308;
+      b[1] = 1e308;
+      verify("mix_neg_ovf");
+    }
     for (int i = 0; i < n; ++i) {
       a[i] = 12.0 + 0.5 * i;
       b[i] = 15.0 + 0.3 * i;
