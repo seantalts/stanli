@@ -962,7 +962,8 @@ struct Verifier {
         const Type& t3 = m.type(m.in(op, 3));
         if (t0.rank < 1 || !dyn_or_static_shape_compat(t0, t1) ||
             !t2.is_dyn() || t2.rank < 1 || t2.rank > t0.rank ||
-            t2.elem != t0.elem || t3.rank != 0 || t3.elem != Elem::I32)
+            t2.elem != t0.elem || t3.rank != 0 ||
+            (t3.elem != Elem::I32 && t3.elem != Elem::F64))
           return fail("AdjAccum::DynViewPull operand type/rank/shape mismatch",
                       fn_id, r, oi);
         break;
@@ -1782,9 +1783,13 @@ struct Verifier {
                         r, oi);
           for (int k = 1; k < op.n_in; ++k) {
             const Type& it = m.type(m.in(op, k));
-            if (it.rank != 0 || it.elem != Elem::I32)
-              return fail("DynView offset/extent must be I32 scalar", fn_id, r,
-                          oi);
+            const bool ok_elem =
+                k == 1 ? (it.elem == Elem::I32 || it.elem == Elem::F64)
+                       : (it.elem == Elem::I32);
+            if (it.rank != 0 || !ok_elem)
+              return fail(k == 1 ? "DynView offset must be I32 or F64 scalar"
+                                 : "DynView extent/dim must be I32 scalar",
+                          fn_id, r, oi);
           }
           const Type& bt = m.type(m.in(op, 0));
           const Type& ot = m.type(m.out(op, 0));

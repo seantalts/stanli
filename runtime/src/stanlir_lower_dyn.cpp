@@ -9,6 +9,16 @@ namespace {
 // First-class kDyn container lowering (Option 2 Phase 3)
 // ============================================================================
 
+// Compute column-major flat element offset ci * rows (+ ri) in F64 so valid
+// 64-bit matrices whose flat extent exceeds INT32_MAX never wrap modulo 2^32.
+ValueId dyn_mat_col_off(Builder& b, ValueId ci, ValueId rows,
+                        ValueId ri = ValueId{}) {
+  ValueId off = b.binary(BinaryOp::Mul, b.cast(CastOp::ToF64, ci),
+                         b.cast(CastOp::ToF64, rows));
+  if (ri.valid()) off = b.binary(BinaryOp::Add, off, b.cast(CastOp::ToF64, ri));
+  return off;
+}
+
 ValueId Lowerer::dyn_dim(const Val& v, uint32_t axis) {
   if (!v.is_dyn()) return axis == 0 ? runtime_rows(v) : runtime_cols(v);
   return b_.dyn_dim(v.v, axis);
@@ -1193,7 +1203,7 @@ optional<Val> Lowerer::try_dyn_indexed(const Val& base, const vector<Expr>& idx,
           i32_sub1(b_, check_idx_1_to(b_, materialize(cv), cc,
                                       "matrix[...,uni] column indexing"));
       if (idx[0].kind == Expr::IndexAll) {
-        const ValueId lo0 = b_.binary(BinaryOp::IMul, ci, rr);
+        const ValueId lo0 = dyn_mat_col_off(b_, ci, rr);
         return make_dyn_val(b_.dyn_view(db.v, lo0, rr, Elem::F64),
                             ViewKind::Vector, ViewKind::Flat, 1, false);
       }
@@ -1212,8 +1222,7 @@ optional<Val> Lowerer::try_dyn_indexed(const Val& base, const vector<Expr>& idx,
         const ValueId nr = i32_range_len(b_, lo_c, hi_c);
         const ValueId r_lo0 =
             b_.select(b_.cmp(CmpOp::Gt, nr, c0()), i32_sub1(b_, lo_c), c0());
-        const ValueId lo0 =
-            i32_add(b_, b_.binary(BinaryOp::IMul, ci, rr), r_lo0);
+        const ValueId lo0 = dyn_mat_col_off(b_, ci, rr, r_lo0);
         return make_dyn_val(b_.dyn_view(db.v, lo0, nr, Elem::F64),
                             ViewKind::Vector, ViewKind::Flat, 1, false);
       }
@@ -2325,7 +2334,7 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e, CallArgScope& arg_scope) {
                    MessageError::OutOfRange, {"block: j+ncols-1 out of range"});
     // Single-column block on a column-major matrix is contiguous in storage.
     if (args[4].known && static_cast<int64_t>(args[4].kv[0]) == 1) {
-      const ValueId lo0 = i32_add(b_, b_.binary(BinaryOp::IMul, ci, r), ri);
+      const ValueId lo0 = dyn_mat_col_off(b_, ci, r, ri);
       return make_dyn_val(
           b_.dyn_view_nd(M.v, lo0, nr, {nr, c1()},
                          is_int ? Elem::I32 : Elem::F64, /*matrix_leaf=*/true),
@@ -2370,7 +2379,7 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e, CallArgScope& arg_scope) {
         MessageError::OutOfRange,
         {string(is_row ? "sub_row" : "sub_col") + ": length out of range"});
     if (!is_row) {
-      const ValueId lo0 = i32_add(b_, b_.binary(BinaryOp::IMul, ci, r), ri);
+      const ValueId lo0 = dyn_mat_col_off(b_, ci, r, ri);
       return make_dyn_val(
           b_.dyn_view(M.v, lo0, len, is_int ? Elem::I32 : Elem::F64),
           ViewKind::Vector, ViewKind::Flat, 1, is_int);
@@ -3187,7 +3196,7 @@ optional<Val> Lowerer::try_dyn_rep_append(const Expr& e,
     if (!is_int_scalar(jv)) refuse("col: column index must be an integer");
     const ValueId j_chk =
         check_idx_1_to(b_, materialize(jv), c, "col: column index");
-    const ValueId lo0 = b_.binary(BinaryOp::IMul, i32_sub1(b_, j_chk), r);
+    const ValueId lo0 = dyn_mat_col_off(b_, i32_sub1(b_, j_chk), r);
     return make_dyn_val(
         b_.dyn_view(a.v, lo0, r, a.is_int ? Elem::I32 : Elem::F64),
         ViewKind::Vector, ViewKind::Flat, 1, a.is_int);
@@ -3222,6 +3231,14 @@ optional<Val> Lowerer::try_dyn_rep_append(const Expr& e,
     }
     if (a.dyn_rank() == 2 && a.kind == ViewKind::Matrix) {
       const ValueId rr = b_.dyn_dim(a.v, 0), cc = b_.dyn_dim(a.v, 1);
+      const ValueId f_tot = b_.binary(BinaryOp::Mul, b_.cast(CastOp::ToF64, rr),
+                                      b_.cast(CastOp::ToF64, cc));
+      reject_if_args(
+          b_,
+          b_.cmp(CmpOp::Gt, f_tot,
+                 b_.constant(
+                     static_cast<double>(std::numeric_limits<int32_t>::max()))),
+          MessageError::Domain, {e.name + ": matrix size exceeds int32 range"});
       const ValueId tot = b_.binary(BinaryOp::IMul, rr, cc);
       if (a.is_int == integer) {
         return make_dyn_val(

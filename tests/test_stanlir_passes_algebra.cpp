@@ -5418,6 +5418,161 @@ void test_memo_distinct_loop_ops() {
   }
 }
 
+void test_fold_dyn_views_chained_and_effects() {
+  // 1) Chained 3-view folding: a = DynView(base, 1, 2); b = DynView(a, 0, 2);
+  //    c = DynView(b, 0, 2) must collapse cleanly to a single DynView(base, 1,
+  //    2) with zero dangling SSA defs, valid IR, and exact value/grad parity.
+  {
+    Prog base = build([&](Builder& b) {
+      const ValueId th = b.param(Type::vec(4));
+      const ValueId a = b.dyn_view(th, i32(b, 1), i32(b, 2), Elem::F64);
+      const ValueId bv = b.dyn_view(a, i32(b, 0), i32(b, 2), Elem::F64);
+      const ValueId c = b.dyn_view(bv, i32(b, 0), i32(b, 2), Elem::F64);
+      const ValueId s0 = b.dyn_load(c, {i32(b, 0)});
+      const ValueId s1 = b.dyn_load(c, {i32(b, 1)});
+      b.target_add(add(b, s0, mul(b, b.constant(3.0), s1)));
+    });
+    Prog opt = base;
+    PassOptions po;
+    pass_const_fold_and_licm(opt.m, opt.fn, po);
+    assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High,
+                          "chained 3-view fold valid");
+    expect_count("chained 3-view collapses to 1 DynView",
+                 count(opt, OpKind::DynView), 1);
+    check_parity("chained 3-view parity", base, opt,
+                 {{1.0, 2.0, 3.0, 4.0}, {-0.5, 1.25, -2.5, 0.75}});
+  }
+
+  // 2) Untaken If branch: OOB inner DynView must NOT be dropped when its sole
+  //    use is inside an untaken branch.
+  {
+    Prog base = build([&](Builder& b) {
+      const ValueId th = b.param(Type::vec(4));
+      const ValueId x0 = b.extract(th, {i32(b, 0)});
+      const ValueId a = b.dyn_view(th, i32(b, 10), i32(b, 1), Elem::F64);
+      b.if_else(
+          b.cmp(CmpOp::Gt, x0, b.constant(100.0)),
+          [&]() {
+            const ValueId bv = b.dyn_view(a, i32(b, 0), i32(b, 1), Elem::F64);
+            b.target_add(b.dyn_load(bv, {i32(b, 0)}));
+            return std::vector<ValueId>{};
+          },
+          [&]() {
+            b.target_add(x0);
+            return std::vector<ValueId>{};
+          });
+    });
+    Prog opt = base;
+    PassOptions po;
+    pass_const_fold_and_licm(opt.m, opt.fn, po);
+    assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High,
+                          "untaken-if inner DynView valid");
+    expect_count("untaken-if preserves outer DynView",
+                 count(opt, OpKind::DynView), 2);
+    auto co = compile(opt);
+    const Outcome oo = evaluate(*co, {1.0, 2.0, 3.0, 4.0});
+    expect_true("untaken-if still throws OOB from outer DynView", oo.threw);
+  }
+
+  // 3) Zero-trip For loop: OOB inner DynView must NOT be dropped when its sole
+  //    use is inside a zero-trip loop.
+  {
+    Prog base = build([&](Builder& b) {
+      const ValueId th = b.param(Type::vec(4));
+      const ValueId x0 = b.extract(th, {i32(b, 0)});
+      const ValueId a = b.dyn_view(th, i32(b, 10), i32(b, 1), Elem::F64);
+      const ValueId hi = b.select(b.cmp(CmpOp::Gt, x0, b.constant(100.0)),
+                                  i32(b, 1), i32(b, 0));
+      b.for_loop(i32(b, 1), hi, {}, [&](ValueId, const std::vector<ValueId>&) {
+        const ValueId bv = b.dyn_view(a, i32(b, 0), i32(b, 1), Elem::F64);
+        b.target_add(b.dyn_load(bv, {i32(b, 0)}));
+        return std::vector<ValueId>{};
+      });
+      b.target_add(x0);
+    });
+    Prog opt = base;
+    PassOptions po;
+    pass_const_fold_and_licm(opt.m, opt.fn, po);
+    assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High,
+                          "zero-trip-for inner DynView valid");
+    expect_count("zero-trip-for preserves outer DynView",
+                 count(opt, OpKind::DynView), 2);
+    auto co = compile(opt);
+    const Outcome oo = evaluate(*co, {1.0, 2.0, 3.0, 4.0});
+    expect_true("zero-trip-for still throws OOB from outer DynView", oo.threw);
+  }
+
+  // 4) Intervening throwing/effectful op: OOB inner DynView before Reject must
+  //    NOT be moved past the Reject (effect ordering preserved).
+  {
+    Prog base = build([&](Builder& b) {
+      const ValueId th = b.param(Type::vec(4));
+      const ValueId a = b.dyn_view(th, i32(b, 10), i32(b, 1), Elem::F64);
+      b.reject("sentinel_after_a");
+      const ValueId bv = b.dyn_view(a, i32(b, 0), i32(b, 1), Elem::F64);
+      b.target_add(b.dyn_load(bv, {i32(b, 0)}));
+    });
+    Prog opt = base;
+    PassOptions po;
+    pass_const_fold_and_licm(opt.m, opt.fn, po);
+    assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High,
+                          "intervening-reject inner DynView valid");
+    expect_count("intervening-reject preserves inner DynView",
+                 count(opt, OpKind::DynView), 2);
+    auto co = compile(opt);
+    const Outcome oo = evaluate(*co, {1.0, 2.0, 3.0, 4.0});
+    expect_true("intervening-reject throws DynView OOB before sentinel",
+                oo.threw && oo.error.find("DynView range out of bounds") !=
+                                std::string::npos);
+  }
+
+  // 5) Wide F64 flat offset on DynView: valid offset works with exact gradient,
+  //    and 2^32 (4294967296.0) throws OOB instead of wrapping modulo 2^32 to 0.
+  {
+    Prog ok_p = build([&](Builder& b) {
+      const ValueId th = b.param(Type::vec(4));
+      const ValueId off =
+          b.binary(BinaryOp::Mul, b.cast(CastOp::ToF64, i32(b, 1)),
+                   b.cast(CastOp::ToF64, i32(b, 2)));
+      const ValueId v = b.dyn_view(th, off, i32(b, 2), Elem::F64);
+      b.target_add(add(b, b.dyn_load(v, {i32(b, 0)}),
+                       mul(b, b.constant(5.0), b.dyn_load(v, {i32(b, 1)}))));
+    });
+    assert_function_valid(ok_p.m, FuncId{ok_p.fn}, IrStage::High,
+                          "wide f64 DynView offset valid");
+    for (bool native : {false, true}) {
+      auto c = compile(ok_p, native);
+      const Outcome o = evaluate(*c, {1.0, 2.0, 3.0, 4.0});
+      expect_true(
+          native ? "wide f64 DynView jit ok" : "wide f64 DynView interp ok",
+          !o.threw);
+      expect_match("wide f64 DynView lp", o.lp, 3.0 + 5.0 * 4.0, 1e-12);
+      expect_match("wide f64 DynView g[0]", o.grad.at(0), 0.0, 1e-12);
+      expect_match("wide f64 DynView g[2]", o.grad.at(2), 1.0, 1e-12);
+      expect_match("wide f64 DynView g[3]", o.grad.at(3), 5.0, 1e-12);
+    }
+
+    Prog wrap_p = build([&](Builder& b) {
+      const ValueId th = b.param(Type::vec(4));
+      const ValueId off =
+          b.binary(BinaryOp::Mul, b.cast(CastOp::ToF64, i32(b, 65536)),
+                   b.cast(CastOp::ToF64, i32(b, 65536)));
+      const ValueId v = b.dyn_view(th, off, i32(b, 1), Elem::F64);
+      b.target_add(b.dyn_load(v, {i32(b, 0)}));
+    });
+    assert_function_valid(wrap_p.m, FuncId{wrap_p.fn}, IrStage::High,
+                          "wide f64 2^32 DynView offset valid");
+    for (bool native : {false, true}) {
+      auto c = compile(wrap_p, native);
+      const Outcome o = evaluate(*c, {1.0, 2.0, 3.0, 4.0});
+      expect_true(native ? "wide f64 2^32 jit throws OOB (no wrap)"
+                         : "wide f64 2^32 interp throws OOB (no wrap)",
+                  o.threw && o.error.find("DynView range out of bounds") !=
+                                 std::string::npos);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -5465,5 +5620,7 @@ int main() {
           {"scalarize_uniform_vectors", test_scalarize_uniform_vectors},
           {"scalarize_extracted_ops", test_scalarize_extracted_ops},
           {"memo_distinct_loop_ops", test_memo_distinct_loop_ops},
+          {"fold_dyn_views_chained_and_effects",
+           test_fold_dyn_views_chained_and_effects},
       });
 }

@@ -1211,6 +1211,10 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
   }
   if (op.kind == OpKind::Cast && (CastOp)op.sub == CastOp::ToF64 &&
       op.n_in == 1) {
+    if (m.type(m.in(op, 0)).elem == Elem::I32 &&
+        in_range(static_cast<double>(INT32_MIN),
+                 static_cast<double>(INT32_MAX)))
+      return true;
     return rec(m.in(op, 0), is_lower, bound, strict);
   }
   if (ps_is_passthrough_op(m, I, op, true)) {

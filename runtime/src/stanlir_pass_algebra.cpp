@@ -2235,6 +2235,26 @@ int fold_dyn_dims_and_views(Module& m, uint32_t fn_idx, AnalysisCache& C) {
   Remap rm;
   vector<uint8_t> drop(m.num_ops(), 0);
   vector<std::pair<OpId, OpId>> repl;
+  vector<int> remaining_uses(nv, 0);
+  for (size_t v = 0; v < nv; ++v)
+    remaining_uses[v] = static_cast<int>(I.users[v].size());
+  for (ValueId r : m.functions[fn_idx].results)
+    if (r.v < nv) ++remaining_uses[r.v];
+  struct ViewRoot {
+    ValueId base{};
+    ValueId lo{};
+    ValueId len{};
+    uint8_t may_throw = 0;
+  };
+  vector<ViewRoot> view_root(nv);
+  struct DropCand {
+    OpId inner_op{};
+    OpId outer_op{};
+    ValueId inner_val{};
+    bool dims_subsumed = false;
+  };
+  vector<DropCand> drop_cands;
+  vector<OpId> subsumer(m.num_ops());
   int n = 0;
   for (OpId oi : I.ops) {
     const Op op = m.op(oi);
@@ -2245,6 +2265,7 @@ int fold_dyn_dims_and_views(Module& m, uint32_t fn_idx, AnalysisCache& C) {
         if (op.aux < m.type(base).rank) {
           const double d = static_cast<double>(m.type(base).dims[op.aux]);
           put_at(repl, oi.v, std::make_pair(const_op_for(m, y, &d), OpId{}));
+          --remaining_uses[base.v];
           ++n;
         }
         continue;
@@ -2267,6 +2288,7 @@ int fold_dyn_dims_and_views(Module& m, uint32_t fn_idx, AnalysisCache& C) {
         if (!st.is_dyn() && op.aux < st.rank) {
           const double d = static_cast<double>(st.dims[op.aux]);
           put_at(repl, oi.v, std::make_pair(const_op_for(m, y, &d), OpId{}));
+          --remaining_uses[base.v];
           ++n;
         }
         continue;
@@ -2275,13 +2297,14 @@ int fold_dyn_dims_and_views(Module& m, uint32_t fn_idx, AnalysisCache& C) {
           dominates_op(dim_v, oi)) {
         rm.set(y, dim_v);
         drop[oi.v] = 1;
+        --remaining_uses[base.v];
         ++n;
       }
       continue;
     }
     if (op.kind == OpKind::DynView && op.n_in == 3 && op.n_out == 1) {
       // Collapse full-range 1D DynView(DynView(base, lo1, len1, ...), 0, len2)
-      // when len2 == len1 into DynView(base, lo1, len1).
+      // transitively when len2 == len1 into DynView(base, lo1, len1).
       const ValueId inner = m.in(op, 0);
       const ValueId lo2 = m.in(op, 1), len2 = m.in(op, 2);
       if (!const_all(m, I, lo2, 0.0)) continue;
@@ -2290,38 +2313,87 @@ int fold_dyn_dims_and_views(Module& m, uint32_t fn_idx, AnalysisCache& C) {
       const Op iop = m.op(id);
       if (iop.kind != OpKind::DynView || iop.n_in < 3 || iop.n_out != 1)
         continue;
-      const ValueId base = m.in(iop, 0), lo1 = m.in(iop, 1),
-                    len1 = m.in(iop, 2);
-      bool same_len = (len2 == len1);
+      ValueId rbase = m.in(iop, 0), rlo = m.in(iop, 1), rlen = m.in(iop, 2);
+      uint8_t r_may_throw = static_cast<uint8_t>(iop.flags & kMayThrow);
+      if (inner.v < view_root.size() && view_root[inner.v].base.valid()) {
+        rbase = view_root[inner.v].base;
+        rlo = view_root[inner.v].lo;
+        rlen = view_root[inner.v].len;
+        r_may_throw = view_root[inner.v].may_throw;
+      }
+      bool same_len = (len2 == rlen);
       if (!same_len) {
         double c1 = 0.0, c2 = 0.0;
-        same_len = const_scalar(m, I, len1, &c1) &&
+        same_len = const_scalar(m, I, rlen, &c1) &&
                    const_scalar(m, I, len2, &c2) && c1 == c2;
       }
-      if (!same_len || m.type(base).elem != m.type(m.out(op, 0)).elem ||
-          !dominates_op(base, oi) || !dominates_op(lo1, oi) ||
-          !dominates_op(len1, oi))
+      if (!same_len || m.type(rbase).elem != m.type(m.out(op, 0)).elem ||
+          !dominates_op(rbase, oi) || !dominates_op(rlo, oi) ||
+          !dominates_op(rlen, oi))
         continue;
-      const OpId nv_op = add_op(m, OpKind::DynView, 0, {base, lo1, len1},
-                                {m.out(op, 0)}, op.aux, op.law, op.flags);
+      const uint8_t nv_flags = static_cast<uint8_t>(op.flags | r_may_throw);
+      const OpId nv_op = add_op(m, OpKind::DynView, 0, {rbase, rlo, rlen},
+                                {m.out(op, 0)}, op.aux, op.law, nv_flags);
       put_at(repl, oi.v, std::make_pair(nv_op, OpId{}));
-      // If the inner DynView has no other users and its shape check is
-      // subsumed by the replacement DynView (1D, or 2D with {len1, 1} /
-      // {1, len1}), drop it so it does not allocate/copy a dead slice.
-      const auto& fn_res = m.functions[fn_idx].results;
-      const bool in_results =
-          std::find(fn_res.begin(), fn_res.end(), inner) != fn_res.end();
-      if (!in_results && I.users[inner.v].size() == 1 &&
-          I.users[inner.v][0].first == oi) {
-        bool dims_subsumed = (iop.n_in == 3);
-        if (!dims_subsumed && iop.n_in == 5) {
-          const ValueId d0 = m.in(iop, 3), d1 = m.in(iop, 4);
-          dims_subsumed = (d0 == len1 && const_all(m, I, d1, 1.0)) ||
-                          (d1 == len1 && const_all(m, I, d0, 1.0));
-        }
-        if (dims_subsumed) drop[id.v] = 1;
+      const ValueId y = m.out(op, 0);
+      view_root[y.v] = {rbase, rlo, rlen,
+                        static_cast<uint8_t>(nv_flags & kMayThrow)};
+      --remaining_uses[inner.v];
+      ++remaining_uses[rbase.v];
+      ++remaining_uses[rlo.v];
+      ++remaining_uses[rlen.v];
+      bool dims_subsumed = (iop.n_in == 3);
+      if (!dims_subsumed && iop.n_in == 5) {
+        const ValueId len1 = m.in(iop, 2);
+        const ValueId d0 = m.in(iop, 3), d1 = m.in(iop, 4);
+        dims_subsumed = (d0 == len1 && const_all(m, I, d1, 1.0)) ||
+                        (d1 == len1 && const_all(m, I, d0, 1.0));
       }
+      drop_cands.push_back({id, oi, inner, dims_subsumed});
       ++n;
+    }
+  }
+  auto op_may_throw_or_effect = [&](OpId k) -> bool {
+    const Op& kop = m.op(k);
+    if (kop.n_regions > 0) return true;
+    if ((kop.flags & (kMayThrow | kEffect)) != 0) return true;
+    return kop.kind == OpKind::Reject || kop.kind == OpKind::FatalError ||
+           kop.kind == OpKind::Print || kop.kind == OpKind::Rng ||
+           kop.kind == OpKind::TargetAdd;
+  };
+  // Process inner-view drops in reverse order so chained views (a -> b -> c)
+  // resolve to the final kept subsuming DynView in the same region without
+  // crossing any throwing or effectful op.
+  for (size_t idx = drop_cands.size(); idx-- > 0;) {
+    const DropCand& dc = drop_cands[idx];
+    if (drop[dc.inner_op.v] || remaining_uses[dc.inner_val.v] != 0) continue;
+    const Op iop = m.op(dc.inner_op);
+    if ((iop.flags & (kMayThrow | kEffect)) == 0) {
+      drop[dc.inner_op.v] = 1;
+      continue;
+    }
+    if (!dc.dims_subsumed) continue;
+    OpId sub = dc.outer_op;
+    while (sub.valid() && drop[sub.v]) sub = subsumer[sub.v];
+    if (!sub.valid()) continue;
+    const RegionId r = I.op_region[dc.inner_op.v];
+    if (r != I.op_region[sub.v]) continue;
+    const uint32_t p0 = I.op_pos[dc.inner_op.v];
+    const uint32_t p1 = I.op_pos[sub.v];
+    if (p0 >= p1) continue;
+    const auto& rops = m.region(r).ops;
+    bool safe = true;
+    for (uint32_t p = p0 + 1; p < p1; ++p) {
+      const OpId mid = rops[p];
+      if (mid.v < drop.size() && drop[mid.v]) continue;
+      if (op_may_throw_or_effect(mid)) {
+        safe = false;
+        break;
+      }
+    }
+    if (safe) {
+      drop[dc.inner_op.v] = 1;
+      subsumer[dc.inner_op.v] = sub;
     }
   }
   if (!n) return 0;
