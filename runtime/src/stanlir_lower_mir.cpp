@@ -11019,8 +11019,7 @@ Val Lowerer::call(const Expr& e) {
     if (!track_target_ || !whole_model_) refuse("target() in this context");
     // CmdStan's get_lp: lp__ (the Jacobians so far) plus the
     // accumulator's sum.
-    const ValueId base_v =
-        jac_sum_ ? materialize(*jac_sum_) : b_.constant(0.0);
+    const ValueId base_v = jac_sum_ ? materialize(*jac_sum_) : b_.constant(0.0);
     return with_value(
         known_scalar(0.0, false),
         b_.binary(BinaryOp::Add, base_v,
@@ -12640,9 +12639,9 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
           vars.push_back(slot.active);
           ++formal_idx;
         }
-        const ValueId th =
-            pack.n_param ? add_in("theta", pack.n_param, true, false)
-                         : ValueId{};
+        const ValueId th = pack.n_param
+                               ? add_in("theta", pack.n_param, true, false)
+                               : ValueId{};
         const ValueId xr =
             pack.n_xr ? add_in("x_r", pack.n_xr, false, false) : ValueId{};
         const vector<ValueId> dyn_params =

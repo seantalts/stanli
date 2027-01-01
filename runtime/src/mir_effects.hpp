@@ -27,24 +27,23 @@ namespace mir {
 // parallel reduce_sum, or recursive UDF lowering).
 enum EffectBits : uint32_t {
   kEffectNone = 0u,
-  kEffectMessage = 1u << 0,       // print, reject, fatal_error
-  kEffectPrint = 1u << 1,         // FnPrint specifically
-  kEffectTargetRead = 1u << 2,    // target() / get_lp() / jacobian()
-  kEffectTargetWrite = 1u << 3,   // target += ...
-  kEffectRng = 1u << 4,           // *_rng call
-  kEffectCheck = 1u << 5,         // FnCheck
-  kEffectSolver = 1u << 6,        // higher_order_call (ODE/DAE/algebra/etc.)
-  kEffectUnknownCall = 1u << 7,   // unresolved UserDefined call
-  kEffectUnknownReduce = 1u << 8, // unresolved reduce_sum functor
-  kEffectReduceEffect = 1u << 9,  // reduce_sum with effectful functor
-  kEffectLpName = 1u << 10,       // function name ends with _lp / _jacobian
+  kEffectMessage = 1u << 0,        // print, reject, fatal_error
+  kEffectPrint = 1u << 1,          // FnPrint specifically
+  kEffectTargetRead = 1u << 2,     // target() / get_lp() / jacobian()
+  kEffectTargetWrite = 1u << 3,    // target += ...
+  kEffectRng = 1u << 4,            // *_rng call
+  kEffectCheck = 1u << 5,          // FnCheck
+  kEffectSolver = 1u << 6,         // higher_order_call (ODE/DAE/algebra/etc.)
+  kEffectUnknownCall = 1u << 7,    // unresolved UserDefined call
+  kEffectUnknownReduce = 1u << 8,  // unresolved reduce_sum functor
+  kEffectReduceEffect = 1u << 9,   // reduce_sum with effectful functor
+  kEffectLpName = 1u << 10,        // function name ends with _lp / _jacobian
 };
 
 inline bool is_rng_call_expr(const Expr& e) {
   if (e.kind != Expr::FunApp) return false;
   if (e.fn_suffix == FnSuffix::Rng) return true;
-  return e.name.size() > 4 &&
-         e.name.compare(e.name.size() - 4, 4, "_rng") == 0;
+  return e.name.size() > 4 && e.name.compare(e.name.size() - 4, 4, "_rng") == 0;
 }
 
 inline bool fun_name_is_lp_or_jacobian(std::string_view name) {

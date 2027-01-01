@@ -2547,12 +2547,13 @@ void test_nested_indexed_decomp_target_and_int_prod() {
               + get_real(R[2, 1]) + get_imag(R[2, 2]);
     }
   )";
-  const CompiledModel cm = compile_stan_model(
-      "nested_idx_decomp_int_prod", src, R"({"di": [2, -3, 5], "n": 2})");
-  const EvalResult r = eval_both_engines("nested_idx_decomp_int_prod", cm, {0.7});
+  const CompiledModel cm = compile_stan_model("nested_idx_decomp_int_prod", src,
+                                              R"({"di": [2, -3, 5], "n": 2})");
+  const EvalResult r =
+      eval_both_engines("nested_idx_decomp_int_prod", cm, {0.7});
   // Expected: -0.5 * 0.49 + (-30) + (-6) + (0.7 + (-0.1) + (-0.3) + (-0.2))
-  const double want_lp = -0.5 * 0.7 * 0.7 + (-30.0) + (-6.0) +
-                         (0.7 + (-0.1) + (-0.3) + (-0.2));
+  const double want_lp =
+      -0.5 * 0.7 * 0.7 + (-30.0) + (-6.0) + (0.7 + (-0.1) + (-0.3) + (-0.2));
   expect_true("nested_idx_decomp_int_prod lp",
               std::abs(r.lp - want_lp) < 1e-10);
   check_finite_diff_grad("nested_idx_decomp_int_prod", cm, {0.7}, r.grad);

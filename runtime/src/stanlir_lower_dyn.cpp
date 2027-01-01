@@ -385,13 +385,13 @@ Val Lowerer::dyn_narrow_to_static(const Val& src, const Val& target_shape,
                     ") must match in size"},
                    {src_len});
   } else if (target_shape.kind == ViewKind::Vector) {
-    reject_if_args(b_, b_.cmp(CmpOp::Ne, src_len, i32_k(b_, len)),
-                   MessageError::InvalidArgument,
-                   {"vector assign rows: assigning variable " + display_lhs +
-                        " (" + std::to_string(len) +
-                        ") and right hand side rows (",
-                    ") must match in size"},
-                   {src_len});
+    reject_if_args(
+        b_, b_.cmp(CmpOp::Ne, src_len, i32_k(b_, len)),
+        MessageError::InvalidArgument,
+        {"vector assign rows: assigning variable " + display_lhs + " (" +
+             std::to_string(len) + ") and right hand side rows (",
+         ") must match in size"},
+        {src_len});
   } else {
     reject_if_args(b_, b_.cmp(CmpOp::Ne, src_len, i32_k(b_, len)),
                    MessageError::InvalidArgument, {msg});
@@ -1491,8 +1491,7 @@ optional<Val> Lowerer::try_dyn_reduction(const Expr& e,
     }
   }
 
-  const bool int_acc =
-      integer || (kind == ReductionKind::Prod && a.is_int);
+  const bool int_acc = integer || (kind == ReductionKind::Prod && a.is_int);
   // General fallback: rolled loop with DynLoad (supports I32, min, max, ND).
   const auto load_flat = [&](const Val& v, ValueId k) -> ValueId {
     ValueId elem;

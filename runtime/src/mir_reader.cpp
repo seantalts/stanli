@@ -119,8 +119,8 @@ void validate_funapp_arity(const Expr& e) {
     } else if (e.args.size() < rule.min_arity ||
                e.args.size() > rule.max_arity) {
       malformed(e.name + " call: expected " + std::to_string(rule.min_arity) +
-                " to " + std::to_string(rule.max_arity) +
-                " argument(s), got " + std::to_string(e.args.size()));
+                " to " + std::to_string(rule.max_arity) + " argument(s), got " +
+                std::to_string(e.args.size()));
     }
     return;
   }

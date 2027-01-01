@@ -683,7 +683,8 @@ class Desugarer {
     const Expr* cur = &tgt;
     while (cur->kind == Expr::Indexed) {
       if (cur->args.empty())
-        throw CompileError("unsupported tuple assignment target in complex call");
+        throw CompileError(
+            "unsupported tuple assignment target in complex call");
       levels.push_back(cur);
       cur = &cur->args[0];
     }
@@ -759,9 +760,8 @@ class Desugarer {
                 is_2d ? Pair{zero_mat_expr(r, c), zero_mat_expr(r, c)}
                       : Pair{zero_vec_expr(r), zero_vec_expr(r)},
                 b_empty);
-    Expr p =
-        call_cx_linalg(mir::ComplexLinalgKind::Fft, variant, {x.re, x.im},
-                       b_solve);
+    Expr p = call_cx_linalg(mir::ComplexLinalgKind::Fft, variant, {x.re, x.im},
+                            b_solve);
     Expr off_im = mk_bin("Plus__", len, mk_int(1), kInt);
     Pair sliced = is_2d ? Pair{slice_cx_mat(p, mk_int(1), len, r, c),
                                slice_cx_mat(p, off_im, len, r, c)}
@@ -825,7 +825,8 @@ class Desugarer {
     Expr r, c, k, empty;
 
     const Expr& dim(mir::DecompDim d) const {
-      return d == mir::DecompDim::Rows ? r : (d == mir::DecompDim::Cols ? c : k);
+      return d == mir::DecompDim::Rows ? r
+                                       : (d == mir::DecompDim::Cols ? c : k);
     }
   };
 
@@ -837,9 +838,10 @@ class Desugarer {
     p.data = p.x.re.data_only && (p.in_real || p.x.im.data_only);
     p.r = bind_temp(mk_unary("rows", p.x.re, kInt), out);
     p.c = bind_temp(mk_unary("cols", p.x.re, kInt), out);
-    p.empty = bind_temp(mk_logic(Expr::EOr, mk_bin("Equals__", p.r, mk_int(0), kInt),
-                                 mk_bin("Equals__", p.c, mk_int(0), kInt)),
-                        out);
+    p.empty =
+        bind_temp(mk_logic(Expr::EOr, mk_bin("Equals__", p.r, mk_int(0), kInt),
+                           mk_bin("Equals__", p.c, mk_int(0), kInt)),
+                  out);
     if (spec.requires_square) {
       out.push_back(mk_if(
           mk_logic(Expr::EAnd, mk_unary("PNot__", p.empty, kInt),
@@ -847,8 +849,8 @@ class Desugarer {
           {mk_fatal_error("complex decomposition: matrix must be square")}));
     }
     if (spec.needs_min_dim()) {
-      p.k = bind_temp(mk_ternary(mk_bin("Less__", p.r, p.c, kInt), p.r, p.c, kInt),
-                      out);
+      p.k = bind_temp(
+          mk_ternary(mk_bin("Less__", p.r, p.c, kInt), p.r, p.c, kInt), out);
     }
     return p;
   }
@@ -894,8 +896,7 @@ class Desugarer {
   }
 
   void emit_cx_decomp_into(const mir::ComplexDecompSpec& spec,
-                           const Expr& m_expr,
-                           const std::vector<Expr>& targets,
+                           const Expr& m_expr, const std::vector<Expr>& targets,
                            std::vector<Stmt>& out) {
     PreparedDecomp prep = prepare_cx_decomp(spec, m_expr, out);
     emit_cx_decomp_body(spec, prep, targets, out);
@@ -918,8 +919,9 @@ class Desugarer {
                              const Expr& m_expr, UnsizedView rv,
                              std::vector<Stmt>& out) {
     PreparedDecomp prep = prepare_cx_decomp(spec, m_expr, out);
-    Pair res = declare_pair("dc", sized_type_for(rv, decomp_decl_dims(spec, prep)),
-                            rv, prep.data, out);
+    Pair res =
+        declare_pair("dc", sized_type_for(rv, decomp_decl_dims(spec, prep)), rv,
+                     prep.data, out);
     emit_cx_decomp_body(spec, prep, {res.re, res.im}, out);
     return res;
   }
@@ -929,7 +931,8 @@ class Desugarer {
     PreparedDecomp prep = prepare_cx_decomp(spec, m_expr, out);
     std::string id = fresh("sv");
     out.push_back(mk_decl(
-        id, sized_type_for({0, UnsizedLeaf::Vector}, decomp_decl_dims(spec, prep)),
+        id,
+        sized_type_for({0, UnsizedLeaf::Vector}, decomp_decl_dims(spec, prep)),
         prep.data));
     Expr target = mk_var(id, {0, UnsizedLeaf::Vector}, prep.data);
     emit_cx_decomp_body(spec, prep, {target}, out);

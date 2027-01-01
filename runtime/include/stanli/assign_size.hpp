@@ -17,9 +17,8 @@ enum class AssignLeaf { None, Scalar, Vector, RowVector, Matrix };
 // Desugared complex containers live under "<name>.real" / "<name>.imag";
 // CmdStan's assignment size diagnostics name the source variable.
 inline std::string assign_display_name(std::string_view name) {
-  if (name.size() > 5 &&
-      (name.compare(name.size() - 5, 5, ".real") == 0 ||
-       name.compare(name.size() - 5, 5, ".imag") == 0))
+  if (name.size() > 5 && (name.compare(name.size() - 5, 5, ".real") == 0 ||
+                          name.compare(name.size() - 5, 5, ".imag") == 0))
     name.remove_suffix(5);
   return std::string(name);
 }
