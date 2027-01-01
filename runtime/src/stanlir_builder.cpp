@@ -411,6 +411,15 @@ ValueId Builder::dyn_alloc(const std::vector<ValueId>& dims, Elem e,
                static_cast<uint8_t>(dims.size()), kMayThrow);
 }
 
+ValueId Builder::allocate_like(const Type& like,
+                               const std::vector<ValueId>& dims,
+                               DynInitKind init, ValueId fill_scalar) {
+  if (dims.size() != like.rank)
+    throw std::logic_error(
+        "StanLIR: allocate_like rank mismatch (dims.size() != like.rank)");
+  return dyn_alloc(dims, like.elem, init, fill_scalar, like.has(kMatrixLeaf));
+}
+
 ValueId Builder::dyn_view(ValueId base, ValueId lo0, ValueId len0, Elem e) {
   Type out = Type::dyn_vec(e);
   out.flags = static_var_of({base});

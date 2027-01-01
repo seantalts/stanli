@@ -1,0 +1,7 @@
+// Asymptotic erfcx(x) = exp(x^2) * erfc(x) to < 1e-15 for x >= 20.
+real exp_mod_normal_erfcx_asym(real x) {
+  real inv_sqrt_pi = 0.564189583547756286948079451560772586;
+  real u = 0.5 / square(x);
+  return (inv_sqrt_pi / x)
+         * (1.0 - u * (1.0 - u * (3.0 - u * (15.0 - u * (105.0 - u * (945.0 - 10395.0 * u))))));
+}

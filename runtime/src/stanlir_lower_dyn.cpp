@@ -112,10 +112,19 @@ Val Lowerer::dyn_convert_elem(const Val& x, bool want_int) {
   return out;
 }
 
+Val Lowerer::dyn_filler(const Val& shape) {
+  const uint8_t rk = shape.dyn_rank();
+  if (rk == 0) refuse("internal: dyn_filler called on static value");
+  vector<ValueId> zeros((size_t)rk, c0());
+  return dyn_alloc_val(shape.kind, shape.leaf, zeros, shape.is_int,
+                       DynInitKind::Zero, ValueId{}, shape.array_depth());
+}
+
 Val Lowerer::to_dyn(const Val& x, uint8_t target_rank,
                     optional<Elem> target_elem) {
   const bool want_int = target_elem ? (*target_elem == Elem::I32) : x.is_int;
   if (x.is_dyn()) {
+    if (!x.v.valid()) refuse("internal: invalid dynamic value in to_dyn");
     if (target_rank == 0 || x.dyn_rank() == target_rank)
       return dyn_convert_elem(x, want_int);
     refuse("dynamic rank mismatch during conversion");

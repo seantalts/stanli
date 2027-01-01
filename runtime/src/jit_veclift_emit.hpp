@@ -440,7 +440,7 @@ class Emitter {
   // Forgets keys whose memory code outside the environment changed.
   void forget_range(int64_t lo, int64_t hi);
   void forget_frame();  // lp, lp_comp and the tape fields
-  void forget_value(ValueId v) { forget_range(voff(v), voff(v) + L(v)); }
+  void forget_value(ValueId v) { forget_range(voff(v), voff(v) + slot_len(v)); }
   // Flushes and forgets everything (before code that may change any of it).
   void spill_all();
 
@@ -589,6 +589,8 @@ class Emitter {
                        bool parallel);
   bool lower_dyn_dim(const Op& op);
   bool lower_dyn_load(OpId oi, const Op& op);
+  bool lower_dyn_store(OpId oi, const Op& op);
+  bool lower_dyn_adj_elem(OpId oi, const Op& op, AdjMode dm);
   bool region_touches_dyn(RegionId r) const;
   bool lower_if(const Op& op, int depth);
   bool lower_cold_if(const Op& op, int depth);

@@ -66,6 +66,12 @@ class Builder {
   ValueId dyn_alloc(const std::vector<ValueId>& dims, Elem e = Elem::F64,
                     DynInitKind init = DynInitKind::Zero,
                     ValueId fill_scalar = ValueId{}, bool matrix_leaf = false);
+  // Dynamic allocation helper that inherits element type and kMatrixLeaf from
+  // `like`. Requires dims.size() == like.rank (throws std::logic_error
+  // otherwise).
+  ValueId allocate_like(const Type& like, const std::vector<ValueId>& dims,
+                        DynInitKind init = DynInitKind::Zero,
+                        ValueId fill_scalar = ValueId{});
   ValueId dyn_view(ValueId base, ValueId lo0, ValueId len0, Elem e = Elem::F64);
   ValueId dyn_view_2d(ValueId base, ValueId lo0, ValueId len0, ValueId d0,
                       ValueId d1, Elem e = Elem::F64);
@@ -161,6 +167,39 @@ class Builder {
   };
   Mark mark() const;
   void rollback(const Mark& at);
+
+  // RAII scope guard that calls rollback() on scope exit unless committed.
+  // Same append-only contract as Mark: rollback truncates newly appended
+  // table entries, ops at the end of the captured region, and regions added
+  // since construction; in-place mutations to pre-existing values or regions
+  // are not journaled.
+  class Transaction {
+   public:
+    explicit Transaction(Builder& b) : b_(&b), mark_(b.mark()) {}
+    Transaction(const Transaction&) = delete;
+    Transaction& operator=(const Transaction&) = delete;
+    Transaction(Transaction&& o) noexcept
+        : b_(o.b_), mark_(std::move(o.mark_)), committed_(o.committed_) {
+      o.b_ = nullptr;
+      o.committed_ = true;
+    }
+    Transaction& operator=(Transaction&&) = delete;
+    ~Transaction() {
+      if (b_ && !committed_) b_->rollback(mark_);
+    }
+    void commit() noexcept { committed_ = true; }
+    void rollback() {
+      if (b_ && !committed_) {
+        b_->rollback(mark_);
+        committed_ = true;
+      }
+    }
+
+   private:
+    Builder* b_;
+    Mark mark_;
+    bool committed_ = false;
+  };
 
   // The pool offset of a run of values that this builder added before, or
   // of `x` appended now. A program reads the same data container (a

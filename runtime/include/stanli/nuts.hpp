@@ -1,6 +1,8 @@
 #ifndef STANLI_NUTS_HPP
 #define STANLI_NUTS_HPP
 
+#include <stanli/algorithms.hpp>
+#include <stanli/diagnose.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/threading.hpp>
 
@@ -15,7 +17,6 @@
 namespace stanli {
 
 class WaRng;
-using SamplerRow = std::array<double, 7>;
 
 enum class Metric { Unit, Diag, Dense };
 
@@ -43,14 +44,14 @@ struct NutsConfig {
   // CmdStan's chain id, which is what makes chain c of a run a different
   // stream of the same seed rather than a different seed:
   // create_rng(seed, id). CmdStan numbers chains from 1.
-  int chain_id = 1;
-  int warmup = 1000;
-  int samples = 1000;
+  int chain_id = defaults::kChainId;
+  int warmup = defaults::kWarmup;
+  int samples = defaults::kSamples;
   // Keep every `thin`-th post-warmup draw. `samples` counts transitions,
   // not kept draws, exactly as CmdStan's num_samples does, so a run with
   // thin=2 keeps samples/2 rows.
-  int thin = 1;
-  double delta = 0.8;  // target acceptance statistic
+  int thin = defaults::kThin;
+  double delta = defaults::kDelta;  // target acceptance statistic
   // CmdStan's `metric`. Unit takes no inv_metric.
   Metric metric = Metric::Diag;
   // Starting inverse metric: n values for Diag, n*n for Dense (symmetric, so
@@ -59,22 +60,22 @@ struct NutsConfig {
   const double* inv_metric = nullptr;
   // CmdStan's `stepsize`: the starting step size, which also centres dual
   // averaging at log(10 * step_size).
-  double step_size = 1.0;
+  double step_size = defaults::kStepSize;
   // CmdStan's `stepsize_jitter`: each transition scales the step size by a
   // uniform factor in [1 - jitter, 1 + jitter]. 0 draws nothing from the
   // chain's generator, so it leaves every other draw unchanged.
-  double stepsize_jitter = 0.0;
+  double stepsize_jitter = defaults::kStepsizeJitter;
   // CmdStan's dual averaging controls (`adapt gamma`, `kappa`, `t0`), with
   // its defaults.
-  double gamma = 0.05;
-  double kappa = 0.75;
-  double t0 = 10.0;
+  double gamma = defaults::kGamma;
+  double kappa = defaults::kKappa;
+  double t0 = defaults::kT0;
   // CmdStan's metric adaptation windows (`adapt init_buffer`, `term_buffer`,
   // `window`), with its defaults. Stan shrinks them, with a warning, when
   // warmup is too short for all three.
-  int init_buffer = 75;
-  int term_buffer = 50;
-  int window = 25;
+  int init_buffer = defaults::kInitBuffer;
+  int term_buffer = defaults::kTermBuffer;
+  int window = defaults::kWindow;
   // CmdStan's `adapt engaged`. When false no step size search or adaptation
   // runs, and warmup iterations are plain transitions.
   bool adapt = true;
@@ -84,7 +85,7 @@ struct NutsConfig {
   // stan::mcmc::base_nuts defaults this to 5; CmdStan sets 10 and so must
   // we, or trajectories cap at 31 leapfrogs instead of 1023 and any model
   // needing deep trees is silently under-explored.
-  int max_depth = 10;
+  int max_depth = defaults::kMaxDepth;
   // Emit warmup draws ahead of the sampling draws, as CmdStan's
   // save_warmup does. They are not draws from the posterior; they exist
   // to diagnose adaptation.
@@ -94,7 +95,7 @@ struct NutsConfig {
   // density or gradient is not finite, retrying up to 100 times; radius 0
   // means start at the origin (CmdStan's `init=0`), which gets one
   // attempt because retrying an identical point cannot help.
-  double init_radius = 2.0;
+  double init_radius = defaults::kInitRadius;
   // An explicit starting point, or null. Length must be n_params(). The
   // unconstrained scale is the sampler's contract: a caller starting from
   // constrained values unconstrains them once, at its own boundary

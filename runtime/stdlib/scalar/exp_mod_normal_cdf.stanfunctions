@@ -11,7 +11,6 @@ real exp_mod_normal_cdf(real y, real mu, real sigma, real lambda) {
   real y_inf = abs(y) == positive_infinity() ? 1.0 : 0.0;
   real ys = y_inf != 0.0 ? mu : y;
   real inv_sqrt2 = 0.707106781186547524400844362104849039;
-  real inv_sqrt_pi = 0.564189583547756286948079451560772586;
   real diff = ys - mu;
   real v = lambda * sigma;
   real z = is_inf(diff) ? ((ys / sigma) - (mu / sigma)) : (diff / sigma);
@@ -25,14 +24,10 @@ real exp_mod_normal_cdf(real y, real mu, real sigma, real lambda) {
   // Asymptotic erfcx(x) = exp(x^2) * erfc(x) to < 1e-15 for x >= 20, using
   // exp_arg - s2^2 == -s1^2 so exp(exp_arg)*erfc(-s2) == exp(-s1^2)*erfcx(-s2).
   real x2 = s2 <= -20.0 ? -s2 : 20.0;
-  real u2 = 0.5 / square(x2);
-  real ex2 = (inv_sqrt_pi / x2)
-             * (1.0 - u2 * (1.0 - u2 * (3.0 - u2 * (15.0 - u2 * (105.0 - u2 * (945.0 - 10395.0 * u2))))));
+  real ex2 = exp_mod_normal_erfcx_asym(x2);
   real far_left = s1 < -20.0 ? 1.0 : 0.0;
   real x1 = far_left != 0.0 ? -s1 : 20.0;
-  real u1 = 0.5 / square(x1);
-  real ex1 = (inv_sqrt_pi / x1)
-             * (1.0 - u1 * (1.0 - u1 * (3.0 - u1 * (15.0 - u1 * (105.0 - u1 * (945.0 - 10395.0 * u1))))));
+  real ex1 = exp_mod_normal_erfcx_asym(x1);
   real s1_mid = (use_direct == 0.0 && far_left == 0.0) ? s1 : 0.0;
   real mid_cdf = 0.5 * erfc(-s1_mid) - 0.5 * exp(-square(s1_mid)) * ex2;
   real diff_ex = far_left != 0.0 ? (ex1 - ex2) : 1.0;

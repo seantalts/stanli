@@ -218,186 +218,47 @@ static void unbind_all(void){STANLI_ENTRY_POINTS(CLEAR, CLEAR)}
 /* The structs of stanli_capi.h against the runtime's own layout table.
  * Returns the name of the first struct that differs, or NULL. */
 #define LAYOUT(T, f) {#T, #f, offsetof(T, f), sizeof(((T*)0)->f), sizeof(T)}
-static const stanli_field_layout k_layouts[] = {
-  LAYOUT(stanli_sample_opts, struct_size),
-  LAYOUT(stanli_sample_opts, seed),
-  LAYOUT(stanli_sample_opts, chains),
-  LAYOUT(stanli_sample_opts, chain_id),
-  LAYOUT(stanli_sample_opts, warmup),
-  LAYOUT(stanli_sample_opts, samples),
-  LAYOUT(stanli_sample_opts, thin),
-  LAYOUT(stanli_sample_opts, delta),
-  LAYOUT(stanli_sample_opts, max_depth),
-  LAYOUT(stanli_sample_opts, save_warmup),
-  LAYOUT(stanli_sample_opts, init_radius),
-  LAYOUT(stanli_sample_opts, inits),
-  LAYOUT(stanli_sample_opts, num_threads),
-  LAYOUT(stanli_sample_opts, resume_in),
-  LAYOUT(stanli_sample_opts, resume_in_len),
-  LAYOUT(stanli_sample_opts, resume_out),
-  LAYOUT(stanli_sample_opts, refresh),
-  LAYOUT(stanli_sample_opts, compute_values),
-  LAYOUT(stanli_sample_opts, log_messages),
-  LAYOUT(stanli_sample_opts, allow_relaxed),
-  LAYOUT(stanli_sample_report, struct_size),
-  LAYOUT(stanli_sample_report, warmup_seconds),
-  LAYOUT(stanli_sample_report, sampling_seconds),
-  LAYOUT(stanli_sample_report, n_divergent),
-  LAYOUT(stanli_sample_report, n_max_treedepth),
-  LAYOUT(stanli_sample_report, n_grad_evals),
-  LAYOUT(stanli_sample_report, setup_seconds),
-  LAYOUT(stanli_metric_opts, struct_size),
-  LAYOUT(stanli_metric_opts, metric),
-  LAYOUT(stanli_metric_opts, inv_metric),
-  LAYOUT(stanli_metric_opts, step_size),
-  LAYOUT(stanli_metric_opts, adapt_engaged),
-  LAYOUT(stanli_metric_opts, adapt_metric),
-  LAYOUT(stanli_metric_opts, adapted_step_size),
-  LAYOUT(stanli_metric_opts, adapted_inv_metric),
-  LAYOUT(stanli_run_callbacks, struct_size),
-  LAYOUT(stanli_run_callbacks, poll),
-  LAYOUT(stanli_run_callbacks, poll_user),
-  LAYOUT(stanli_run_callbacks, progress),
-  LAYOUT(stanli_run_callbacks, progress_user),
-  LAYOUT(stanli_run_callbacks, log),
-  LAYOUT(stanli_run_callbacks, log_user),
-  LAYOUT(stanli_run_callbacks, draw),
-  LAYOUT(stanli_run_callbacks, draw_user),
-  LAYOUT(stanli_run_callbacks, step),
-  LAYOUT(stanli_run_callbacks, step_user),
-  LAYOUT(stanli_run_callbacks, path),
-  LAYOUT(stanli_run_callbacks, path_user),
-  LAYOUT(stanli_run_callbacks, interrupted),
-  LAYOUT(stanli_walnuts_opts, struct_size),
-  LAYOUT(stanli_walnuts_opts, seed),
-  LAYOUT(stanli_walnuts_opts, chains),
-  LAYOUT(stanli_walnuts_opts, chain_id),
-  LAYOUT(stanli_walnuts_opts, warmup),
-  LAYOUT(stanli_walnuts_opts, samples),
-  LAYOUT(stanli_walnuts_opts, max_error),
-  LAYOUT(stanli_walnuts_opts, init_radius),
-  LAYOUT(stanli_walnuts_opts, init),
-  LAYOUT(stanli_walnuts_opts, num_threads),
-  LAYOUT(stanli_walnuts_opts, refresh),
-  LAYOUT(stanli_optimize_opts, struct_size),
-  LAYOUT(stanli_optimize_opts, seed),
-  LAYOUT(stanli_optimize_opts, chain_id),
-  LAYOUT(stanli_optimize_opts, iter),
-  LAYOUT(stanli_optimize_opts, jacobian),
-  LAYOUT(stanli_optimize_opts, init_alpha),
-  LAYOUT(stanli_optimize_opts, tol_obj),
-  LAYOUT(stanli_optimize_opts, tol_rel_obj),
-  LAYOUT(stanli_optimize_opts, tol_grad),
-  LAYOUT(stanli_optimize_opts, tol_rel_grad),
-  LAYOUT(stanli_optimize_opts, tol_param),
-  LAYOUT(stanli_optimize_opts, history_size),
-  LAYOUT(stanli_optimize_opts, init_radius),
-  LAYOUT(stanli_optimize_opts, init),
-  LAYOUT(stanli_fixed_param_opts, struct_size),
-  LAYOUT(stanli_fixed_param_opts, seed),
-  LAYOUT(stanli_fixed_param_opts, chains),
-  LAYOUT(stanli_fixed_param_opts, chain_id),
-  LAYOUT(stanli_fixed_param_opts, samples),
-  LAYOUT(stanli_fixed_param_opts, thin),
-  LAYOUT(stanli_fixed_param_opts, init_radius),
-  LAYOUT(stanli_fixed_param_opts, inits),
-  LAYOUT(stanli_fixed_param_opts, refresh),
-  LAYOUT(stanli_laplace_opts, struct_size),
-  LAYOUT(stanli_laplace_opts, seed),
-  LAYOUT(stanli_laplace_opts, draws),
-  LAYOUT(stanli_laplace_opts, jacobian),
-  LAYOUT(stanli_laplace_opts, calculate_lp),
-  LAYOUT(stanli_laplace_opts, refresh),
-  LAYOUT(stanli_pathfinder_opts, struct_size),
-  LAYOUT(stanli_pathfinder_opts, seed),
-  LAYOUT(stanli_pathfinder_opts, chain_id),
-  LAYOUT(stanli_pathfinder_opts, num_paths),
-  LAYOUT(stanli_pathfinder_opts, num_draws),
-  LAYOUT(stanli_pathfinder_opts, num_psis_draws),
-  LAYOUT(stanli_pathfinder_opts, num_elbo_draws),
-  LAYOUT(stanli_pathfinder_opts, max_lbfgs_iters),
-  LAYOUT(stanli_pathfinder_opts, history_size),
-  LAYOUT(stanli_pathfinder_opts, init_alpha),
-  LAYOUT(stanli_pathfinder_opts, tol_obj),
-  LAYOUT(stanli_pathfinder_opts, tol_rel_obj),
-  LAYOUT(stanli_pathfinder_opts, tol_grad),
-  LAYOUT(stanli_pathfinder_opts, tol_rel_grad),
-  LAYOUT(stanli_pathfinder_opts, tol_param),
-  LAYOUT(stanli_pathfinder_opts, init_radius),
-  LAYOUT(stanli_pathfinder_opts, inits),
-  LAYOUT(stanli_pathfinder_opts, psis_resample),
-  LAYOUT(stanli_pathfinder_opts, calculate_lp),
-  LAYOUT(stanli_pathfinder_opts, refresh),
-  LAYOUT(stanli_variational_opts, struct_size),
-  LAYOUT(stanli_variational_opts, seed),
-  LAYOUT(stanli_variational_opts, chain_id),
-  LAYOUT(stanli_variational_opts, algorithm),
-  LAYOUT(stanli_variational_opts, iter),
-  LAYOUT(stanli_variational_opts, grad_samples),
-  LAYOUT(stanli_variational_opts, elbo_samples),
-  LAYOUT(stanli_variational_opts, eta),
-  LAYOUT(stanli_variational_opts, adapt_engaged),
-  LAYOUT(stanli_variational_opts, adapt_iter),
-  LAYOUT(stanli_variational_opts, tol_rel_obj),
-  LAYOUT(stanli_variational_opts, eval_elbo),
-  LAYOUT(stanli_variational_opts, output_samples),
-  LAYOUT(stanli_variational_opts, init_radius),
-  LAYOUT(stanli_variational_opts, init),
-  LAYOUT(stanli_pathfinder_init_opts, struct_size),
-  LAYOUT(stanli_pathfinder_init_opts, num_iterations),
-  LAYOUT(stanli_pathfinder_init_opts, num_elbo_draws),
-  LAYOUT(stanli_pathfinder_init_opts, history_size),
-  LAYOUT(stanli_pathfinder_init_opts, init_radius),
-  LAYOUT(stanli_model_opts, struct_size),
-  LAYOUT(stanli_model_opts, seed),
-  LAYOUT(stanli_model_opts, threads_per_chain),
-  LAYOUT(stanli_model_opts, execution_report),
-  LAYOUT(stanli_model_opts, parallel_write_array),
-  LAYOUT(stanli_model_opts, parallel_blas),
-};
-static const stanli_field_layout k_walnuts_out_layouts[] = {
-    LAYOUT(stanli_walnuts_outputs, struct_size),
-    LAYOUT(stanli_walnuts_outputs, inv_metric),
-    LAYOUT(stanli_walnuts_outputs, warmup_seconds),
-    LAYOUT(stanli_walnuts_outputs, sampling_seconds),
-    LAYOUT(stanli_walnuts_outputs, walnuts_stats),
-};
+#include "bridge_layouts.inc"
 #undef LAYOUT
 
-static const char* layout_mismatch(void) {
-  const stanli_field_layout* runtime = p_field_layouts();
-  const int64_t n = p_n_field_layouts();
-  for (size_t i = 0; i < sizeof k_layouts / sizeof k_layouts[0]; ++i) {
-    const stanli_field_layout* ours = &k_layouts[i];
-    const char* type = ours->type;
+static const char* find_layout_mismatch(const stanli_field_layout* expected,
+                                        size_t expected_len,
+                                        const stanli_field_layout* runtime,
+                                        int64_t runtime_len) {
+  for (size_t i = 0; i < expected_len; ++i) {
+    const stanli_field_layout* ours = &expected[i];
     int found = 0;
-    for (int64_t j = 0; j < n && !found; ++j) {
-      if (strcmp(runtime[j].type, type) != 0 ||
+    for (int64_t j = 0; j < runtime_len && !found; ++j) {
+      if (strcmp(runtime[j].type, ours->type) != 0 ||
           strcmp(runtime[j].field, ours->field) != 0)
         continue;
       found = runtime[j].offset == ours->offset &&
               runtime[j].size == ours->size &&
               runtime[j].type_size == ours->type_size;
     }
-    if (!found) return type;
+    if (!found) return ours->type;
   }
+  return NULL;
+}
+
+static const char* layout_mismatch(void) {
+  const stanli_field_layout* runtime = p_field_layouts();
+  const int64_t n = p_n_field_layouts();
+  const char* bad = find_layout_mismatch(
+      k_layouts, sizeof k_layouts / sizeof k_layouts[0], runtime, n);
+  if (bad != NULL) return bad;
   if (p_sample_walnuts_ex != NULL) {
-    for (size_t i = 0;
-         i < sizeof k_walnuts_out_layouts / sizeof k_walnuts_out_layouts[0];
-         ++i) {
-      const stanli_field_layout* ours = &k_walnuts_out_layouts[i];
-      const char* type = ours->type;
-      int found = 0;
-      for (int64_t j = 0; j < n && !found; ++j) {
-        if (strcmp(runtime[j].type, type) != 0 ||
-            strcmp(runtime[j].field, ours->field) != 0)
-          continue;
-        found = runtime[j].offset == ours->offset &&
-                runtime[j].size == ours->size &&
-                runtime[j].type_size == ours->type_size;
-      }
-      if (!found) return type;
-    }
+    bad = find_layout_mismatch(
+        k_walnuts_out_layouts,
+        sizeof k_walnuts_out_layouts / sizeof k_walnuts_out_layouts[0], runtime,
+        n);
+    if (bad != NULL) return bad;
+  }
+  if (p_laplace_whiten != NULL || p_whitening_get_report != NULL) {
+    bad = find_layout_mismatch(
+        k_whiten_layouts, sizeof k_whiten_layouts / sizeof k_whiten_layouts[0],
+        runtime, n);
+    if (bad != NULL) return bad;
   }
   return NULL;
 }

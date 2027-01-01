@@ -5,10 +5,17 @@
 #include <stanli/stanlir_module.hpp>
 
 #include <cstdint>
+#include <stdexcept>
 #include <vector>
 
 namespace stanli {
 namespace ir {
+
+enum class AdMode : uint8_t {
+  Joint,
+  SplitSingle,
+  SplitMulti,
+};
 
 struct AdOptions {
   bool multi_sweep = false;
@@ -19,6 +26,14 @@ struct AdOptions {
   bool joint = false;
   // Enable reverse-AD tape rematerialization (plan_remat / plan_remat_alu).
   bool enable_remat = true;
+
+  AdMode mode() const {
+    if (joint && multi_sweep)
+      throw std::logic_error(
+          "StanLIR: joint FwdBwd does not support multi_sweep");
+    if (joint) return AdMode::Joint;
+    return multi_sweep ? AdMode::SplitMulti : AdMode::SplitSingle;
+  }
 };
 struct AdResult {
   uint32_t fwd_fn = kNone;

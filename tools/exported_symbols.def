@@ -105,6 +105,7 @@ EXPORTS
   stanli_param_block_size
   stanli_constrain
   stanli_walnuts_opts_init
+  stanli_walnuts_opts_check
   stanli_sample_walnuts
   stanli_walnuts_outputs_init
   stanli_sample_walnuts_ex

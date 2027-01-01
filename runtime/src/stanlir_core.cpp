@@ -363,7 +363,10 @@ AdjOpEffects decode_adj_op_effects(const Module& m, const Function& f,
 
   if (op.kind == OpKind::AdjAccum) {
     const AdjMode mode = static_cast<AdjMode>(op.sub);
-    if (mode == AdjMode::InsertPull && op.n_in >= 2) {
+    if ((mode == AdjMode::InsertPull ||
+         (mode == AdjMode::DynStorePull &&
+          (op.law & kDynStorePullFromCell) != 0)) &&
+        op.n_in >= 2) {
       const uint32_t xp = cell_of(m.in(op, 1));
       if (xp != kNone) eff.reads.push_back(xp);
     }

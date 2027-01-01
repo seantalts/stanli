@@ -14,6 +14,7 @@
 #ifndef STANLI_DIAGNOSE_HPP
 #define STANLI_DIAGNOSE_HPP
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -49,18 +50,76 @@ struct ParamSummary {
   std::vector<double> quantiles;
 };
 
-// The seven sampler columns, per draw, in CmdStan's order. This mirrors
-// SamplerStats (nuts.hpp) but flattened across chains the same way draws
-// are, because the diagnostics below are computed across chains.
+// Canonical sampler diagnostic columns, in CmdStan's order. Every C++, C ABI,
+// and language binding table derives column order, count, and names from here.
+#define STANLI_SAMPLER_COLUMNS(X)     \
+  X(COL_LP, "lp__")                   \
+  X(COL_ACCEPT_STAT, "accept_stat__") \
+  X(COL_STEPSIZE, "stepsize__")       \
+  X(COL_TREEDEPTH, "treedepth__")     \
+  X(COL_N_LEAPFROG, "n_leapfrog__")   \
+  X(COL_DIVERGENT, "divergent__")     \
+  X(COL_ENERGY, "energy__")
+
 enum SamplerCol {
-  COL_LP = 0,
-  COL_ACCEPT_STAT = 1,
-  COL_STEPSIZE = 2,
-  COL_TREEDEPTH = 3,
-  COL_N_LEAPFROG = 4,
-  COL_DIVERGENT = 5,
-  COL_ENERGY = 6,
-  N_SAMPLER_COLS = 7
+#define STANLI_SAMPLER_COL_ENUM(id, name) id,
+  STANLI_SAMPLER_COLUMNS(STANLI_SAMPLER_COL_ENUM)
+#undef STANLI_SAMPLER_COL_ENUM
+      N_SAMPLER_COLS
+};
+
+inline constexpr const char* kSamplerColumnNames[N_SAMPLER_COLS] = {
+#define STANLI_SAMPLER_COL_NAME(id, name) name,
+    STANLI_SAMPLER_COLUMNS(STANLI_SAMPLER_COL_NAME)
+#undef STANLI_SAMPLER_COL_NAME
+};
+
+using SamplerRow = std::array<double, N_SAMPLER_COLS>;
+
+// WALNUTS per-draw extra columns stored alongside the standard SamplerRow.
+#define STANLI_WALNUTS_EXTRA_COLUMNS(X) \
+  X(COL_REV_FAIL, "rev_fail__")         \
+  X(COL_MAX_HALVINGS, "max_halvings__")
+
+enum WalnutsExtraCol {
+#define STANLI_WALNUTS_EXTRA_ENUM(id, name) id,
+  STANLI_WALNUTS_EXTRA_COLUMNS(STANLI_WALNUTS_EXTRA_ENUM)
+#undef STANLI_WALNUTS_EXTRA_ENUM
+      N_WALNUTS_EXTRA_COLS
+};
+
+inline constexpr const char* kWalnutsExtraColumnNames[N_WALNUTS_EXTRA_COLS] = {
+#define STANLI_WALNUTS_EXTRA_NAME(id, name) name,
+    STANLI_WALNUTS_EXTRA_COLUMNS(STANLI_WALNUTS_EXTRA_NAME)
+#undef STANLI_WALNUTS_EXTRA_NAME
+};
+
+using WalnutsExtraRow = std::array<double, N_WALNUTS_EXTRA_COLS>;
+
+// Canonical per-parameter summary statistic columns, in STANLI_STAT_* order.
+#define STANLI_SUMMARY_STAT_COLUMNS(X) \
+  X(STAT_MEAN, "mean")                 \
+  X(STAT_MCSE_MEAN, "mcse_mean")       \
+  X(STAT_SD, "sd")                     \
+  X(STAT_MCSE_SD, "mcse_sd")           \
+  X(STAT_Q5, "q5")                     \
+  X(STAT_Q50, "q50")                   \
+  X(STAT_Q95, "q95")                   \
+  X(STAT_ESS_BULK, "ess_bulk")         \
+  X(STAT_ESS_TAIL, "ess_tail")         \
+  X(STAT_RHAT, "r_hat")
+
+enum SummaryStatCol {
+#define STANLI_SUMMARY_STAT_ENUM(id, name) id,
+  STANLI_SUMMARY_STAT_COLUMNS(STANLI_SUMMARY_STAT_ENUM)
+#undef STANLI_SUMMARY_STAT_ENUM
+      N_SUMMARY_STATS
+};
+
+inline constexpr const char* kSummaryStatNames[N_SUMMARY_STATS] = {
+#define STANLI_SUMMARY_STAT_NAME(id, name) name,
+    STANLI_SUMMARY_STAT_COLUMNS(STANLI_SUMMARY_STAT_NAME)
+#undef STANLI_SUMMARY_STAT_NAME
 };
 
 // Betancourt's checks, in the form his stan_utility asks them.

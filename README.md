@@ -91,7 +91,7 @@ parallel runs are byte-identical to sequential runs. See the
   `nes_logit_model` by **59.5×**; inline small-matrix lowering speeds up
   `ctsem_ctsm_400` by **16.2×** single-threaded
   ([docs/optimizations.md](docs/optimizations.md)).
-- **A standard library written in Stan:** <!--gen:stdlib_files-->143<!--/gen--> `.stanfunctions` files in
+- **A standard library written in Stan:** <!--gen:stdlib_files-->145<!--/gen--> `.stanfunctions` files in
   [runtime/stdlib/](runtime/stdlib/README.md) implement distributions and
   helpers in plain readable Stan (for example,
   [normal_lpdf.stanfunctions](runtime/stdlib/scalar/normal_lpdf.stanfunctions)
@@ -138,7 +138,7 @@ correlated random effects (opt-in via `stanli.laplace_whiten` in Python or
 - **Speed:** Across <!--gen:benchmark_models-->415<!--/gen--> models, the
   median gradient is <!--gen:corpus_median-->4.80x<!--/gen--> faster than
   CmdStan's ([benchmarks](docs/benchmarks.md)).
-- **Model coverage:** We compare <!--gen:corpus_reference_models-->431<!--/gen-->
+- **Model coverage:** We compare <!--gen:corpus_reference_models-->436<!--/gen-->
   models against CmdStan's recorded log densities and gradients at three
   points each. In the posteriordb subset,
   the <!--gen:corpus_verified-->118/120<!--/gen--> verified models match
@@ -190,7 +190,7 @@ correlated random effects (opt-in via `stanli.laplace_whiten` in Python or
   executes immediately over preallocated slots with no compilation wait and
   serves as the reference oracle verified bit-identical to the JIT (which
   covers 100% of StanLIR-Core ops) on finite values.
-- **Stan-Math-in-Stan (`runtime/stdlib/`):** <!--gen:stdlib_files-->143<!--/gen--> `.stanfunctions` files are
+- **Stan-Math-in-Stan (`runtime/stdlib/`):** <!--gen:stdlib_files-->145<!--/gen--> `.stanfunctions` files are
   written in plain Stan (getting staging, automatic `propto` pruning, SIMD, and
   JIT compilation for free) on top of pure-double BLAS/LAPACK primitives (with
   zero `stan::math::var` in the runtime, and Apple Accelerate enabled by

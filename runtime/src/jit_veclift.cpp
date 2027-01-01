@@ -1549,6 +1549,52 @@ Value Emitter::truth01(ValueId v) {
 
 bool Emitter::emit_dyn_assign(const ValueId* src, const ValueId* dst, size_t n,
                               bool parallel) {
+  if (n == 1 && is_dyn(src[0]) && is_dyn(dst[0])) {
+    auto root_of = [&](ValueId v) {
+      uint32_t r = v.v;
+      while (r < m_.storage_of.size() && m_.storage_of[r] != r)
+        r = m_.storage_of[r];
+      return r;
+    };
+    const uint32_t rs = root_of(src[0]), rd = root_of(dst[0]);
+    if (rs == rd) {
+      const uint32_t dh = rd + 1;
+      const Value sslot = b().add(V_, ci(voff(src[0]) * 8));
+      const Value dptr = b().load(Type::I64, sslot, 0, {});
+      const Value home = b().load(Type::I32, sslot, 28, {});
+      const Value ok = b().band(b().cmp(mj::Cond::Ne, dptr, ci(0)),
+                                b().cmp(mj::Cond::Eq, home, ci32((int32_t)dh)));
+      const mj::Block slow = block({}, true), fast = block(), done = block();
+      b().br_cond(ok, fast, {}, slow, {});
+      b().set_block(slow);
+      const Env saved = env_;
+      flush_range(voff(src[0]), voff(src[0]) + slot_len(src[0]));
+      flush_range(voff(dst[0]), voff(dst[0]) + slot_len(dst[0]));
+      auto slot = std::make_unique<DynAssignSlot>();
+      slot->fn_idx = fn_idx_;
+      slot->parallel = parallel ? 1 : 0;
+      slot->src.assign(src, src + n);
+      slot->dst.assign(dst, dst + n);
+      const Value rc =
+          b().call((const void*)&h_dyn_assign, mj::sig_of(&h_dyn_assign),
+                   {F_, ptr(slot.get())});
+      code_.dyn_assigns.push_back(std::move(slot));
+      check_rc(rc);
+      b().br(done, {});
+      b().set_block(fast);
+      env_ = saved;
+      if (voff(src[0]) != voff(dst[0])) {
+        const Value dslot = b().add(V_, ci(voff(dst[0]) * 8));
+        for (int32_t q = 0; q < 8; ++q)
+          b().store(b().load(Type::I64, sslot, q * 8, {}), dslot, q * 8, {});
+      }
+      b().br(done, {});
+      b().set_block(done);
+      env_ = saved;
+      forget_range(voff(dst[0]), voff(dst[0]) + slot_len(dst[0]));
+      return true;
+    }
+  }
   for (size_t k = 0; k < n; ++k) {
     flush_range(voff(src[k]), voff(src[k]) + slot_len(src[k]));
     flush_range(voff(dst[k]), voff(dst[k]) + slot_len(dst[k]));

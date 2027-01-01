@@ -801,8 +801,8 @@ struct Verifier {
   }
 
   // Validates AdjAccum mode-specific operand counts and bounds (F15).
-  STANLI_V_COLD bool verify_adj_mode(FuncId fn_id, const Function&, RegionId r,
-                                     OpId oi, const Op& op) {
+  STANLI_V_COLD bool verify_adj_mode(FuncId fn_id, const Function& f,
+                                     RegionId r, OpId oi, const Op& op) {
     if (!check_sub_range(fn_id, r, oi, op.sub,
                          static_cast<uint32_t>(AdjMode::Count_), "AdjMode"))
       return false;
@@ -1052,12 +1052,21 @@ struct Verifier {
       case AdjMode::DynStorePull: {
         if (op.n_in < 3 || op.n_in > static_cast<int>(2 + kMaxDynRank))
           return bad_arity("3..14");
+        if ((op.law & ~kDynStorePullFromCell) != 0)
+          return fail("AdjAccum::DynStorePull has invalid law flags", fn_id, r,
+                      oi);
         const Type& t0 = m.type(m.in(op, 0));
         const Type& t1 = m.type(m.in(op, 1));
         if (t0.rank != 0 || !t1.is_dyn() || t0.elem != t1.elem ||
             t1.rank != op.n_in - 2)
           return fail("AdjAccum::DynStorePull operand type/rank mismatch",
                       fn_id, r, oi);
+        if ((op.law & kDynStorePullFromCell) != 0 &&
+            !has_adj_cell(f, m.in(op, 1)))
+          return fail(
+              "AdjAccum::DynStorePull(FromCell) requires valid operand-1 "
+              "adjoint cell",
+              fn_id, r, oi);
         for (int k = 2; k < op.n_in; ++k)
           if (m.type(m.in(op, k)).rank != 0 ||
               m.type(m.in(op, k)).elem != Elem::I32)
@@ -1295,7 +1304,9 @@ struct Verifier {
               (op.kind == OpKind::AdjAccum &&
                (adj_writes(op, k) ||
                 (static_cast<AdjMode>(op.sub) == AdjMode::InsertPull &&
-                 k == 1)));
+                 k == 1) ||
+                (static_cast<AdjMode>(op.sub) == AdjMode::DynStorePull &&
+                 (op.law & kDynStorePullFromCell) != 0 && k == 1)));
           if (needs_cell) {
             if (!has_adj_cell(f, v))
               return failf(

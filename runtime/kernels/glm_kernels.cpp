@@ -7,6 +7,7 @@
 // no <stan/math/prim.hpp> aggregate: only Eigen + prim/err + lgamma.
 #include <stanli/block_math.hpp>
 #include <stanli/block_math_prim.hpp>
+#include "fused_glm_math.hpp"
 #include <stanli/math_checks.hpp>
 #include <stanli/dense_blas.hpp>
 #include <stanli/density_layout.hpp>
@@ -257,7 +258,7 @@ void bernoulli_logit_glm_fwd(KernelCtx& ctx) {
   compute_linear_predictor(s, ctx.in[0].data, ctx.in[1].data, ctx.in[1].len,
                            ctx.in[2].data, eta_buf);
 
-  static constexpr double kCutoff = 20.0;
+  static constexpr double kCutoff = fglm::kCutoff;
   block_math::CompensatedSum lp_sum;
   block_math::CompensatedSum d_sum;
   const int* y_ptr = ctx.idata;
@@ -303,18 +304,7 @@ void bernoulli_logit_glm_fwd(KernelCtx& ctx) {
       const double ytheta = sign * eta_buf[i];
       double lp_i;
       double d_i;
-      if (ytheta > kCutoff) {
-        const double e = std::exp(-ytheta);
-        lp_i = -e;
-        d_i = sign * e;
-      } else if (ytheta < -kCutoff) {
-        lp_i = ytheta;
-        d_i = sign;
-      } else {
-        const double e = std::exp(-ytheta);
-        lp_i = -std::log1p(e);
-        d_i = sign * e / (e + 1.0);
-      }
+      fglm::stan_element(ytheta, sign, lp_i, d_i);
       lp_sum.add(lp_i);
       if (need_grad) {
         d_buf[i] = d_i;

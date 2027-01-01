@@ -2740,24 +2740,48 @@ void expect_walnuts_parallel_chains() {
   expect_true("walnuts parallel poll set interrupted=1",
               interrupted == 1 && poll_calls >= 1);
 
-  // Validation of new multi-chain options.
+  // Validation of new multi-chain options (standalone checker and sampler).
   {
+    stanli_walnuts_opts ok;
+    stanli_walnuts_opts_init(&ok);
+    expect_true("walnuts_opts_check accepts initialized defaults",
+                stanli_walnuts_opts_check(&ok, err, sizeof err) == 0);
+    ok.max_error = 2.0;
+    expect_true("walnuts_opts_check accepts positive max_error",
+                stanli_walnuts_opts_check(&ok, err, sizeof err) == 0);
+    expect_true("walnuts_opts_check rejects null",
+                stanli_walnuts_opts_check(nullptr, err, sizeof err) != 0);
+
     stanli_walnuts_opts bad;
     stanli_walnuts_opts_init(&bad);
     bad.chains = 0;
+    expect_true("walnuts_opts_check rejects chains = 0",
+                stanli_walnuts_opts_check(&bad, err, sizeof err) != 0);
     expect_true("walnuts rejects chains = 0",
                 stanli_sample_walnuts(model, &bad, nullptr, nullptr, nullptr,
                                       nullptr, nullptr, err, sizeof err) < 0);
     stanli_walnuts_opts_init(&bad);
     bad.refresh = -1;
+    expect_true("walnuts_opts_check rejects refresh = -1",
+                stanli_walnuts_opts_check(&bad, err, sizeof err) != 0);
     expect_true("walnuts rejects refresh = -1",
                 stanli_sample_walnuts(model, &bad, nullptr, nullptr, nullptr,
                                       nullptr, nullptr, err, sizeof err) < 0);
     stanli_walnuts_opts_init(&bad);
     bad.max_error = -0.5;
+    expect_true("walnuts_opts_check rejects negative max_error",
+                stanli_walnuts_opts_check(&bad, err, sizeof err) != 0);
     expect_true("walnuts rejects negative max_error",
                 stanli_sample_walnuts(model, &bad, nullptr, nullptr, nullptr,
                                       nullptr, nullptr, err, sizeof err) < 0);
+    stanli_walnuts_opts_init(&bad);
+    bad.max_error = std::numeric_limits<double>::quiet_NaN();
+    expect_true("walnuts_opts_check rejects NaN max_error",
+                stanli_walnuts_opts_check(&bad, err, sizeof err) != 0);
+    stanli_walnuts_opts_init(&bad);
+    bad.max_error = std::numeric_limits<double>::infinity();
+    expect_true("walnuts_opts_check rejects Inf max_error",
+                stanli_walnuts_opts_check(&bad, err, sizeof err) != 0);
   }
   // Legacy ABI canary + nonzero trailing padding + stanli_sample_walnuts_ex().
   {

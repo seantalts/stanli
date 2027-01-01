@@ -25,8 +25,12 @@
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_runner.hpp>
+#include <stanli/stanlir_tangent.hpp>
 #include <stanli/stanlir_verify.hpp>
 #include <stanli/threading.hpp>
+#ifdef STANLI_EMBED_STANC
+#include <stanli/stanc_result.hpp>
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -3904,7 +3908,7 @@ void check_segmented_soundness_regressions() {
     const auto a = analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
     expect_true("#13 ScatterSum consumer inside If refused", !a.safe);
   }
-  // #14: ScatterSum + body TargetAdd + nonzero prologue scatter.
+  // #14a: Non-mixed ScatterSum + nonzero prologue + ReadOnly slot parity.
   {
     auto build = [&]() {
       auto m = std::make_shared<Module>();
@@ -3922,7 +3926,6 @@ void check_segmented_soundness_regressions() {
                 b.cmp(CmpOp::Eq, iv, ci0),
                 [&]() { return std::vector<ValueId>{p0}; },
                 [&]() { return std::vector<ValueId>{st[1]}; })[0];
-            b.target_add(b.binary(BinaryOp::Mul, ro, p1));
             const ValueId delta = b.binary(
                 BinaryOp::Mul, ro,
                 b.binary(BinaryOp::Add, p1, b.cast(CastOp::ToF64, iv)));
@@ -3947,7 +3950,7 @@ void check_segmented_soundness_regressions() {
         StanLirRunner(oprog).gradient(nullptr, x.data(), nullptr, og.data());
     auto [m, fn] = build();
     ChunkScope force(ChunkLayer::Loop, 4);
-    expect_true("#14 ScatterSum+TargetAdd+prologue outlined",
+    expect_true("#14a ScatterSum+prologue+ReadOnly outlined",
                 pass_outline_parfor_loops(*m, fn) == 1);
     auto prog = compile_high_module(m, fn, {LiveIn{"p", 2, true, true}});
     for (int tpc : thread_safe_build() ? std::vector<int>{1, 2, 4, 8}
@@ -3959,13 +3962,84 @@ void check_segmented_soundness_regressions() {
       std::vector<double> g(2, 0.0);
       const double lp =
           StanLirRunner(prog).gradient(ctx.get(), x.data(), nullptr, g.data());
-      expect_true("#14 lp matches oracle",
+      expect_true("#14a lp matches oracle",
                   std::fabs(lp - olp) <= 1e-12 * (1.0 + std::fabs(olp)));
       expect_true(
-          "#14 grad matches oracle",
+          "#14a grad matches oracle",
           std::fabs(g[0] - og[0]) <= 1e-12 * (1.0 + std::fabs(og[0])) &&
               std::fabs(g[1] - og[1]) <= 1e-12 * (1.0 + std::fabs(og[1])));
     }
+  }
+  // #14b: Mixed body TargetAdd + ScatterSum MUST be refused (both overflow
+  // counterexample and prologue+ReadOnly form).
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(2), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const ValueId p1 = b.extract(p, {b.constant_i32(1)});
+    const ValueId z = b.broadcast(b.constant(0.0), Type::vec(8));
+    const ValueId ci0 = b.constant_i32(0);
+    const auto out = b.for_loop(
+        ci0, b.constant_i32(7), {z, b.constant(0.0)},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          const ValueId ro = b.if_else(
+              b.cmp(CmpOp::Eq, iv, ci0),
+              [&]() { return std::vector<ValueId>{p0}; },
+              [&]() { return std::vector<ValueId>{st[1]}; })[0];
+          b.target_add(b.binary(BinaryOp::Mul, ro, p1));
+          const ValueId delta =
+              b.binary(BinaryOp::Mul, ro,
+                       b.binary(BinaryOp::Add, p1, b.cast(CastOp::ToF64, iv)));
+          const ValueId upd =
+              b.insert(st[0], {iv},
+                       b.binary(BinaryOp::Add, b.extract(st[0], {iv}), delta));
+          return std::vector<ValueId>{upd, ro};
+        });
+    make_sum_vec_tadd(*m, b, fn, out[0], 8);
+    b.set_results({});
+    expect_true(
+        "#14b mixed body TargetAdd+ScatterSum refused (seg)",
+        !analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn)).safe);
+    ChunkScope force(ChunkLayer::Loop, 4);
+    expect_true("#14b mixed body TargetAdd+ScatterSum not outlined",
+                pass_outline_parfor_loops(*m, fn) == 0);
+  }
+  {
+    const double M = std::numeric_limits<double>::max();
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(1), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const ValueId z = b.broadcast(b.constant(0.0), Type::vec(2));
+    const auto out = b.for_loop(
+        b.constant_i32(0), b.constant_i32(1), {z},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          b.target_add(b.binary(BinaryOp::Add, b.constant(-M),
+                                b.binary(BinaryOp::Mul, p0, b.constant(0.0))));
+          const ValueId upd =
+              b.insert(st[0], {iv},
+                       b.binary(BinaryOp::Add, b.extract(st[0], {iv}),
+                                b.binary(BinaryOp::Add, b.constant(M), p0)));
+          return std::vector<ValueId>{upd};
+        });
+    make_sum_vec_tadd(*m, b, fn, out[0], 2);
+    b.set_results({});
+    expect_true("#14b mixed -M/+M ScatterSum refused (plain)",
+                !analyze_parfor_loop(*m, fn, first_top_for(*m, fn)).safe);
+    expect_true(
+        "#14b mixed -M/+M ScatterSum refused (seg)",
+        !analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn)).safe);
+    ChunkScope force(ChunkLayer::Loop, 2);
+    expect_true("#14b mixed -M/+M ScatterSum not outlined",
+                pass_outline_parfor_loops(*m, fn) == 0);
+    auto prog = compile_high_module(m, fn, {LiveIn{"p", 1, true, true}});
+    const double x = 0.0;
+    double g = 0.0;
+    const double lp = StanLirRunner(prog).gradient(nullptr, &x, nullptr, &g);
+    expect_true("#14b mixed -M/+M preserves serial NaN", std::isnan(lp));
   }
   // #15: ScatterSum duplicate indices [0,1,0,1] refused.
   {
@@ -4872,6 +4946,1533 @@ void check_segmented_over_64_carried() {
                 std::fabs(pg[i] - og[i]) <= 1e-12);
 }
 
+// ---------------------------------------------------------------------------
+// Issue #1056: SumSlotPlan (ScalarSum, ScatterOverwrite, ScatterSum)
+// ---------------------------------------------------------------------------
+void check_issue_1056_sum_slots() {
+  const double kNaN = std::numeric_limits<double>::quiet_NaN();
+  const double kInf = std::numeric_limits<double>::infinity();
+  const double kMax = std::numeric_limits<double>::max();
+  const std::vector<int> tpcs =
+      thread_safe_build() ? std::vector<int>{1, 2, 4, 8} : std::vector<int>{1};
+
+  auto check_sum_tadd_par = [&](const std::string& tag,
+                                const std::shared_ptr<Module>& m, uint32_t fn,
+                                const std::vector<LiveIn>& ins,
+                                const std::vector<double>& x, double oracle_lp,
+                                const std::vector<double>& oracle_g,
+                                bool expect_tier1, int expected_outlined = 1,
+                                double tol = 1e-11) {
+    Module mc = *m;
+    const OpId fop = first_top_for(mc, fn);
+    if (expect_tier1) {
+      expect_true(tag + " Tier 1 analyze safe",
+                  analyze_parfor_loop(mc, fn, fop).safe);
+    }
+    int n_out = 0;
+    {
+      ChunkScope force(ChunkLayer::Loop, 4);
+      n_out = pass_outline_parfor_loops(*m, fn);
+    }
+    expect_true(tag + " outlined == " + std::to_string(expected_outlined),
+                n_out == expected_outlined);
+    auto prog = compile_high_module(m, fn, ins);
+    double ref_lp = 0.0;
+    std::vector<double> ref_g;
+    for (int tpc : tpcs) {
+      std::unique_ptr<ReduceExecutionContext> ctx;
+      if (tpc > 1)
+        ctx = std::make_unique<ReduceExecutionContext>(
+            tpc, ReduceExecutionContext::ParForOnly{});
+      std::vector<double> g(x.size(), 0.0);
+      const double lp =
+          StanLirRunner(prog).gradient(ctx.get(), x.data(), nullptr, g.data());
+      if (std::isnan(oracle_lp)) {
+        expect_true(tag + " lp is NaN", std::isnan(lp));
+      } else if (std::isinf(oracle_lp)) {
+        expect_true(
+            tag + " lp is Inf with matching sign",
+            std::isinf(lp) && std::signbit(lp) == std::signbit(oracle_lp));
+      } else {
+        expect_true(
+            tag + " lp matches oracle",
+            std::fabs(lp - oracle_lp) <= tol * (1.0 + std::fabs(oracle_lp)));
+        for (size_t k = 0; k < oracle_g.size(); ++k)
+          expect_true(tag + " grad[" + std::to_string(k) + "] matches oracle",
+                      std::fabs(g[k] - oracle_g[k]) <=
+                          tol * (1.0 + std::fabs(oracle_g[k])));
+      }
+      if (tpc == 1) {
+        ref_lp = lp;
+        ref_g = g;
+      } else if (!std::isnan(oracle_lp)) {
+        int bdiff = bits_equal(lp, ref_lp) ? 0 : 1;
+        for (size_t k = 0; k < g.size(); ++k)
+          if (!bits_equal(g[k], ref_g[k])) ++bdiff;
+        expect_true(tag + " bit-identical across tpc=" + std::to_string(tpc),
+                    bdiff == 0);
+      }
+    }
+  };
+
+  auto make_sum_vec_tadd = [&](Module& m, Builder& b, uint32_t fn, ValueId arr,
+                               int64_t len) {
+    KernelSite site;
+    bind_kernel_site(OP_SUM_VEC, 0, {len}, 1, {}, nullptr, &site);
+    site.adjoint_mask = 1u;
+    const uint32_t sidx = (uint32_t)m.sites.size();
+    m.sites.push_back(std::move(site));
+    const ValueId sum_v{(uint32_t)m.types.size()};
+    Type st = Type::scalar(Elem::F64);
+    st.flags |= kStaticVar;
+    m.types.push_back(st);
+    Op sop;
+    sop.kind = OpKind::CallKernel;
+    sop.sub = (uint16_t)KernelCall::Forward;
+    sop.aux = sidx;
+    sop.first_in = (uint32_t)m.operands.size();
+    sop.n_in = 1;
+    m.operands.push_back(arr);
+    sop.first_out = (uint32_t)m.operands.size();
+    sop.n_out = 1;
+    m.operands.push_back(sum_v);
+    m.regions[m.functions[fn].body.v].ops.push_back(m.add_op(sop));
+    b.target_add(sum_v);
+    return sum_v;
+  };
+
+  auto make_reduce_sum_tadd = [&](Module&, Builder& b, ValueId vec_v) {
+    const ValueId sv = b.reduce(ReduceOp::Sum, vec_v, SumGrouping::InOrder);
+    b.target_add(sv);
+    return sv;
+  };
+
+  auto find_first_parfor_spec = [](const Module& m) -> const ParForSpec* {
+    for (const auto& s : m.sites)
+      if (s.opcode == OP_PAR_FOR && s.udata)
+        return static_cast<const ParForSpec*>(s.udata.get());
+    return nullptr;
+  };
+
+  auto is_flat_tier1_spec = [](const ParForSpec* spec, int64_t expected_trips) {
+    if (!spec || !spec->program || !spec->program->module) return false;
+    if (spec->hi - spec->lo + 1 != expected_trips) return false;
+    const Module& cm = *spec->program->module;
+    for (OpId oi : cm.region(cm.functions[0].body).ops) {
+      const Op op = cm.op(oi);
+      if (op.kind != OpKind::For) continue;
+      // Tier 2 seg_body has Extract(seg_lo_tbl), Extract(seg_hi_tbl), For,
+      // Yield; its inner For bounds come from Extract, not constants/params.
+      const auto& bops = cm.region(op.region_id(0)).ops;
+      if (bops.size() == 4 && cm.op(bops[0]).kind == OpKind::Extract &&
+          cm.op(bops[1]).kind == OpKind::Extract &&
+          cm.op(bops[2]).kind == OpKind::For &&
+          cm.op(bops[3]).kind == OpKind::Yield)
+        return false;
+      return true;
+    }
+    return false;
+  };
+
+  // --- 1. Matthijs's 4 CJS multistate cases E2E (embedded stanc) ---
+#ifdef STANLI_EMBED_STANC
+  {
+    auto make_cjs_stan = [](const char* kind) -> std::string {
+      std::string sig, init, add, ret, call;
+      if (std::strcmp(kind, "vector") == 0) {
+        sig = "vector cjs";
+        init = "vector[I] log_lik;";
+        add = "log_lik[i] = log_sum_exp(Omega);";
+        ret = "return log_lik;";
+        call = "target += sum(cjs(y, f, log_H, logit_p));";
+      } else if (std::strcmp(kind, "vector_add") == 0) {
+        sig = "vector cjs";
+        init = "vector[I] log_lik = zeros_vector(I);";
+        add = "log_lik[i] += log_sum_exp(Omega);";
+        ret = "return log_lik;";
+        call = "target += sum(cjs(y, f, log_H, logit_p));";
+      } else if (std::strcmp(kind, "real") == 0) {
+        sig = "real cjs";
+        init = "real log_lik = 0;";
+        add = "log_lik += log_sum_exp(Omega);";
+        ret = "return log_lik;";
+        call = "target += cjs(y, f, log_H, logit_p);";
+      } else {
+        sig = "void cjs_lp";
+        init = "";
+        add = "target += log_sum_exp(Omega);";
+        ret = "";
+        call = "cjs_lp(y, f, log_H, logit_p);";
+      }
+      return "functions {\n" + sig +
+             "(data array[,] int y, data array[] int f, matrix log_H, matrix "
+             "logit_p) {\n"
+             "  int I = size(y), J = size(y[1]), S = rows(log_H);\n"
+             "  matrix[S, J] log_p = log_inv_logit(logit_p), log_1mp = "
+             "log1m_inv_logit(logit_p);\n"
+             "  " +
+             init +
+             "\n"
+             "  for (i in 1:I) {\n"
+             "    vector[S] Omega = rep_vector(negative_infinity(), S);\n"
+             "    Omega[y[i, f[i]]] = 0;\n"
+             "    for (j in f[i] + 1:J) {\n"
+             "      vector[S] prev = Omega;\n"
+             "      for (s in 1:S) {\n"
+             "        Omega[s] = y[i, j] == 0 ? log_sum_exp(prev + log_H[:, "
+             "s]) + log_1mp[s, j]\n"
+             "          : y[i, j] == s ? log_sum_exp(prev + log_H[:, s]) + "
+             "log_p[s, j]\n"
+             "          : negative_infinity();\n"
+             "      }\n"
+             "    }\n"
+             "    " +
+             add +
+             "\n"
+             "  }\n"
+             "  " +
+             ret +
+             "\n"
+             "}\n}\n"
+             "data {\n"
+             "  int<lower=1> I, J, S;\n"
+             "  array[I, J] int<lower=0, upper=S> y;\n"
+             "  array[I] int<lower=1, upper=J> f;\n"
+             "}\n"
+             "parameters {\n"
+             "  array[S] simplex[S] H;\n"
+             "  matrix[S, J] logit_p;\n"
+             "}\n"
+             "model {\n"
+             "  matrix[S, S] log_H;\n"
+             "  for (s in 1:S) log_H[s] = log(H[s])';\n"
+             "  to_vector(logit_p) ~ std_normal();\n"
+             "  " +
+             call + "\n}\n";
+    };
+
+    // Deterministic test dataset I=40 (> kPlainSumMax=32), J=8, S=3.
+    const int I = 40, J = 8, S = 3;
+    std::string json = "{\"I\":" + std::to_string(I) +
+                       ",\"J\":" + std::to_string(J) +
+                       ",\"S\":" + std::to_string(S) + ",\"f\":[";
+    for (int i = 0; i < I; ++i) {
+      if (i) json += ",";
+      json += std::to_string(1 + (i % 3));
+    }
+    json += "],\"y\":[";
+    for (int i = 0; i < I; ++i) {
+      if (i) json += ",";
+      json += "[";
+      const int fi = 1 + (i % 3);
+      for (int j = 0; j < J; ++j) {
+        if (j) json += ",";
+        int v = 0;
+        if (j + 1 == fi)
+          v = 1 + (i % S);
+        else if (j + 1 > fi && ((i * 7 + j * 13) % 5 < 2))
+          v = 1 + ((i + j) % S);
+        json += std::to_string(v);
+      }
+      json += "]";
+    }
+    json += "]}";
+    const DataMap data = DataMap::from_json(json);
+    const int n_u = S * (S - 1) + S * J;
+    std::vector<double> u(n_u, 0.0);
+    for (int k = 0; k < n_u; ++k) u[k] = -0.5 + 1.0 * ((k * 37) % 19) / 18.0;
+
+    std::vector<double> lp_by_case;
+    for (const char* kind : {"vector", "vector_add", "real", "lp"}) {
+      const std::string tag = std::string("cjs[") + kind + "]";
+      const std::string code = make_cjs_stan(kind);
+      const StancResult sr =
+          embedded_stanc_compile(code.c_str(), "cjs.stan", nullptr, 0, 0);
+      expect_true(tag + " stanc ok: " + sr.error, sr.mir.has_value());
+      if (!sr.mir) continue;
+
+      CompileOptions o1;
+      o1.outline_parfor = false;
+      CompiledModel cm1 = compile_model(*sr.mir, data, 1, o1);
+      expect_true(tag + " tpc=1 not outlined", cm1.parfor_chunks.empty());
+      std::vector<double> g1(n_u, 0.0);
+      double lp1 = 0.0;
+      {
+        Executor ex1(std::move(cm1.program));
+        std::copy(u.begin(), u.end(), ex1.params_data());
+        lp1 = ex1.gradient(g1.data());
+      }
+
+      double ref_lp = 0.0;
+      std::vector<double> ref_g;
+      ChunkScope force(ChunkLayer::Loop, 4);
+      for (int tpc :
+           thread_safe_build() ? std::vector<int>{2, 4} : std::vector<int>{}) {
+        CompiledModel cm = compile_model(*sr.mir, data, 1, CompileOptions{});
+        // Under forced ChunkScope, prior loops (e.g. log_H / std_normal) may
+        // also outline; verify exactly one flat Tier-1 OP_PAR_FOR covers 1..I.
+        int cjs_tier1_count = 0;
+        if (cm.program.program && cm.program.program->module) {
+          for (const auto& s : cm.program.program->module->sites) {
+            if (s.opcode != OP_PAR_FOR || !s.udata) continue;
+            const auto* spec = static_cast<const ParForSpec*>(s.udata.get());
+            if (spec->hi - spec->lo + 1 == I && is_flat_tier1_spec(spec, I))
+              ++cjs_tier1_count;
+          }
+        }
+        expect_true(tag + " outlined via exactly one Tier 1 flat I-trip loop",
+                    cjs_tier1_count == 1);
+        Executor ex(std::move(cm.program));
+        ReduceExecutionContext ctx(tpc, ReduceExecutionContext::ParForOnly{});
+        ex.set_reduce_context(&ctx);
+        std::vector<double> g(n_u, 0.0);
+        std::copy(u.begin(), u.end(), ex.params_data());
+        const double lp = ex.gradient(g.data());
+        expect_true(tag + " lp matches tpc=1",
+                    std::fabs(lp - lp1) <= 1e-11 * (1.0 + std::fabs(lp1)));
+        for (int k = 0; k < n_u; ++k)
+          expect_true(
+              tag + " grad[" + std::to_string(k) + "] matches tpc=1",
+              std::fabs(g[k] - g1[k]) <= 1e-11 * (1.0 + std::fabs(g1[k])));
+        if (tpc == 2) {
+          ref_lp = lp;
+          ref_g = g;
+        } else {
+          int bdiff = bits_equal(lp, ref_lp) ? 0 : 1;
+          for (int k = 0; k < n_u; ++k)
+            if (!bits_equal(g[k], ref_g[k])) ++bdiff;
+          expect_true(tag + " bit-identical across tpc=2,4", bdiff == 0);
+        }
+      }
+      if (thread_safe_build()) lp_by_case.push_back(ref_lp);
+    }
+    if (lp_by_case.size() == 4) {
+      for (size_t i = 1; i < 4; ++i)
+        expect_true("cjs all 4 variants agree closely",
+                    std::fabs(lp_by_case[i] - lp_by_case[0]) <=
+                        1e-11 * (1.0 + std::fabs(lp_by_case[0])));
+    }
+  }
+#endif
+
+  // --- 2. Independent closed-form C++ oracle tests ---
+  // 2a. ScalarSum: acc += (p0*i + p1*i*i), acc -= p0*0.5, sequential updates,
+  //     conditional branch, inner For, prior TargetAdd.
+  {
+    const int N = 16;
+    const std::vector<double> x = {0.7, -0.35};
+    double olp = 2.0 * x[0] * x[0], og0 = 4.0 * x[0], og1 = 0.0;
+    for (int i = 0; i < N; ++i) {
+      const double a = x[0] * (double)i;
+      const double b = x[1] * (double)(i * i);
+      olp += a + b - 0.5 * x[0];
+      og0 += (double)i - 0.5;
+      og1 += (double)(i * i);
+      if (i % 2 == 0) {
+        olp += 0.25 * x[1];
+        og1 += 0.25;
+      }
+      for (int j = 0; j < 3; ++j) {
+        olp += (double)(j + 1) * 0.1 * x[0];
+        og0 += (double)(j + 1) * 0.1;
+      }
+    }
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(2), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const ValueId p1 = b.extract(p, {b.constant_i32(1)});
+    b.target_add(b.binary(BinaryOp::Mul, b.constant(2.0),
+                          b.binary(BinaryOp::Mul, p0, p0)));
+    const auto out = b.for_loop(
+        b.constant_i32(0), b.constant_i32(N - 1), {b.constant(0.0)},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          const ValueId id = b.cast(CastOp::ToF64, iv);
+          const ValueId a = b.binary(BinaryOp::Mul, p0, id);
+          const ValueId bv =
+              b.binary(BinaryOp::Mul, p1, b.binary(BinaryOp::Mul, id, id));
+          ValueId acc = b.binary(BinaryOp::Add, st[0], a);
+          acc = b.binary(BinaryOp::Add, bv, acc);  // swapped operand order
+          acc = b.binary(BinaryOp::Sub, acc,
+                         b.binary(BinaryOp::Mul, b.constant(0.5), p0));
+          acc = b.if_else(
+              b.cmp(CmpOp::Eq,
+                    b.binary(BinaryOp::ISub, iv,
+                             b.binary(BinaryOp::IMul,
+                                      b.binary(BinaryOp::IDiv, iv,
+                                               b.constant_i32(2)),
+                                      b.constant_i32(2))),
+                    b.constant_i32(0)),
+              [&]() {
+                return std::vector<ValueId>{
+                    b.binary(BinaryOp::Add, acc,
+                             b.binary(BinaryOp::Mul, b.constant(0.25), p1))};
+              },
+              [&]() { return std::vector<ValueId>{acc}; })[0];
+          acc = b.for_loop(
+              b.constant_i32(0), b.constant_i32(2), {acc},
+              [&](ValueId jv, const std::vector<ValueId>& ist) {
+                const ValueId jp1 =
+                    b.cast(CastOp::ToF64,
+                           b.binary(BinaryOp::IAdd, jv, b.constant_i32(1)));
+                return std::vector<ValueId>{b.binary(
+                    BinaryOp::Add, ist[0],
+                    b.binary(BinaryOp::Mul,
+                             b.binary(BinaryOp::Mul, jp1, b.constant(0.1)),
+                             p0))};
+              })[0];
+          return std::vector<ValueId>{acc};
+        });
+    b.target_add(out[0]);
+    b.set_results({});
+    check_sum_tadd_par("ScalarSum analytical", m, fn,
+                       {LiveIn{"p", 2, true, true}}, x, olp, {og0, og1},
+                       /*expect_tier1=*/true);
+  }
+
+  // 2b. ScatterOverwrite: uninit Broadcast(NaN) full-coverage OP_SUM_VEC (N=40)
+  //     AND Reduce(Sum) (N=16 <= kPlainSumMax) AND both-arms If full coverage.
+  for (int N : {16, 40}) {
+    const std::vector<double> x = {0.5, -0.3};
+    double olp = 0.0, og0 = 0.0, og1 = 0.0;
+    for (int i = 0; i < N; ++i) {
+      const double di = (double)(i + 1);
+      if (i % 2 == 0) {
+        olp += x[0] * di;
+        og0 += di;
+      } else {
+        olp += x[1] * di * di;
+        og1 += di * di;
+      }
+    }
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(2), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const ValueId p1 = b.extract(p, {b.constant_i32(1)});
+    const ValueId nan_v = b.broadcast(b.constant(kNaN), Type::vec(N));
+    const auto out = b.for_loop(
+        b.constant_i32(1), b.constant_i32(N), {nan_v},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          const ValueId idx = b.binary(BinaryOp::ISub, iv, b.constant_i32(1));
+          const ValueId di = b.cast(CastOp::ToF64, iv);
+          const ValueId half = b.binary(BinaryOp::IDiv, idx, b.constant_i32(2));
+          const ValueId rem =
+              b.binary(BinaryOp::ISub, idx,
+                       b.binary(BinaryOp::IMul, half, b.constant_i32(2)));
+          return b.if_else(
+              b.cmp(CmpOp::Eq, rem, b.constant_i32(0)),
+              [&]() {
+                return std::vector<ValueId>{
+                    b.insert(st[0], {idx}, b.binary(BinaryOp::Mul, p0, di))};
+              },
+              [&]() {
+                return std::vector<ValueId>{
+                    b.insert(st[0], {idx},
+                             b.binary(BinaryOp::Mul, p1,
+                                      b.binary(BinaryOp::Mul, di, di)))};
+              });
+        });
+    if (N > 32)
+      make_sum_vec_tadd(*m, b, fn, out[0], N);
+    else
+      make_reduce_sum_tadd(*m, b, out[0]);
+    b.set_results({});
+    check_sum_tadd_par(
+        std::string("ScatterOverwrite NaN-init N=") + std::to_string(N), m, fn,
+        {LiveIn{"p", 2, true, true}}, x, olp, {og0, og1},
+        /*expect_tier1=*/true);
+  }
+
+  // 2c. ScatterOverwrite: active non-zero init_v fully overwritten (d/dinit==0)
+  //     and +0.0-initialized partial overwrite.
+  {
+    const int N = 10;
+    const std::vector<double> x = {0.8, 123.45};
+    double olp = 0.0, og0 = 0.0;
+    for (int i = 0; i < N; ++i) {
+      olp += x[0] * (double)(i + 1);
+      og0 += (double)(i + 1);
+    }
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(2), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const ValueId p1 = b.extract(p, {b.constant_i32(1)});
+    const ValueId init = b.broadcast(p1, Type::vec(N));
+    const auto out = b.for_loop(
+        b.constant_i32(0), b.constant_i32(N - 1), {init},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          const ValueId v =
+              b.binary(BinaryOp::Mul, p0,
+                       b.cast(CastOp::ToF64,
+                              b.binary(BinaryOp::IAdd, iv, b.constant_i32(1))));
+          return std::vector<ValueId>{b.insert(st[0], {iv}, v)};
+        });
+    make_reduce_sum_tadd(*m, b, out[0]);
+    b.set_results({});
+    check_sum_tadd_par("ScatterOverwrite active init overwritten", m, fn,
+                       {LiveIn{"p", 2, true, true}}, x, olp, {og0, 0.0},
+                       /*expect_tier1=*/true);
+  }
+  {
+    const int N = 12;
+    const std::vector<double> x = {0.4};
+    double olp = 0.0, og0 = 0.0;
+    for (int i = 0; i < 6; ++i) {
+      olp += x[0] * (double)(i + 1);
+      og0 += (double)(i + 1);
+    }
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(1), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const ValueId z = b.broadcast(b.constant(0.0), Type::vec(N));
+    const auto out = b.for_loop(
+        b.constant_i32(0), b.constant_i32(5), {z},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          const ValueId v =
+              b.binary(BinaryOp::Mul, p0,
+                       b.cast(CastOp::ToF64,
+                              b.binary(BinaryOp::IAdd, iv, b.constant_i32(1))));
+          return std::vector<ValueId>{b.insert(st[0], {iv}, v)};
+        });
+    make_reduce_sum_tadd(*m, b, out[0]);
+    b.set_results({});
+    check_sum_tadd_par("ScatterOverwrite +0.0 partial", m, fn,
+                       {LiveIn{"p", 1, true, true}}, x, olp, {og0},
+                       /*expect_tier1=*/true);
+  }
+
+  // 2d. Tier 2 ScatterOverwrite: data-indexed & stride-2 full coverage.
+  {
+    auto m = std::make_shared<Module>();
+    m->data_pool = {0.0, 2.0, 4.0, 5.0};
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(1), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const ValueId idxs = b.data(Type::vec(4, Elem::I32), 0);
+    const ValueId z = b.broadcast(b.constant(0.0), Type::vec(6));
+    const auto out = b.for_loop(
+        b.constant_i32(0), b.constant_i32(3), {z},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          const ValueId idx = b.extract(idxs, {iv});
+          const ValueId v =
+              b.binary(BinaryOp::Mul, p0,
+                       b.cast(CastOp::ToF64,
+                              b.binary(BinaryOp::IAdd, iv, b.constant_i32(1))));
+          return std::vector<ValueId>{b.insert(st[0], {idx}, v)};
+        });
+    make_reduce_sum_tadd(*m, b, out[0]);
+    b.set_results({});
+    expect_true("data-indexed ScatterOverwrite refused by Tier 1",
+                !analyze_parfor_loop(*m, fn, first_top_for(*m, fn)).safe);
+    expect_true(
+        "data-indexed ScatterOverwrite accepted by Tier 2",
+        analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn)).safe);
+    check_sum_tadd_par("Tier2 data-indexed ScatterOverwrite", m, fn,
+                       {LiveIn{"p", 1, true, true}}, {0.75}, 0.75 * 10.0,
+                       {10.0}, /*expect_tier1=*/false);
+  }
+  {
+    const int M = 4, N = 8;
+    const std::vector<double> x = {0.5, -0.2};
+    double olp = 0.0, og0 = 0.0, og1 = 0.0;
+    for (int i = 0; i < M; ++i) {
+      olp += x[0] * (double)(2 * i + 1) + x[1] * (double)(2 * i + 2);
+      og0 += (double)(2 * i + 1);
+      og1 += (double)(2 * i + 2);
+    }
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(2), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const ValueId p1 = b.extract(p, {b.constant_i32(1)});
+    const ValueId nan_v = b.broadcast(b.constant(kNaN), Type::vec(N));
+    const auto out = b.for_loop(
+        b.constant_i32(0), b.constant_i32(M - 1), {nan_v},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          const ValueId i0 = b.binary(BinaryOp::IMul, iv, b.constant_i32(2));
+          const ValueId i1 = b.binary(BinaryOp::IAdd, i0, b.constant_i32(1));
+          const ValueId v0 =
+              b.binary(BinaryOp::Mul, p0,
+                       b.cast(CastOp::ToF64,
+                              b.binary(BinaryOp::IAdd, i0, b.constant_i32(1))));
+          const ValueId v1 =
+              b.binary(BinaryOp::Mul, p1,
+                       b.cast(CastOp::ToF64,
+                              b.binary(BinaryOp::IAdd, i1, b.constant_i32(1))));
+          ValueId s = b.insert(st[0], {i0}, v0);
+          s = b.insert(s, {i1}, v1);
+          return std::vector<ValueId>{s};
+        });
+    make_reduce_sum_tadd(*m, b, out[0]);
+    b.set_results({});
+    expect_true("stride-2 NaN-init ScatterOverwrite refused by Tier 1",
+                !analyze_parfor_loop(*m, fn, first_top_for(*m, fn)).safe);
+    expect_true(
+        "stride-2 NaN-init ScatterOverwrite accepted by Tier 2",
+        analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn)).safe);
+    check_sum_tadd_par("Tier2 stride-2 NaN-init ScatterOverwrite", m, fn,
+                       {LiveIn{"p", 2, true, true}}, x, olp, {og0, og1},
+                       /*expect_tier1=*/false);
+  }
+
+  // 2e. Multi-slot resetting recurrence + ScalarSum (no prologue) and
+  //     + ScatterOverwrite (NaN init + prologue).
+  {
+    auto m = std::make_shared<Module>();
+    m->data_pool = {1.0, 0.0, 1.0, 0.0, 1.0, 0.0};
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(2), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const ValueId p1 = b.extract(p, {b.constant_i32(1)});
+    const ValueId resets = b.data(Type::vec(6, Elem::I32), 0);
+    const auto out = b.for_loop(
+        b.constant_i32(0), b.constant_i32(5),
+        {b.constant(0.0), b.constant(0.0)},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          const ValueId s = b.if_else(
+              b.cmp(CmpOp::Ne, b.extract(resets, {iv}), b.constant_i32(0)),
+              [&]() { return std::vector<ValueId>{p0}; },
+              [&]() {
+                return std::vector<ValueId>{b.binary(BinaryOp::Add, st[0], p1)};
+              })[0];
+          return std::vector<ValueId>{s, b.binary(BinaryOp::Add, st[1], s)};
+        });
+    b.target_add(out[1]);
+    b.set_results({});
+    // 3 segments each yielding [p0, p0 + p1] => sum = 6*p0 + 3*p1.
+    check_sum_tadd_par("Tier2 resetting + ScalarSum", m, fn,
+                       {LiveIn{"p", 2, true, true}}, {0.4, 0.3},
+                       6.0 * 0.4 + 3.0 * 0.3, {6.0, 3.0},
+                       /*expect_tier1=*/false);
+  }
+  {
+    auto m = std::make_shared<Module>();
+    // Prologue at i=0 sets ReadOnly slot; segments start at i=1,3,5.
+    m->data_pool = {0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0};
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(2), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const ValueId p1 = b.extract(p, {b.constant_i32(1)});
+    const ValueId resets = b.data(Type::vec(7, Elem::I32), 0);
+    const ValueId ci0 = b.constant_i32(0);
+    const ValueId nan_v = b.broadcast(b.constant(kNaN), Type::vec(7));
+    const auto out = b.for_loop(
+        ci0, b.constant_i32(6), {b.constant(0.0), nan_v},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          const ValueId ro = b.if_else(
+              b.cmp(CmpOp::Eq, iv, ci0),
+              [&]() { return std::vector<ValueId>{p0}; },
+              [&]() { return std::vector<ValueId>{st[0]}; })[0];
+          const ValueId term = b.if_else(
+              b.cmp(CmpOp::Ne, b.extract(resets, {iv}), b.constant_i32(0)),
+              [&]() { return std::vector<ValueId>{ro}; },
+              [&]() {
+                return std::vector<ValueId>{b.binary(BinaryOp::Add, ro, p1)};
+              })[0];
+          return std::vector<ValueId>{ro, b.insert(st[1], {iv}, term)};
+        });
+    make_reduce_sum_tadd(*m, b, out[1]);
+    b.set_results({});
+    // i=0: p0+p1; i=1,3,5: p0; i=2,4,6: p0+p1 => 7*p0 + 4*p1.
+    const auto sa =
+        analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
+    expect_true("Tier2 prologue + NaN ScatterOverwrite safe: " + sa.reason,
+                sa.safe && sa.prologue_end == 0);
+    check_sum_tadd_par("Tier2 prologue + NaN ScatterOverwrite", m, fn,
+                       {LiveIn{"p", 2, true, true}}, {0.5, -0.1},
+                       7.0 * 0.5 + 4.0 * (-0.1), {7.0, 4.0},
+                       /*expect_tier1=*/false);
+  }
+
+  // --- 3. Special IEEE-754 tests ---
+  // NaN and -Inf propagation on ScalarSum and ScatterOverwrite.
+  for (double bad : {kNaN, -kInf}) {
+    auto m = std::make_shared<Module>();
+    m->data_pool = {1.0, bad, 2.0, 3.0};
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(1), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const ValueId vals = b.data(Type::vec(4), 0);
+    const auto out = b.for_loop(
+        b.constant_i32(0), b.constant_i32(3), {b.constant(0.0)},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          const ValueId d =
+              b.binary(BinaryOp::Add, b.extract(vals, {iv}),
+                       b.binary(BinaryOp::Mul, p0, b.constant(0.0)));
+          return std::vector<ValueId>{b.binary(BinaryOp::Add, st[0], d)};
+        });
+    b.target_add(out[0]);
+    b.set_results({});
+    check_sum_tadd_par(
+        std::isnan(bad) ? "ScalarSum NaN prop" : "ScalarSum -Inf prop", m, fn,
+        {LiveIn{"p", 1, true, true}}, {0.0}, bad, {0.0},
+        /*expect_tier1=*/true);
+  }
+  // Overflow boundary test documenting §3.1 chunked reassociation:
+  // [DBL_MAX, DBL_MAX, -DBL_MAX, -DBL_MAX] => +Inf serially vs NaN across 2
+  // chunks.
+  {
+    auto m = std::make_shared<Module>();
+    m->data_pool = {kMax, kMax, -kMax, -kMax};
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(1), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const ValueId vals = b.data(Type::vec(4), 0);
+    const auto out = b.for_loop(
+        b.constant_i32(0), b.constant_i32(3), {b.constant(0.0)},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          const ValueId d =
+              b.binary(BinaryOp::Add, b.extract(vals, {iv}),
+                       b.binary(BinaryOp::Mul, p0, b.constant(0.0)));
+          return std::vector<ValueId>{b.binary(BinaryOp::Add, st[0], d)};
+        });
+    b.target_add(out[0]);
+    b.set_results({});
+    {
+      ChunkScope force(ChunkLayer::Loop, 2);
+      expect_true("ScalarSum overflow boundary outlines",
+                  pass_outline_parfor_loops(*m, fn) == 1);
+    }
+    auto prog = compile_high_module(m, fn, {LiveIn{"p", 1, true, true}});
+    const double x = 0.0;
+    double g = 0.0;
+    const double lp = StanLirRunner(prog).gradient(nullptr, &x, nullptr, &g);
+    expect_true("ScalarSum overflow boundary matches chunked contract (NaN)",
+                std::isnan(lp));
+  }
+
+  // --- 4. Structural, RowWindow & scaling stress tests ---
+  // 4a. Two sequential outlined SumSlotPlan loops in one LogProb body.
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(2), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const ValueId p1 = b.extract(p, {b.constant_i32(1)});
+    const auto o1 = b.for_loop(
+        b.constant_i32(0), b.constant_i32(7), {b.constant(0.0)},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          return std::vector<ValueId>{
+              b.binary(BinaryOp::Add, st[0],
+                       b.binary(BinaryOp::Mul, p0, b.cast(CastOp::ToF64, iv)))};
+        });
+    b.target_add(o1[0]);
+    const auto o2 = b.for_loop(
+        b.constant_i32(0), b.constant_i32(7),
+        {b.broadcast(b.constant(kNaN), Type::vec(8))},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          return std::vector<ValueId>{
+              b.insert(st[0], {iv},
+                       b.binary(BinaryOp::Mul, p1, b.cast(CastOp::ToF64, iv)))};
+        });
+    make_reduce_sum_tadd(*m, b, o2[0]);
+    b.set_results({});
+    // 0+1+...+7 = 28.
+    check_sum_tadd_par("two sequential SumSlot loops", m, fn,
+                       {LiveIn{"p", 2, true, true}}, {0.5, 1.5},
+                       28.0 * (0.5 + 1.5), {28.0, 28.0},
+                       /*expect_tier1=*/true, /*expected_outlined=*/2);
+  }
+  // 4b. RowWindow qualifying (v[iv]) and non-qualifying (v[0]) on ScalarSum
+  //     and ScatterOverwrite, plus >6 captured inputs (Concat packing).
+  for (bool is_scatter : {false, true}) {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId rw = b.param(Type::vec(8), true, true);
+    const ValueId nonrw = b.param(Type::vec(8), true, true);
+    std::vector<ValueId> extra;
+    std::vector<LiveIn> ins{LiveIn{"rw", 8, true, true},
+                            LiveIn{"nonrw", 8, true, true}};
+    for (int k = 0; k < 6; ++k) {
+      extra.push_back(b.param(Type::scalar(), true, true));
+      ins.push_back(LiveIn{"e" + std::to_string(k), 1, true, true});
+    }
+    const ValueId init = is_scatter
+                             ? b.broadcast(b.constant(kNaN), Type::vec(8))
+                             : b.constant(0.0);
+    const auto out = b.for_loop(
+        b.constant_i32(0), b.constant_i32(7), {init},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          ValueId acc = b.binary(BinaryOp::Add, b.extract(rw, {iv}),
+                                 b.extract(nonrw, {b.constant_i32(0)}));
+          for (ValueId ev : extra) acc = b.binary(BinaryOp::Add, acc, ev);
+          return std::vector<ValueId>{
+              is_scatter ? b.insert(st[0], {iv}, acc)
+                         : b.binary(BinaryOp::Add, st[0], acc)};
+        });
+    if (is_scatter)
+      make_reduce_sum_tadd(*m, b, out[0]);
+    else
+      b.target_add(out[0]);
+    b.set_results({});
+    {
+      ChunkScope force(ChunkLayer::Loop, 4);
+      expect_true(is_scatter ? "packed+RW ScatterOverwrite outlined"
+                             : "packed+RW ScalarSum outlined",
+                  pass_outline_parfor_loops(*m, fn) == 1);
+    }
+    const ParForSpec* spec = find_first_parfor_spec(*m);
+    expect_true("packed+RW spec present", spec != nullptr);
+    if (spec) {
+      bool saw_rw = false, saw_nonrw = false;
+      for (const auto& bind : spec->bindings) {
+        if (bind.rows)
+          saw_rw = true;
+        else
+          saw_nonrw = true;
+      }
+      expect_true("packed+RW has both rows=true and rows=false",
+                  saw_rw && saw_nonrw);
+    }
+    std::vector<double> x(22, 0.25), og(22, 0.0);
+    double olp = 0.0;
+    for (int i = 0; i < 8; ++i) {
+      olp += x[i];
+      og[i] = 1.0;
+      olp += x[8];
+      og[8] += 1.0;
+      for (int k = 0; k < 6; ++k) {
+        olp += x[16 + k];
+        og[16 + k] += 1.0;
+      }
+    }
+    auto prog = compile_high_module(m, fn, ins);
+    std::vector<double> g(22, 0.0);
+    const double lp =
+        StanLirRunner(prog).gradient(nullptr, x.data(), nullptr, g.data());
+    expect_true("packed+RW lp matches oracle",
+                std::fabs(lp - olp) <= 1e-12 * (1.0 + std::fabs(olp)));
+    for (size_t k = 0; k < 22; ++k)
+      expect_true("packed+RW grad matches oracle",
+                  std::fabs(g[k] - og[k]) <= 1e-12 * (1.0 + std::fabs(og[k])));
+  }
+  // 4c. Long 128-step sequential carrier chain (verifies BFS worklist perf).
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(1), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const auto out =
+        b.for_loop(b.constant_i32(0), b.constant_i32(3), {b.constant(0.0)},
+                   [&](ValueId, const std::vector<ValueId>& st) {
+                     ValueId acc = st[0];
+                     for (int k = 0; k < 128; ++k)
+                       acc = b.binary(BinaryOp::Add, acc, p0);
+                     return std::vector<ValueId>{acc};
+                   });
+    b.target_add(out[0]);
+    b.set_results({});
+    check_sum_tadd_par("ScalarSum 128-step sequential chain", m, fn,
+                       {LiveIn{"p", 1, true, true}}, {0.25}, 128.0, {512.0},
+                       /*expect_tier1=*/true);
+  }
+
+  // --- 5. Tangent AD pipeline separation & 1st/2nd-order tests ---
+  for (bool is_scatter : {false, true}) {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::Callback);
+    const ValueId p = b.param(Type::scalar(), true, true);
+    const ValueId init = is_scatter
+                             ? b.broadcast(b.constant(kNaN), Type::vec(4))
+                             : b.constant(0.0);
+    const auto out = b.for_loop(
+        b.constant_i32(0), b.constant_i32(3), {init},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          const ValueId w = b.cast(
+              CastOp::ToF64, b.binary(BinaryOp::IAdd, iv, b.constant_i32(1)));
+          // f(p) = sum_{k=1}^4 k * p^3 = 10 * p^3
+          const ValueId term = b.binary(
+              BinaryOp::Mul, w,
+              b.binary(BinaryOp::Mul, p, b.binary(BinaryOp::Mul, p, p)));
+          return std::vector<ValueId>{
+              is_scatter ? b.insert(st[0], {iv}, term)
+                         : b.binary(BinaryOp::Add, st[0], term)};
+        });
+    const ValueId res =
+        is_scatter ? b.reduce(ReduceOp::Sum, out[0], SumGrouping::InOrder)
+                   : out[0];
+    b.set_results({res});
+    // Non-LogProb Callback MUST NOT be outlined.
+    expect_true("non-LogProb Callback not outlined",
+                pass_outline_parfor_loops(*m, fn) == 0);
+    TangentOptions to1;
+    to1.active_params = {0};
+    to1.tangent_params_active = false;
+    const TangentResult r1 = build_tangent_ir(*m, fn, to1);
+    expect_true("tangent 1st-order ok: " + r1.why, r1.ok);
+    TangentOptions to2;
+    to2.active_params = {0};
+    to2.tangent_params_active = false;
+    const TangentResult r2 = build_tangent_ir(*m, r1.fn_idx, to2);
+    expect_true("tangent 2nd-order ok: " + r2.why, r2.ok);
+    if (r1.ok && r2.ok) {
+      auto run_cb = [&](uint32_t fn_idx, std::vector<LiveIn> ins,
+                        const double* in_data) -> double {
+        auto mc = std::make_shared<Module>(*m);
+        auto prog = compile_high_module(mc, fn_idx, std::move(ins));
+        prog->has_target = false;
+        prog->kind = ProgramKind::Callback;
+        prog->outs = {LiveOut{"d", 1}};
+        double y = 0.0;
+        StanLirRunner(prog, false).callback_forward(in_data, &y);
+        return y;
+      };
+      const double in1[2] = {1.5, 1.0};
+      const double y1 = run_cb(
+          r1.fn_idx,
+          {LiveIn{"p", 1, false, true}, LiveIn{"dp", 1, false, false}}, in1);
+      // f'(1.5) = 30 * 1.5^2 = 67.5
+      expect_true("tangent 1st-order exact", std::fabs(y1 - 67.5) <= 1e-12);
+
+      const double in2[3] = {1.5, 1.0, 1.0};
+      const double y2 =
+          run_cb(r2.fn_idx,
+                 {LiveIn{"p", 1, false, true}, LiveIn{"dp1", 1, false, false},
+                  LiveIn{"dp2", 1, false, false}},
+                 in2);
+      // f''(1.5) = 60 * 1.5 = 90.0
+      expect_true("tangent 2nd-order exact", std::fabs(y2 - 90.0) <= 1e-12);
+    }
+  }
+  // Active OP_PAR_FOR passed to build_tangent_ir fails closed.
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::scalar(), true, true);
+    const auto out = b.for_loop(
+        b.constant_i32(0), b.constant_i32(7), {b.constant(0.0)},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          return std::vector<ValueId>{
+              b.binary(BinaryOp::Add, st[0],
+                       b.binary(BinaryOp::Mul, p, b.cast(CastOp::ToF64, iv)))};
+        });
+    b.target_add(out[0]);
+    b.set_results({});
+    ChunkScope force(ChunkLayer::Loop, 4);
+    expect_true("outline before tangent fail-closed check",
+                pass_outline_parfor_loops(*m, fn) == 1);
+    TangentOptions to;
+    to.active_params = {0};
+    const TangentResult tr = build_tangent_ir(*m, fn, to);
+    expect_true("build_tangent_ir fails closed on OP_PAR_FOR", !tr.ok);
+  }
+
+  // --- 6. Negative soundness & boundary matrix ---
+  auto expect_both_refused = [&](const std::string& tag, Module& m,
+                                 uint32_t fn) {
+    const OpId fop = first_top_for(m, fn);
+    expect_true(tag + " (Tier 1 refused)",
+                !analyze_parfor_loop(m, fn, fop).safe);
+    expect_true(tag + " (Tier 2 refused)",
+                !analyze_segmented_parfor_loop(m, fn, fop).safe);
+  };
+
+  // 6a. Non-TargetAdd / downstream consumer refusals on ScalarSum:
+  //     if (acc > 0) with [1e16, 1, -1e16, 1], 1/acc, w*acc, log(abs(acc)+1),
+  //     multi-use, conditional TargetAdd, Function::results export.
+  {
+    auto m = std::make_shared<Module>();
+    m->data_pool = {1e16, 1.0, -1e16, 1.0};
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::scalar(), true, true);
+    const ValueId vals = b.data(Type::vec(4), 0);
+    const auto out =
+        b.for_loop(b.constant_i32(0), b.constant_i32(3), {b.constant(0.0)},
+                   [&](ValueId iv, const std::vector<ValueId>& st) {
+                     return std::vector<ValueId>{
+                         b.binary(BinaryOp::Add, st[0], b.extract(vals, {iv}))};
+                   });
+    b.if_else(
+        b.cmp(CmpOp::Gt, out[0], b.constant(0.0)),
+        [&]() {
+          b.target_add(p);
+          return std::vector<ValueId>{};
+        },
+        [&]() { return std::vector<ValueId>{}; });
+    b.set_results({});
+    expect_both_refused("ScalarSum if(acc>0) [1e16,1,-1e16,1]", *m, fn);
+  }
+  for (int ckind = 0; ckind < 6; ++ckind) {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::scalar(), true, true);
+    const auto out = b.for_loop(
+        b.constant_i32(0), b.constant_i32(3), {b.constant(0.0)},
+        [&](ValueId, const std::vector<ValueId>& st) {
+          return std::vector<ValueId>{b.binary(BinaryOp::Add, st[0], p)};
+        });
+    if (ckind == 0) {
+      b.target_add(b.binary(BinaryOp::Div, b.constant(1.0), out[0]));
+      b.set_results({});
+    } else if (ckind == 1) {
+      b.target_add(b.binary(BinaryOp::Mul, b.constant(2.0), out[0]));
+      b.set_results({});
+    } else if (ckind == 2) {
+      b.target_add(b.unary(
+          UnaryOp::Log, b.binary(BinaryOp::Add, b.unary(UnaryOp::Fabs, out[0]),
+                                 b.constant(1.0))));
+      b.set_results({});
+    } else if (ckind == 3) {
+      b.target_add(out[0]);
+      b.target_add(out[0]);
+      b.set_results({});
+    } else if (ckind == 4) {
+      b.if_else(
+          b.cmp(CmpOp::Gt, p, b.constant(0.0)),
+          [&]() {
+            b.target_add(out[0]);
+            return std::vector<ValueId>{};
+          },
+          [&]() { return std::vector<ValueId>{}; });
+      b.set_results({});
+    } else {
+      b.set_results({out[0]});
+    }
+    expect_both_refused(
+        "ScalarSum non-TargetAdd sink #" + std::to_string(ckind), *m, fn);
+  }
+  // 6b. Non-TargetAdd consumer on sum(v) for ScatterOverwrite / ScatterSum.
+  for (bool is_add : {false, true}) {
+    for (int ckind = 0; ckind < 3; ++ckind) {
+      auto m = std::make_shared<Module>();
+      Builder b(*m);
+      const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+      const ValueId p = b.param(Type::scalar(), true, true);
+      const auto out = b.for_loop(
+          b.constant_i32(0), b.constant_i32(3),
+          {b.broadcast(b.constant(0.0), Type::vec(4))},
+          [&](ValueId iv, const std::vector<ValueId>& st) {
+            return std::vector<ValueId>{b.insert(
+                st[0], {iv},
+                is_add ? b.binary(BinaryOp::Add, b.extract(st[0], {iv}), p)
+                       : p)};
+          });
+      const ValueId sv = b.reduce(ReduceOp::Sum, out[0], SumGrouping::InOrder);
+      if (ckind == 0) {
+        b.if_else(
+            b.cmp(CmpOp::Gt, sv, b.constant(0.0)),
+            [&]() {
+              b.target_add(p);
+              return std::vector<ValueId>{};
+            },
+            [&]() { return std::vector<ValueId>{}; });
+      } else if (ckind == 1) {
+        b.target_add(b.binary(BinaryOp::Mul, b.constant(2.0), sv));
+      } else {
+        b.if_else(
+            b.cmp(CmpOp::Gt, p, b.constant(0.0)),
+            [&]() {
+              b.target_add(sv);
+              return std::vector<ValueId>{};
+            },
+            [&]() { return std::vector<ValueId>{}; });
+      }
+      b.set_results({});
+      expect_both_refused((is_add ? "ScatterSum" : "ScatterOverwrite") +
+                              std::string(" non-TargetAdd sum sink #") +
+                              std::to_string(ckind),
+                          *m, fn);
+    }
+  }
+
+  // 6c. Initializer refusals: ScalarSum (3.5, -DBL_MAX, -0.0, NaN, active),
+  //     ScatterSum ([5,5], -0.0), and -0.0 signed-zero 1/acc preservation.
+  for (double iv_c : {3.5, -kMax, -0.0, kNaN}) {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::scalar(), true, true);
+    const auto out = b.for_loop(
+        b.constant_i32(0), b.constant_i32(3), {b.constant(iv_c)},
+        [&](ValueId, const std::vector<ValueId>& st) {
+          return std::vector<ValueId>{b.binary(BinaryOp::Add, st[0], p)};
+        });
+    b.target_add(out[0]);
+    b.set_results({});
+    expect_both_refused("ScalarSum bad const init", *m, fn);
+  }
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::scalar(), true, true);
+    const auto out = b.for_loop(
+        b.constant_i32(0), b.constant_i32(3), {p},
+        [&](ValueId, const std::vector<ValueId>& st) {
+          return std::vector<ValueId>{b.binary(BinaryOp::Add, st[0], p)};
+        });
+    b.target_add(out[0]);
+    b.set_results({});
+    expect_both_refused("ScalarSum active init", *m, fn);
+  }
+  // Verify -0.0 ScalarSum with 1/acc preserves -Inf at runtime.
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::scalar(), true, true);
+    const auto out = b.for_loop(
+        b.constant_i32(0), b.constant_i32(3), {b.constant(-0.0)},
+        [&](ValueId, const std::vector<ValueId>& st) {
+          return b.if_else(
+              b.cmp(CmpOp::Gt, p, b.constant(0.0)),
+              [&]() {
+                return std::vector<ValueId>{b.binary(BinaryOp::Add, st[0], p)};
+              },
+              [&]() { return std::vector<ValueId>{st[0]}; });
+        });
+    b.target_add(b.binary(BinaryOp::Div, b.constant(1.0), out[0]));
+    b.set_results({});
+    expect_both_refused("ScalarSum -0.0 with 1/acc refused", *m, fn);
+    auto prog = compile_high_module(m, fn, {LiveIn{"p", 1, true, true}});
+    const double x = -1.0;
+    double g = 0.0;
+    const double lp = StanLirRunner(prog).gradient(nullptr, &x, nullptr, &g);
+    expect_true("ScalarSum -0.0 preserves 1/-0.0 == -Inf",
+                std::isinf(lp) && std::signbit(lp));
+  }
+  for (double iv_c : {5.0, -0.0}) {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::scalar(), true, true);
+    const auto out = b.for_loop(
+        b.constant_i32(0), b.constant_i32(3),
+        {b.broadcast(b.constant(iv_c), Type::vec(4))},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          return std::vector<ValueId>{b.insert(
+              st[0], {iv}, b.binary(BinaryOp::Add, b.extract(st[0], {iv}), p))};
+        });
+    make_reduce_sum_tadd(*m, b, out[0]);
+    b.set_results({});
+    expect_both_refused("ScatterSum non-(+0.0) init", *m, fn);
+  }
+  // ScalarSum with prologue refused in Tier 2.
+  {
+    auto m = std::make_shared<Module>();
+    m->data_pool = {0.0, 1.0, 0.0, 1.0, 0.0};
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(2), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const ValueId p1 = b.extract(p, {b.constant_i32(1)});
+    const ValueId resets = b.data(Type::vec(5, Elem::I32), 0);
+    const ValueId ci0 = b.constant_i32(0);
+    const auto out = b.for_loop(
+        ci0, b.constant_i32(4), {b.constant(0.0), b.constant(0.0)},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          const ValueId ro = b.if_else(
+              b.cmp(CmpOp::Eq, iv, ci0),
+              [&]() { return std::vector<ValueId>{p0}; },
+              [&]() { return std::vector<ValueId>{st[0]}; })[0];
+          const ValueId term = b.if_else(
+              b.cmp(CmpOp::Ne, b.extract(resets, {iv}), ci0),
+              [&]() { return std::vector<ValueId>{ro}; },
+              [&]() {
+                return std::vector<ValueId>{b.binary(BinaryOp::Add, ro, p1)};
+              })[0];
+          return std::vector<ValueId>{ro, b.binary(BinaryOp::Add, st[1], term)};
+        });
+    b.target_add(out[1]);
+    b.set_results({});
+    expect_both_refused("ScalarSum with prologue", *m, fn);
+  }
+
+  // 6d. Mixed body_has_target_add on ScalarSum and ScatterOverwrite.
+  for (bool is_scatter : {false, true}) {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::scalar(), true, true);
+    const ValueId init = is_scatter ? b.broadcast(b.constant(0.0), Type::vec(2))
+                                    : b.constant(0.0);
+    const auto out = b.for_loop(
+        b.constant_i32(0), b.constant_i32(1), {init},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          b.target_add(b.binary(BinaryOp::Add, b.constant(-kMax),
+                                b.binary(BinaryOp::Mul, p, b.constant(0.0))));
+          const ValueId term = b.binary(BinaryOp::Add, b.constant(kMax), p);
+          return std::vector<ValueId>{
+              is_scatter ? b.insert(st[0], {iv}, term)
+                         : b.binary(BinaryOp::Add, st[0], term)};
+        });
+    if (is_scatter)
+      make_reduce_sum_tadd(*m, b, out[0]);
+    else
+      b.target_add(out[0]);
+    b.set_results({});
+    expect_both_refused(is_scatter ? "mixed TargetAdd+ScatterOverwrite"
+                                   : "mixed TargetAdd+ScalarSum",
+                        *m, fn);
+    auto prog = compile_high_module(m, fn, {LiveIn{"p", 1, true, true}});
+    const double x = 0.0;
+    double g = 0.0;
+    const double lp = StanLirRunner(prog).gradient(nullptr, &x, nullptr, &g);
+    expect_true("mixed -M/+M preserves serial NaN", std::isnan(lp));
+  }
+
+  // 6e. Coverage & BOTH asymmetric Tier 2 If directions.
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::scalar(), true, true);
+    const auto out = b.for_loop(
+        b.constant_i32(0), b.constant_i32(3),
+        {b.broadcast(b.constant(kNaN), Type::vec(4))},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          return b.if_else(
+              b.cmp(CmpOp::Gt, p, b.constant(0.0)),
+              [&]() { return std::vector<ValueId>{b.insert(st[0], {iv}, p)}; },
+              [&]() { return std::vector<ValueId>{st[0]}; });
+        });
+    make_reduce_sum_tadd(*m, b, out[0]);
+    b.set_results({});
+    expect_both_refused("NaN ScatterOverwrite conditional write", *m, fn);
+    auto prog = compile_high_module(m, fn, {LiveIn{"p", 1, true, true}});
+    const double x = -1.0;
+    double g = 0.0;
+    const double lp = StanLirRunner(prog).gradient(nullptr, &x, nullptr, &g);
+    expect_true("NaN ScatterOverwrite conditional keeps runtime NaN",
+                std::isnan(lp));
+  }
+  for (bool then_writes : {true, false}) {
+    auto m = std::make_shared<Module>();
+    m->data_pool = {0.0, 1.0, 2.0, 3.0};
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::scalar(), true, true);
+    const ValueId idxs = b.data(Type::vec(4, Elem::I32), 0);
+    const auto out =
+        b.for_loop(b.constant_i32(0), b.constant_i32(3),
+                   {b.broadcast(b.constant(kNaN), Type::vec(4))},
+                   [&](ValueId iv, const std::vector<ValueId>& st) {
+                     const ValueId idx = b.extract(idxs, {iv});
+                     return b.if_else(
+                         b.cmp(CmpOp::Gt, p, b.constant(0.0)),
+                         [&]() {
+                           return std::vector<ValueId>{
+                               then_writes ? b.insert(st[0], {idx}, p) : st[0]};
+                         },
+                         [&]() {
+                           return std::vector<ValueId>{
+                               then_writes ? st[0] : b.insert(st[0], {idx}, p)};
+                         });
+                   });
+    make_reduce_sum_tadd(*m, b, out[0]);
+    b.set_results({});
+    expect_both_refused(then_writes ? "Tier2 asym If (then writes, else empty)"
+                                    : "Tier2 asym If (then empty, else writes)",
+                        *m, fn);
+  }
+  // Different-index If arms on NaN ScatterOverwrite (len=4, trips=2, each arm
+  // writes 1 index so must_count=2 < 4; and even with len=4, trips=4,
+  // merged_last blocks next write).
+  {
+    auto m = std::make_shared<Module>();
+    m->data_pool = {0.0, 2.0};
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::scalar(), true, true);
+    const ValueId idxs = b.data(Type::vec(2, Elem::I32), 0);
+    const auto out = b.for_loop(
+        b.constant_i32(0), b.constant_i32(1),
+        {b.broadcast(b.constant(kNaN), Type::vec(4))},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          const ValueId base = b.extract(idxs, {iv});
+          return b.if_else(
+              b.cmp(CmpOp::Gt, p, b.constant(0.0)),
+              [&]() {
+                return std::vector<ValueId>{b.insert(st[0], {base}, p)};
+              },
+              [&]() {
+                return std::vector<ValueId>{b.insert(
+                    st[0], {b.binary(BinaryOp::IAdd, base, b.constant_i32(1))},
+                    p)};
+              });
+        });
+    make_reduce_sum_tadd(*m, b, out[0]);
+    b.set_results({});
+    expect_both_refused("ScatterOverwrite different-index If arms", *m, fn);
+  }
+  // Uninit NaN missing last element, and partial ScatterOverwrite with -0.0.
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::scalar(), true, true);
+    const auto out =
+        b.for_loop(b.constant_i32(0), b.constant_i32(2),
+                   {b.broadcast(b.constant(kNaN), Type::vec(4))},
+                   [&](ValueId iv, const std::vector<ValueId>& st) {
+                     return std::vector<ValueId>{b.insert(st[0], {iv}, p)};
+                   });
+    make_reduce_sum_tadd(*m, b, out[0]);
+    b.set_results({});
+    expect_both_refused("NaN ScatterOverwrite missing last element", *m, fn);
+  }
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::scalar(), true, true);
+    const auto out =
+        b.for_loop(b.constant_i32(0), b.constant_i32(1),
+                   {b.broadcast(b.constant(-0.0), Type::vec(4))},
+                   [&](ValueId iv, const std::vector<ValueId>& st) {
+                     return std::vector<ValueId>{b.insert(st[0], {iv}, p)};
+                   });
+    make_reduce_sum_tadd(*m, b, out[0]);
+    b.set_results({});
+    expect_both_refused("partial ScatterOverwrite with -0.0 init", *m, fn);
+  }
+
+  // 6f. Duplicate, non-monotonic, Extract-read, top-Yield reassignment,
+  //     unknown-bounds inner For, bad ScalarSum ops, While/Print/Rng.
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::scalar(), true, true);
+    const auto out = b.for_loop(
+        b.constant_i32(0), b.constant_i32(3),
+        {b.broadcast(b.constant(0.0), Type::vec(4))},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          ValueId s = b.insert(st[0], {iv}, p);
+          s = b.insert(s, {iv}, b.binary(BinaryOp::Add, p, b.constant(1.0)));
+          return std::vector<ValueId>{s};
+        });
+    make_reduce_sum_tadd(*m, b, out[0]);
+    b.set_results({});
+    expect_both_refused("ScatterOverwrite duplicate write in trip", *m, fn);
+  }
+  for (const std::vector<double>& perm :
+       std::vector<std::vector<double>>{{0.0, 1.0, 1.0, 2.0},
+                                        {0.0, 2.0, 1.0, 3.0},
+                                        {2.0, 0.0, 1.0, 3.0},
+                                        {-1.0, 0.0, 1.0, 2.0},
+                                        {0.0, 1.0, 2.0, 4.0}}) {
+    auto m = std::make_shared<Module>();
+    m->data_pool = perm;
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::scalar(), true, true);
+    const ValueId idxs = b.data(Type::vec(4, Elem::I32), 0);
+    const auto out =
+        b.for_loop(b.constant_i32(0), b.constant_i32(3),
+                   {b.broadcast(b.constant(0.0), Type::vec(4))},
+                   [&](ValueId iv, const std::vector<ValueId>& st) {
+                     return std::vector<ValueId>{
+                         b.insert(st[0], {b.extract(idxs, {iv})}, p)};
+                   });
+    make_reduce_sum_tadd(*m, b, out[0]);
+    b.set_results({});
+    expect_both_refused("ScatterOverwrite bad data index perm", *m, fn);
+  }
+  // Top-level Yield reassignment (v[i] = p; yield other_vec;).
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::scalar(), true, true);
+    const ValueId other = b.broadcast(b.constant(1.0), Type::vec(4));
+    const auto out =
+        b.for_loop(b.constant_i32(0), b.constant_i32(3),
+                   {b.broadcast(b.constant(0.0), Type::vec(4))},
+                   [&](ValueId iv, const std::vector<ValueId>& st) {
+                     (void)b.insert(st[0], {iv}, p);
+                     return std::vector<ValueId>{other};
+                   });
+    make_reduce_sum_tadd(*m, b, out[0]);
+    b.set_results({});
+    expect_both_refused("ScatterOverwrite top-level Yield reassignment", *m,
+                        fn);
+  }
+  // Unknown-bounds inner For carrying scatter slot.
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::scalar(), true, true);
+    const ValueId n_dyn = b.data(Type::scalar(Elem::I32), 0);
+    m->data_pool = {1.0};
+    const auto out = b.for_loop(
+        b.constant_i32(0), b.constant_i32(3),
+        {b.broadcast(b.constant(0.0), Type::vec(4))},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          return b.for_loop(
+              b.constant_i32(0), n_dyn, {st[0]},
+              [&](ValueId, const std::vector<ValueId>& ist) {
+                return std::vector<ValueId>{b.insert(ist[0], {iv}, p)};
+              });
+        });
+    make_reduce_sum_tadd(*m, b, out[0]);
+    b.set_results({});
+    expect_both_refused("unknown-bounds inner For carrying scatter slot", *m,
+                        fn);
+  }
+  // Bad ScalarSum ops: Add(cv, cv), Sub(delta, cv), Mul(cv, delta).
+  for (int bkind = 0; bkind < 3; ++bkind) {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::scalar(), true, true);
+    const auto out = b.for_loop(
+        b.constant_i32(0), b.constant_i32(3), {b.constant(0.0)},
+        [&](ValueId, const std::vector<ValueId>& st) {
+          if (bkind == 0)
+            return std::vector<ValueId>{b.binary(BinaryOp::Add, st[0], st[0])};
+          if (bkind == 1)
+            return std::vector<ValueId>{b.binary(BinaryOp::Sub, p, st[0])};
+          return std::vector<ValueId>{b.binary(BinaryOp::Mul, st[0], p)};
+        });
+    b.target_add(out[0]);
+    b.set_results({});
+    expect_both_refused("ScalarSum bad op #" + std::to_string(bkind), *m, fn);
+  }
+  // Inclusive bounds & boundary cases: lo > hi, lo == hi, 1-elem vector, OOB.
+  for (int bcase = 0; bcase < 4; ++bcase) {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::scalar(), true, true);
+    if (bcase == 0) {
+      const auto out = b.for_loop(
+          b.constant_i32(3), b.constant_i32(1), {b.constant(0.0)},
+          [&](ValueId, const std::vector<ValueId>& st) {
+            return std::vector<ValueId>{b.binary(BinaryOp::Add, st[0], p)};
+          });
+      b.target_add(out[0]);
+    } else if (bcase == 1) {
+      const auto out = b.for_loop(
+          b.constant_i32(2), b.constant_i32(2), {b.constant(0.0)},
+          [&](ValueId, const std::vector<ValueId>& st) {
+            return std::vector<ValueId>{b.binary(BinaryOp::Add, st[0], p)};
+          });
+      b.target_add(out[0]);
+    } else if (bcase == 2) {
+      const auto out =
+          b.for_loop(b.constant_i32(0), b.constant_i32(0),
+                     {b.broadcast(b.constant(0.0), Type::vec(1))},
+                     [&](ValueId iv, const std::vector<ValueId>& st) {
+                       return std::vector<ValueId>{b.insert(st[0], {iv}, p)};
+                     });
+      make_reduce_sum_tadd(*m, b, out[0]);
+    } else {
+      const auto out = b.for_loop(
+          b.constant_i32(0), b.constant_i32(3),
+          {b.broadcast(b.constant(0.0), Type::vec(4))},
+          [&](ValueId iv, const std::vector<ValueId>& st) {
+            return std::vector<ValueId>{b.insert(
+                st[0], {b.binary(BinaryOp::IAdd, iv, b.constant_i32(1))}, p)};
+          });
+      make_reduce_sum_tadd(*m, b, out[0]);
+    }
+    b.set_results({});
+    expect_both_refused("boundary case #" + std::to_string(bcase), *m, fn);
+  }
+
+  // 6g. Competing reject() within chunk and across chunks + runner recovery.
+  for (bool is_scatter : {false, true}) {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::scalar(), true, true);
+    const ValueId init = is_scatter
+                             ? b.broadcast(b.constant(kNaN), Type::vec(8))
+                             : b.constant(0.0);
+    const auto out = b.for_loop(
+        b.constant_i32(0), b.constant_i32(7), {init},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          // When p < 0, fail at i = 1, 2 (same chunk) and i = 5 (later chunk).
+          b.if_else(
+              b.cmp(CmpOp::Lt, p, b.constant(0.0)),
+              [&]() {
+                b.if_else(
+                    b.cmp(CmpOp::Eq, iv, b.constant_i32(1)),
+                    [&]() {
+                      b.reject("fail_at_1", {});
+                      return std::vector<ValueId>{};
+                    },
+                    [&]() { return std::vector<ValueId>{}; });
+                b.if_else(
+                    b.cmp(CmpOp::Eq, iv, b.constant_i32(2)),
+                    [&]() {
+                      b.reject("fail_at_2", {});
+                      return std::vector<ValueId>{};
+                    },
+                    [&]() { return std::vector<ValueId>{}; });
+                b.if_else(
+                    b.cmp(CmpOp::Eq, iv, b.constant_i32(5)),
+                    [&]() {
+                      b.reject("fail_at_5", {});
+                      return std::vector<ValueId>{};
+                    },
+                    [&]() { return std::vector<ValueId>{}; });
+                return std::vector<ValueId>{};
+              },
+              [&]() { return std::vector<ValueId>{}; });
+          return std::vector<ValueId>{is_scatter
+                                          ? b.insert(st[0], {iv}, p)
+                                          : b.binary(BinaryOp::Add, st[0], p)};
+        });
+    if (is_scatter)
+      make_reduce_sum_tadd(*m, b, out[0]);
+    else
+      b.target_add(out[0]);
+    b.set_results({});
+    {
+      ChunkScope force(ChunkLayer::Loop, 4);
+      expect_true(is_scatter ? "ScatterOverwrite reject test outlined"
+                             : "ScalarSum reject test outlined",
+                  pass_outline_parfor_loops(*m, fn) == 1);
+    }
+    auto prog = compile_high_module(m, fn, {LiveIn{"p", 1, true, true}});
+    for (int tpc : tpcs) {
+      std::unique_ptr<ReduceExecutionContext> ctx;
+      if (tpc > 1)
+        ctx = std::make_unique<ReduceExecutionContext>(
+            tpc, ReduceExecutionContext::ParForOnly{});
+      StanLirRunner runner(prog);
+      const double bad_x = -1.0, good_x = 2.0;
+      double g = 0.0;
+      std::string err;
+      try {
+        (void)runner.gradient(ctx.get(), &bad_x, nullptr, &g);
+      } catch (const std::exception& e) {
+        err = e.what();
+      }
+      expect_true("competing reject lowest iteration wins: " + err,
+                  err.find("fail_at_1") != std::string::npos);
+      // Clean follow-up recovery on same StanLirRunner.
+      g = 0.0;
+      const double lp = runner.gradient(ctx.get(), &good_x, nullptr, &g);
+      expect_true("post-reject runner recovery exact",
+                  std::fabs(lp - 16.0) <= 1e-12 && std::fabs(g - 8.0) <= 1e-12);
+    }
+  }
+}
+
 int main() {
   check_analysis();
   check_bit_exact_parity(3);
@@ -4903,5 +6504,6 @@ int main() {
   check_serial_direct_and_comp_scatter();
   check_segmented_over_64_carried();
   check_cran_limit_cores_parfor_cap();
+  check_issue_1056_sum_slots();
   return finish("test_parfor_loops");
 }

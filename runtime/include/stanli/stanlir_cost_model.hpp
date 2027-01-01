@@ -60,6 +60,38 @@ struct TargetCostModel {
   int64_t fuse_min_check_merge_trips = 48;
 };
 
+// Binary ops backed by libm / transcendental calls (expensive enough for
+// distinct-operand hoisting and parallel-work accounting).
+inline constexpr bool is_costly_binary_op(BinaryOp op) noexcept {
+  switch (op) {
+    case BinaryOp::Pow:
+    case BinaryOp::Atan2:
+    case BinaryOp::Hypot:
+    case BinaryOp::LogSumExp:
+    case BinaryOp::LogDiffExp:
+    case BinaryOp::MultiplyLog:
+      return true;
+    case BinaryOp::Add:
+    case BinaryOp::Sub:
+    case BinaryOp::Mul:
+    case BinaryOp::Div:
+    case BinaryOp::Fmax:
+    case BinaryOp::Fmin:
+    case BinaryOp::IAdd:
+    case BinaryOp::ISub:
+    case BinaryOp::IMul:
+    case BinaryOp::IDiv:
+    case BinaryOp::IMod:
+    case BinaryOp::And:
+    case BinaryOp::Or:
+    case BinaryOp::TripCount:
+    case BinaryOp::Lbeta:
+    case BinaryOp::Count_:
+      return false;
+  }
+  return false;
+}
+
 inline constexpr TargetCostModel default_cost_model() {
   return TargetCostModel{};
 }

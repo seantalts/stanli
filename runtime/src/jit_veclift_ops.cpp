@@ -492,6 +492,9 @@ bool Emitter::lower(OpId oi, const Op& op, int depth) {
     }
     case OpKind::AdjAccum: {
       const AdjMode dm = (AdjMode)op.sub;
+      if (dm == AdjMode::DynLoadPull || dm == AdjMode::DynStorePull ||
+          dm == AdjMode::DynZeroSlot)
+        return lower_dyn_adj_elem(oi, op, dm);
       if ((dm >= AdjMode::DynFillPull && dm <= AdjMode::DynZeroSlot) ||
           op_has_dyn(op))
         return emit_dyn_helper(oi);
@@ -508,9 +511,10 @@ bool Emitter::lower(OpId oi, const Op& op, int depth) {
       return lower_dyn_dim(op);
     case OpKind::DynLoad:
       return lower_dyn_load(oi, op);
+    case OpKind::DynStore:
+      return lower_dyn_store(oi, op);
     case OpKind::DynAlloc:
     case OpKind::DynView:
-    case OpKind::DynStore:
     case OpKind::DynGather:
     case OpKind::DynScatterAdd:
     case OpKind::DynScatterAssign:
@@ -1984,6 +1988,226 @@ bool Emitter::lower_dyn_load(OpId oi, const Op& op) {
   env_ = saved;
   forget_value(y);
   return true;
+}
+
+bool Emitter::lower_dyn_store(OpId oi, const Op& op) {
+  if (op.law != 0 || op.n_in < 3 || op.n_in > 6 || op.n_out != 1)
+    return emit_dyn_helper(oi);
+  const ValueId base = in(op, 0), val_v = in(op, op.n_in - 1), y = out(op, 0);
+  if (!is_dyn(base) || !is_dyn(y)) return emit_dyn_helper(oi);
+  auto root_of = [&](ValueId v) {
+    uint32_t r = v.v;
+    while (r < m_.storage_of.size() && m_.storage_of[r] != r)
+      r = m_.storage_of[r];
+    return r;
+  };
+  const uint32_t rb = root_of(base), ry = root_of(y);
+  if (rb != ry) return emit_dyn_helper(oi);
+  const uint32_t dst_home = ry + 1;
+  const int rank_n = op.n_in - 2;
+  const Value slot = b().add(V_, ci(voff(base) * 8));
+  const Value data_ptr = b().load(Type::I64, slot, 0, {});
+  const Value rank = b().load(Type::I32, slot, 24, {});
+  const Value home = b().load(Type::I32, slot, 28, {});
+  Value ok = b().band(b().band(b().cmp(Cond::Ne, data_ptr, ci(0)),
+                               b().cmp(Cond::Eq, rank, ci32(rank_n))),
+                      b().cmp(Cond::Eq, home, ci32((int32_t)dst_home)));
+  Value idxs[4], dims[4];
+  for (int k = 0; k < rank_n; ++k) {
+    const ValueId iv = in(op, 1 + k);
+    dims[k] = b().sext(b().load(Type::I32, slot, (int32_t)(8 + k * 4), {}));
+    Value i32;
+    if (get_exact_int(iv, 0, &i32)) {
+      idxs[k] = b().sext(i32);
+    } else {
+      const Value raw = get(iv, 0);
+      const Value conv = b().f64_to_i32(raw);
+      ok = b().band(ok, b().cmp(Cond::Eq, b().i32_to_f64(conv), raw));
+      idxs[k] = b().sext(conv);
+    }
+    ok = b().band(ok, b().band(b().cmp(Cond::Ge, idxs[k], ci(0)),
+                               b().cmp(Cond::Lt, idxs[k], dims[k])));
+  }
+  const mj::Block slow = block({}, true), fast = block(), done = block();
+  b().br_cond(ok, fast, {}, slow, {});
+  b().set_block(slow);
+  const Env saved = env_;
+  flush();
+  forget_frame();
+  const Value rc = b().call((const void*)&h_dyn_op, mj::sig_of(&h_dyn_op),
+                            {F_, ci32((int32_t)fn_idx_), ci32((int32_t)oi.v)});
+  check_rc(rc);
+  b().br(done, {});
+  b().set_block(fast);
+  env_ = saved;
+  const bool mat_leaf = m_.type(base).has(kMatrixLeaf);
+  const int outer = mat_leaf ? (rank_n - 2) : rank_n;
+  Value off = ci(0);
+  for (int k = 0; k < outer; ++k)
+    off = (k == 0) ? idxs[k] : b().add(b().mul(off, dims[k]), idxs[k]);
+  if (mat_leaf) {
+    const Value r = dims[rank_n - 2];
+    const Value c = dims[rank_n - 1];
+    const Value mat_off =
+        b().add(idxs[rank_n - 2], b().mul(idxs[rank_n - 1], r));
+    off =
+        (outer == 0) ? mat_off : b().add(b().mul(off, b().mul(r, c)), mat_off);
+  }
+  const Value wval = get(val_v, 0);
+  b().store_idx(wval, data_ptr, off, 3, {});
+  if (voff(base) != voff(y)) {
+    const Value yslot = b().add(V_, ci(voff(y) * 8));
+    for (int32_t q = 0; q < 8; ++q)
+      b().store(b().load(Type::I64, slot, q * 8, {}), yslot, q * 8, {});
+  }
+  b().br(done, {});
+  b().set_block(done);
+  env_ = saved;
+  forget_value(y);
+  return true;
+}
+
+bool Emitter::lower_dyn_adj_elem(OpId oi, const Op& op, AdjMode dm) {
+  auto emit_slow = [&] {
+    flush();
+    forget_frame();
+    tape_credit_ = {};
+    last_adj_ = LastAdj{};
+    const Value rc =
+        b().call((const void*)&h_dyn_op, mj::sig_of(&h_dyn_op),
+                 {F_, ci32((int32_t)fn_idx_), ci32((int32_t)oi.v)});
+    check_rc(rc);
+  };
+  auto check_idx_and_off = [&](Value slot, Value data_ptr, int idx_first,
+                               int rank_n, bool mat_leaf, Value* out_ok,
+                               Value* out_off) {
+    const Value rank = b().load(Type::I32, slot, 24, {});
+    Value ok = b().band(b().cmp(Cond::Ne, data_ptr, ci(0)),
+                        b().cmp(Cond::Eq, rank, ci32(rank_n)));
+    Value idxs[4], dims[4];
+    for (int k = 0; k < rank_n; ++k) {
+      const ValueId iv = in(op, idx_first + k);
+      dims[k] = b().sext(b().load(Type::I32, slot, (int32_t)(8 + k * 4), {}));
+      Value i32;
+      if (get_exact_int(iv, 0, &i32)) {
+        idxs[k] = b().sext(i32);
+      } else {
+        const Value raw = get(iv, 0);
+        const Value conv = b().f64_to_i32(raw);
+        ok = b().band(ok, b().cmp(Cond::Eq, b().i32_to_f64(conv), raw));
+        idxs[k] = b().sext(conv);
+      }
+      ok = b().band(ok, b().band(b().cmp(Cond::Ge, idxs[k], ci(0)),
+                                 b().cmp(Cond::Lt, idxs[k], dims[k])));
+    }
+    const int outer = mat_leaf ? (rank_n - 2) : rank_n;
+    Value off = ci(0);
+    for (int k = 0; k < outer; ++k)
+      off = (k == 0) ? idxs[k] : b().add(b().mul(off, dims[k]), idxs[k]);
+    if (mat_leaf) {
+      const Value r = dims[rank_n - 2];
+      const Value c = dims[rank_n - 1];
+      const Value mat_off =
+          b().add(idxs[rank_n - 2], b().mul(idxs[rank_n - 1], r));
+      off = (outer == 0) ? mat_off
+                         : b().add(b().mul(off, b().mul(r, c)), mat_off);
+    }
+    *out_ok = ok;
+    *out_off = off;
+  };
+  if (dm == AdjMode::DynLoadPull) {
+    if (op.n_in < 4 || op.n_in > 7) return emit_dyn_helper(oi);
+    const ValueId base_v = in(op, 0), base_p = in(op, 1), dy_v = in(op, 2);
+    if (!has_cell(base_v) || !is_dyn(base_p)) return emit_dyn_helper(oi);
+    const int rank_n = op.n_in - 3;
+    const Value aslot = adj_addr(coff(base_v) * 8);
+    const Value pslot = b().add(V_, ci(voff(base_p) * 8));
+    const Value adata = b().load(Type::I64, aslot, 0, {});
+    const Value arank = b().load(Type::I32, aslot, 24, {});
+    const Value pdata = b().load(Type::I64, pslot, 0, {});
+    Value ok, off;
+    check_idx_and_off(pslot, pdata, 3, rank_n, m_.type(base_p).has(kMatrixLeaf),
+                      &ok, &off);
+    ok = b().band(ok, b().band(b().cmp(Cond::Ne, adata, ci(0)),
+                               b().cmp(Cond::Eq, arank, ci32(rank_n))));
+    for (int k = 0; k < rank_n; ++k) {
+      const Value ad = b().load(Type::I32, aslot, (int32_t)(8 + k * 4), {});
+      const Value pd = b().load(Type::I32, pslot, (int32_t)(8 + k * 4), {});
+      ok = b().band(ok, b().cmp(Cond::Eq, ad, pd));
+    }
+    const mj::Block slow = block({}, true), fast = block(), done = block();
+    b().br_cond(ok, fast, {}, slow, {});
+    b().set_block(slow);
+    const Env saved = env_;
+    emit_slow();
+    b().br(done, {});
+    b().set_block(fast);
+    env_ = saved;
+    const Value cur = b().load_idx(Type::F64, adata, off, 3, {});
+    b().store_idx(b().add(cur, get(dy_v, 0)), adata, off, 3, {});
+    b().br(done, {});
+    b().set_block(done);
+    env_ = saved;
+    last_adj_ = LastAdj{};
+    return true;
+  }
+  if (dm == AdjMode::DynStorePull) {
+    if (op.n_in < 3 || op.n_in > 6) return emit_dyn_helper(oi);
+    const ValueId val_v = in(op, 0), src_v = in(op, 1);
+    if (!has_cell(val_v) || !is_dyn(src_v)) return emit_dyn_helper(oi);
+    if ((op.law & kDynStorePullFromCell) && !has_cell(src_v))
+      return emit_dyn_helper(oi);
+    const int rank_n = op.n_in - 2;
+    const Value sslot = (op.law & kDynStorePullFromCell)
+                            ? adj_addr(coff(src_v) * 8)
+                            : b().add(V_, ci(voff(src_v) * 8));
+    const Value sdata = b().load(Type::I64, sslot, 0, {});
+    Value ok, off;
+    check_idx_and_off(sslot, sdata, 2, rank_n, m_.type(src_v).has(kMatrixLeaf),
+                      &ok, &off);
+    const mj::Block slow = block({}, true), fast = block(), done = block();
+    b().br_cond(ok, fast, {}, slow, {});
+    b().set_block(slow);
+    const Env saved = env_;
+    emit_slow();
+    b().br(done, {});
+    b().set_block(fast);
+    env_ = saved;
+    const Value sv = b().load_idx(Type::F64, sdata, off, 3, {});
+    const Value vadj = adj_addr(coff(val_v) * 8);
+    b().store(b().add(b().load(Type::F64, vadj, 0, {}), sv), vadj, 0, {});
+    b().br(done, {});
+    b().set_block(done);
+    env_ = saved;
+    last_adj_ = LastAdj{};
+    return true;
+  }
+  if (dm == AdjMode::DynZeroSlot) {
+    if (op.n_in < 2 || op.n_in > 5) return emit_dyn_helper(oi);
+    const ValueId base_v = in(op, 0);
+    if (!has_cell(base_v) || !is_dyn(base_v)) return emit_dyn_helper(oi);
+    const int rank_n = op.n_in - 1;
+    const Value aslot = adj_addr(coff(base_v) * 8);
+    const Value adata = b().load(Type::I64, aslot, 0, {});
+    Value ok, off;
+    check_idx_and_off(aslot, adata, 1, rank_n, m_.type(base_v).has(kMatrixLeaf),
+                      &ok, &off);
+    const mj::Block slow = block({}, true), fast = block(), done = block();
+    b().br_cond(ok, fast, {}, slow, {});
+    b().set_block(slow);
+    const Env saved = env_;
+    emit_slow();
+    b().br(done, {});
+    b().set_block(fast);
+    env_ = saved;
+    b().store_idx(cf(0.0), adata, off, 3, {});
+    b().br(done, {});
+    b().set_block(done);
+    env_ = saved;
+    last_adj_ = LastAdj{};
+    return true;
+  }
+  return emit_dyn_helper(oi);
 }
 
 bool Emitter::lower_kernel(OpId oi, const Op& op) {

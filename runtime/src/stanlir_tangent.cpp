@@ -1347,9 +1347,16 @@ class TangentCloner {
                                        b_.unary(UnaryOp::Square, y));
         return b_.binary(BinaryOp::Mul, sec2, dx);
       }
-      case UnaryOp::Sqrt:
-        return b_.binary(BinaryOp::Div, dx,
-                         b_.binary(BinaryOp::Mul, b_.constant(2.0), y));
+      case UnaryOp::Sqrt: {
+        // Match stanlir_semantics.hpp: suppress the derivative when y == 0.
+        const ValueId nz = b_.cmp(CmpOp::Ne, y, b_.constant(0.0));
+        const ValueId safe_y = b_.select(nz, y, b_.constant(1.0));
+        return b_.select(
+            nz,
+            b_.binary(BinaryOp::Div, dx,
+                      b_.binary(BinaryOp::Mul, b_.constant(2.0), safe_y)),
+            b_.constant(0.0));
+      }
       case UnaryOp::Square:
         return b_.binary(BinaryOp::Mul,
                          b_.binary(BinaryOp::Mul, b_.constant(2.0), x), dx);
@@ -1992,12 +1999,13 @@ TangentResult build_tangent_ir(Module& m, uint32_t src_fn,
   }
   const Function src_copy = m.functions[src_fn];
   Builder rb(m);
-  const Builder::Mark saved = rb.mark();
+  Builder::Transaction tx(rb);
   try {
     TangentCloner cloner(m, src_copy, opts);
-    return cloner.run();
+    TangentResult res = cloner.run();
+    tx.commit();
+    return res;
   } catch (const TangentAbort& a) {
-    rb.rollback(saved);
     TangentResult r;
     r.why = a.why;
     return r;

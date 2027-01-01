@@ -2453,14 +2453,32 @@ class WaPool {
 
 void stanli_walnuts_opts_init(stanli_walnuts_opts* o) {
   if (!reset_sized(o)) return;
-  o->seed = 1;
+  const stanli::WalnutsConfig d;
+  o->seed = stanli::defaults::kSeed;
   o->chains = 1;
-  o->chain_id = 1;
-  o->warmup = 1000;
-  o->samples = 1000;
-  o->init_radius = 2.0;
+  o->chain_id = d.chain_id;
+  o->warmup = d.warmup;
+  o->samples = d.samples;
+  o->init_radius = d.init_radius;
   o->num_threads = 1;
-  o->refresh = 0;
+  o->refresh = stanli::defaults::kRefresh;
+}
+
+int stanli_walnuts_opts_check(const stanli_walnuts_opts* o, char* err,
+                              size_t err_len) {
+  return check_opts_sized(
+      o, stanli_walnuts_opts_init, "stanli_walnuts_opts", err, err_len,
+      [](Rules& r, const auto& x) {
+        r.at_least("chains", x.chains, 1);
+        r.chain_ids(x.chain_id, x.chains);
+        r.at_least("warmup", x.warmup, 0);
+        r.at_least("samples", x.samples, 0);
+        r.init_radius(x.init_radius);
+        r.at_least("refresh", x.refresh, 0);
+        r.require(x.max_error == 0.0 ||
+                      (x.max_error > 0.0 && std::isfinite(x.max_error)),
+                  "max_error must be a finite number >= 0");
+      });
 }
 
 void stanli_walnuts_outputs_init(stanli_walnuts_outputs* o) { reset_sized(o); }
@@ -2488,20 +2506,7 @@ int stanli_sample_walnuts_ex(stanli_model* m, const stanli_walnuts_opts* opts,
     return -1;
   return guarded_interruptible(err, err_len, -1, cb.interrupted, [&] {
     require_model(m);
-    Rules r;
-    r.at_least("chains", o.chains, 1);
-    r.chain_ids(o.chain_id, o.chains);
-    r.at_least("warmup", o.warmup, 0);
-    r.at_least("samples", o.samples, 0);
-    r.init_radius(o.init_radius);
-    r.at_least("refresh", o.refresh, 0);
-    r.require(
-        o.max_error == 0.0 || (o.max_error > 0.0 && std::isfinite(o.max_error)),
-        "max_error must be a finite number >= 0");
-    if (!r.ok()) {
-      r.report(err, err_len);
-      return -1;
-    }
+    if (stanli_walnuts_opts_check(&o, err, err_len) != 0) return -1;
 
     const int n_chains = o.chains;
     const int64_t n = m->ex->n_params();
@@ -2588,11 +2593,12 @@ int stanli_sample_walnuts_ex(stanli_model* m, const stanli_walnuts_opts* opts,
         const int64_t rows = std::min<int64_t>(
             n_stored, static_cast<int64_t>(chain_res.extra.extra_rows.size()));
         for (int64_t r_i = 0; r_i < rows; ++r_i) {
-          const int64_t at = ((int64_t)c * n_stored + r_i) * 2;
-          out_opts.walnuts_stats[at] =
-              chain_res.extra.extra_rows[(size_t)r_i][0];
-          out_opts.walnuts_stats[at + 1] =
-              chain_res.extra.extra_rows[(size_t)r_i][1];
+          const int64_t at =
+              ((int64_t)c * n_stored + r_i) * stanli::N_WALNUTS_EXTRA_COLS;
+          out_opts.walnuts_stats[at + stanli::COL_REV_FAIL] =
+              chain_res.extra.extra_rows[(size_t)r_i][stanli::COL_REV_FAIL];
+          out_opts.walnuts_stats[at + stanli::COL_MAX_HALVINGS] =
+              chain_res.extra.extra_rows[(size_t)r_i][stanli::COL_MAX_HALVINGS];
         }
       }
       stream_status.record(cfg.chain_id, c, n_chains, chain_res.interrupted,
@@ -2741,15 +2747,16 @@ int stanli_pathfinder_start_draws(int64_t n_unconstrained) {
 
 void stanli_sample_opts_init(stanli_sample_opts* o) {
   if (!reset_sized(o)) return;
-  o->seed = 1;
-  o->chains = 4;
-  o->chain_id = 1;
-  o->warmup = 1000;
-  o->samples = 1000;
-  o->thin = 1;
-  o->delta = 0.8;
-  o->max_depth = 10;
-  o->init_radius = 2.0;
+  const stanli::NutsConfig d;
+  o->seed = stanli::defaults::kSeed;
+  o->chains = stanli::defaults::kChains;
+  o->chain_id = d.chain_id;
+  o->warmup = d.warmup;
+  o->samples = d.samples;
+  o->thin = d.thin;
+  o->delta = d.delta;
+  o->max_depth = d.max_depth;
+  o->init_radius = d.init_radius;
   o->num_threads = 1;
   o->log_messages = 1;
 }
@@ -2870,40 +2877,44 @@ const char* stanli_reduce_sum_fallback(const stanli_model* m, int64_t i) {
   return m == nullptr ? nullptr : cstr_at(m->meta.reduce_sum_fallbacks, i);
 }
 
+static_assert(STANLI_N_SAMPLER_COLS == stanli::N_SAMPLER_COLS,
+              "STANLI_N_SAMPLER_COLS must match stanli::N_SAMPLER_COLS");
+static_assert(STANLI_N_SUMMARY_STATS == stanli::N_SUMMARY_STATS,
+              "STANLI_N_SUMMARY_STATS must match stanli::N_SUMMARY_STATS");
+
 const char* stanli_sampler_column_name(int i) {
-  static const char* kNames[STANLI_N_SAMPLER_COLS] = {
-      "lp__",         "accept_stat__", "stepsize__", "treedepth__",
-      "n_leapfrog__", "divergent__",   "energy__"};
-  return name_at(kNames, STANLI_N_SAMPLER_COLS, i);
+  return name_at(stanli::kSamplerColumnNames, STANLI_N_SAMPLER_COLS, i);
 }
 
 int stanli_n_sampler_columns(void) { return STANLI_N_SAMPLER_COLS; }
 
 const char* stanli_summary_stat_name(int i) {
-  static const char* kNames[STANLI_N_SUMMARY_STATS] = {
-      "mean", "mcse_mean", "sd",       "mcse_sd",  "q5",
-      "q50",  "q95",       "ess_bulk", "ess_tail", "r_hat"};
-  return name_at(kNames, STANLI_N_SUMMARY_STATS, i);
+  return name_at(stanli::kSummaryStatNames, STANLI_N_SUMMARY_STATS, i);
 }
 
 int stanli_n_summary_stats(void) { return STANLI_N_SUMMARY_STATS; }
 
 void stanli_metric_opts_init(stanli_metric_opts* o) {
   if (!reset_sized(o)) return;
-  o->metric = STANLI_METRIC_DIAG;
-  o->step_size = 1.0;
-  o->adapt_engaged = 1;
-  o->adapt_metric = 1;
+  const stanli::NutsConfig d;
+  o->metric = d.metric == stanli::Metric::Unit   ? STANLI_METRIC_UNIT
+              : d.metric == stanli::Metric::Diag ? STANLI_METRIC_DIAG
+                                                 : STANLI_METRIC_DENSE;
+  o->step_size = d.step_size;
+  o->adapt_engaged = d.adapt ? 1 : 0;
+  o->adapt_metric = d.adapt_metric ? 1 : 0;
 }
 
 void stanli_adapt_opts_init(stanli_adapt_opts* o) {
   if (!reset_sized(o)) return;
-  o->gamma = 0.05;
-  o->kappa = 0.75;
-  o->t0 = 10.0;
-  o->init_buffer = 75;
-  o->term_buffer = 50;
-  o->window = 25;
+  const stanli::NutsConfig d;
+  o->gamma = d.gamma;
+  o->kappa = d.kappa;
+  o->t0 = d.t0;
+  o->init_buffer = d.init_buffer;
+  o->term_buffer = d.term_buffer;
+  o->window = d.window;
+  o->stepsize_jitter = d.stepsize_jitter;
 }
 
 int stanli_adapt_opts_check(const stanli_adapt_opts* o, char* err,
@@ -3398,7 +3409,7 @@ void stanli_fixed_param_opts_init(stanli_fixed_param_opts* o) {
   if (!reset_sized(o)) return;
   const stanli::FixedParamConfig d;
   copy_fixed_param_fields(*o, d);
-  o->chains = 4;
+  o->chains = stanli::defaults::kChains;
   o->chain_id = d.chain_id;
 }
 
@@ -3687,91 +3698,13 @@ const char* stanli_variable_annotation(const stanli_model* m, int set,
 
 #define STANLI_FIELD(T, f) \
   {#T, #f, offsetof(T, f), sizeof(((T*)nullptr)->f), sizeof(T)}
-#define STANLI_F1(T, a) STANLI_FIELD(T, a)
-#define STANLI_F2(T, a, b) STANLI_F1(T, a), STANLI_F1(T, b)
-#define STANLI_F4(T, a, b, c, d) STANLI_F2(T, a, b), STANLI_F2(T, c, d)
-#define STANLI_F5(T, a, b, c, d, e) STANLI_F4(T, a, b, c, d), STANLI_F1(T, e)
-#define STANLI_F6(T, a, b, c, d, e, f) \
-  STANLI_F4(T, a, b, c, d), STANLI_F2(T, e, f)
-#define STANLI_F7(T, a, b, c, d, e, f, g) \
-  STANLI_F4(T, a, b, c, d), STANLI_F2(T, e, f), STANLI_F1(T, g)
-#define STANLI_F8(T, a, b, c, d, e, f, g, h) \
-  STANLI_F4(T, a, b, c, d), STANLI_F4(T, e, f, g, h)
 
 namespace {
 const stanli_field_layout kFieldLayouts[] = {
-    STANLI_F6(stanli_model_opts, struct_size, seed, threads_per_chain,
-              execution_report, parallel_write_array, parallel_blas),
-    STANLI_F7(stanli_run_callbacks, struct_size, poll, poll_user, progress,
-              progress_user, log, log_user),
-    STANLI_F7(stanli_run_callbacks, draw, draw_user, step, step_user, path,
-              path_user, interrupted),
-    STANLI_F8(stanli_sample_opts, struct_size, seed, chains, chain_id, warmup,
-              samples, thin, delta),
-    STANLI_F8(stanli_sample_opts, max_depth, save_warmup, init_radius, inits,
-              num_threads, resume_in, resume_in_len, resume_out),
-    STANLI_F4(stanli_sample_opts, refresh, compute_values, log_messages,
-              allow_relaxed),
-    STANLI_F7(stanli_sample_report, struct_size, warmup_seconds,
-              sampling_seconds, n_divergent, n_max_treedepth, n_grad_evals,
-              setup_seconds),
-    STANLI_F8(stanli_metric_opts, struct_size, metric, inv_metric, step_size,
-              adapt_engaged, adapt_metric, adapted_step_size,
-              adapted_inv_metric),
-    STANLI_F8(stanli_adapt_opts, struct_size, gamma, kappa, t0, init_buffer,
-              term_buffer, window, stepsize_jitter),
-    STANLI_F8(stanli_model_threading_info, struct_size, threads_per_chain,
-              threads_auto, reduce_sum_count, row_chunk_count, parfor_count,
-              stan_num_threads_pinned, reduce_sum_notice),
-    STANLI_F8(stanli_optimize_opts, struct_size, seed, chain_id, iter, jacobian,
-              init_alpha, tol_obj, tol_rel_obj),
-    STANLI_F6(stanli_optimize_opts, tol_grad, tol_rel_grad, tol_param,
-              history_size, init_radius, init),
-    STANLI_F6(stanli_walnuts_opts, struct_size, seed, chains, chain_id, warmup,
-              samples),
-    STANLI_F5(stanli_walnuts_opts, max_error, init_radius, init, num_threads,
-              refresh),
-    STANLI_F5(stanli_walnuts_outputs, struct_size, inv_metric, warmup_seconds,
-              sampling_seconds, walnuts_stats),
-    STANLI_F8(stanli_fixed_param_opts, struct_size, seed, chains, chain_id,
-              samples, thin, init_radius, inits),
-    STANLI_F1(stanli_fixed_param_opts, refresh),
-    STANLI_F6(stanli_laplace_opts, struct_size, seed, draws, jacobian,
-              calculate_lp, refresh),
-    STANLI_F8(stanli_pathfinder_opts, struct_size, seed, chain_id, num_paths,
-              num_draws, num_psis_draws, num_elbo_draws, max_lbfgs_iters),
-    STANLI_F8(stanli_pathfinder_opts, history_size, init_alpha, tol_obj,
-              tol_rel_obj, tol_grad, tol_rel_grad, tol_param, init_radius),
-    STANLI_F4(stanli_pathfinder_opts, inits, psis_resample, calculate_lp,
-              refresh),
-    STANLI_F8(stanli_variational_opts, struct_size, seed, chain_id, algorithm,
-              iter, grad_samples, elbo_samples, eta),
-    STANLI_F7(stanli_variational_opts, adapt_engaged, adapt_iter, tol_rel_obj,
-              eval_elbo, output_samples, init_radius, init),
-    STANLI_F8(stanli_laplace_whiten_opts, struct_size, seed, max_outer,
-              inner_iter, pattern_tolerance, threshold, repair, clip),
-    STANLI_F2(stanli_laplace_whiten_opts, dense_pattern, dense_hessian),
-    STANLI_F1(stanli_laplace_whiten_opts, keep_precision),
-    STANLI_F5(stanli_pathfinder_init_opts, struct_size, num_iterations,
-              num_elbo_draws, history_size, init_radius),
-    STANLI_F8(stanli_whitening_report, struct_size, n, n_latent, n_theta, nnz,
-              rank, n_clipped, has_spectrum),
-    STANLI_F8(stanli_whitening_report, min_eigenvalue, max_eigenvalue, n_colors,
-              pattern_gradients, marginal_gradients, final_gradients,
-              outer_iterations, outer_evaluations),
-    STANLI_F2(stanli_whitening_report, pattern_fallback, has_precision),
-    STANLI_F7(stanli_function_argument, name, is_int, reals, ints, size, dims,
-              dim_size),
+#include "capi_field_layouts.inc"
 };
 }  // namespace
 
-#undef STANLI_F8
-#undef STANLI_F7
-#undef STANLI_F6
-#undef STANLI_F5
-#undef STANLI_F4
-#undef STANLI_F2
-#undef STANLI_F1
 #undef STANLI_FIELD
 
 int64_t stanli_n_field_layouts(void) {

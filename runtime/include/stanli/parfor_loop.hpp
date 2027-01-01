@@ -167,7 +167,10 @@ struct ParForAnalysis {
 };
 
 // Analyzes whether `for_op` in function `fn_idx` of High-stage module `m` is
-// a kParallelSafe pure TargetAdd reduction loop with constant bounds.
+// a kParallelSafe pure TargetAdd reduction loop with constant bounds, or a
+// single-slot +0.0-initialized ScalarSum / direct-indexed ScatterOverwrite /
+// +0.0-initialized direct-indexed ScatterSum reduction feeding a sole
+// unconditional sibling TargetAdd.
 ParForAnalysis analyze_parfor_loop(const ir::Module& m, uint32_t fn_idx,
                                    ir::OpId for_op);
 
@@ -206,14 +209,16 @@ int pass_outline_segmented_parfor_loops(
     ir::Module& m, uint32_t fn_idx,
     std::vector<int64_t>* outlined_chunks = nullptr);
 
-// Outlines every eligible kParallelSafe top-level For loop (with work_ns >=
-// kLoopChunkCost.split_min_ns, or forced by a ChunkScope for
-// ChunkLayer::Loop / STANLI_PARFOR_CHUNKS) in
-// function `fn_idx` into a single child StanLirProgram and replaces the For
-// loop with CallKernel(OP_PAR_FOR) + TargetAdd. Also outlines eligible
-// data-segmented resetting-recurrence For loops with carried values. Returns
-// the number of loops outlined. If `outlined_chunks` is non-null, appends each
-// outlined loop's chunk count.
+// Outlines every eligible kParallelSafe top-level For loop (including
+// single-slot +0.0-initialized ScalarSum and direct-indexed ScatterOverwrite /
+// +0.0-initialized ScatterSum loops feeding a sole unconditional sibling
+// TargetAdd) with work_ns >= kLoopChunkCost.split_min_ns (or forced by a
+// ChunkScope for ChunkLayer::Loop / STANLI_PARFOR_CHUNKS) in LogProb function
+// `fn_idx` into a single child StanLirProgram and replaces the For loop with
+// CallKernel(OP_PAR_FOR) + TargetAdd (or remaps the sole TargetAdd). Also
+// outlines eligible data-segmented resetting-recurrence and sum-slot For loops
+// with carried values. Returns the number of loops outlined. If
+// `outlined_chunks` is non-null, appends each outlined loop's chunk count.
 int pass_outline_parfor_loops(ir::Module& m, uint32_t fn_idx,
                               std::vector<int64_t>* outlined_chunks = nullptr);
 

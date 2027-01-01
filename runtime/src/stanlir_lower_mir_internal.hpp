@@ -118,6 +118,8 @@ inline std::pair<RegionId, RegionId> begin_if_regions(Builder& b) {
 }
 
 inline Type merge_if_type(const Module& m, ValueId a, ValueId b) {
+  if (!a.valid() || !b.valid())
+    throw std::logic_error("StanLIR: invalid If yield value");
   Type t = m.type(a);
   t.flags = (uint8_t)((t.flags | m.type(b).flags) & (kStaticVar | kMatrixLeaf));
   return t;

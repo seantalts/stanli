@@ -440,7 +440,7 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
 
       RegFrame& rf = act_stack[top_idx].regs.back();
       const Region& reg = m.regions[rf.region_id];
-      DirectEval eval(m, cur_fn, cur_act->frame, Skips{}, sc);
+      DirectEval eval(m, cur_fn, cur_act->frame, Skips{}, &sc);
 
       auto finish_reg = [&](OpId yield_oi) {
         const RegFrame finished = act_stack[top_idx].regs.back();
@@ -671,8 +671,7 @@ int32_t interpret(const Module& m, uint32_t fn_idx, IrFrame& frame) noexcept {
 int32_t interpret_op(const Module& m, uint32_t fn_idx, IrFrame& frame,
                      OpId oi) noexcept {
   try {
-    VmScratch sc;
-    DirectEval eval(m, fn_idx, frame, Skips{}, sc);
+    DirectEval eval(m, fn_idx, frame, Skips{}, nullptr);
     return eval.exec_op(oi, m.op(oi));
   } catch (...) {
     frame.exception = std::current_exception();
@@ -685,8 +684,7 @@ int32_t interpret_assign_values(const Module& m, uint32_t fn_idx,
                                 const ValueId* dst, size_t n,
                                 bool parallel) noexcept {
   try {
-    VmScratch sc;
-    DirectEval eval(m, fn_idx, frame, Skips{}, sc);
+    DirectEval eval(m, fn_idx, frame, Skips{}, nullptr);
     eval.assign_values(src, dst, n, parallel);
     return 0;
   } catch (...) {

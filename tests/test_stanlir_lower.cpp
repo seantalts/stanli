@@ -5787,6 +5787,406 @@ generated quantities {
   expect_true("parity_builtins 0x0 symmetrize ok: " + z0.error,
               z0.error.empty());
 }
+
+void test_dyn_bspline_and_filter_regressions_source() {
+  // 1. Recursive Cox-de Boor B-spline UDF with early `return b_spline;` inside
+  //    `if (order == 1)` (regression for missing kResult dyn_filler SIGBUS),
+  //    plus specialization-inlining when `order` is static inside a rolled loop
+  //    (zero CallUdf ops, matching the non-early-return form on interp & JIT).
+  auto make_bspline = [](bool early_return) {
+    return std::string(R"(
+functions {
+  vector build_b_spline(vector t, vector ext_knots, int ind, int order) {
+    int n = num_elements(t);
+    vector[n] b_spline;
+    vector[n] w1 = rep_vector(0.0, n);
+    vector[n] w2 = rep_vector(0.0, n);
+    if (order == 1) {
+      for (i in 1:n) {
+        b_spline[i] = (ext_knots[ind] <= t[i]) && (t[i] < ext_knots[ind + 1]);
+      }
+)") + (early_return ? "      return b_spline;\n" : "") +
+           R"(
+    } else {
+      if (ext_knots[ind] != ext_knots[ind + order - 1]) {
+        w1 = (t - ext_knots[ind]) / (ext_knots[ind + order - 1] - ext_knots[ind]);
+      }
+      if (ext_knots[ind + 1] != ext_knots[ind + order]) {
+        w2 = 1.0
+             - (t - ext_knots[ind + 1])
+               / (ext_knots[ind + order] - ext_knots[ind + 1]);
+      }
+      b_spline = w1 .* build_b_spline(t, ext_knots, ind, order - 1)
+                 + w2 .* build_b_spline(t, ext_knots, ind + 1, order - 1);
+    }
+    return b_spline;
+  }
+}
+data {
+  int<lower=1> N;
+  int<lower=1> K_int;
+  int<lower=1> spline_degree;
+  vector[N] X;
+  vector[N] Y;
+  real x_min;
+  real x_max;
+}
+transformed data {
+  int num_knots = K_int + 2;
+  int num_basis = num_knots + spline_degree - 1;
+  real span = x_max - x_min;
+}
+parameters {
+  simplex[K_int + 1] knot_gaps;
+  vector[num_basis] a;
+  real<lower=0> sigma;
+}
+transformed parameters {
+  vector[num_knots] knots;
+  knots[1] = x_min;
+  for (k in 1:K_int) {
+    knots[k + 1] = knots[k] + span * knot_gaps[k];
+  }
+  knots[num_knots] = x_max;
+  vector[2 * spline_degree + num_knots] ext_knots = append_row(
+      append_row(rep_vector(x_min, spline_degree), knots),
+      rep_vector(x_max, spline_degree));
+  matrix[N, num_basis] B;
+  for (ind in 1:num_basis) {
+    B[:, ind] = build_b_spline(X, ext_knots, ind, spline_degree + 1);
+  }
+  B[N, num_basis] = 1.0;
+  vector[N] Y_hat = B * a;
+}
+model {
+  knot_gaps ~ dirichlet(rep_vector(10.0, K_int + 1));
+  a ~ normal(0, 2);
+  sigma ~ exponential(1);
+  Y ~ normal(Y_hat, sigma);
+}
+)";
+  };
+  // Case 1a: spline_degree = 2 (within speculative-inline budget -> 0 CallUdf).
+  const std::string bs_data_d2 = R"({
+    "N": 12,
+    "K_int": 2,
+    "spline_degree": 2,
+    "X": [0.0, 0.09, 0.18, 0.27, 0.36, 0.45, 0.55, 0.64, 0.73, 0.82, 0.91, 1.0],
+    "Y": [0.1, 0.3, 0.5, 0.6, 0.4, 0.2, -0.1, -0.3, -0.2, 0.1, 0.4, 0.5],
+    "x_min": 0.0,
+    "x_max": 1.0
+  })";
+  const std::string bs_early = make_bspline(true);
+  const std::string bs_plain = make_bspline(false);
+  const std::vector<double> bs_q_d2 = {0.1,  -0.2, 0.15, -0.1,
+                                       0.25, -0.3, 0.05, 0.4};
+  {
+    const StancResult sr = embedded_stanc_compile(
+        bs_early.c_str(), "bspline_early_ir.stan", nullptr, 0, 0);
+    expect_true("bspline_early stanc3: " + sr.error, sr.mir.has_value());
+    if (sr.mir) {
+      CompiledModel cm =
+          compile_model(*sr.mir, DataMap::from_json(bs_data_d2), 1);
+      const Module& m = *cm.program.program->module;
+      int call_udfs = 0;
+      for (uint32_t oi = 0; oi < m.num_ops(); ++oi)
+        if (m.op(OpId{oi}).kind == OpKind::CallUdf) ++call_udfs;
+      expect_eq("bspline_early d2 specialized without CallUdf", call_udfs, 0);
+    }
+  }
+  // Case 1b: spline_degree = 3 (exceeds 512-op inline budget -> CallUdf
+  // fallback with early return; verifies dyn_filler prevents SIGBUS).
+  const std::string bs_data = R"({
+    "N": 12,
+    "K_int": 2,
+    "spline_degree": 3,
+    "X": [0.0, 0.09, 0.18, 0.27, 0.36, 0.45, 0.55, 0.64, 0.73, 0.82, 0.91, 1.0],
+    "Y": [0.1, 0.3, 0.5, 0.6, 0.4, 0.2, -0.1, -0.3, -0.2, 0.1, 0.4, 0.5],
+    "x_min": 0.0,
+    "x_max": 1.0
+  })";
+  const std::vector<double> bs_q = {0.1,  -0.2, 0.15, -0.1, 0.25,
+                                    -0.3, 0.05, 0.4,  -0.2};
+  for (const auto& [label, bdata, bq] :
+       std::vector<std::tuple<std::string, std::string, std::vector<double>>>{
+           {"d2", bs_data_d2, bs_q_d2}, {"d3", bs_data, bs_q}}) {
+    const SourceRun ref = run_source(("bspline_plain_" + label).c_str(),
+                                     bs_plain, bdata, bq, false);
+    expect_true("bspline_plain_" + label + " ok: " + ref.error,
+                ref.error.empty());
+    for (int native = 0; native < 2; ++native) {
+      if (native && !jit_available()) break;
+      const std::string tag =
+          "bspline_early_" + label + (native ? " (native)" : " (interp)");
+      const SourceRun r =
+          run_source(tag.c_str(), bs_early, bdata, bq, native != 0);
+      expect_true(tag + " ok: " + r.error, r.error.empty());
+      close(tag + " lp", r.lp, ref.lp, 1e-12);
+      expect_eq(tag + " grad size", (int)r.grad.size(), (int)ref.grad.size());
+      for (size_t j = 0; j < ref.grad.size(); ++j)
+        close(tag + " grad[" + std::to_string(j) + "]", r.grad[j], ref.grad[j],
+              1e-12);
+    }
+  }
+
+  // 2. Parameter-dependent integer filter loop feeding dynamic slices
+  //    `keep_lo[1:nlo]` / `X[keep_lo[1:nlo]]`:
+  //    - stays rolled (not exploded into N unrolled Ifs)
+  //    - coalesces DynStore storage roots and uses kDynStorePullFromCell +
+  //      DynZeroSlot instead of O(N^2) DynSkipIdx
+  //    - matches interp, native JIT, and finite-difference gradients across
+  //      interior splits and empty-branch boundaries (nlo == 0 / nk == 0).
+  const std::string filter_src = R"(
+data {
+  int<lower=1> N;
+  int<lower=1> P;
+  matrix[N, P] X;
+  vector[N] z;
+  vector[N] y;
+}
+parameters {
+  real alpha;
+  vector[P] beta;
+  real gamma;
+  real<lower=-1.0, upper=1.0> tau;
+  real<lower=0> sigma;
+}
+model {
+  alpha ~ normal(0, 2);
+  beta ~ normal(0, 1);
+  gamma ~ normal(0, 2);
+  tau ~ normal(0, 0.5);
+  sigma ~ exponential(1);
+  array[N] int keep_hi;
+  array[N] int keep_lo;
+  int nk = 0;
+  int nlo = 0;
+  for (i in 1:N) {
+    if (z[i] > tau) {
+      nk += 1;
+      keep_hi[nk] = i;
+    } else {
+      nlo += 1;
+      keep_lo[nlo] = i;
+    }
+  }
+  if (nlo > 0) {
+    vector[nlo] mu_lo = alpha + X[keep_lo[1:nlo]] * beta;
+    target += normal_lpdf(y[keep_lo[1:nlo]] | mu_lo, sigma);
+  }
+  if (nk > 0) {
+    vector[nk] z_hi = z[keep_hi[1:nk]];
+    vector[nk] mu_hi = alpha + X[keep_hi[1:nk]] * beta + gamma * (z_hi - tau);
+    target += normal_lpdf(y[keep_hi[1:nk]] | mu_hi, sigma);
+  }
+}
+)";
+  constexpr int kFilterN = 80;
+  std::string filter_json = "{\"N\":80,\"P\":2,\"X\":[";
+  for (int i = 0; i < kFilterN; ++i) {
+    if (i) filter_json += ",";
+    const double x0 = -1.0 + 2.0 * i / (kFilterN - 1);
+    const double x1 = std::sin(0.3 * i);
+    filter_json += "[" + std::to_string(x0) + "," + std::to_string(x1) + "]";
+  }
+  filter_json += "],\"z\":[";
+  for (int i = 0; i < kFilterN; ++i) {
+    if (i) filter_json += ",";
+    filter_json += std::to_string(-0.8 + 1.6 * i / (kFilterN - 1));
+  }
+  filter_json += "],\"y\":[";
+  for (int i = 0; i < kFilterN; ++i) {
+    if (i) filter_json += ",";
+    filter_json += std::to_string(0.25 * std::cos(0.2 * i) - 0.1 * (i % 5));
+  }
+  filter_json += "]}";
+  {
+    const StancResult sr = embedded_stanc_compile(
+        filter_src.c_str(), "dyn_filter_ir.stan", nullptr, 0, 0);
+    expect_true("dyn_filter stanc3: " + sr.error, sr.mir.has_value());
+    if (sr.mir) {
+      CompiledModel cm =
+          compile_model(*sr.mir, DataMap::from_json(filter_json), 1);
+      const Module& m = *cm.program.program->module;
+      auto root_of = [&](ValueId v) {
+        uint32_t r = v.v;
+        while (r < m.storage_of.size() && m.storage_of[r] != r)
+          r = m.storage_of[r];
+        return r;
+      };
+      int n_if = 0, n_ds = 0, n_ds_same_root = 0;
+      int n_pull_cell = 0, n_zero = 0, n_skip = 0;
+      auto walk = [&](auto&& self, RegionId r) -> void {
+        for (OpId oi : m.region(r).ops) {
+          const ir::Op op = m.op(oi);
+          if (op.kind == OpKind::If) ++n_if;
+          if (op.kind == OpKind::DynStore) {
+            ++n_ds;
+            if (root_of(m.in(op, 0)) == root_of(m.out(op, 0))) ++n_ds_same_root;
+          }
+          if (op.kind == OpKind::AdjAccum) {
+            const AdjMode dm = static_cast<AdjMode>(op.sub);
+            if (dm == AdjMode::DynStorePull &&
+                (op.law & ir::kDynStorePullFromCell))
+              ++n_pull_cell;
+            if (dm == AdjMode::DynZeroSlot) ++n_zero;
+            if (dm == AdjMode::DynSkipIdx) ++n_skip;
+          }
+          for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
+        }
+      };
+      walk(walk, m.functions[1].body);
+      expect_true("dyn_filter loop stayed rolled (n_if < 120)", n_if < 120);
+      expect_true("dyn_filter has DynStores", n_ds > 0);
+      expect_eq("dyn_filter all DynStores coalesced", n_ds_same_root, n_ds);
+      expect_true("dyn_filter uses DynStorePullFromCell + DynZeroSlot",
+                  n_pull_cell > 0 && n_zero > 0);
+      expect_eq("dyn_filter zero DynSkipIdx copies", n_skip, 0);
+    }
+  }
+  const std::vector<std::vector<double>> filter_pts = {
+      {0.1, 0.2, -0.3, 0.4, 0.05, 0.1},  // interior split
+      {0.1, 0.2, -0.3, 0.4, -3.0,
+       0.1},                            // tanh(-3) ~= -0.995 < -0.8 -> nlo == 0
+      {0.1, 0.2, -0.3, 0.4, 3.0, 0.1},  // tanh(+3) ~= +0.995 > +0.8 -> nk == 0
+  };
+  // Verify the empty-branch sentinel directly via a companion model so the
+  // test cannot silently stay on the interior branch.
+  const std::string filter_flag_src =
+      filter_src.substr(0, filter_src.rfind('}')) +
+      "  if (nlo == 0) target += 1000.0;\n"
+      "  if (nk == 0) target += 2000.0;\n"
+      "}\n";
+  {
+    const SourceRun r_int = run_source("dyn_filter_flag_int", filter_flag_src,
+                                       filter_json, filter_pts[0], false);
+    const SourceRun r_int_base = run_source("dyn_filter_base_int", filter_src,
+                                            filter_json, filter_pts[0], false);
+    close("dyn_filter interior hits neither empty branch",
+          r_int.lp - r_int_base.lp, 0.0, 1e-12);
+    const SourceRun r_nlo0 = run_source("dyn_filter_flag_nlo0", filter_flag_src,
+                                        filter_json, filter_pts[1], false);
+    const SourceRun r_nlo0_base = run_source("dyn_filter_base_nlo0", filter_src,
+                                             filter_json, filter_pts[1], false);
+    close("dyn_filter tau=-3 truly hits nlo==0", r_nlo0.lp - r_nlo0_base.lp,
+          1000.0, 1e-12);
+    const SourceRun r_nk0 = run_source("dyn_filter_flag_nk0", filter_flag_src,
+                                       filter_json, filter_pts[2], false);
+    const SourceRun r_nk0_base = run_source("dyn_filter_base_nk0", filter_src,
+                                            filter_json, filter_pts[2], false);
+    close("dyn_filter tau=+3 truly hits nk==0", r_nk0.lp - r_nk0_base.lp,
+          2000.0, 1e-12);
+  }
+  for (size_t pi = 0; pi < filter_pts.size(); ++pi) {
+    const std::string tag = "dyn_filter_pt" + std::to_string(pi);
+    const SourceRun ri =
+        run_source(tag.c_str(), filter_src, filter_json, filter_pts[pi], false);
+    expect_true(tag + " interp ok: " + ri.error, ri.error.empty());
+    if (jit_available()) {
+      const SourceRun rj = run_source(tag.c_str(), filter_src, filter_json,
+                                      filter_pts[pi], true);
+      expect_true(tag + " jit ok: " + rj.error, rj.error.empty());
+      close(tag + " jit lp", rj.lp, ri.lp, 1e-12);
+      for (size_t j = 0; j < ri.grad.size(); ++j)
+        close(tag + " jit grad[" + std::to_string(j) + "]", rj.grad[j],
+              ri.grad[j], 1e-12);
+    }
+    // Central finite-difference check on lp against analytic gradient.
+    const double eps = 1e-6;
+    for (size_t j = 0; j < ri.grad.size(); ++j) {
+      std::vector<double> qp = filter_pts[pi], qm = filter_pts[pi];
+      qp[j] += eps;
+      qm[j] -= eps;
+      const SourceRun rp =
+          run_source(tag.c_str(), filter_src, filter_json, qp, false);
+      const SourceRun rm =
+          run_source(tag.c_str(), filter_src, filter_json, qm, false);
+      expect_true(tag + " fd ok", rp.error.empty() && rm.error.empty());
+      const double fd = (rp.lp - rm.lp) / (2.0 * eps);
+      close(tag + " fd grad[" + std::to_string(j) + "]", ri.grad[j], fd, 1e-5);
+    }
+  }
+
+  // 3. value_if() where the `then` arm always rejects with an incompatible
+  //    scalar int placeholder shape (`1 %/% 0`) and the `else` arm is a
+  //    dynamic vector slice `u[1:k]` (regression: original Yield must be popped
+  //    BEFORE emitting dyn_filler so the DynAlloc stays live in rt and is
+  //    yielded).
+  {
+    Expr k_expr;
+    k_expr.kind = Expr::TernaryIf;
+    k_expr.args = {cmp("Greater__", var("c"), lit_real(0.0)), lit_int(2),
+                   lit_int(3)};
+    k_expr.unsized = kInt;
+    Expr slice_ix;
+    slice_ix.kind = Expr::IndexBetween;
+    slice_ix.args = {lit_int(1), k_expr};
+    Expr else_vec = index(var("u", kVec), {slice_ix}, kVec);
+    Expr then_rej = fun("IntDivide__", {lit_int(1), lit_int(0)}, kInt);
+    Expr tern;
+    tern.kind = Expr::TernaryIf;
+    tern.args = {cmp("Less__", var("c"), lit_real(-10.0)), then_rej, else_vec};
+    tern.unsized = kVec;
+    const Stmt body = target(fun("sum", {tern}));
+    const std::map<std::string, OuterValue> ext{{"u", vector_in(4)},
+                                                {"c", scalar_in()}};
+    ModelPasses passes;
+    passes.enabled = false;
+    Island is = lower_model_body({body}, ext,
+                                 {{"u", {1.0, 2.0, 4.0, 8.0}}, {"c", {1.0}}},
+                                 {}, nullptr, passes);
+    if (lowered("value_if_then_reject_dyn", is)) {
+      const Module& m = *is.res.program->module;
+      bool saw_dyn_filler_before_yield = false;
+      auto walk_ifs = [&](auto&& self, RegionId r) -> void {
+        for (OpId oi : m.region(r).ops) {
+          const ir::Op op = m.op(oi);
+          if (op.kind == OpKind::If && op.n_out > 0) {
+            const auto& tops = m.region(op.region_id(0)).ops;
+            if (tops.size() >= 2 && m.op(tops.back()).kind == OpKind::Yield) {
+              for (size_t i = 0; i + 1 < tops.size(); ++i) {
+                const ir::Op cand = m.op(tops[i]);
+                if (cand.kind == OpKind::DynAlloc && cand.n_out == 1 &&
+                    m.in(m.op(tops.back()), 0) == m.out(cand, 0))
+                  saw_dyn_filler_before_yield = true;
+              }
+            }
+          }
+          for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
+        }
+      };
+      walk_ifs(walk_ifs, m.functions[0].body);
+      expect_true("value_if_then_reject_dyn keeps dyn_filler before Yield",
+                  saw_dyn_filler_before_yield);
+      const size_t u0 = (size_t)is.param_spans.at("u").first;
+      const size_t c0_idx = (size_t)is.param_spans.at("c").first;
+      std::vector<double> ok_in(5, 0.0), bad_in(5, 0.0);
+      ok_in[u0 + 0] = bad_in[u0 + 0] = 1.0;
+      ok_in[u0 + 1] = bad_in[u0 + 1] = 2.0;
+      ok_in[u0 + 2] = bad_in[u0 + 2] = 4.0;
+      ok_in[u0 + 3] = bad_in[u0 + 3] = 8.0;
+      ok_in[c0_idx] = 1.0;
+      bad_in[c0_idx] = -20.0;
+      for (int native = 0; native < 2; ++native) {
+        if (native && !jit_available()) break;
+        const std::string tag = std::string("value_if_then_reject_dyn") +
+                                (native ? " (native)" : " (interp)");
+        const Run r = run(is, ok_in, {}, native != 0);
+        close(tag + " lp", r.lp, 3.0, 1e-12);
+        close(tag + " grad[0]", r.grad[u0 + 0], 1.0, 1e-12);
+        close(tag + " grad[1]", r.grad[u0 + 1], 1.0, 1e-12);
+        close(tag + " grad[2]", r.grad[u0 + 2], 0.0, 1e-12);
+        bool threw = false;
+        try {
+          (void)run(is, bad_in, {}, native != 0);
+        } catch (const std::exception&) {
+          threw = true;
+        }
+        expect_true(tag + " rejects when c < -10", threw);
+      }
+    }
+  }
+}
 #endif
 
 void test_log_sum_exp_nan() {
@@ -7509,6 +7909,8 @@ int main() {
       {"dyn_solver_callbacks_source", test_dyn_solver_callbacks_source},
       {"recursive_solver_hof_source", test_recursive_solver_hof_source},
       {"parity_builtins_source", test_parity_builtins_source},
+      {"dyn_bspline_and_filter_regressions_source",
+       test_dyn_bspline_and_filter_regressions_source},
       {"audit_regressions_source", test_audit_regressions_source},
 #endif
       {"log_sum_exp_nan", test_log_sum_exp_nan},

@@ -100,13 +100,14 @@ inline bool is_cell_operand(const Op& op, int k) {
       case AdjMode::DynFillPull:
       case AdjMode::DynViewPull:
       case AdjMode::DynLoadPull:
-      case AdjMode::DynStorePull:
       case AdjMode::DynSkipIdx:
       case AdjMode::DynGatherPull:
       case AdjMode::DynScatterAddPull:
       case AdjMode::DynZeroSlot:
       case AdjMode::Count_:
         return k == 0;
+      case AdjMode::DynStorePull:
+        return k == 0 || ((op.law & kDynStorePullFromCell) != 0 && k == 1);
       case AdjMode::DynScatterAssignPull:
         return k < 2 && ((op.law >> k) & 1u);
     }

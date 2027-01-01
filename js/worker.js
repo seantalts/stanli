@@ -43,6 +43,65 @@ const LIVE_MS = 100;
 const LIVE_ROWS = 20;
 const LIVE_VALUES = 65536;
 
+// BEGIN GENERATED ABI META (tools/gen_python_abi.py)
+const FIELD_LAYOUT_WORDS = 5;
+const FIELD_LAYOUT_STRIDE = 20;
+const N_SAMPLER_COLS = 7;
+const N_PATHFINDER_SUMMARY = 4;
+const PATHFINDER_SUMMARY = Object.freeze({
+  khat: 0,
+  selectedIter: 1,
+  selectedElbo: 2,
+  elapsedMs: 3,
+});
+const ABI_FIELD_TYPES = Object.freeze({
+  stanli_model_opts: Object.freeze({
+      "struct_size": "u32", "seed": "u32", "threads_per_chain": "i32",
+      "execution_report": "i32", "parallel_write_array": "i32",
+      "parallel_blas": "i32",
+  }),
+  stanli_run_callbacks: Object.freeze({
+      "struct_size": "u32", "poll": "u32", "poll_user": "u32",
+      "progress": "u32", "progress_user": "u32", "log": "u32",
+      "log_user": "u32", "draw": "u32", "draw_user": "u32", "step": "u32",
+      "step_user": "u32", "path": "u32", "path_user": "u32",
+      "interrupted": "u32",
+  }),
+  stanli_sample_opts: Object.freeze({
+      "struct_size": "u32", "seed": "u32", "chains": "i32", "chain_id": "i32",
+      "warmup": "i32", "samples": "i32", "thin": "i32", "delta": "f64",
+      "max_depth": "i32", "save_warmup": "i32", "init_radius": "f64",
+      "inits": "u32", "num_threads": "i32", "resume_in": "u32",
+      "resume_in_len": "u32", "resume_out": "u32", "refresh": "i32",
+      "compute_values": "i32", "log_messages": "i32", "allow_relaxed": "i32",
+  }),
+  stanli_metric_opts: Object.freeze({
+      "struct_size": "u32", "metric": "i32", "inv_metric": "u32",
+      "step_size": "f64", "adapt_engaged": "i32", "adapt_metric": "i32",
+      "adapted_step_size": "u32", "adapted_inv_metric": "u32",
+  }),
+  stanli_walnuts_opts: Object.freeze({
+      "struct_size": "u32", "seed": "u32", "chains": "i32", "chain_id": "i32",
+      "warmup": "i32", "samples": "i32", "max_error": "f64",
+      "init_radius": "f64", "init": "u32", "num_threads": "i32",
+      "refresh": "i32",
+  }),
+  stanli_pathfinder_init_opts: Object.freeze({
+      "struct_size": "u32", "num_iterations": "i32", "num_elbo_draws": "i32",
+      "history_size": "i32", "init_radius": "f64",
+  }),
+  stanli_pathfinder_opts: Object.freeze({
+      "struct_size": "u32", "seed": "u32", "chain_id": "i32",
+      "num_paths": "i32", "num_draws": "i32", "num_psis_draws": "i32",
+      "num_elbo_draws": "i32", "max_lbfgs_iters": "i32", "history_size": "i32",
+      "init_alpha": "f64", "tol_obj": "f64", "tol_rel_obj": "f64",
+      "tol_grad": "f64", "tol_rel_grad": "f64", "tol_param": "f64",
+      "init_radius": "f64", "inits": "u32", "psis_resample": "i32",
+      "calculate_lp": "i32", "refresh": "i32",
+  }),
+});
+// END GENERATED ABI META
+
 // A WASM allocation of `bytes` bytes. wasm32 malloc takes a 32-bit size,
 // so a larger request would wrap around to a small block; such a request
 // throws before malloc is called. A null result for a nonzero size is out of
@@ -190,9 +249,9 @@ function diagnose(M, req) {
     throw new RangeError("diagnose: maxDepth must be a non-negative integer");
   const nCols = names.length;
   const nChains = chains.length;
-  const statsPerChain = samples * 7;
+  const statsPerChain = samples * N_SAMPLER_COLS;
   const drawsBytes = checkedBytes("draws", 8, nChains, samples, nCols);
-  const statsBytes = checkedBytes("stats", 8, nChains, samples, 7);
+  const statsBytes = checkedBytes("stats", 8, nChains, samples, N_SAMPLER_COLS);
   const namesBytes = checkedBytes("names", 4, nCols);
   for (let c = 0; c < nChains; ++c) {
     if (!isNumericSeries(stats[c]) || stats[c].length !== statsPerChain)
@@ -261,16 +320,13 @@ function samplePathfinder(M, model, req, samples, width, errPtr, errLen) {
     const po = structLayout(M, "stanli_pathfinder_opts");
     const optsPtr = scope.alloc(po.size);
     M._stanli_pathfinder_opts_init(optsPtr);
-    new Uint32Array(M.HEAPF64.buffer, optsPtr + po.fields.seed, 1)[0] =
-        req.seed >>> 0;
-    new Int32Array(M.HEAPF64.buffer, optsPtr + po.fields.chain_id, 1)[0] =
-        chainIdOf(req);
-    new Int32Array(M.HEAPF64.buffer, optsPtr + po.fields.num_draws, 1)[0] =
-        samples;
+    writeField(M, optsPtr, po, "seed", req.seed >>> 0);
+    writeField(M, optsPtr, po, "chain_id", chainIdOf(req));
+    writeField(M, optsPtr, po, "num_draws", samples);
     const valuesPtr = scope.alloc(8 * samples * width);
     const nDrawsPtr = scope.alloc(8);
     new BigInt64Array(M.HEAPF64.buffer, nDrawsPtr, 1)[0] = 0n;
-    const sumPtr = scope.alloc(8 * 4);
+    const sumPtr = scope.alloc(8 * N_PATHFINDER_SUMMARY);
     const path = [];
     const co = structLayout(M, "stanli_run_callbacks");
     const runCbPtr = scope.alloc(co.size);
@@ -279,17 +335,23 @@ function samplePathfinder(M, model, req, samples, width, errPtr, errLen) {
       path.push({ iter, lp });
       if (req.live) postMessage({ live: { phase: "path", iter, lp } });
     }, "vidi");
-    new Uint32Array(M.HEAPF64.buffer, runCbPtr + co.fields.path, 1)[0] = cbPtr;
+    writeField(M, runCbPtr, co, "path", cbPtr);
     const rc = M._stanli_pathfinder(
         model, optsPtr, valuesPtr, 0, 0, 0, nDrawsPtr, sumPtr, runCbPtr, errPtr,
         errLen);
     if (rc !== 0) throw new Error(M.UTF8ToString(errPtr));
     const nDraws = Number(new BigInt64Array(M.HEAPF64.buffer, nDrawsPtr, 1)[0]);
-    const sum = Array.from(M.HEAPF64.subarray(sumPtr / 8, sumPtr / 8 + 4));
+    const sum = Array.from(
+        M.HEAPF64.subarray(sumPtr / 8, sumPtr / 8 + N_PATHFINDER_SUMMARY));
     return {
       cols: transposeCols(M, valuesPtr, nDraws, width),
-      pf: { path, khat: sum[0], selectedIter: sum[1], selectedElbo: sum[2],
-            elapsedMs: sum[3] },
+      pf: {
+        path,
+        khat: sum[PATHFINDER_SUMMARY.khat],
+        selectedIter: sum[PATHFINDER_SUMMARY.selectedIter],
+        selectedElbo: sum[PATHFINDER_SUMMARY.selectedElbo],
+        elapsedMs: sum[PATHFINDER_SUMMARY.elapsedMs],
+      },
     };
   });
 }
@@ -304,16 +366,14 @@ function runPathfinderInit(M, model, req, initPtr, errPtr, errLen) {
     const po = structLayout(M, "stanli_pathfinder_init_opts");
     const optsPtr = scope.alloc(po.size);
     M._stanli_pathfinder_init_opts_init(optsPtr);
-    const i32 = (field, v) =>
-      new Int32Array(M.HEAPF64.buffer, optsPtr + po.fields[field], 1)[0] = v;
-    const getI32 = (field) =>
-      new Int32Array(M.HEAPF64.buffer, optsPtr + po.fields[field], 1)[0];
-    if ("numIterations" in opts) i32("num_iterations", opts.numIterations);
-    if ("numElboDraws" in opts) i32("num_elbo_draws", opts.numElboDraws);
-    if ("historySize" in opts) i32("history_size", opts.historySize);
+    if ("numIterations" in opts)
+      writeField(M, optsPtr, po, "num_iterations", opts.numIterations);
+    if ("numElboDraws" in opts)
+      writeField(M, optsPtr, po, "num_elbo_draws", opts.numElboDraws);
+    if ("historySize" in opts)
+      writeField(M, optsPtr, po, "history_size", opts.historySize);
     if ("initRadius" in opts)
-      new Float64Array(M.HEAPF64.buffer,
-                       optsPtr + po.fields.init_radius, 1)[0] = opts.initRadius;
+      writeField(M, optsPtr, po, "init_radius", opts.initRadius);
     if (M._stanli_pathfinder_init_opts_check(optsPtr, errPtr, errLen) !== 0)
       throw new RangeError("pathfinderInit: " + M.UTF8ToString(errPtr));
     const co = structLayout(M, "stanli_run_callbacks");
@@ -323,7 +383,7 @@ function runPathfinderInit(M, model, req, initPtr, errPtr, errLen) {
       if (req.live)
         postMessage({ live: { phase: "pathfinder-init", iter, lp } });
     }, "vidi");
-    new Uint32Array(M.HEAPF64.buffer, runCbPtr + co.fields.path, 1)[0] = cbPtr;
+    writeField(M, runCbPtr, co, "path", cbPtr);
     const rc = M._stanli_pathfinder_inits(
         model, req.seed >>> 0, chainIdOf(req), 1, optsPtr, initPtr,
         runCbPtr, errPtr, errLen);
@@ -351,14 +411,35 @@ function readLayout(M, type) {
   const fields = {};
   let size = 0;
   for (let i = 0; i < count; ++i) {
-    // {const char* type, const char* field, size_t offset, size, type_size}
-    const e = new Uint32Array(M.HEAPF64.buffer, entries + 20 * i, 5);
+    const e = new Uint32Array(
+        M.HEAPF64.buffer, entries + FIELD_LAYOUT_STRIDE * i, FIELD_LAYOUT_WORDS);
     if (M.UTF8ToString(e[0]) !== type) continue;
     fields[M.UTF8ToString(e[1])] = e[2];
     size = e[4];
   }
   if (!size) throw new Error("the runtime does not describe " + type);
-  return { fields, size };
+  return { type, fields, size, types: ABI_FIELD_TYPES[type] || null };
+}
+
+function fieldView(M, ptr, layout, field) {
+  const offset = layout.fields[field];
+  const kind = layout.types && layout.types[field];
+  if (offset === undefined || !kind)
+    throw new Error(`unknown ABI field ${layout.type}.${field}`);
+  const addr = ptr + offset;
+  if (kind === "u32") return new Uint32Array(M.HEAPF64.buffer, addr, 1);
+  if (kind === "i32") return new Int32Array(M.HEAPF64.buffer, addr, 1);
+  if (kind === "f64") return new Float64Array(M.HEAPF64.buffer, addr, 1);
+  if (kind === "i64") return new BigInt64Array(M.HEAPF64.buffer, addr, 1);
+  throw new Error(`unsupported ABI field kind ${kind} for ${layout.type}.${field}`);
+}
+
+function writeField(M, ptr, layout, field, value) {
+  fieldView(M, ptr, layout, field)[0] = value;
+}
+
+function readField(M, ptr, layout, field) {
+  return fieldView(M, ptr, layout, field)[0];
 }
 
 // One NUTS chain through the multi-chain sampler, as Python and R run it:
@@ -380,25 +461,19 @@ function sampleNuts(M, model, req, warmup, samples, initPtr, width, live,
     M._stanli_sample_opts_init(optsPtr);
     M._stanli_metric_opts_init(metricPtr);
     M._stanli_run_callbacks_init(runCbPtr);
-    const u32 = (field, v) =>
-      new Uint32Array(M.HEAPF64.buffer, optsPtr + so.fields[field], 1)[0] = v;
-    const i32 = (field, v) =>
-      new Int32Array(M.HEAPF64.buffer, optsPtr + so.fields[field], 1)[0] = v;
-    u32("seed", req.seed >>> 0);
-    i32("chains", 1);
-    i32("chain_id", chainIdOf(req));
-    i32("warmup", warmup);
-    i32("samples", samples);
-    i32("refresh", live ? 1 : 0);
-    new Float64Array(M.HEAPF64.buffer, optsPtr + so.fields.delta, 1)[0] =
-        +req.delta;
-    if (initPtr) u32("inits", initPtr);
+    writeField(M, optsPtr, so, "seed", req.seed >>> 0);
+    writeField(M, optsPtr, so, "chains", 1);
+    writeField(M, optsPtr, so, "chain_id", chainIdOf(req));
+    writeField(M, optsPtr, so, "warmup", warmup);
+    writeField(M, optsPtr, so, "samples", samples);
+    writeField(M, optsPtr, so, "refresh", live ? 1 : 0);
+    writeField(M, optsPtr, so, "delta", +req.delta);
+    if (initPtr) writeField(M, optsPtr, so, "inits", initPtr);
     if (warmup === 0)
-      new Int32Array(M.HEAPF64.buffer,
-                     metricPtr + mo.fields.adapt_engaged, 1)[0] = 0;
+      writeField(M, metricPtr, mo, "adapt_engaged", 0);
 
     const valuesPtr = scope.alloc(8 * samples * width);
-    const statsPtr = scope.alloc(8 * samples * 7);
+    const statsPtr = scope.alloc(8 * samples * N_SAMPLER_COLS);
     // refresh 1 calls back after every transition; the row of a sampling
     // transition is already in `values` then.
     const cbPtr = !live ? 0 : scope.addFn((chain, iteration, total, isWarmup) => {
@@ -407,17 +482,16 @@ function sampleNuts(M, model, req, warmup, samples, initPtr, width, live,
       else live.onRow(i - warmup, valuesPtr + 8 * (i - warmup) * width);
     }, "vijjijji");
     if (cbPtr)
-      new Uint32Array(M.HEAPF64.buffer, runCbPtr + co.fields.progress, 1)[0] =
-          cbPtr;
+      writeField(M, runCbPtr, co, "progress", cbPtr);
     const rc = M._stanli_sample(
         model, optsPtr, metricPtr, 0, 0, statsPtr, valuesPtr,
         runCbPtr, 0, errPtr, errLen);
     if (rc !== 0) throw new Error(M.UTF8ToString(errPtr));
     return {
       cols: transposeCols(M, valuesPtr, samples, width),
-      stats: M.HEAPF64.slice(statsPtr / 8, statsPtr / 8 + samples * 7),
-      maxDepth: new Int32Array(M.HEAPF64.buffer,
-                               optsPtr + so.fields.max_depth, 1)[0],
+      stats: M.HEAPF64.slice(
+          statsPtr / 8, statsPtr / 8 + samples * N_SAMPLER_COLS),
+      maxDepth: readField(M, optsPtr, so, "max_depth"),
     };
   });
 }
@@ -478,26 +552,19 @@ function sampleWalnuts(M, model, req, warmup, samples, width, live,
     const runCbPtr = scope.alloc(co.size);
     M._stanli_walnuts_opts_init(wOptsPtr);
     M._stanli_run_callbacks_init(runCbPtr);
-    new Uint32Array(M.HEAPF64.buffer, wOptsPtr + wo.fields.seed, 1)[0] =
-        req.seed >>> 0;
-    new Int32Array(M.HEAPF64.buffer, wOptsPtr + wo.fields.chain_id, 1)[0] =
-        chainIdOf(req);
-    new Int32Array(M.HEAPF64.buffer, wOptsPtr + wo.fields.warmup, 1)[0] =
-        warmup;
-    new Int32Array(M.HEAPF64.buffer, wOptsPtr + wo.fields.samples, 1)[0] =
-        samples;
-    new Float64Array(M.HEAPF64.buffer, wOptsPtr + wo.fields.max_error, 1)[0] =
-        +req.maxError || 0;
-    new Float64Array(M.HEAPF64.buffer, wOptsPtr + wo.fields.init_radius, 1)[0] =
-        2;
+    writeField(M, wOptsPtr, wo, "seed", req.seed >>> 0);
+    writeField(M, wOptsPtr, wo, "chain_id", chainIdOf(req));
+    writeField(M, wOptsPtr, wo, "warmup", warmup);
+    writeField(M, wOptsPtr, wo, "samples", samples);
+    writeField(M, wOptsPtr, wo, "max_error",
+               req.maxError == null ? 0 : +req.maxError);
     const valuesPtr = scope.alloc(8 * samples * width);
     const cbPtr = !live ? 0 : scope.addFn((i, wu) => {
       if (wu) live.onWarmup(i);
       else live.onRow(i, valuesPtr + 8 * i * width);
     }, "viii");
     if (cbPtr)
-      new Uint32Array(M.HEAPF64.buffer, runCbPtr + co.fields.step, 1)[0] =
-          cbPtr;
+      writeField(M, runCbPtr, co, "step", cbPtr);
     // The start is drawn in (-2, 2) as for NUTS. WALNUTS has no
     // counterpart for most NUTS sampler columns, so it returns no stats.
     const rc = M._stanli_sample_walnuts(
@@ -549,7 +616,7 @@ function modelFor(M, req, errPtr, errLen, say) {
     // it once, at build time, so every chain of this run shares them.
     const optsPtr = alloc(mo.size);
     M._stanli_model_opts_init(optsPtr);
-    new Uint32Array(M.HEAPF64.buffer, optsPtr + mo.fields.seed, 1)[0] = seed;
+    writeField(M, optsPtr, mo, "seed", seed);
     return M._stanli_model_new_with_opts(mirPtr, dataPtr, optsPtr, errPtr,
                                          errLen);
   });

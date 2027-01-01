@@ -8,9 +8,10 @@
 //   byte 0: codec flag (0 = raw UTF-8 JSON, 1 = deflate-raw UTF-8 JSON)
 //   bytes 1..: payload bytes
 //
-// JSON payload (version 1):
+// JSON payload (version 2; version 1 decoded for backward compatibility with
+// legacy default maxerr = 0.5):
 //   {
-//     v: 1,
+//     v: 2,
 //     code: string,        // Stan model source
 //     data: string,        // data.json text
 //     name?: string,       // optional preset/model display label
@@ -24,7 +25,7 @@
 //     },
 //   }
 
-export const SHARE_VERSION = 1;
+export const SHARE_VERSION = 2;
 export const SHARE_PARAM = "s";
 export const CODEC_RAW = 0;
 export const CODEC_DEFLATE_RAW = 1;
@@ -44,12 +45,18 @@ export const DEFAULT_OPTS = Object.freeze({
   samples: 1000,
   seed: 1,
   delta: 0.8,
-  maxerr: 0.5,
+  maxerr: 2,
   initmethod: "random",
   pfiterations: 1000,
   pfelbodraws: 25,
   pfhistory: 5,
   pfradius: 2,
+});
+
+// Version 1 links omitted maxerr when it equaled the legacy demo default 0.5.
+export const LEGACY_V1_DEFAULT_OPTS = Object.freeze({
+  ...DEFAULT_OPTS,
+  maxerr: 0.5,
 });
 
 const INT_OPT_RULES = {
@@ -114,9 +121,9 @@ export function compactOpts(opts) {
   return count > 0 ? out : undefined;
 }
 
-// Merge decoded partial options onto DEFAULT_OPTS with full validation.
-export function normalizeOpts(opts) {
-  const out = { ...DEFAULT_OPTS };
+// Merge decoded partial options onto `defaults` with full validation.
+export function normalizeOpts(opts, defaults = DEFAULT_OPTS) {
+  const out = { ...defaults };
   if (!opts || typeof opts !== "object") return out;
   for (const key of Object.keys(DEFAULT_OPTS)) {
     const val = sanitizeOptValue(key, opts[key]);
@@ -324,17 +331,18 @@ export async function decodeShareParam(param, { maxBytes = MAX_DECODE_BYTES } = 
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
     throw new Error("shared link payload must be a JSON object");
-  if (parsed.v !== SHARE_VERSION)
+  if (parsed.v !== 1 && parsed.v !== SHARE_VERSION)
     throw new Error(`unsupported shared link version (${String(parsed.v)})`);
   if (typeof parsed.code !== "string" || typeof parsed.data !== "string")
     throw new Error("shared link is missing model code or data");
+  const defaults = parsed.v === 1 ? LEGACY_V1_DEFAULT_OPTS : DEFAULT_OPTS;
   return {
-    v: SHARE_VERSION,
+    v: parsed.v,
     code: parsed.code,
     data: parsed.data,
     name: typeof parsed.name === "string" && parsed.name.trim()
         ? parsed.name.trim().slice(0, 120) : null,
-    opts: normalizeOpts(parsed.opts),
+    opts: normalizeOpts(parsed.opts, defaults),
     focus: normalizeFocus(parsed.focus),
   };
 }

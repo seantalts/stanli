@@ -69,12 +69,50 @@ async function main() {
   assert.equal(Share.extractShareParam(""), null);
 
   const dec1 = await Share.decodeShareParam(extracted);
-  assert.equal(dec1.v, 1);
+  assert.equal(dec1.v, Share.SHARE_VERSION);
   assert.equal(dec1.code, eightSchoolsCode);
   assert.equal(dec1.data, eightSchoolsData);
   assert.equal(dec1.name, "eight_schools");
+  assert.equal(Share.DEFAULT_OPTS.maxerr, 2);
   assert.deepEqual(dec1.opts, Share.DEFAULT_OPTS);
   assert.equal(dec1.focus, null);
+
+  // Explicit legacy maxerr=0.5 is preserved as a non-default option in v2.
+  const encHalf = await Share.encodeSharePayload({
+    code: eightSchoolsCode,
+    data: eightSchoolsData,
+    opts: { ...Share.DEFAULT_OPTS, maxerr: 0.5 },
+  });
+  const decHalf = await Share.decodeShareParam(encHalf.param);
+  assert.equal(decHalf.v, Share.SHARE_VERSION);
+  assert.equal(decHalf.opts.maxerr, 0.5);
+
+  // Backward compatibility: legacy v1 payloads that omitted maxerr decode it
+  // as the old default 0.5, while explicit maxerr values are preserved.
+  const encodeRawJson = (obj) => {
+    const body = new TextEncoder().encode(JSON.stringify(obj));
+    const framed = new Uint8Array(1 + body.length);
+    framed[0] = Share.CODEC_RAW;
+    framed.set(body, 1);
+    return Share.bytesToBase64Url(framed);
+  };
+  const v1Omitted = await Share.decodeShareParam(encodeRawJson({
+    v: 1,
+    code: eightSchoolsCode,
+    data: eightSchoolsData,
+    opts: { sampler: "walnuts" },
+  }));
+  assert.equal(v1Omitted.v, 1);
+  assert.equal(v1Omitted.opts.sampler, "walnuts");
+  assert.equal(v1Omitted.opts.maxerr, 0.5);
+  const v1Explicit = await Share.decodeShareParam(encodeRawJson({
+    v: 1,
+    code: eightSchoolsCode,
+    data: eightSchoolsData,
+    opts: { sampler: "walnuts", maxerr: 1.5 },
+  }));
+  assert.equal(v1Explicit.v, 1);
+  assert.equal(v1Explicit.opts.maxerr, 1.5);
 
   // 2. Non-default options, Unicode comments/data, and reserved focus field.
   const unicodeCode = "// μ prior — café αβγ\nparameters { real mu; }\nmodel { mu ~ normal(0, 1); }\n";
@@ -233,7 +271,7 @@ async function main() {
   els.samples.value = "1000";
   els.seed.value = "1";
   els.delta.value = "0.8";
-  els.maxerr.value = "0.5";
+  els.maxerr.value = "2";
   els.initmethod.value = "random";
   els.pfiterations.value = "1000";
   els.pfelbodraws.value = "25";
