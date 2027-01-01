@@ -279,6 +279,13 @@
   "point": 0,
   "status": "VERIFIED"
  },
+ "bmm_sdt_owens_map_rect": {
+  "max_rel": 1.4519862824787325e-15,
+  "max_ulp": 32,
+  "n_values": 77,
+  "point": 0,
+  "status": "VERIFIED"
+ },
  "bones_model": {
   "max_rel": 7.519013268926819e-16,
   "max_ulp": 5,
@@ -1210,6 +1217,13 @@
   "point": 0,
   "status": "VERIFIED"
  },
+ "cens_actuarial_nb2_pareto2": {
+  "max_rel": 5.76702055207206e-15,
+  "max_ulp": 45,
+  "n_values": 13,
+  "point": 0,
+  "status": "VERIFIED"
+ },
  "ch09_m5_8s": {
   "max_rel": 7.231788047468669e-16,
   "max_ulp": 4,
@@ -1791,10 +1805,24 @@
   "point": 0,
   "status": "VERIFIED"
  },
+ "comp_dirichlet_mult_csr": {
+  "max_rel": 1.1601830607332886e-14,
+  "max_ulp": 418,
+  "n_values": 180,
+  "point": 0,
+  "status": "VERIFIED"
+ },
  "complex_circulant_gp_fft": {
   "max_rel": 1.5151145240847324e-14,
   "max_ulp": 134,
   "n_values": 8,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "complex_spatial_fft2_gp": {
+  "max_rel": 1.0018660625795126e-15,
+  "max_ulp": 384,
+  "n_values": 870,
   "point": 0,
   "status": "VERIFIED"
  },
@@ -1809,6 +1837,13 @@
   "max_rel": 1.5543122344752192e-15,
   "max_ulp": 14,
   "n_values": 52,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "ctmc_hmm_capture_panel": {
+  "max_rel": 1.2301070911364226e-13,
+  "max_ulp": 611,
+  "n_values": 31,
   "point": 0,
   "status": "VERIFIED"
  },
@@ -1830,6 +1865,13 @@
   "max_rel": 3.1796787425264483e-13,
   "max_ulp": 8051,
   "n_values": 581,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "dae_kinetics_alg_ss": {
+  "max_rel": 1.890987366692798e-11,
+  "max_ulp": 871038,
+  "n_values": 14,
   "point": 0,
   "status": "VERIFIED"
  },
@@ -2155,10 +2197,24 @@
   "point": 0,
   "status": "VERIFIED"
  },
+ "flocker_nmixture_pois_binom": {
+  "max_rel": 2.4378080463264992e-15,
+  "max_ulp": 16,
+  "n_values": 122,
+  "point": 0,
+  "status": "VERIFIED"
+ },
  "garch11": {
   "max_rel": 5.831128369877158e-16,
   "max_ulp": 3,
   "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "glm_mrp_binomial_logit": {
+  "max_rel": 3.774927423113184e-14,
+  "max_ulp": 225,
+  "n_values": 270,
   "point": 0,
   "status": "VERIFIED"
  },
@@ -2372,6 +2428,13 @@
   "point": 0,
   "status": "MISMATCH"
  },
+ "laplace_ard_matern52_udf": {
+  "max_rel": 2.439382029706394e-12,
+  "max_ulp": 73312,
+  "n_values": 10,
+  "point": 0,
+  "status": "VERIFIED"
+ },
  "laplace_gp_poisson": {
   "max_rel": 6.354729254848533e-12,
   "max_ulp": 38826,
@@ -2512,6 +2575,13 @@
   "point": 0,
   "status": "VERIFIED"
  },
+ "measr_dina_dcm": {
+  "max_rel": 9.658940314238862e-15,
+  "max_ulp": 1380,
+  "n_values": 56,
+  "point": 0,
+  "status": "VERIFIED"
+ },
  "mesquite": {
   "max_rel": 4.0908886497883995e-16,
   "max_ulp": 2,
@@ -2596,6 +2666,34 @@
   "point": 0,
   "status": "VERIFIED"
  },
+ "occrs_gp_periodic_tuple": {
+  "max_rel": 1.1275826765809555e-13,
+  "max_ulp": 712,
+  "n_values": 34,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "ode_poppk_mm_reduce_sum": {
+  "max_rel": 8.479242408285267e-16,
+  "max_ulp": 52,
+  "n_values": 37,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "ode_seir_seasonal_bdf": {
+  "max_rel": 4.654610030740969e-13,
+  "max_ulp": 8385,
+  "n_values": 10,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "ode_seir_timevarying_adjoint": {
+  "max_rel": 3.486469688418582e-11,
+  "max_ulp": 265246,
+  "n_values": 14,
+  "point": 0,
+  "status": "VERIFIED"
+ },
  "oncobayes2_blrm_exnex_combo2": {
   "max_rel": 2.3083113121268825e-16,
   "max_ulp": 2,
@@ -2642,6 +2740,13 @@
   "max_rel": 3.7744626923520895e-15,
   "max_ulp": 21,
   "n_values": 63,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "quad_joint_longitudinal_surv": {
+  "max_rel": 1.4703258799906849e-12,
+  "max_ulp": 8197,
+  "n_values": 86,
   "point": 0,
   "status": "VERIFIED"
  },
@@ -2855,6 +2960,13 @@
   "point": 0,
   "status": "VERIFIED"
  },
+ "spatial_car_sem_factors": {
+  "max_rel": 3.774758283725532e-15,
+  "max_ulp": 256,
+  "n_values": 191,
+  "point": 0,
+  "status": "VERIFIED"
+ },
  "stanguide_changepoint": {
   "max_rel": 8.41092813035734e-15,
   "max_ulp": 46,
@@ -2964,6 +3076,13 @@
   "max_rel": 2.220446049250313e-16,
   "max_ulp": 2,
   "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "unwrap_circular_bessel": {
+  "max_rel": 3.3366861785011837e-16,
+  "max_ulp": 3,
+  "n_values": 19,
   "point": 0,
   "status": "VERIFIED"
  },
