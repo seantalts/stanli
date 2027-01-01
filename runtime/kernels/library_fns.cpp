@@ -71,6 +71,11 @@ void determinant_bwd(KernelCtx& ctx) {
   for (int64_t i = 0; i < nn; ++i) adj[i] += scale * inv[i];
 }
 
+int64_t log_det_spd_scratch(const KernelShape& shape) {
+  const int64_t n = shape.idata[0];
+  return n > 0 ? n * n + 2 * n + 1 : 0;
+}
+
 void log_det_spd_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0];
   if (n == 0) {
@@ -87,11 +92,51 @@ void log_det_spd_fwd(KernelCtx& ctx) {
     stanli::checks::throw_domain_error("log_determinant_spd", "matrix argument",
                                        0.0, "matrix is negative definite");
   ctx.out.data[0] = ldlt.vectorD().array().log().sum();
+  // Stash LDLT factor (L, D, transposition indices) in scratch so backward
+  // skips a second O(n^3) factorization while keeping the site stateless.
+  if (ctx.scratch != nullptr) {
+    const int64_t nn = n * n;
+    MapMat<double>(ctx.scratch, n, n) = ldlt.matrixLDLT();
+    Eigen::Map<Eigen::VectorXd>(ctx.scratch + nn, n) = ldlt.vectorD();
+    const auto& piv = ldlt.transpositionsP().indices();
+    for (int64_t i = 0; i < n; ++i)
+      ctx.scratch[nn + n + i] = static_cast<double>(piv[i]);
+    ctx.scratch[nn + 2 * n] = 1.0;
+  }
 }
+
 void log_det_spd_bwd(KernelCtx& ctx) {
   if (ctx.in_adj[0].data == nullptr) return;
   const int64_t n = ctx.idata[0];
   if (n == 0) return;
+  const int64_t nn = n * n;
+  if (ctx.scratch != nullptr && ctx.scratch[nn + 2 * n] == 1.0) {
+    ScratchMark mark(ctx_scratch(ctx));
+    double* buf = mark.arena()->alloc<double>(static_cast<size_t>(nn));
+    MapMat<double> inv_a(buf, n, n);
+    inv_a.setIdentity();
+    const CMapMat ldlt_m(ctx.scratch, n, n);
+    const Eigen::Map<const Eigen::VectorXd> d(ctx.scratch + nn, n);
+    const double* piv = ctx.scratch + nn + n;
+    // Apply P * inv_a.
+    for (int64_t i = 0; i < n; ++i) {
+      const int64_t p = static_cast<int64_t>(piv[i]);
+      if (p != i) inv_a.row(i).swap(inv_a.row(p));
+    }
+    // Unit-lower triangular solve L * Y = P * I.
+    ldlt_m.triangularView<Eigen::UnitLower>().solveInPlace(inv_a);
+    // Diagonal solve D * Z = Y.
+    for (int64_t i = 0; i < n; ++i) inv_a.row(i) /= d[i];
+    // Unit-upper triangular solve L^T * W = Z.
+    ldlt_m.triangularView<Eigen::UnitLower>().transpose().solveInPlace(inv_a);
+    // Apply P^T * W.
+    for (int64_t i = n; i-- > 0;) {
+      const int64_t p = static_cast<int64_t>(piv[i]);
+      if (p != i) inv_a.row(i).swap(inv_a.row(p));
+    }
+    MapMat<double>(ctx.in_adj[0].data, n, n) += ctx.out_adj * inv_a.transpose();
+    return;
+  }
   const CMapMat a(ctx.in[0].data, n, n);
   const auto ldlt = a.ldlt();
   Mat<double> inv_a = Mat<double>::Identity(n, n);
@@ -503,8 +548,9 @@ void register_library_kernels() {
   register_kernel(OP_DISTANCE, Kernel{distance_fwd, distance_bwd, nullptr});
   register_kernel(OP_DETERMINANT,
                   Kernel{determinant_fwd, determinant_bwd, nullptr});
-  register_kernel(OP_LOG_DETERMINANT_SPD,
-                  Kernel{log_det_spd_fwd, log_det_spd_bwd, nullptr});
+  register_kernel(
+      OP_LOG_DETERMINANT_SPD,
+      Kernel{log_det_spd_fwd, log_det_spd_bwd, log_det_spd_scratch});
   register_kernel(OP_CHOL2INV, Kernel{chol2inv_fwd, chol2inv_bwd, nullptr});
   // trace_quad_form and trace_gen_quad_form have no kernel: the MIR lowering
   // and interpreter inline them from runtime/stdlib/matrix/.

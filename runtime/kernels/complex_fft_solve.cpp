@@ -26,69 +26,105 @@ using namespace cx_linalg;
 // in = {re, im}, out = {out_re, out_im}, idata = {rows, cols}.
 // variant: kFft1D / kInvFft1D / kFft2D / kInvFft2D.
 
-void apply_fft1d(const VecXcd& in, VecXcd& out, bool inverse) {
-  const int64_t n = in.size();
-  if (n <= 1) {
-    out = in;
-    return;
-  }
-  Eigen::FFT<double> fft;
-  out.resize(n);
-  if (inverse) {
-    fft.inv(out.data(), in.data(), static_cast<int>(n));
-  } else {
-    fft.fwd(out.data(), in.data(), static_cast<int>(n));
+// Keep OP_COMPLEX_FFT stateless (preserving LICM, CSE, parfor, and dynamic
+// lowering) while caching Eigen::FFT twiddle plans per thread. MinGW DLLs
+// require trivially destructible TLS, so fall back to a local instance there.
+#if !defined(__MINGW32__)
+inline Eigen::FFT<double>& cached_fft() {
+  thread_local Eigen::FFT<double> fft;
+  return fft;
+}
+#endif
+
+void unpack_cplx(const double* re, const double* im, Cplx* dst, int64_t len) {
+  for (int64_t i = 0; i < len; ++i) dst[i] = Cplx(re[i], im[i]);
+}
+
+void pack_cplx(const Cplx* src, double* re, double* im, int64_t len) {
+  for (int64_t i = 0; i < len; ++i) {
+    re[i] = src[i].real();
+    im[i] = src[i].imag();
   }
 }
 
-void apply_fft2d(const MatXcd& in, MatXcd& out, bool inverse) {
-  const int64_t r = in.rows();
-  const int64_t c = in.cols();
-  out.resize(r, c);
-  if (r == 0 || c == 0) return;
-  if (r == 1 && c == 1) {
-    out = in;
+void accum_cplx(const Cplx* src, double scale, double* re, double* im,
+                int64_t len) {
+  if (re) {
+    for (int64_t i = 0; i < len; ++i) re[i] += scale * src[i].real();
+  }
+  if (im) {
+    for (int64_t i = 0; i < len; ++i) im[i] += scale * src[i].imag();
+  }
+}
+
+void apply_fft1d_buf(const Cplx* in, Cplx* out, int64_t n, bool inverse) {
+  if (n <= 1) {
+    if (n == 1) out[0] = in[0];
     return;
   }
+#if !defined(__MINGW32__)
+  Eigen::FFT<double>& fft = cached_fft();
+#else
   Eigen::FFT<double> fft;
-  std::vector<Cplx> line_in(static_cast<size_t>(std::max(r, c)));
-  std::vector<Cplx> line_out(static_cast<size_t>(std::max(r, c)));
+#endif
+  if (inverse) {
+    fft.inv(out, in, static_cast<int>(n));
+  } else {
+    fft.fwd(out, in, static_cast<int>(n));
+  }
+}
+
+void apply_fft2d_buf(const Cplx* in, Cplx* out, int64_t r, int64_t c,
+                     bool inverse, ScratchArena* arena) {
+  if (r == 0 || c == 0) return;
+  if (r == 1 && c == 1) {
+    out[0] = in[0];
+    return;
+  }
+  const int64_t len = r * c;
+  const int64_t max_dim = std::max(r, c);
+  Cplx* tmp = arena->alloc<Cplx>(static_cast<size_t>(len));
+  Cplx* line_in = arena->alloc<Cplx>(static_cast<size_t>(max_dim));
+  Cplx* line_out = arena->alloc<Cplx>(static_cast<size_t>(max_dim));
+#if !defined(__MINGW32__)
+  Eigen::FFT<double>& fft = cached_fft();
+#else
+  Eigen::FFT<double> fft;
+#endif
   if (!inverse) {
     // fft2: fft on each row first, then fft on each column.
-    MatXcd tmp(r, c);
     for (int64_t i = 0; i < r; ++i) {
       if (c <= 1) {
-        tmp.row(i) = in.row(i);
+        tmp[i] = in[i];
       } else {
-        for (int64_t j = 0; j < c; ++j) line_in[j] = in(i, j);
-        fft.fwd(line_out.data(), line_in.data(), static_cast<int>(c));
-        for (int64_t j = 0; j < c; ++j) tmp(i, j) = line_out[j];
+        for (int64_t j = 0; j < c; ++j) line_in[j] = in[i + j * r];
+        fft.fwd(line_out, line_in, static_cast<int>(c));
+        for (int64_t j = 0; j < c; ++j) tmp[i + j * r] = line_out[j];
       }
     }
     for (int64_t j = 0; j < c; ++j) {
       if (r <= 1) {
-        out.col(j) = tmp.col(j);
+        out[j * r] = tmp[j * r];
       } else {
-        fft.fwd(out.data() + j * r, tmp.data() + j * r, static_cast<int>(r));
+        fft.fwd(out + j * r, tmp + j * r, static_cast<int>(r));
       }
     }
   } else {
     // inv_fft2: inv_fft on each column first, then inv_fft on each row.
-    MatXcd tmp(r, c);
     for (int64_t j = 0; j < c; ++j) {
       if (r <= 1) {
-        tmp.col(j) = in.col(j);
+        tmp[j * r] = in[j * r];
       } else {
-        fft.inv(tmp.data() + j * r, in.data() + j * r, static_cast<int>(r));
+        fft.inv(tmp + j * r, in + j * r, static_cast<int>(r));
       }
     }
     for (int64_t i = 0; i < r; ++i) {
       if (c <= 1) {
-        out.row(i) = tmp.row(i);
+        out[i] = tmp[i];
       } else {
-        for (int64_t j = 0; j < c; ++j) line_in[j] = tmp(i, j);
-        fft.inv(line_out.data(), line_in.data(), static_cast<int>(c));
-        for (int64_t j = 0; j < c; ++j) out(i, j) = line_out[j];
+        for (int64_t j = 0; j < c; ++j) line_in[j] = tmp[i + j * r];
+        fft.inv(line_out, line_in, static_cast<int>(c));
+        for (int64_t j = 0; j < c; ++j) out[i + j * r] = line_out[j];
       }
     }
   }
@@ -102,17 +138,17 @@ void complex_fft_fwd(KernelCtx& ctx) {
   const uint8_t mode = ctx.variant & kFftModeMask;
   const bool is_2d = (mode == kFft2D || mode == kInvFft2D);
   const bool inv = (mode == kInvFft1D || mode == kInvFft2D);
+  ScratchMark mark(ctx_scratch(ctx));
+  ScratchArena* arena = mark.arena();
+  Cplx* in_buf = arena->alloc<Cplx>(static_cast<size_t>(len));
+  Cplx* out_buf = arena->alloc<Cplx>(static_cast<size_t>(len));
+  unpack_cplx(ctx.in[0].data, ctx.in[1].data, in_buf, len);
   if (is_2d) {
-    MatXcd in = unpack_mat(ctx.in[0].data, ctx.in[1].data, r, c);
-    MatXcd out;
-    apply_fft2d(in, out, inv);
-    pack_mat(out, ctx.out.data, ctx.out.data + len);
+    apply_fft2d_buf(in_buf, out_buf, r, c, inv, arena);
   } else {
-    VecXcd in = unpack_vec(ctx.in[0].data, ctx.in[1].data, len);
-    VecXcd out;
-    apply_fft1d(in, out, inv);
-    pack_vec(out, ctx.out.data, ctx.out.data + len);
+    apply_fft1d_buf(in_buf, out_buf, len, inv);
   }
+  pack_cplx(out_buf, ctx.out.data, ctx.out.data + len, len);
 }
 
 void complex_fft_bwd(KernelCtx& ctx) {
@@ -127,21 +163,17 @@ void complex_fft_bwd(KernelCtx& ctx) {
   // No extra conjugation is applied.
   const double scale =
       inv ? (1.0 / static_cast<double>(len)) : static_cast<double>(len);
+  ScratchMark mark(ctx_scratch(ctx));
+  ScratchArena* arena = mark.arena();
+  Cplx* g_buf = arena->alloc<Cplx>(static_cast<size_t>(len));
+  Cplx* bar_buf = arena->alloc<Cplx>(static_cast<size_t>(len));
+  unpack_cplx(ctx.out_adj_vec.data, ctx.out_adj_vec.data + len, g_buf, len);
   if (is_2d) {
-    MatXcd g =
-        unpack_mat(ctx.out_adj_vec.data, ctx.out_adj_vec.data + len, r, c);
-    MatXcd bar;
-    apply_fft2d(g, bar, !inv);
-    bar *= scale;
-    accum_mat(bar, ctx.in_adj[0].data, ctx.in_adj[1].data);
+    apply_fft2d_buf(g_buf, bar_buf, r, c, !inv, arena);
   } else {
-    VecXcd g =
-        unpack_vec(ctx.out_adj_vec.data, ctx.out_adj_vec.data + len, len);
-    VecXcd bar;
-    apply_fft1d(g, bar, !inv);
-    bar *= scale;
-    accum_mat(MatXcd(bar), ctx.in_adj[0].data, ctx.in_adj[1].data);
+    apply_fft1d_buf(g_buf, bar_buf, len, !inv);
   }
+  accum_cplx(bar_buf, scale, ctx.in_adj[0].data, ctx.in_adj[1].data, len);
 }
 
 // ---- Family 7: OP_COMPLEX_MDIVIDE_RIGHT ----------------------------------

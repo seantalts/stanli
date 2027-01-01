@@ -2023,6 +2023,24 @@ static void test_library_pullbacks() {
                return std::vector<Var>{
                    stan::math::log_determinant_spd(as_mat(xs[0], n, n))};
              });
+    if (n >= 4) {
+      // Force nontrivial LDLT row/col pivoting by making diagonal entries
+      // increase sharply toward the bottom-right corner.
+      Mat pspd = Mat::Zero(n, n);
+      for (int i = 0; i < n; ++i) {
+        pspd(i, i) = 0.25 + 12.0 * i * i;
+        if (i + 1 < n) {
+          pspd(i, i + 1) = 0.1 * (i + 1);
+          pspd(i + 1, i) = 0.1 * (i + 1);
+        }
+      }
+      std::vector<double> ps(pspd.data(), pspd.data() + pspd.size());
+      lib_case("log_determinant_spd_piv n" + N, OP_LOG_DETERMINANT_SPD, {n},
+               {ps}, 1, [n](auto& xs) {
+                 return std::vector<Var>{
+                     stan::math::log_determinant_spd(as_mat(xs[0], n, n))};
+               });
+    }
     std::vector<double> L(n * n, 0.0);
     for (int c = 0; c < n; ++c)
       for (int r = c; r < n; ++r)
