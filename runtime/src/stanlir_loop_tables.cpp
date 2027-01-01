@@ -513,23 +513,12 @@ class Recorder {
   bool vector_loop(OpId oi) {
     if (!vec_done_) {
       vec_done_ = true;
-      Module trial = m_;
-      if (vectorize_loops(trial, fn_, nullptr)) {
-        // A vectorized loop is no longer in the function; op indices are
-        // stable, since passes only append ops.
-        std::vector<uint8_t> kept(trial.num_ops(), 0);
-        walk_region(trial, trial.functions[fn_].body, [&](OpId x, RegionId) {
-          if (x.v < kept.size()) kept[x.v] = 1;
-        });
-        vec_.assign(m_.num_ops(), 0);
-        walk_region(m_, m_.functions[fn_].body, [&](OpId x, RegionId) {
-          if (m_.op(x).kind == OpKind::For &&
-              (x.v >= kept.size() || !kept[x.v]))
-            vec_[x.v] = 1;
-        });
-      }
+      vec_plan_ = plan_vectorizable_loops(m_, fn_);
     }
-    return has_flag(vec_, oi.v) || loop_runs_better_in_blocks(m_, fn_, oi);
+    if (vec_plan_.takes(oi)) return true;
+    const uint8_t bs = vec_plan_.block_state(oi);
+    if (bs != 0) return bs == 2;
+    return loop_runs_better_in_blocks(m_, fn_, oi);
   }
 
   // ---- one loop ----
@@ -1568,7 +1557,7 @@ class Recorder {
   vector<uint8_t> class_;
   vector<int64_t> weight_;
   bool vec_done_ = false;
-  vector<uint8_t> vec_;
+  LoopPlan vec_plan_;
   vector<RecPlan> plans_;
   vector<std::pair<ValueId, vector<double>>> folds_;
   vector<OpId> checks_;

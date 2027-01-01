@@ -6295,6 +6295,111 @@ void test_has_observable_effect_rollback() {
               m.has_observable_effect);
 }
 
+void test_plan_vectorizable_loops_readonly() {
+  const int n = 64;
+  std::vector<double> data(n);
+  for (int k = 0; k < n; ++k) data[(size_t)k] = 0.2 * k - 5.0;
+  KernelSite norm_site;
+  if (!bind_kernel_site(OP_NORMAL_LPDF, DensityMode{6, false, false}.byte(),
+                        {1, 1, 1}, 1, {}, nullptr, &norm_site))
+    throw std::logic_error("no OP_NORMAL_LPDF kernel");
+
+  Prog p = build(
+      [&](Builder& b) {
+        const ValueId th = b.param(Type::vec(3));
+        const ValueId mu = b.extract(th, {i32(b, 0)});
+        const ValueId sigma = b.unary(UnaryOp::Exp, b.extract(th, {i32(b, 1)}));
+        const ValueId hu = b.unary(UnaryOp::Exp, b.extract(th, {i32(b, 2)}));
+        const ValueId yv = b.data(Type::vec(n), 0);
+        const uint32_t s = b.add_site(norm_site);
+        // Loop 0: vectorizable TargetAdd loop (Pow keeps it off block engines).
+        b.for_loop(i32(b, 0), i32(b, n - 1), {},
+                   [&](ValueId i, const std::vector<ValueId>&) {
+                     b.target_add(b.binary(
+                         BinaryOp::Pow,
+                         b.unary(UnaryOp::Exp, b.extract(yv, {i})), mu));
+                     return std::vector<ValueId>{};
+                   });
+        // Loop 1: hurdle density loop kept for block engines (exercises
+        // extract_loop_slice with Const, data_pool Arg, and CallKernel).
+        b.for_loop(i32(b, 0), i32(b, n - 1), {},
+                   [&](ValueId i, const std::vector<ValueId>&) {
+                     const ValueId lp =
+                         b.call_kernel(s, {b.extract(yv, {i}), mu, sigma},
+                                       {Type::scalar()})[0];
+                     b.target_add(add(b, lp, b.unary(UnaryOp::Log, hu)));
+                     return std::vector<ValueId>{};
+                   });
+        // Loop 2: vectorizable carried-container Insert loop.
+        std::vector<double> zeros(n, 0.0);
+        const ValueId init = b.constant_vec(zeros);
+        const auto outs =
+            b.for_loop(i32(b, 0), i32(b, n - 1), {init},
+                       [&](ValueId i, const std::vector<ValueId>& c) {
+                         const ValueId v = b.unary(
+                             UnaryOp::Exp, add(b, b.extract(yv, {i}), mu));
+                         return std::vector<ValueId>{b.insert(c[0], {i}, v)};
+                       });
+        b.target_add(b.reduce(ReduceOp::Sum, outs[0]));
+      },
+      data);
+  pass_const_fold_and_licm(p.m, p.fn, PassOptions{});
+
+  // Snapshot module metadata before read-only planning.
+  const size_t n_types = p.m.types.size();
+  const size_t n_ops = p.m.num_ops();
+  const size_t n_operands = p.m.operands.size();
+  const size_t n_pool = p.m.pool.size();
+  const size_t n_data_pool = p.m.data_pool.size();
+  const size_t n_sites = p.m.sites.size();
+  const size_t n_regions = p.m.regions.size();
+  const size_t n_messages = p.m.messages.size();
+  const bool obs_eff = p.m.has_observable_effect;
+
+  const pass_detail::LoopPlan plan =
+      pass_detail::plan_vectorizable_loops(p.m, p.fn, /*block_loops=*/true);
+
+  expect_true("plan leaves types unchanged", p.m.types.size() == n_types);
+  expect_true("plan leaves ops unchanged", p.m.num_ops() == n_ops);
+  expect_true("plan leaves operands unchanged",
+              p.m.operands.size() == n_operands);
+  expect_true("plan leaves pool unchanged", p.m.pool.size() == n_pool);
+  expect_true("plan leaves data_pool unchanged",
+              p.m.data_pool.size() == n_data_pool);
+  expect_true("plan leaves sites unchanged", p.m.sites.size() == n_sites);
+  expect_true("plan leaves regions unchanged", p.m.regions.size() == n_regions);
+  expect_true("plan leaves messages unchanged",
+              p.m.messages.size() == n_messages);
+  expect_true("plan leaves has_observable_effect unchanged",
+              p.m.has_observable_effect == obs_eff);
+
+  // Compare plan decisions 1-for-1 against mutating vectorize_loops().
+  std::vector<OpId> loops;
+  pass_detail::walk_region(p.m, p.m.functions[p.fn].body,
+                           [&](OpId oi, RegionId) {
+                             if (p.m.op(oi).kind == OpKind::For)
+                               loops.push_back(oi);
+                           });
+  expect_count("found 3 loops", (int)loops.size(), 3);
+  expect_true("loop 0 planned vectorized", plan.takes(loops[0]));
+  expect_true("loop 1 planned kept for blocks",
+              !plan.takes(loops[1]) && plan.block_state(loops[1]) == 2);
+  expect_true("loop 2 planned vectorized", plan.takes(loops[2]));
+
+  Prog after = p;
+  pass_detail::vectorize_loops(after.m, after.fn, nullptr,
+                               /*block_loops=*/true);
+  std::vector<uint8_t> kept(after.m.num_ops(), 0);
+  pass_detail::walk_region(after.m, after.m.functions[after.fn].body,
+                           [&](OpId oi, RegionId) {
+                             if (oi.v < kept.size()) kept[oi.v] = 1;
+                           });
+  for (OpId oi : loops) {
+    const bool removed = oi.v >= kept.size() || !kept[oi.v];
+    expect_true("plan matches vectorize_loops", plan.takes(oi) == removed);
+  }
+}
+
 int main() {
   return run_pass_cases(
       "test_stanlir_passes_loops",
@@ -6351,5 +6456,7 @@ int main() {
           {"unswitch_bounds", test_unswitch_bounds},
           {"has_observable_effect_rollback",
            test_has_observable_effect_rollback},
+          {"plan_vectorizable_loops_readonly",
+           test_plan_vectorizable_loops_readonly},
       });
 }
