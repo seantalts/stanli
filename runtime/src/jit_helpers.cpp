@@ -748,6 +748,7 @@ double* h_block_bank(IrFrame* f, int64_t bytes) noexcept {
         (reinterpret_cast<uintptr_t>(cache->block_bank_raw.get()) + 63) &
         ~uintptr_t{63});
     cache->block_bank_cap = bytes;
+    if (f->udf_ctx && udf_poll_active(*f) != 0) return nullptr;
     poison_block_bank(cache->block_bank, bytes);
     return cache->block_bank;
   } catch (...) {

@@ -21,6 +21,8 @@ inline constexpr size_t kMaxUdfDepth = 100000;
 inline constexpr size_t kMaxNativeUdfDepth = 64;
 inline constexpr size_t kMaxActivationBytes = 256ull * 1024ull * 1024ull;
 
+struct FrameOpCache;
+
 struct UdfActivation {
   std::vector<double> vals;
   std::vector<double> adj;
@@ -29,6 +31,7 @@ struct UdfActivation {
   std::vector<std::unique_ptr<KernelState>> states;
   std::vector<KernelState*> state_ptrs;
   std::vector<KernelStateStack> state_stacks;
+  std::unique_ptr<FrameOpCache> op_cache;
   IrFrame frame{};
   uint32_t fn_idx = kNone;
   uint32_t bwd_fn = kNone;
@@ -52,7 +55,7 @@ struct UdfActivation {
     frame.states = state_ptrs.empty() ? nullptr : state_ptrs.data();
     frame.state_stacks = state_stacks.empty() ? nullptr : state_stacks.data();
     frame.module = &m;
-    frame.op_cache = nullptr;
+    frame.op_cache = op_cache.get();
     frame.dyn_pool = &dyn_pool;
     frame.print_sink = parent.print_sink;
     frame.mode = parent.mode;

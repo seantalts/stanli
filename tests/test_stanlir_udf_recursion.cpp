@@ -1319,9 +1319,11 @@ void test_native_jit_calludf_matrix() {
     }
   }
 
-  // 4. Activation reuse with an actual CallKernel + adj growth (small kernel
-  //    UDF -> huge-adj UDF -> small kernel UDF, run twice): clearing ctx_bound
-  //    prevents stale adj pointers in cached KernelCtx.
+  // 4. Asymmetric activation reuse with an actual CallKernel + adj growth:
+  //    eval 1 runs small_fn (sets ctx_bound), eval 2 reuses that exact
+  //    activation for big_fn (growing/reallocating adj to 4096), eval 3 reuses
+  //    that exact grown activation for small_fn (verifying ctx_bound = 0
+  //    prevents stale ctx.in_adj pointers!).
   {
     static auto sq_fwd = [](stanli::KernelCtx& ctx) {
       const double x = ctx.in[0].data[0];
@@ -1360,14 +1362,19 @@ void test_native_jit_calludf_matrix() {
     b.set_results({acc});
 
     const uint32_t mfn = b.begin_function(FunctionRole::LogProb);
+    const ValueId mflag = b.param(Type::scalar(Elem::F64), false, false);
     const ValueId mx = b.param(Type::scalar(Elem::F64), true, true);
-    const ValueId r1 =
-        emit_call_udf(b, small_fn, {mx}, {Type::scalar()}, kCallUdfLp);
-    const ValueId r2 = emit_call_udf(b, big_fn, {r1}, {Type::scalar()});
-    const ValueId r3 =
-        emit_call_udf(b, small_fn, {r2}, {Type::scalar()}, kCallUdfLp);
-    b.target_add(r3);
-    b.set_results({r3});
+    const ValueId mr = b.if_else(
+        b.cmp(CmpOp::Lt, mflag, b.constant(0.5)),
+        [&]() -> std::vector<ValueId> {
+          return {
+              emit_call_udf(b, small_fn, {mx}, {Type::scalar()}, kCallUdfLp)};
+        },
+        [&]() -> std::vector<ValueId> {
+          return {emit_call_udf(b, big_fn, {mx}, {Type::scalar()})};
+        })[0];
+    b.target_add(mr);
+    b.set_results({mr});
 
     AdOptions opt;
     opt.joint = false;
@@ -1407,15 +1414,16 @@ void test_native_jit_calludf_matrix() {
               jit->runs_native_udf(bad.bwd_fn),
           "adj_reuse udf fwd/bwd compiled natively");
     jitted.set_jit(jit);
-    // Run twice so eval 2 reuses the exact same free_list activation after
-    // adj reallocation inside big_fn.
-    for (double xv : {1.5, 2.25}) {
-      const double p[1] = {xv};
-      double gi[1] = {}, gj[1] = {};
+    auto* jpool = static_cast<UdfActivationPool*>(jitted.frame().udf_ctx);
+    const double seq[3][2] = {{0.0, 1.5}, {1.0, 1.5}, {0.0, 2.25}};
+    for (const auto& p : seq) {
+      double gi[2] = {}, gj[2] = {};
       const double lpi = interp.gradient(p, 1.0, gi);
       const double lpj = jitted.gradient(p, 1.0, gj);
       check(lpi == lpj, "adj growth reuse lp bit-exact");
-      check(gi[0] == gj[0], "adj growth reuse grad bit-exact");
+      check(gi[1] == gj[1], "adj growth reuse grad bit-exact");
+      check(jpool && jpool->free_list.size() == 1 && jpool->retained.empty(),
+            "adj growth reuse recycled the single activation");
     }
   }
 
@@ -1561,12 +1569,14 @@ void test_native_jit_calludf_matrix() {
 
     // 6c: Block-lowered For loop (kForBlock) inside a non-recursive native
     //     callee interrupted mid-loop by h_udf_poll inside BlockGen::full_head.
+    //     1024 iterations = 16 full 64-lane blocks; tripping at bpolls == 5
+    //     cannot be satisfied by entry + pre-block + post-return alone (max 3).
     Module m3;
     Builder b3(m3);
     const uint32_t ufn3 = b3.begin_function(FunctionRole::LogProb);
     m3.functions[ufn3].callable_udf = true;
     const ValueId pn3 = b3.param(Type::scalar(Elem::I32), false, false);
-    std::vector<double> ones(512, 1.0);
+    std::vector<double> ones(1024, 1.0);
     const ValueId arr3 = b3.constant_vec(ones);
     b3.for_loop(b3.constant_i32(0), pn3, {},
                 [&](ValueId iv, const std::vector<ValueId>&) {
@@ -1574,7 +1584,7 @@ void test_native_jit_calludf_matrix() {
                   return std::vector<ValueId>{};
                 });
     const OpId for3 = m3.region(m3.functions[ufn3].body).ops.back();
-    m3.set_op_law(for3, kForBlock);
+    m3.set_op_law(for3, kForBlock | kForChunkReduce);
     b3.set_results({b3.constant(0.0)});
     const uint32_t mfn3 = b3.begin_function(FunctionRole::LogProb);
     const ValueId mn3 = b3.param(Type::scalar(Elem::I32), false, false);
@@ -1589,14 +1599,15 @@ void test_native_jit_calludf_matrix() {
     entries3.fwd = mfn3;
     auto jit3 = JitRunner::compile(m3, entries3, policy, "nonrec_block_poll");
     check(jit3 && jit3->compiled() && jit3->runs_native_udf(ufn3),
-          "nonrec_block_poll udf compiled natively");
+          "nonrec_block_poll udf compiled natively (kForChunkReduce requires "
+          "lower_block_for)");
     jitted3.set_jit(jit3);
     auto* pool3 = static_cast<UdfActivationPool*>(jitted3.frame().udf_ctx);
     int bpolls = 0;
-    pool3->interrupt_check = [&]() { return ++bpolls >= 3; };
+    pool3->interrupt_check = [&]() { return ++bpolls >= 5; };
     bool threw_bint = false;
     try {
-      const double p3[1] = {511.0};
+      const double p3[1] = {1023.0};
       (void)jitted3.forward_double(p3);
     } catch (const std::runtime_error& e) {
       threw_bint =
@@ -1604,9 +1615,85 @@ void test_native_jit_calludf_matrix() {
     }
     pool3->interrupt_check = nullptr;
     check(threw_bint, "non-recursive native block loop hits interrupt_check");
-    check(bpolls == 3, "block loop interrupted mid-loop (not only at exit)");
+    check(bpolls == 5,
+          "block loop interrupted mid-loop inside full_head (bpolls == 5)");
     check(pool3->active_depth == 0 && pool3->active_stack.empty(),
           "non-recursive block interrupt restores active_depth");
+
+    // 6d: Native UDF block loop needing >32 KiB heap scratch (h_block_bank):
+    //     must succeed using UdfActivation::op_cache and enforce byte_limit.
+    Module m4;
+    Builder b4(m4);
+    const uint32_t ufn4 = b4.begin_function(FunctionRole::LogProb);
+    m4.functions[ufn4].callable_udf = true;
+    const ValueId pn4 = b4.param(Type::scalar(Elem::I32), false, false);
+    const ValueId px4 = b4.param(Type::scalar(Elem::F64), false, false);
+    std::vector<double> vals4(128, 1.0);
+    for (size_t i = 0; i < vals4.size(); ++i)
+      vals4[i] = 0.01 * static_cast<double>(i + 1);
+    const ValueId arr4 = b4.constant_vec(vals4);
+    b4.for_loop(
+        b4.constant_i32(0), pn4, {},
+        [&](ValueId iv, const std::vector<ValueId>&) {
+          const ValueId base = b4.extract(arr4, {iv});
+          // Keep >64 distinct live vector intermediates across the
+          // block so the tile bank exceeds kStackBankBytes (32 KiB).
+          std::vector<ValueId> terms;
+          terms.reserve(72);
+          ValueId cur = base;
+          for (int k = 0; k < 72; ++k) {
+            const ValueId t = b4.binary(
+                BinaryOp::Add, cur,
+                b4.binary(BinaryOp::Mul, px4, b4.constant(0.001 * (k + 1))));
+            terms.push_back(t);
+            cur = b4.unary(UnaryOp::Exp, t);
+          }
+          ValueId s = terms[0];
+          for (size_t k = 1; k < terms.size(); ++k)
+            s = b4.binary(BinaryOp::Add, s, terms[k]);
+          b4.target_add(s);
+          return std::vector<ValueId>{};
+        });
+    const OpId for4 = m4.region(m4.functions[ufn4].body).ops.back();
+    m4.set_op_law(for4, kForBlock);
+    b4.set_results({b4.constant(0.0)});
+    const uint32_t mfn4 = b4.begin_function(FunctionRole::LogProb);
+    const ValueId mn4 = b4.param(Type::scalar(Elem::I32), false, false);
+    const ValueId mx4 = b4.param(Type::scalar(Elem::F64), false, false);
+    const ValueId out4 =
+        emit_call_udf(b4, ufn4, {mn4, mx4}, {Type::scalar()}, kCallUdfLp);
+    b4.set_results({out4});
+    layout_values(m4);
+    AdResult ad4;
+    ad4.fwd_fn = mfn4;
+    InterpRunner interp4(m4, ad4, mfn4);
+    InterpRunner jitted4(m4, ad4, mfn4);
+    JitEntries entries4;
+    entries4.fwd = mfn4;
+    auto jit4 = JitRunner::compile(m4, entries4, policy, "udf_heap_bank");
+    check(jit4 && jit4->compiled() && jit4->runs_native_udf(ufn4),
+          "udf_heap_bank compiled natively");
+    jitted4.set_jit(jit4);
+    const double p4[2] = {127.0, 0.05};
+    const double lpi4 = interp4.forward_double(p4);
+    const double lpj4 = jitted4.forward_double(p4);
+    check(lpi4 == lpj4, "native UDF >32 KiB h_block_bank lp bit-exact");
+    // Enforce byte_limit against heap tile bank on a fresh runner.
+    InterpRunner jitted4_lim(m4, ad4, mfn4);
+    jitted4_lim.set_jit(jit4);
+    auto* pool4 = static_cast<UdfActivationPool*>(jitted4_lim.frame().udf_ctx);
+    pool4->byte_limit = 16384;
+    bool threw_bank = false;
+    try {
+      (void)jitted4_lim.forward_double(p4);
+    } catch (const std::runtime_error& e) {
+      threw_bank =
+          std::string(e.what()).find("memory budget") != std::string::npos;
+    }
+    pool4->byte_limit = kMaxActivationBytes;
+    check(threw_bank, "native UDF >32 KiB h_block_bank enforces byte_limit");
+    check(pool4->active_depth == 0 && pool4->active_stack.empty(),
+          "udf_heap_bank failure restores active_depth");
   }
 
   // 7. Bare IrFrame (udf_ctx == nullptr) invoking native CallUdf to depth 80:

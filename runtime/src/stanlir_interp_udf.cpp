@@ -158,6 +158,7 @@ inline std::unique_ptr<UdfActivation> udf_acquire(const Module& m,
       init_activation_sites(m, *act);
       act->sites_ready = true;
     }
+    if (!act->op_cache) act->op_cache = std::make_unique<FrameOpCache>();
     if (act->vals.size() < static_cast<size_t>(m.n_vals))
       act->vals.resize(static_cast<size_t>(m.n_vals), 0.0);
     udf_charge(pool, *act);
@@ -885,6 +886,11 @@ size_t UdfActivation::approx_bytes() const noexcept {
   total += (static_cast<size_t>(frame.tape.bit_cap) + 7u) / 8u;
   total += static_cast<size_t>(frame.tape.trip_cap) * sizeof(int64_t);
   total += dyn_pool.bytes_allocated();
+  if (op_cache) {
+    total += sizeof(FrameOpCache);
+    if (op_cache->block_bank_cap > 0)
+      total += static_cast<size_t>(op_cache->block_bank_cap) + 128u;
+  }
   total += ctxs.capacity() * sizeof(KernelCtx);
   total += states.capacity() * sizeof(std::unique_ptr<KernelState>);
   total += state_ptrs.capacity() * sizeof(KernelState*);
