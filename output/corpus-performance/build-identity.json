@@ -35,7 +35,7 @@
     "STANLI_REQUIRE_SIGNATURE_CHECKS:BOOL=OFF",
     "STANLI_SANITIZE:STRING=",
     "STANLI_SHARED_TEST_RUNTIME:BOOL=ON",
-    "STANLI_STANC_EXECUTABLE:FILEPATH=/Users/xitrium/claud/stanrt/deps/stanc3/embed/4ae5ea7489b1ce19/stanli-compile",
+    "STANLI_STANC_EXECUTABLE:FILEPATH=deps/stanc3/embed/4ae5ea7489b1ce19/stanli-compile",
     "STANLI_THREADS:BOOL=ON",
     "STANLI_WASM_SIDE:BOOL=OFF"
   ],
