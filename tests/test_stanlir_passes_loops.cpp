@@ -6774,47 +6774,56 @@ void test_fuse_dyn_1d_loops_soundness() {
   }
 
   // 5. If(false) yielding sentinel-filled alloc must NOT pass checked index
-  //    buffer recognizer.
+  //    buffer recognizer. Hoist constants outside R0 so R0 has exactly
+  //    [ISub, For, Yield] (3 ops).
   {
     Module m;
     Builder b(m);
     const uint32_t fn = b.begin_function(FunctionRole::LogProb);
-    const ValueId n = b.constant_i32(2);
+    const ValueId c0 = b.constant_i32(0);
+    const ValueId c1 = b.constant_i32(1);
+    const ValueId c2 = b.constant_i32(2);
     const ValueId raw_buf =
-        b.dyn_alloc({n}, Elem::I32, DynInitKind::SentinelIntMin);
+        b.dyn_alloc({c2}, Elem::I32, DynInitKind::SentinelIntMin);
     const ValueId fake_idx = b.if_else(
-        b.cmp(CmpOp::Gt, b.constant_i32(0), b.constant_i32(1)),
+        b.cmp(CmpOp::Gt, c0, c1),
         [&]() -> std::vector<ValueId> {
-          const ValueId hi = b.binary(BinaryOp::ISub, n, b.constant_i32(1));
+          const ValueId hi = b.binary(BinaryOp::ISub, c2, c1);
           return {b.for_loop(
-              b.constant_i32(0), hi, {raw_buf},
+              c0, hi, {raw_buf},
               [&](ValueId iv,
                   const std::vector<ValueId>& c) -> std::vector<ValueId> {
-                const ValueId v = b.constant_i32(1);
-                const ValueId oob = b.binary(
-                    BinaryOp::Or, b.cmp(CmpOp::Lt, v, b.constant_i32(1)),
-                    b.cmp(CmpOp::Gt, v, b.constant_i32(2)));
+                const ValueId oob =
+                    b.binary(BinaryOp::Or, b.cmp(CmpOp::Lt, c1, c1),
+                             b.cmp(CmpOp::Gt, c1, c2));
                 const ValueId ck = b.if_else(
                     oob,
                     [&]() -> std::vector<ValueId> {
                       b.reject("oob");
-                      return {v};
+                      return {c1};
                     },
-                    [&]() -> std::vector<ValueId> { return {v}; })[0];
-                return {b.dyn_store(
-                    c[0], {iv},
-                    b.binary(BinaryOp::ISub, ck, b.constant_i32(1)))};
+                    [&]() -> std::vector<ValueId> { return {c1}; })[0];
+                return {
+                    b.dyn_store(c[0], {iv}, b.binary(BinaryOp::ISub, ck, c1))};
               })[0]};
         },
         [&]() -> std::vector<ValueId> { return {raw_buf}; })[0];
+    // Confirm R0 has exactly 3 ops: [ISub, For, Yield].
+    const OpId fidx_if = [&] {
+      for (OpId oi : m.region(m.functions[fn].body).ops)
+        if (m.op(oi).kind == OpKind::If) return oi;
+      return OpId{};
+    }();
+    expect_eq("fake_idx: R0 has exactly 3 ops",
+              static_cast<int>(m.region(m.op(fidx_if), 0).ops.size()), 3);
     const ValueId mat = b.constant_vec({1.0, 2.0});
     const ValueId prod =
-        emit_canonical_prod(b, n, [&](ValueId iv, ValueId) -> ValueId {
+        emit_canonical_prod(b, c2, [&](ValueId iv, ValueId) -> ValueId {
           return b.extract(mat, {b.dyn_load(fake_idx, {iv})});
         });
-    const ValueId hi = b.binary(BinaryOp::ISub, n, b.constant_i32(1));
+    const ValueId hi = b.binary(BinaryOp::ISub, c2, c1);
     const auto sum = b.for_loop(
-        b.constant_i32(0), hi, {b.constant(0.0)},
+        c0, hi, {b.constant(0.0)},
         [&](ValueId iv, const std::vector<ValueId>& c) -> std::vector<ValueId> {
           return {b.binary(BinaryOp::Add, c[0], b.dyn_load(prod, {iv}))};
         });
@@ -6847,6 +6856,28 @@ void test_fuse_dyn_1d_loops_soundness() {
       threw = true;
     }
     expect_true("neg_dynalloc: still throws", threw);
+  }
+
+  // 6c. 32-bit/wasm32 boundary check: kMaxDynElems matches
+  //     checked_dyn_product, and DynAlloc(536870912) is preserved on 32-bit.
+  {
+    const int64_t expected_max = static_cast<int64_t>(
+        (sizeof(size_t) < sizeof(int64_t)
+             ? static_cast<uint64_t>(std::numeric_limits<size_t>::max())
+             : static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) /
+        sizeof(double));
+    expect_true("kMaxDynElems matches target size_t",
+                kMaxDynElems == expected_max);
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId big = b.constant_i32(536870912);
+    const ValueId a = b.dyn_alloc({big}, Elem::F64, DynInitKind::Zero);
+    b.target_add(b.cast(CastOp::ToF64, b.dyn_dim(a, 0)));
+    pass_fuse_loops(m, fn, opt, kFuseElementwise);
+    const int expected_allocs = sizeof(size_t) < sizeof(int64_t) ? 1 : 0;
+    expect_eq("wasm32_boundary_dynalloc", count_kind(m, fn, OpKind::DynAlloc),
+              expected_allocs);
   }
 }
 

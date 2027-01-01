@@ -6827,13 +6827,16 @@ int fuse_dyn_1d_loops_impl(Module& m, uint32_t fn_idx) {
     for (ValueId& rv : m.functions[fn_idx].results)
       if (rv == from) rv = to;
   };
-  auto is_proven_nonneg = [&](const FnInfo& I, ValueId dv) -> bool {
+  auto is_proven_valid_1d_dim = [&](const FnInfo& I, ValueId dv) -> bool {
     int64_t cd = -1;
-    if (is_const_int(m, I, dv, &cd) && cd >= 0) return true;
+    if (is_const_int(m, I, dv, &cd)) return cd >= 0 && cd <= kMaxDynElems;
     const OpId ddoi = I.def(dv);
     if (!ddoi.valid()) return false;
     const Op dop = m.op(ddoi);
     if (dop.kind == OpKind::DynDim) return true;
+    // On 64-bit size_t, any nonnegative int32_t fits within kMaxDynElems;
+    // on 32-bit/wasm32, nonnegativity alone does not prove d <= 536870911.
+    if constexpr (sizeof(size_t) < sizeof(int64_t)) return false;
     if (dop.kind == OpKind::If && dop.n_in == 1 && dop.n_out == 1) {
       const Region& rr0 = m.region(dop, 0);
       const Region& rr1 = m.region(dop, 1);
@@ -7402,7 +7405,7 @@ int fuse_dyn_1d_loops_impl(Module& m, uint32_t fn_idx) {
           continue;
         const ValueId av = m.out(aop, 0);
         if (has_non_operand_use(I, av)) continue;
-        if (!is_proven_nonneg(I, m.in(aop, 0))) continue;
+        if (!is_proven_valid_1d_dim(I, m.in(aop, 0))) continue;
         if (I.users[av.v].empty()) {
           dead_allocs.push_back(aoi);
           ++fused;
