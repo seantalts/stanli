@@ -2899,20 +2899,6 @@ int reroll_add_chains(Module& m, uint32_t fn_idx) {
 constexpr int64_t kDistinctDataShare = 4;
 constexpr int64_t kDistinctDataMinLen = 16;
 
-bool costly_binary(BinaryOp op) {
-  switch (op) {
-    case BinaryOp::Pow:
-    case BinaryOp::Atan2:
-    case BinaryOp::Hypot:
-    case BinaryOp::LogSumExp:
-    case BinaryOp::LogDiffExp:
-    case BinaryOp::MultiplyLog:
-      return true;
-    default:
-      return false;
-  }
-}
-
 int distinct_data_operands(Module& m, uint32_t fn_idx) {
   const FnInfo I = analyze(m, fn_idx);
   int done = 0;
@@ -2924,7 +2910,7 @@ int distinct_data_operands(Module& m, uint32_t fn_idx) {
       for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
       ops.push_back(oi);
       if (op.kind != OpKind::Binary || op.n_in != 2 || op.n_out != 1 ||
-          !costly_binary((BinaryOp)op.sub))
+          !is_costly_binary_op((BinaryOp)op.sub))
         continue;
       const ValueId y = m.out(op, 0);
       const Type yt = m.type(y);

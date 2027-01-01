@@ -259,18 +259,18 @@ struct OpTraits {
 // X(name, id, supports_overwrite)
 #define STANLI_IR_ADJ_MODES(X) \
   X(Whole,       0,  true)     \
-  X(Assign,      1,  false)    \
-  X(Index,       2,  false)    \
+  X(Assign,      1,  true)     \
+  X(Index,       2,  true)     \
   X(Slice,       3,  true)     \
-  X(Scatter,     4,  false)    \
-  X(GatherFrom,  5,  false)    \
-  X(InsertPull,  6,  false)    \
+  X(Scatter,     4,  true)     \
+  X(GatherFrom,  5,  true)     \
+  X(InsertPull,  6,  true)     \
   X(Lp,          7,  true)     \
-  X(SelectRoute, 8,  false)    \
+  X(SelectRoute, 8,  true)     \
   X(UnaryRule,   9,  false)    \
   X(BinaryRule,  10, false)    \
   X(TernaryRule, 11, true)     \
-  X(ReduceRule,  12, false)    \
+  X(ReduceRule,  12, true)     \
   X(DotRule,              13, false)   X(DynFillPull,          14, false)   X(DynViewPull,          15, false)   X(DynLoadPull,          16, false)   X(DynStorePull,         17, false)   X(DynSkipIdx,           18, true)    X(DynGatherPull,        19, false)   X(DynScatterAddPull,    20, false)   X(DynScatterAssignPull, 21, false)   X(DynZeroSlot,          22, false)
 // clang-format on
 
@@ -385,6 +385,7 @@ inline constexpr size_t kKernelCallCount = 6;
 enum class AdjMode : uint16_t {
   STANLI_IR_ADJ_MODES(STANLI_ENUM_ENTRY_ID) Count_,
 };
+inline constexpr size_t kAdjModeCount = static_cast<size_t>(AdjMode::Count_);
 inline constexpr const char* adj_mode_name(AdjMode v) {
   using EnumT = AdjMode;
   switch (v) {
@@ -538,39 +539,19 @@ inline constexpr bool binary_rule_overwrites(BinaryOp op) {
 
 // Whether an AdjAccum in `mode`, with the op's aux, may store its
 // result in full (kAdjOverwrite) instead of adding it.
+inline constexpr bool kAdjModeSupportsOverwrite[kAdjModeCount] = {
+#define STANLI_ADJ_MODE_OW(name, id, ow) ow,
+    STANLI_IR_ADJ_MODES(STANLI_ADJ_MODE_OW)
+#undef STANLI_ADJ_MODE_OW
+};
+
 inline constexpr bool adj_supports_overwrite(AdjMode mode, uint32_t aux) {
-  switch (mode) {
-    case AdjMode::UnaryRule:
-      return unary_rule_overwrites(static_cast<UnaryOp>(aux & 0xFFFFu));
-    case AdjMode::BinaryRule:
-      return binary_rule_overwrites(static_cast<BinaryOp>(aux & 0xFFFFu));
-    case AdjMode::Whole:
-    case AdjMode::Slice:
-    case AdjMode::Lp:
-    case AdjMode::TernaryRule:
-      return true;
-    case AdjMode::Assign:
-    case AdjMode::Index:
-    case AdjMode::Scatter:
-    case AdjMode::GatherFrom:
-    case AdjMode::InsertPull:
-    case AdjMode::SelectRoute:
-    case AdjMode::ReduceRule:
-    case AdjMode::DynSkipIdx:
-      return true;
-    case AdjMode::DotRule:
-    case AdjMode::DynFillPull:
-    case AdjMode::DynViewPull:
-    case AdjMode::DynLoadPull:
-    case AdjMode::DynStorePull:
-    case AdjMode::DynGatherPull:
-    case AdjMode::DynScatterAddPull:
-    case AdjMode::DynScatterAssignPull:
-    case AdjMode::DynZeroSlot:
-    case AdjMode::Count_:
-      return false;
-  }
-  return false;
+  if (mode == AdjMode::UnaryRule)
+    return unary_rule_overwrites(static_cast<UnaryOp>(aux & 0xFFFFu));
+  if (mode == AdjMode::BinaryRule)
+    return binary_rule_overwrites(static_cast<BinaryOp>(aux & 0xFFFFu));
+  const size_t idx = static_cast<size_t>(mode);
+  return idx < kAdjModeCount && kAdjModeSupportsOverwrite[idx];
 }
 
 inline constexpr OpTraits kOpTraits[kOpKindCount] = {

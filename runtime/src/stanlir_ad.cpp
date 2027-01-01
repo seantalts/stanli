@@ -5056,11 +5056,9 @@ AdResult ReverseAd::run() {
     copy_adj_meta(f, s, m_.types.size());
     sync_comp_cells(target_fn);
   };
+  const AdMode mode = opt_.mode();
   AdResult res;
-  if (opt_.joint) {
-    if (opt_.multi_sweep)
-      throw std::logic_error(
-          "StanLIR: joint FwdBwd does not support multi_sweep");
+  if (mode == AdMode::Joint) {
     res.fwdbwd_fn = b_.begin_function(FunctionRole::FwdBwd);
     const RegionId fb_body = m_.functions[res.fwdbwd_fn].body;
     clone_into(src.body, fb_body);

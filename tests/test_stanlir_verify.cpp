@@ -7,6 +7,11 @@
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_verify.hpp>
+#include <stanli/stanlir_ad.hpp>
+#include <stanli/stanlir_cost_model.hpp>
+#include <stanli/stanlir_lower_mir.hpp>
+#include <stanli/stanlir_runner.hpp>
+#include <stanli/stanlir_tangent.hpp>
 
 #include <array>
 #include <cmath>
@@ -3898,6 +3903,152 @@ void test_op_effects_and_callee_effects() {
   }
 }
 
+void test_core_contracts() {
+  // 1. Defect B3: kAdjModeSupportsOverwrite matches adj_supports_overwrite for
+  //    all non-op-dependent modes, including the 7 modes previously marked
+  //    false.
+  for (size_t i = 0; i < kAdjModeCount; ++i) {
+    const AdjMode mode = static_cast<AdjMode>(i);
+    if (mode == AdjMode::UnaryRule || mode == AdjMode::BinaryRule) {
+      expect(!kAdjModeSupportsOverwrite[i],
+             "kAdjModeSupportsOverwrite false for op-dependent AdjMode");
+      continue;
+    }
+    expect(kAdjModeSupportsOverwrite[i] == adj_supports_overwrite(mode, 0),
+           "kAdjModeSupportsOverwrite matches adj_supports_overwrite",
+           adj_mode_name(mode));
+  }
+  for (AdjMode m :
+       {AdjMode::Assign, AdjMode::Index, AdjMode::Scatter, AdjMode::GatherFrom,
+        AdjMode::InsertPull, AdjMode::SelectRoute, AdjMode::ReduceRule}) {
+    expect(adj_supports_overwrite(m, 0) &&
+               kAdjModeSupportsOverwrite[static_cast<size_t>(m)],
+           "fixed AdjMode supports overwrite", adj_mode_name(m));
+  }
+
+  // 2. AdOptions::mode() 3-state contract and invalid combination rejection.
+  {
+    AdOptions o;
+    expect(o.mode() == AdMode::SplitSingle, "default AdMode is SplitSingle");
+    o.multi_sweep = true;
+    expect(o.mode() == AdMode::SplitMulti, "multi_sweep selects SplitMulti");
+    o.multi_sweep = false;
+    o.joint = true;
+    expect(o.mode() == AdMode::Joint, "joint selects Joint");
+    o.multi_sweep = true;
+    bool threw = false;
+    try {
+      (void)o.mode();
+    } catch (const std::logic_error&) {
+      threw = true;
+    }
+    expect(threw, "AdOptions::mode() rejects joint && multi_sweep");
+  }
+
+  // 3. Builder::Transaction rollback, explicit commit, move, and rollback().
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar());
+    const size_t ops0 = m.region(m.functions[fn].body).ops.size();
+    const size_t vals0 = m.types.size();
+    const size_t fns0 = m.functions.size();
+    {
+      Builder::Transaction tx(b);
+      (void)b.unary(UnaryOp::Exp, x);
+      (void)b.constant(42.0);
+      expect(m.region(m.functions[fn].body).ops.size() > ops0,
+             "Transaction observes mutation before rollback");
+    }
+    expect(m.region(m.functions[fn].body).ops.size() == ops0 &&
+               m.types.size() == vals0 && m.functions.size() == fns0,
+           "Uncommitted Transaction rolls back on scope exit");
+    {
+      Builder::Transaction tx1(b);
+      (void)b.unary(UnaryOp::Sin, x);
+      Builder::Transaction tx2(std::move(tx1));
+      tx2.rollback();
+      expect(m.region(m.functions[fn].body).ops.size() == ops0 &&
+                 m.types.size() == vals0,
+             "Moved Transaction rolls back once");
+    }
+    {
+      Builder::Transaction tx(b);
+      (void)b.unary(UnaryOp::Cos, x);
+      tx.commit();
+    }
+    expect(m.region(m.functions[fn].body).ops.size() == ops0 + 1,
+           "Committed Transaction retains mutations");
+  }
+
+  // 4. Builder::allocate_like preserves kMatrixLeaf layout flag.
+  {
+    Module m;
+    Builder b(m);
+    b.begin_function(FunctionRole::LogProb);
+    const ValueId n = b.constant_i32(4);
+    const ValueId mat =
+        b.dyn_alloc({n, n}, Elem::F64, DynInitKind::Zero, ValueId{}, true);
+    const ValueId vec =
+        b.dyn_alloc({n, n}, Elem::F64, DynInitKind::Zero, ValueId{}, false);
+    const ValueId mat_like = b.allocate_like(m.type(mat), {n, n});
+    const ValueId vec_like = b.allocate_like(m.type(vec), {n, n});
+    expect(m.type(mat_like).has(kMatrixLeaf),
+           "allocate_like preserves kMatrixLeaf=true");
+    expect(!m.type(vec_like).has(kMatrixLeaf),
+           "allocate_like preserves kMatrixLeaf=false");
+  }
+
+  // 5. is_costly_binary_op matches the 6 libm-backed binary ops.
+  for (BinaryOp op :
+       {BinaryOp::Pow, BinaryOp::Atan2, BinaryOp::Hypot, BinaryOp::LogSumExp,
+        BinaryOp::LogDiffExp, BinaryOp::MultiplyLog}) {
+    expect(is_costly_binary_op(op), "is_costly_binary_op true for libm op",
+           binary_op_name(op));
+  }
+  for (BinaryOp op : {BinaryOp::Add, BinaryOp::Sub, BinaryOp::Mul,
+                      BinaryOp::Div, BinaryOp::Fmax}) {
+    expect(!is_costly_binary_op(op),
+           "is_costly_binary_op false for non-libm op", binary_op_name(op));
+  }
+
+  // 6. build_tangent_ir UnaryOp::Sqrt suppresses derivative at y == 0
+  //    (matches stanlir_semantics.hpp instead of emitting 0/0 or inf).
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar());
+    const ValueId y = b.unary(UnaryOp::Sqrt, x);
+    b.set_results({y});
+
+    TangentOptions to;
+    to.active_params = {0};
+    const TangentResult tr = build_tangent_ir(*m, fn, to);
+    expect(tr.ok, "Sqrt tangent build succeeds", tr.why);
+    if (tr.ok) {
+      auto prog = make_program(m, tr.fn_idx, true, false);
+      prog->kind = ProgramKind::Callback;
+      prog->ins = {LiveIn{"x", 1, true, true}, LiveIn{"dx", 1, false, false}};
+      prog->outs = {LiveOut{"dy", 1}};
+      StanLirRunner run(prog, false);
+      double in0[2] = {0.0, 0.0};
+      double in1[2] = {0.0, 1.0};
+      double in4[2] = {4.0, 1.0};
+      double out0 = -1.0, out1 = -1.0, out4 = -1.0;
+      run.callback_forward(in0, &out0);
+      run.callback_forward(in1, &out1);
+      run.callback_forward(in4, &out4);
+      expect(std::isfinite(out0) && out0 == 0.0,
+             "Sqrt JVP at x=0, dx=0 is 0.0 (not NaN)");
+      expect(std::isfinite(out1) && out1 == 0.0,
+             "Sqrt JVP at x=0, dx=1 is 0.0 (matches VJP)");
+      expect(std::abs(out4 - 0.25) < 1e-12, "Sqrt JVP at x=4, dx=1 is 0.25");
+    }
+  }
+}
+
 int main() {
   test_structural_bounds();
   test_stage_and_arity();
@@ -3928,6 +4079,7 @@ int main() {
   test_zero_length_for_carry_and_entry_cell();
   test_poison_scratch_catches_uninit_and_passes_clean();
   test_op_effects_and_callee_effects();
+  test_core_contracts();
   if (g_failed == 0) {
     std::printf("test_stanlir_verify: PASS\n");
     return 0;
