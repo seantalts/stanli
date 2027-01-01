@@ -5376,14 +5376,18 @@ bool unswitch_better_candidate(ValueId ca, const UnswitchCost& a, ValueId cb,
 
 void clone_region_specialize(
     Module& m, RegionId src, RegionId dst, DenseValueMap& vmap, ValueId cond,
-    int arm, bool fold_select, bool skip_last_yield,
+    int arm, bool fold_select, bool skip_last_yield, uint32_t root_loop,
     const UnswitchDepth& root_depth,
-    std::unordered_map<uint32_t, UnswitchDepth>* depths, int64_t* cloned_ops);
+    std::unordered_map<uint32_t, UnswitchDepth>* depths,
+    std::vector<int>* family_copies,
+    std::unordered_map<uint32_t, int>* cloned_nested_fids, int64_t* cloned_ops);
 
 OpId clone_op_specialize(Module& m, OpId oi, DenseValueMap& vmap, ValueId cond,
-                         int arm, bool fold_select,
+                         int arm, bool fold_select, uint32_t root_loop,
                          const UnswitchDepth& root_depth,
                          std::unordered_map<uint32_t, UnswitchDepth>* depths,
+                         std::vector<int>* family_copies,
+                         std::unordered_map<uint32_t, int>* cloned_nested_fids,
                          int64_t* cloned_ops) {
   const auto map = [&](ValueId v) { return vmap.get_or(v.v, v); };
   const Op op = m.op(oi);
@@ -5410,10 +5414,10 @@ OpId clone_op_specialize(Module& m, OpId oi, DenseValueMap& vmap, ValueId cond,
     first_region = RegionId{(uint32_t)m.regions.size()};
     m.regions.resize(m.regions.size() + op.n_regions);
     for (int k = 0; k < op.n_regions; ++k) {
-      clone_region_specialize(m, op.region_id(k),
-                              RegionId{first_region.v + (uint32_t)k}, vmap,
-                              cond, arm, fold_select, /*skip_last_yield=*/false,
-                              root_depth, depths, cloned_ops);
+      clone_region_specialize(
+          m, op.region_id(k), RegionId{first_region.v + (uint32_t)k}, vmap,
+          cond, arm, fold_select, /*skip_last_yield=*/false, root_loop,
+          root_depth, depths, family_copies, cloned_nested_fids, cloned_ops);
     }
   }
   const OpId no =
@@ -5421,22 +5425,36 @@ OpId clone_op_specialize(Module& m, OpId oi, DenseValueMap& vmap, ValueId cond,
   if (op.n_regions) m.set_op_region(no, first_region, op.n_regions);
   ++(*cloned_ops);
   if (op.kind == OpKind::For) {
-    UnswitchDepth nd = root_depth;
-    const auto it = depths->find(oi.v);
-    if (it != depths->end()) {
-      nd.general = std::max(nd.general, it->second.general);
-      nd.peel = std::max(nd.peel, it->second.peel);
+    if (oi.v == root_loop) {
+      (*depths)[no.v] = root_depth;
+    } else if (const auto it = depths->find(oi.v); it != depths->end()) {
+      // Preserve nested loop family_id and split depths across enclosing
+      // splits.
+      (*depths)[no.v] = it->second;
+    } else {
+      // Share one new family_id across both cloned arms of an unsplit nested
+      // For.
+      auto [fit, inserted] = cloned_nested_fids->emplace(oi.v, -1);
+      if (inserted) {
+        fit->second = static_cast<int>(family_copies->size());
+        family_copies->push_back(2);
+      }
+      UnswitchDepth nd;
+      nd.family_id = fit->second;
+      (*depths)[no.v] = nd;
     }
-    (*depths)[no.v] = nd;
   }
   return no;
 }
 
 void clone_region_specialize(
     Module& m, RegionId src, RegionId dst, DenseValueMap& vmap, ValueId cond,
-    int arm, bool fold_select, bool skip_last_yield,
+    int arm, bool fold_select, bool skip_last_yield, uint32_t root_loop,
     const UnswitchDepth& root_depth,
-    std::unordered_map<uint32_t, UnswitchDepth>* depths, int64_t* cloned_ops) {
+    std::unordered_map<uint32_t, UnswitchDepth>* depths,
+    std::vector<int>* family_copies,
+    std::unordered_map<uint32_t, int>* cloned_nested_fids,
+    int64_t* cloned_ops) {
   if (!skip_last_yield) {
     const vector<ValueId> sargs = m.region(src).args;
     for (ValueId a : sargs) {
@@ -5457,14 +5475,16 @@ void clone_region_specialize(
     if (unswitch_can_fold_if(m, op, cond, arm, &y_op)) {
       clone_region_specialize(m, op.region_id(arm == 0 ? 0 : 1), dst, vmap,
                               cond, arm, fold_select, /*skip_last_yield=*/true,
-                              root_depth, depths, cloned_ops);
+                              root_loop, root_depth, depths, family_copies,
+                              cloned_nested_fids, cloned_ops);
       const auto map = [&](ValueId v) { return vmap.get_or(v.v, v); };
       for (int k = 0; k < op.n_out; ++k)
         vmap[m.out(op, k).v] = map(m.in(y_op, k));
       continue;
     }
-    const OpId no = clone_op_specialize(m, oi, vmap, cond, arm, fold_select,
-                                        root_depth, depths, cloned_ops);
+    const OpId no = clone_op_specialize(
+        m, oi, vmap, cond, arm, fold_select, root_loop, root_depth, depths,
+        family_copies, cloned_nested_fids, cloned_ops);
     if (no.valid()) m.region(dst).ops.push_back(no);
   }
 }
@@ -5552,6 +5572,32 @@ int unswitch_round(Module& m, uint32_t fn_idx, const PassOptions& opt,
     }
     if (best_cond.v == kNone) return OpId{};
 
+    // Preflight nested loop families: duplicating this loop doubles every
+    // nested For inside its body.
+    std::unordered_map<int, int> nested_fam_add;
+    std::vector<RegionId> stack = {body};
+    while (!stack.empty()) {
+      const RegionId r = stack.back();
+      stack.pop_back();
+      for (OpId oi : m.region(r).ops) {
+        const Op op = m.op(oi);
+        if (op.kind == OpKind::For && oi.v != li.v) {
+          const auto dit2 = loop_depth->find(oi.v);
+          if (dit2 != loop_depth->end() && dit2->second.family_id >= 0) {
+            nested_fam_add[dit2->second.family_id] += 1;
+          }
+        }
+        for (int k = 0; k < op.n_regions; ++k) stack.push_back(op.region_id(k));
+      }
+    }
+    for (const auto& [fid, add_n] : nested_fam_add) {
+      if ((*family_copies)[fid] + add_n > kLoopCost.unswitch_max_total_copies)
+        return OpId{};
+    }
+    for (const auto& [fid, add_n] : nested_fam_add) {
+      (*family_copies)[fid] += add_n;
+    }
+
     UnswitchDepth next_depth = cur_depth;
     if (next_depth.family_id < 0) {
       next_depth.family_id = static_cast<int>(family_copies->size());
@@ -5566,6 +5612,7 @@ int unswitch_round(Module& m, uint32_t fn_idx, const PassOptions& opt,
 
     *byte_budget -= best_cost.net_growth_bytes;
     int64_t cloned_ops = 0;
+    std::unordered_map<uint32_t, int> cloned_nested_fids;
     const RegionId arms{(uint32_t)m.regions.size()};
     m.regions.resize(m.regions.size() + 2);
     vector<ValueId> loop_outs = outs_of(m, loop);
@@ -5574,9 +5621,9 @@ int unswitch_round(Module& m, uint32_t fn_idx, const PassOptions& opt,
       const auto [cop, c] = new_const(m, m.type(best_cond), &x);
       DenseValueMap vmap;
       vmap.set(best_cond.v, c);
-      const OpId copy =
-          clone_op_specialize(m, li, vmap, best_cond, (int)arm, opt.const_fold,
-                              next_depth, loop_depth, &cloned_ops);
+      const OpId copy = clone_op_specialize(
+          m, li, vmap, best_cond, (int)arm, opt.const_fold, li.v, next_depth,
+          loop_depth, family_copies, &cloned_nested_fids, &cloned_ops);
       vector<ValueId> ys;
       for (ValueId y : loop_outs) ys.push_back(vmap.at(y.v));
       m.region(RegionId{arms.v + arm}).ops = {

@@ -6365,31 +6365,53 @@ void test_unswitch_bounds() {
     expect_true("effectful If still rejects when flag > 0", threw_live);
   }
 
-  // 6b. Select-only loop with a throwing producer in the unselected arm:
-  //     Select evaluates eagerly, so the throwing op must survive.
+  // 6b. Select-only loop with a throwing CheckIndex producer in the unselected
+  //     arm: Select evaluates eagerly, so the throwing op must survive even
+  //     after unswitching.
   const Prog sel_eff = build([](Builder& b) {
     const ValueId x = b.param(Type::scalar());
     const ValueId flag = b.param(Type::scalar());
     const ValueId c = b.cmp(CmpOp::Gt, flag, b.constant(0.0));
-    b.for_loop(i32(b, 0), i32(b, 3), {},
-               [&](ValueId i, const std::vector<ValueId>&) {
-                 const ValueId iv = add(b, x, b.cast(CastOp::ToF64, i));
-                 const ValueId t = b.unary(UnaryOp::Exp, iv);
-                 const ValueId bad_prod = b.unary(UnaryOp::Log, iv);
-                 b.target_add(b.select(c, t, bad_prod));
-                 return std::vector<ValueId>{};
-               });
+    b.for_loop(
+        i32(b, 0), i32(b, 3), {}, [&](ValueId i, const std::vector<ValueId>&) {
+          const ValueId iv = add(b, x, b.cast(CastOp::ToF64, i));
+          const ValueId t = b.unary(UnaryOp::Exp, iv);
+          const ValueId idx = b.binary(BinaryOp::IAdd, b.cast(CastOp::ToI32, x),
+                                       b.binary(BinaryOp::IAdd, i, i32(b, 1)));
+          const ValueId checked = b.check_index(idx, 4, "sel_oob");
+          const ValueId bad_prod =
+              add(b, b.cast(CastOp::ToF64, checked), b.unary(UnaryOp::Sin, iv));
+          b.target_add(b.select(c, t, bad_prod));
+          return std::vector<ValueId>{};
+        });
   });
   {
     Prog after = sel_eff;
     PassOptions opt;
-    (void)pass_unswitch_loops(after.m, after.fn, opt);
+    const int n = pass_unswitch_loops(after.m, after.fn, opt);
+    expect_true("Select throwing producer unswitches", n >= 1);
     check_parity("Select throwing producer parity", sel_eff, after,
-                 {{0.5, 1.0}, {0.5, -1.0}}, 1e-12, true);
+                 {{0.0, 1.0}, {0.0, -1.0}}, 1e-12, true);
+    // When flag > 0 selects arm t, the eager CheckIndex(x+i+1, 4) in the
+    // unselected arm must still throw when x = 10.0.
+    bool threw_unselected = false;
+    try {
+      Module jm = after.m;
+      const AdResult ad = build_reverse_ad(jm, after.fn);
+      lower_to_core(jm);
+      InterpRunner run(jm, ad, after.fn);
+      double pt[2] = {10.0, 1.0};
+      double grad[2] = {0.0, 0.0};
+      (void)run.gradient(pt, 1.0, grad);
+    } catch (const std::exception&) {
+      threw_unselected = true;
+    }
+    expect_true("Select unselected CheckIndex still throws", threw_unselected);
   }
 
-  // 6c. Mixed general + peel family cap: 2 general splits x 2 terminal peels
-  //     must stay bounded by unswitch_max_total_copies (<= 8 For copies).
+  // 6c. Mixed general + peel family cap: 2 sibling general splits + 2 sibling
+  //     terminal peels would produce 2^4 = 16 For copies without the cap, and
+  //     must stop at exactly unswitch_max_total_copies (8).
   const Prog mixed_cap = build([](Builder& b) {
     const ValueId x = b.param(Type::scalar());
     const ValueId f0 = b.param(Type::scalar());
@@ -6406,35 +6428,34 @@ void test_unswitch_bounds() {
                  b.if_else(
                      c0,
                      [&] {
-                       b.if_else(
-                           c2,
-                           [&] {
-                             b.target_add(b.unary(UnaryOp::Exp, v));
-                             return std::vector<ValueId>{};
-                           },
-                           [&] {
-                             b.target_add(v);
-                             return std::vector<ValueId>{};
-                           });
+                       b.target_add(b.unary(UnaryOp::Exp, v));
                        return std::vector<ValueId>{};
                      },
                      [&] {
-                       b.if_else(
-                           c3,
-                           [&] {
-                             b.target_add(b.unary(UnaryOp::Sin, v));
-                             return std::vector<ValueId>{};
-                           },
-                           [&] {
-                             b.target_add(v);
-                             return std::vector<ValueId>{};
-                           });
+                       b.target_add(v);
                        return std::vector<ValueId>{};
                      });
                  b.if_else(
                      c1,
                      [&] {
+                       b.target_add(b.unary(UnaryOp::Sin, v));
+                       return std::vector<ValueId>{};
+                     },
+                     [&] {
+                       b.target_add(v);
+                       return std::vector<ValueId>{};
+                     });
+                 b.if_else(
+                     c2,
+                     [&] {
                        b.target_add(b.unary(UnaryOp::Cos, v));
+                       return std::vector<ValueId>{};
+                     },
+                     [&] { return std::vector<ValueId>{}; });
+                 b.if_else(
+                     c3,
+                     [&] {
+                       b.target_add(b.unary(UnaryOp::Tanh, v));
                        return std::vector<ValueId>{};
                      },
                      [&] { return std::vector<ValueId>{}; });
@@ -6445,9 +6466,101 @@ void test_unswitch_bounds() {
     Prog after = mixed_cap;
     PassOptions opt;
     (void)pass_unswitch_loops(after.m, after.fn, opt);
-    expect_true("mixed general+peel copies capped at <= 8",
-                count_kind(after, OpKind::For) <= 8);
+    expect_true("mixed general+peel copies stay capped (<= 8, > 1)",
+                count_kind(after, OpKind::For) > 1 &&
+                    count_kind(after, OpKind::For) <= 8);
     check_parity("mixed general+peel parity", mixed_cap, after,
+                 {{0.2, 1.0, 1.0, 1.0, -1.0}, {0.2, -1.0, -1.0, -1.0, 1.0}},
+                 1e-12, true);
+  }
+
+  // 6d. Nested loop family cap: 2 outer splits x 2 inner splits would reach
+  //     16 inner For copies without preserving and charging nested family_id.
+  const Prog nested_cap = build([](Builder& b) {
+    const ValueId x = b.param(Type::scalar());
+    const ValueId f0 = b.param(Type::scalar());
+    const ValueId f1 = b.param(Type::scalar());
+    const ValueId f2 = b.param(Type::scalar());
+    const ValueId f3 = b.param(Type::scalar());
+    const ValueId c0 = b.cmp(CmpOp::Gt, f0, b.constant(0.0));
+    const ValueId c1 = b.cmp(CmpOp::Gt, f1, b.constant(0.0));
+    const ValueId c2 = b.cmp(CmpOp::Gt, f2, b.constant(0.0));
+    const ValueId c3 = b.cmp(CmpOp::Gt, f3, b.constant(0.0));
+    b.for_loop(i32(b, 0), i32(b, 2), {},
+               [&](ValueId i, const std::vector<ValueId>&) {
+                 b.for_loop(i32(b, 0), i32(b, 2), {},
+                            [&](ValueId j, const std::vector<ValueId>&) {
+                              const ValueId v =
+                                  add(b, add(b, x, b.cast(CastOp::ToF64, i)),
+                                      b.cast(CastOp::ToF64, j));
+                              b.if_else(
+                                  c2,
+                                  [&] {
+                                    b.target_add(b.unary(UnaryOp::Exp, v));
+                                    return std::vector<ValueId>{};
+                                  },
+                                  [&] {
+                                    b.target_add(v);
+                                    return std::vector<ValueId>{};
+                                  });
+                              b.if_else(
+                                  c3,
+                                  [&] {
+                                    b.target_add(b.unary(UnaryOp::Sin, v));
+                                    return std::vector<ValueId>{};
+                                  },
+                                  [&] {
+                                    b.target_add(v);
+                                    return std::vector<ValueId>{};
+                                  });
+                              return std::vector<ValueId>{};
+                            });
+                 const ValueId vi = add(b, x, b.cast(CastOp::ToF64, i));
+                 b.if_else(
+                     c0,
+                     [&] {
+                       ValueId acc = vi;
+                       for (int k = 0; k < 6; ++k)
+                         acc = b.unary(UnaryOp::Exp, acc);
+                       b.target_add(acc);
+                       return std::vector<ValueId>{};
+                     },
+                     [&] {
+                       b.target_add(vi);
+                       return std::vector<ValueId>{};
+                     });
+                 b.if_else(
+                     c1,
+                     [&] {
+                       ValueId acc = vi;
+                       for (int k = 0; k < 6; ++k)
+                         acc = b.unary(UnaryOp::Sin, acc);
+                       b.target_add(acc);
+                       return std::vector<ValueId>{};
+                     },
+                     [&] {
+                       b.target_add(vi);
+                       return std::vector<ValueId>{};
+                     });
+                 return std::vector<ValueId>{};
+               });
+  });
+  {
+    Prog after = nested_cap;
+    PassOptions opt;
+    (void)pass_unswitch_loops(after.m, after.fn, opt);
+    int inner_fors = 0;
+    auto count_inner = [&](auto&& self, RegionId r, int depth) -> void {
+      for (OpId oi : after.m.region(r).ops) {
+        const Op op = after.m.op(oi);
+        if (op.kind == OpKind::For && depth >= 1) ++inner_fors;
+        for (int k = 0; k < op.n_regions; ++k)
+          self(self, op.region_id(k), depth + (op.kind == OpKind::For ? 1 : 0));
+      }
+    };
+    count_inner(count_inner, after.m.functions[after.fn].body, 0);
+    expect_count("nested inner For family capped at exactly 8", inner_fors, 8);
+    check_parity("nested family cap parity", nested_cap, after,
                  {{0.2, 1.0, 1.0, 1.0, -1.0}, {0.2, -1.0, -1.0, -1.0, 1.0}},
                  1e-12, true);
   }
