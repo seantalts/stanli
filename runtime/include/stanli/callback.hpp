@@ -85,33 +85,99 @@ enum class CallbackFamily {
   LaplaceLl
 };
 
+enum class CallbackSlotRole : uint8_t {
+  Time,
+  State,
+  StateDeriv,
+  DummyTime,
+  DummyState,
+  Latent,
+};
+
+// One leading ABI input slot of a solver callback. The slot order defines both
+// the StanLIR parameter list and which leading user formals receive each slot.
+struct CallbackSlot {
+  CallbackSlotRole role = CallbackSlotRole::DummyTime;
+  const char* name = "";
+  bool scalar = true;
+  bool active = false;
+  bool binds_formal = false;
+};
+
 struct CallbackContract {
   const char* what;
-  size_t real_lead_formals;
-  bool abi_has_t;
-  bool abi_has_y;
-  bool abi_has_yp;
-  bool y_scalar;
-  bool y_active;
+  uint8_t lead_slot_count;
+  CallbackSlot lead_slots[3];
   bool solver_checks_size;
+
+  constexpr size_t real_lead_formals() const noexcept {
+    size_t n = 0;
+    for (uint8_t i = 0; i < lead_slot_count; ++i)
+      if (lead_slots[i].binds_formal) ++n;
+    return n;
+  }
+
+  constexpr bool has_state_deriv() const noexcept {
+    for (uint8_t i = 0; i < lead_slot_count; ++i)
+      if (lead_slots[i].role == CallbackSlotRole::StateDeriv) return true;
+    return false;
+  }
+
+  constexpr bool y_scalar() const noexcept {
+    for (uint8_t i = 0; i < lead_slot_count; ++i) {
+      if (lead_slots[i].role == CallbackSlotRole::State ||
+          lead_slots[i].role == CallbackSlotRole::DummyState)
+        return lead_slots[i].scalar;
+    }
+    return false;
+  }
 };
 
 inline constexpr CallbackContract callback_contract(CallbackFamily family) {
+  using R = CallbackSlotRole;
   switch (family) {
     case CallbackFamily::Ode:
-      return {"right-hand side", 2, true, true, false, false, true, true};
+      return {"right-hand side",
+              2,
+              {{R::Time, "t", true, false, true},
+               {R::State, "y", false, true, true},
+               {}},
+              true};
     case CallbackFamily::Dae:
-      return {"DAE residual", 3, true, true, true, false, true, false};
+      return {"DAE residual",
+              3,
+              {{R::Time, "t", true, false, true},
+               {R::State, "y", false, true, true},
+               {R::StateDeriv, "yp", false, true, true}},
+              false};
     case CallbackFamily::Algebra:
-      return {"algebra system", 1, true, true, false, false, true, true};
+      return {"algebra system",
+              2,
+              {{R::DummyTime, "t", true, false, false},
+               {R::State, "y", false, true, true},
+               {}},
+              true};
     case CallbackFamily::Quadrature:
-      return {"integrand", 2, true, true, false, true, true, false};
+      return {"integrand",
+              2,
+              {{R::Time, "t", true, false, true},
+               {R::State, "y", true, true, true},
+               {}},
+              false};
     case CallbackFamily::Covariance:
-      return {"covariance function", 0, true, true, false, true, false, false};
+      return {"covariance function",
+              2,
+              {{R::DummyTime, "t", true, false, false},
+               {R::DummyState, "y", true, false, false},
+               {}},
+              false};
     case CallbackFamily::LaplaceLl:
-      return {"Laplace likelihood", 1, false, false, false, false, true, false};
+      return {"Laplace likelihood",
+              1,
+              {{R::Latent, "theta", false, true, true}, {}, {}},
+              false};
   }
-  return {"callback", 0, false, false, false, false, false, false};
+  return {"callback", 0, {}, false};
 }
 
 // Total number of shape-header doubles prepended to packed theta when a
@@ -122,6 +188,20 @@ inline int64_t dyn_callback_hdr_len(
   for (const ir::CallbackArgLayout& a : dyn_args) n += a.rank;
   return n;
 }
+
+// Validated packing plan derived once from `RhsArg` classifications and shared
+// by callback compilation, x_r filtering, and Laplace likelihood compilation.
+struct CallbackPackingPlan {
+  int64_t n_param = 0;
+  int64_t n_xr = 0;
+  std::vector<ir::CallbackArgLayout> dyn_args;
+  std::vector<double> packed_xr;
+};
+
+bool plan_callback_packing(const std::vector<RhsArg>& args,
+                           const std::vector<double>* src_xr,
+                           CallbackPackingPlan* plan, std::string* why,
+                           const char* what = "callback");
 
 // Filters runtime x_r entries matching non-constant, non-integer, non-param
 // bindings in `args` and computes total packed param and x_r element counts.

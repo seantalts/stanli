@@ -132,11 +132,6 @@ struct ReduceSumPolicy {
 
 using FunMap = std::map<std::string, const mir::FunDef*>;
 
-// The live-in name for the target accumulated before a region.
-inline const std::string kTargetPrefix =
-    "\x01"
-    "target_prefix";
-
 // The prefix of a live-in or live-out that carries a zero-size local's
 // empty status (1.0 where no path so far assigned it, else 0.0): stanli
 // gives such a local one size when it compiles, so a read where a branch on
@@ -254,10 +249,6 @@ struct ModelLowerOptions {
   // integer locals first; it does not call the hook for an expression that
   // reads any other local.
   std::function<bool(const mir::Expr&, double*)> extern_real;
-  // Refuses a program whose plain function has more ops than this before
-  // reverse-mode AD runs, so an oversized body costs no adjoint (0: no
-  // limit).
-  size_t max_plain_ops = 0;
   // Retains a higher-order call as a kernel call. Returns false for a call
   // that it does not handle, which the lowerer then refuses.
   std::function<bool(const mir::Expr&, RegionCalls&, RegionValue*)>
