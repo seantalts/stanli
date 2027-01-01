@@ -1875,6 +1875,13 @@
   "point": 0,
   "status": "VERIFIED"
  },
+ "dyn_2d_panel_matrix": {
+  "max_rel": 1.4810691254778038e-14,
+  "max_ulp": 76,
+  "n_values": 11,
+  "point": 0,
+  "status": "VERIFIED"
+ },
  "dyn_ragged_mmrm_subset": {
   "max_rel": 5.5126782147294284e-15,
   "max_ulp": 32,
