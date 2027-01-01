@@ -146,11 +146,13 @@ PathfinderResult run_pathfinder(Executor& ex, const PathfinderConfig& cfg,
 }
 
 double pareto_khat(std::vector<double> log_ratios) {
-  const detail::ParetoFit fit = detail::fit_pareto_tail(log_ratios);
+  const detail::ParetoFit fit =
+      detail::fit_pareto_tail_inplace(std::move(log_ratios));
   switch (fit.status) {
     case detail::ParetoFitStatus::Ok:
       return fit.k;
     case detail::ParetoFitStatus::ConstantTail:
+      return fit.cutoff_finite ? 0.0 : kNaN;
     case detail::ParetoFitStatus::DegenerateTail:
       return 0.0;
     case detail::ParetoFitStatus::TooFewSamples:

@@ -6,6 +6,7 @@
 
 #include <stanli/estimate.hpp>
 #include <stanli/nuts.hpp>
+#include "../runtime/src/pathfinder_single.hpp"
 
 #include <Eigen/Dense>
 
@@ -198,39 +199,126 @@ int main() {
       expect("khat at exact theta==0 grid point stays finite",
              std::isfinite(kh));
     }
-    // Small tail sizes M = 5..9 (S = 25, 30, 35, 40, 45).
-    for (size_t M = 5; M <= 9; ++M) {
+    {
+      // S=25 -> M=5 with -inf cutoff and constant tail: must remain NaN in
+      // pareto_khat() while compute_psis_weights() keeps its constant-tail
+      // warning and unsmoothed finite weight fallback.
+      std::vector<double> r_inf_const(25,
+                                      -std::numeric_limits<double>::infinity());
+      for (size_t i = 20; i < 25; ++i) r_inf_const[i] = 0.0;
+      expect("khat with -inf cutoff and constant tail returns NaN",
+             std::isnan(pareto_khat(r_inf_const)));
+      const auto fit = stanli::detail::fit_pareto_tail_inplace(
+          std::vector<double>(r_inf_const));
+      expect("fit_pareto_tail flags ConstantTail and non-finite cutoff",
+             fit.status == stanli::detail::ParetoFitStatus::ConstantTail &&
+                 !fit.cutoff_finite);
+      struct WarnLogger final : stan::callbacks::logger {
+        std::vector<std::string> warns;
+        void warn(const std::string& m) override { warns.push_back(m); }
+      } wlog;
+      std::vector<double> w;
+      double kh = 123.0;
+      expect("PSIS constant tail with -inf cutoff returns finite weights",
+             stanli::detail::compute_psis_weights(r_inf_const, wlog, w, kh));
+      expect("PSIS constant tail with -inf cutoff keeps NaN khat and warns",
+             std::isnan(kh) && w.size() == 25 && wlog.warns.size() == 1 &&
+                 wlog.warns[0].find("Difference between the tails") !=
+                     std::string::npos);
+    }
+    // Small tail sizes M = 5..10 (S = 25, 30, 35, 40, 45, 50).
+    for (size_t M = 5; M <= 10; ++M) {
       const size_t S = 5 * M;
+      struct WarnLogger final : stan::callbacks::logger {
+        std::vector<std::string> warns;
+        void warn(const std::string& m) override { warns.push_back(m); }
+      };
+
       std::vector<double> strictly_inc(S, 0.0);
       for (size_t i = 0; i < M; ++i)
         strictly_inc[S - M + i] = 0.25 * static_cast<double>(i + 1);
-      expect("khat small tail strictly increasing stays finite (M=" +
-                 std::to_string(M) + ")",
-             std::isfinite(pareto_khat(strictly_inc)));
+      const auto f_inc = stanli::detail::fit_pareto_tail(strictly_inc);
+      const auto f_inc_ip = stanli::detail::fit_pareto_tail_inplace(
+          std::vector<double>(strictly_inc));
+      expect("small tail Ok and positive sigma (M=" + std::to_string(M) + ")",
+             f_inc.status == stanli::detail::ParetoFitStatus::Ok &&
+                 std::isfinite(f_inc.sigma) && f_inc.sigma > 0.0 &&
+                 f_inc_ip.status == stanli::detail::ParetoFitStatus::Ok &&
+                 std::fabs(f_inc.k - f_inc_ip.k) <= 1e-15);
+      // Verify llr_out aliasing safety.
+      std::vector<double> aliased = strictly_inc;
+      const auto f_alias = stanli::detail::fit_pareto_tail(aliased, &aliased);
+      expect("fit_pareto_tail allows llr_out aliasing (M=" + std::to_string(M) +
+                 ")",
+             f_alias.status == stanli::detail::ParetoFitStatus::Ok &&
+                 std::fabs(f_alias.k - f_inc.k) <= 1e-15);
+      // Verify compute_psis_weights agrees and actually smooths tail weights
+      // (top weight may be truncated to 1.0 when the smoothed quantile > 1).
+      WarnLogger wlog_inc;
+      std::vector<double> w_inc;
+      double kh_inc = 0.0;
+      const double raw_tail_0 =
+          std::exp(strictly_inc[S - M] - strictly_inc.back());
+      expect("PSIS smooths small tail (M=" + std::to_string(M) + ")",
+             stanli::detail::compute_psis_weights(strictly_inc, wlog_inc, w_inc,
+                                                  kh_inc) &&
+                 std::fabs(kh_inc - f_inc.k) <= 1e-15 &&
+                 std::fabs(pareto_khat(strictly_inc) - f_inc.k) <= 1e-15 &&
+                 std::fabs(w_inc[S - M] - raw_tail_0) > 1e-6);
 
-      // Positive tied tail minimum (x[0] > 0, x[1] == x[0]): still fits.
+      // Positive ties spanning the first quartile index (q1_idx + 1 entries).
+      const size_t q1_count = static_cast<size_t>(std::floor(M / 4.0 + 0.5));
       std::vector<double> tied_pos(S, 0.0);
       for (size_t i = 0; i < M; ++i)
-        tied_pos[S - M + i] = (i < 2) ? 0.5 : 0.5 + 0.3 * (double)(i - 1);
-      expect("khat small tail positive tie stays finite (M=" +
+        tied_pos[S - M + i] =
+            (i < q1_count + 1) ? 0.5 : 0.5 + 0.3 * (double)(i - q1_count);
+      const auto f_tie = stanli::detail::fit_pareto_tail(tied_pos);
+      expect("small tail positive tie spanning q1 fits Ok (M=" +
                  std::to_string(M) + ")",
-             std::isfinite(pareto_khat(tied_pos)));
+             f_tie.status == stanli::detail::ParetoFitStatus::Ok &&
+                 std::isfinite(f_tie.sigma) && f_tie.sigma > 0.0 &&
+                 std::fabs(pareto_khat(tied_pos) - f_tie.k) <= 1e-15);
 
-      // Constant tail strictly above cutoff -> 0.0 (no bogus GPD fit).
+      // Constant tail strictly above cutoff -> ConstantTail / 0.0 / warning.
       std::vector<double> const_tail(S, 0.0);
       for (size_t i = 0; i < M; ++i) const_tail[S - M + i] = 1.0;
-      expect("khat small constant tail above cutoff returns 0 (M=" +
+      const auto f_const = stanli::detail::fit_pareto_tail(const_tail);
+      WarnLogger wlog_const;
+      std::vector<double> w_const;
+      double kh_const = 1.0;
+      expect("small constant tail returns ConstantTail and 0 (M=" +
                  std::to_string(M) + ")",
-             pareto_khat(const_tail) == 0.0);
+             f_const.status == stanli::detail::ParetoFitStatus::ConstantTail &&
+                 f_const.cutoff_finite && pareto_khat(const_tail) == 0.0);
+      expect("PSIS constant tail warns and leaves weights unsmoothed (M=" +
+                 std::to_string(M) + ")",
+             stanli::detail::compute_psis_weights(const_tail, wlog_const,
+                                                  w_const, kh_const) &&
+                 std::isnan(kh_const) && w_const.back() == 1.0 &&
+                 wlog_const.warns.size() == 1 &&
+                 wlog_const.warns[0].find("Difference between the tails") !=
+                     std::string::npos);
 
       // Zero quartile (at least floor(M/4 + 0.5) tail entries tied at cutoff).
       std::vector<double> zero_qt(S, 0.0);
-      const size_t q1_count = static_cast<size_t>(std::floor(M / 4.0 + 0.5));
       for (size_t i = q1_count; i < M; ++i)
         zero_qt[S - M + i] = 0.5 * static_cast<double>(i + 1 - q1_count);
-      expect("khat small tail zero quartile returns 0 (M=" + std::to_string(M) +
-                 ")",
-             pareto_khat(zero_qt) == 0.0);
+      const auto f_zero = stanli::detail::fit_pareto_tail(zero_qt);
+      WarnLogger wlog_zero;
+      std::vector<double> w_zero;
+      double kh_zero = 1.0;
+      expect("small tail zero quartile returns DegenerateTail and 0 (M=" +
+                 std::to_string(M) + ")",
+             f_zero.status == stanli::detail::ParetoFitStatus::DegenerateTail &&
+                 pareto_khat(zero_qt) == 0.0);
+      expect("PSIS zero quartile warns and leaves weights unsmoothed (M=" +
+                 std::to_string(M) + ")",
+             stanli::detail::compute_psis_weights(zero_qt, wlog_zero, w_zero,
+                                                  kh_zero) &&
+                 std::isnan(kh_zero) && w_zero.back() == 1.0 &&
+                 wlog_zero.warns.size() == 1 &&
+                 wlog_zero.warns[0].find("At least a quarter") !=
+                     std::string::npos);
     }
   }
 

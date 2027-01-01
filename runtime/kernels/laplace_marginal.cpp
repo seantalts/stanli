@@ -327,6 +327,7 @@ ModeEstimate find_mode(const Eigen::MatrixXd& K, LikelihoodPrimal& lik,
   bool have_cached_fac = false;
   auto ensure_factor = [&]() -> const Factor& {
     if (!have_cached_fac) {
+      cached_fac = Factor{};
       const Eigen::SparseMatrix<double> W =
           eval_neg_hessian(lik, theta, opts.hessian_block_size);
       cached_fac = factorize_with_fallback(K, W, opts);

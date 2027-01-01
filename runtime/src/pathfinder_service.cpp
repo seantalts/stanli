@@ -32,7 +32,7 @@
 
 namespace stanli {
 
-namespace {
+namespace detail {
 
 // Pure-double port of stan::services::psis::psis_weights (psis.hpp), also
 // returning the fitted Pareto shape k-hat. Returns false if there are no
@@ -43,13 +43,12 @@ bool compute_psis_weights(const std::vector<double>& log_ratios,
   khat_out = std::numeric_limits<double>::quiet_NaN();
   weights_out.clear();
   std::vector<double> llr;
-  const detail::ParetoFit fit = detail::fit_pareto_tail(log_ratios, &llr);
-  if (log_ratios.empty() ||
-      fit.status == detail::ParetoFitStatus::NonFiniteInput)
+  const ParetoFit fit = fit_pareto_tail(log_ratios, &llr);
+  if (log_ratios.empty() || fit.status == ParetoFitStatus::NonFiniteInput)
     return false;
 
   switch (fit.status) {
-    case detail::ParetoFitStatus::Ok: {
+    case ParetoFitStatus::Ok: {
       khat_out = fit.k;
       const size_t tail_len = fit.tail_idx.size() - 1;
       const double N = static_cast<double>(tail_len);
@@ -71,7 +70,7 @@ bool compute_psis_weights(const std::vector<double>& log_ratios,
       }
       break;
     }
-    case detail::ParetoFitStatus::ConstantTail:
+    case ParetoFitStatus::ConstantTail:
       logger.warn(
           std::string("In PSIS Weight Calculation: Difference between the "
                       "tails is ") +
@@ -79,16 +78,16 @@ bool compute_psis_weights(const std::vector<double>& log_ratios,
           " which is too small for estimating the generalized Pareto values. "
           "Returning non-Pareto smoothed weights.");
       break;
-    case detail::ParetoFitStatus::DegenerateTail:
+    case ParetoFitStatus::DegenerateTail:
       logger.warn(
           "In PSIS Weight Calculation: At least a quarter of the importance "
           "ratios in the tail are equal to the smallest one, which is too "
           "many for estimating the generalized Pareto values. Returning "
           "non-Pareto smoothed weights.");
       break;
-    case detail::ParetoFitStatus::TooFewSamples:
-    case detail::ParetoFitStatus::NonFiniteTail:
-    case detail::ParetoFitStatus::NonFiniteInput:
+    case ParetoFitStatus::TooFewSamples:
+    case ParetoFitStatus::NonFiniteTail:
+    case ParetoFitStatus::NonFiniteInput:
       break;
   }
 
@@ -104,7 +103,7 @@ bool compute_psis_weights(const std::vector<double>& log_ratios,
   return wsum > 0.0 && std::isfinite(wsum);
 }
 
-}  // namespace
+}  // namespace detail
 
 int64_t pathfinder_max_draws(const PathfinderRunConfig& cfg) {
   if (cfg.num_paths < 1 || cfg.num_draws < 1) return 0;
@@ -377,7 +376,7 @@ AlgorithmResult run_pathfinder_paths(Executor& ex, const AlgorithmHost& host,
       }
     }
     std::vector<double> weights;
-    if (!compute_psis_weights(lp_ratios, logger, weights, khat)) {
+    if (!detail::compute_psis_weights(lp_ratios, logger, weights, khat)) {
       logger.error("PSIS resampling failed: no finite importance weights.");
       return stan::services::error_codes::SOFTWARE;
     }
