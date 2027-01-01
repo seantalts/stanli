@@ -1197,6 +1197,65 @@ class GeneratorTests(unittest.TestCase):
             policy.numeric_gate_for(lm_by_id["log_mix(vector,vector)=>real"]).id,
             "structured-log-mix-vjp-order")
 
+        # rep_vector and rep_row_vector bind outputs to a local conformance_res
+        # so upstream stanc3 --O1 does not inline var_value<Matrix> into an
+        # Eigen::Matrix helper parameter.
+        rep_inv = inventory_from_dump(
+            "rep_vector(real, int) => vector\n"
+            "rep_row_vector(real, int) => row_vector\n"
+            "rep_matrix(real, int, int) => matrix\n", "test")
+        for rep_spec in generated_inventory(rep_inv):
+            rep_body = "\n".join(rep_spec.render_body(0, 1.0))
+            self.assertIn("conformance_res = " + rep_spec.signature.name + "(", rep_body)
+            self.assertIn("(conformance_res)", rep_body)
+
+        # hmm_marginal, lkj_cov_lpdf, and matrix_exp use a narrow max_ulp = 16
+        # gate (abs_tol = 0.0) for Linux x86-64 summation-order drift.
+        vjp_inv = inventory_from_dump(
+            "hmm_marginal(matrix, matrix, vector) => real\n"
+            "lkj_cov_lpdf(matrix, vector, vector, real) => real\n"
+            "matrix_exp(matrix) => matrix\n", "test")
+        for vjp_sig in vjp_inv.signatures:
+            gate = policy.numeric_gate_for(vjp_sig)
+            self.assertEqual(gate.id, "structured-linux-x64-vjp-order")
+            self.assertEqual(gate.max_ulp, 16)
+            self.assertEqual(gate.abs_tol, 0.0)
+
+        # Vectorized 8/9-arg wiener_lpdf shifts st0 center to 0.1 so
+        # ELEMENT_OFFSETS[0] = -0.05 + POINT_LANES never goes negative, while
+        # keeping legacy scalar 8/9-arg centers at 0.05.
+        w_inv = inventory_from_dump(
+            "wiener_lpdf(real, real, real, real, real, real, real, real) => real\n"
+            "wiener_lpdf(real, real, real, real, real, real, real, real, real) => real\n"
+            "wiener_lpdf(vector, vector, vector, vector, vector, vector, vector, vector) => real\n"
+            "wiener_lpdf(vector, vector, vector, vector, vector, vector, vector, vector, real) => real\n",
+            "test")
+        w_specs = {spec.inventory_id: spec for spec in generated_inventory(w_inv)}
+        from conformance.generate import POINT_LANES
+        for sid in (
+            "wiener_lpdf(real,real,real,real,real,real,real,real)=>real",
+            "wiener_lpdf(real,real,real,real,real,real,real,real,real)=>real",
+        ):
+            self.assertEqual(w_specs[sid].centers[7], 0.05)
+        for vid in (
+            "wiener_lpdf(vector,vector,vector,vector,vector,vector,vector,vector)=>real",
+            "wiener_lpdf(vector,vector,vector,vector,vector,vector,vector,vector,real)=>real",
+        ):
+            vspec = w_specs[vid]
+            self.assertEqual(vspec.centers[7], 0.1)
+            body = "\n".join(vspec.render_body(0, 1.0))
+            st0_line = next(ln for ln in body.splitlines()
+                            if "conformance_arg_8 =" in ln)
+            rhs = st0_line.split("=", 1)[1].strip().rstrip(";").rstrip(chr(39))
+            for pattern in POINT_LANES:
+                theta = [0.0] + [
+                    pattern[i % len(pattern)] if pattern else 0.0
+                    for i in range(vspec.parameter_count)
+                ]
+                vals = eval(rhs, {"__builtins__": {}}, {"theta": theta})
+                for val in vals:
+                    self.assertGreater(val, 0.0, f"{vid} produced nonpositive st0={val}")
+
     def test_structured_specs_do_not_alter_legacy_shard_hashes(self):
         base_inv = inventory_from_dump(
             "sin(real) => real\ncos(real) => real\nexp(real) => real\n", "test")

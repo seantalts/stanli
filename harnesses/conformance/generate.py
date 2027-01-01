@@ -279,7 +279,14 @@ class VectorizedCaseSpec:
 
     @property
     def centers(self) -> Tuple[object, ...]:
-        return self.scalar.centers
+        centers = self.scalar.centers
+        if (self.scalar.domain_profile == "probability:wiener"
+                and len(centers) >= 8):
+            # Keep vectorized inter-trial nondecision variability strictly
+            # positive after ELEMENT_OFFSETS[0] = -0.05 without disturbing
+            # legacy scalar 8/9-arg shard hashes.
+            return centers[:7] + (0.1,) + centers[8:]
+        return centers
 
     @property
     def domain_profile(self) -> str:
