@@ -104,6 +104,12 @@ class GeneratedModuleTest(unittest.TestCase):
                 continue
             for field, _ in fields:
                 self.assertIn(f"STANLI_FIELD({name}, {field}),", capi_inc)
+        capi_lines = [l.strip() for l in capi_inc.splitlines()
+                      if l.strip().startswith("STANLI_FIELD(")]
+        self.assertEqual(capi_lines[0],
+                         "STANLI_FIELD(stanli_model_opts, struct_size),")
+        self.assertEqual(capi_lines[20],
+                         "STANLI_FIELD(stanli_sample_opts, struct_size),")
         for name in (gen.R_REQUIRED_STRUCTS + gen.R_WALNUTS_OUT_STRUCTS
                      + gen.R_WHITEN_STRUCTS):
             fields = dict(h.raw_struct_map()[name])
