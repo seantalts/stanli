@@ -19,8 +19,6 @@
     "budget_mix_sum",
     "budget_wa",
     "data_early_return",
-    "dynindexflat",
-    "dynsliceflat",
     "gq_bounded_refusals",
     "gq_partial_fallback",
     "gq_selected_loop_refused",

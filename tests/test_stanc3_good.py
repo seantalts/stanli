@@ -813,6 +813,26 @@ class LedgerTest(unittest.TestCase):
             "points", {"1": "mismatch"}, svd_entry,
             ["point 1: decomp svd_real.U not unitary (err=1.41)"]))
 
+        # allowed_max_rel enforces finite numeric upper bound on mismatches.
+        cap_entry = {
+            "cause": "bounded polish delta",
+            "points": {"4": "mismatch"},
+            "allowed_mismatches": ["lp_grad[3] "],
+            "allowed_max_rel": 1e-7,
+        }
+        self.assertIsNone(g.ledger_verdict(
+            "points", {"4": "mismatch"}, cap_entry,
+            ["point 4: lp_grad[3] stanli=1.0 CmdStan=1.0 rel=4.02e-09"]))
+        self.assertIn("REGRESSED", g.ledger_verdict(
+            "points", {"4": "mismatch"}, cap_entry,
+            ["point 4: lp_grad[3] stanli=1.0 CmdStan=1.0 rel=5.0e-07"]))
+        self.assertIn("REGRESSED", g.ledger_verdict(
+            "points", {"4": "mismatch"}, cap_entry,
+            ["point 4: lp_grad[3] stanli=0 CmdStan=nan rel=inf"]))
+        self.assertIn("REGRESSED", g.ledger_verdict(
+            "points", {"4": "mismatch"}, cap_entry,
+            ["point 4: lp_grad[3] differs"]))
+
         # Shared validate_ledger() contract.
         known = {"m.stan"}
         self.assertEqual(

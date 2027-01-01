@@ -1860,7 +1860,6 @@ KNOWN_FIXTURE_SKIPS: frozenset[str] = frozenset({
     "block_negative_extent",
     "gqconst",
     "interp_fallback_ode",
-    "rectangular",
     "structured_ragged_matvec_mismatch",
     "view_island_flat_array",
     "view_matrix_ternary_mismatch",
