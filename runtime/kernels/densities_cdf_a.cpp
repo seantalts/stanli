@@ -1852,42 +1852,89 @@ bool try_nb2_fast_fwd(KernelCtx& ctx) {
     const double phi_s = phi / scale;
     const double mu_s = mu / scale;
     const double sum_s = phi_s + mu_s;
+    const double q_p = phi_s / sum_s;
     const double q_c = mu_s / sum_s;
     const Nb2Param q = nb2_param<Complement>(mu, phi);
-    bool row_ok =
-        Complement ? (q_c > 0.0 && q_c < 1.0) : (q.p > 0.0 && q.p < 1.0);
-    double P = 0.0;
+    bool use_comp = false;
+    bool row_ok = false;
+    double row_lp = 0.0;
     double d_y = 0.0, d_a = 0.0;
+    auto eval_comp = [&](double& out_lp, double& out_dy, double& out_da,
+                         double& out_p) {
+      if (!(q_c > 0.0 && q_c < 1.0)) return false;
+      const double P = stan::math::inc_beta(b_dbl, phi, q_c);
+      if (!(P > 0.0 && std::isfinite(P))) return false;
+      out_p = P;
+      out_lp = std::log(P);
+      if (!need_grad) return true;
+      double d_b = 0.0;
+      return log_inc_beta_grad(b_dbl, phi, q_c, /*upper=*/false, P, out_dy, d_b,
+                               out_da) &&
+             std::isfinite(out_dy) && std::isfinite(out_da);
+    };
+    auto eval_upper = [&](double& out_lp, double& out_dy, double& out_da,
+                          double& out_i) {
+      if (!(q_p > 0.0 && q_p < 1.0)) return false;
+      const double I = stan::math::inc_beta(phi, b_dbl, q_p);
+      if (!(I >= 0.0 && I < 1.0 && std::isfinite(I))) return false;
+      out_i = I;
+      out_lp = std::log1p(-I);
+      if (!need_grad) return true;
+      double d_b = 0.0;
+      return log_inc_beta_grad(phi, b_dbl, q_p, /*upper=*/true, I, out_dy,
+                               out_da, d_b) &&
+             std::isfinite(out_dy) && std::isfinite(out_da);
+    };
     if constexpr (Complement) {
-      // Complementary regularized beta avoids catastrophic 1.0 - I cancellation
-      // when I ≈ 1: 1 - I_{q.p}(phi, b) = I_{q_c}(b, phi), with
-      // q_c = mu / (mu + phi) computed without subtracting from 1.0 and
-      // without requiring q.p < 1.0.
-      if (row_ok) {
-        P = stan::math::inc_beta(b_dbl, phi, q_c);
-        if (!(P > 0.0 && std::isfinite(P))) {
-          row_ok = false;
-        } else if (need_grad) {
-          double d_b = 0.0;
-          if (!log_inc_beta_grad(b_dbl, phi, q_c, /*upper=*/false, P, d_y, d_b,
-                                 d_a) ||
-              !std::isfinite(d_y) || !std::isfinite(d_a)) {
-            row_ok = false;
+      // Pick the accurate beta representation by regime:
+      // - When mu >= phi, q_p = phi/(phi+mu) <= 0.5 retains full precision;
+      //   use log1p(-I_{q_p}(phi, b)) unless I approaches 1 (cancellation), in
+      //   which case switch to I_{q_c}(b, phi).
+      // - When mu < phi, q_c = mu/(phi+mu) < 0.5 retains full precision; use
+      //   I_{q_c}(b, phi) unless it approaches 1, in which case switch to
+      //   log1p(-I_{q_p}(phi, b)).
+      if (mu >= phi) {
+        double I = 0.0;
+        if (eval_upper(row_lp, d_y, d_a, I) &&
+            (I <= 0.999 || !(q_c > 0.0 && q_c < 1.0))) {
+          use_comp = false;
+          row_ok = true;
+        } else {
+          double P = 0.0;
+          if (eval_comp(row_lp, d_y, d_a, P)) {
+            use_comp = true;
+            row_ok = true;
+          }
+        }
+      } else {
+        double P = 0.0;
+        if (eval_comp(row_lp, d_y, d_a, P) &&
+            (P <= 0.999 || !(q_p > 0.0 && q_p < 1.0))) {
+          use_comp = true;
+          row_ok = true;
+        } else {
+          double I = 0.0;
+          if (eval_upper(row_lp, d_y, d_a, I)) {
+            use_comp = false;
+            row_ok = true;
           }
         }
       }
     } else {
+      row_ok = (q.p > 0.0 && q.p < 1.0);
       if (row_ok) {
         const double I = stan::math::inc_beta(phi, b_dbl, q.p);
-        P = I;
-        if (!(P > 0.0 && std::isfinite(P))) {
+        if (!(I > 0.0 && std::isfinite(I))) {
           row_ok = false;
-        } else if (need_grad) {
-          double d_b = 0.0;
-          if (!log_inc_beta_grad(phi, b_dbl, q.p, /*upper=*/false, I, d_y, d_a,
-                                 d_b) ||
-              !std::isfinite(d_y) || !std::isfinite(d_a)) {
-            row_ok = false;
+        } else {
+          row_lp = std::log(I);
+          if (need_grad) {
+            double d_b = 0.0;
+            if (!log_inc_beta_grad(phi, b_dbl, q.p, /*upper=*/false, I, d_y,
+                                   d_a, d_b) ||
+                !std::isfinite(d_y) || !std::isfinite(d_a)) {
+              row_ok = false;
+            }
           }
         }
       }
@@ -1896,45 +1943,71 @@ bool try_nb2_fast_fwd(KernelCtx& ctx) {
       double& ps = tcdf_at(phi_adj, lp, i);
       ps += d_a;
       if constexpr (Complement) {
-        // d_y is d(log I_{q_c}(b, phi))/d(q_c); propagate with overflow-safe
-        // dq_c/dmu = phi/(phi+mu)^2, dq_c/dphi = -mu/(phi+mu)^2.
         const double factor = (d_y / scale) / (sum_s * sum_s);
-        tcdf_at(mu_adj, lm, i) += factor * phi_s;
-        ps -= factor * mu_s;
+        if (use_comp) {
+          // d_y = d(log I_{q_c}(b, phi))/d(q_c).
+          tcdf_at(mu_adj, lm, i) += factor * phi_s;
+          ps -= factor * mu_s;
+        } else {
+          // d_y = d(log(1 - I_{q_p}(phi, b)))/d(q_p).
+          tcdf_at(mu_adj, lm, i) -= factor * phi_s;
+          ps += factor * mu_s;
+        }
       } else {
         nb2_accum_mu_phi<false>(q.dd * d_y, mu, q, tcdf_at(mu_adj, lm, i), ps);
       }
     };
     if (!row_ok) {
       // Per-element fallback so one extreme row does not abort the whole batch.
-      const double row_lp = Complement
-                                ? stan::math::neg_binomial_2_lccdf(y_i, mu, phi)
-                                : stan::math::neg_binomial_2_lcdf(y_i, mu, phi);
+      row_lp = Complement ? stan::math::neg_binomial_2_lccdf(y_i, mu, phi)
+                          : stan::math::neg_binomial_2_lcdf(y_i, mu, phi);
       if (!std::isfinite(row_lp)) return false;
       if (need_grad) {
+        bool grad_ok = false;
         if constexpr (Complement) {
-          if (!(q_c > 0.0 && q_c < 1.0)) return false;
-          const double I_bar = stan::math::inc_beta(b_dbl, phi, q_c);
-          if (!(I_bar > 0.0 && std::isfinite(I_bar))) return false;
-          double d_b = 0.0;
-          inc_beta_log_partials(b_dbl, phi, q_c, /*comp=*/false, I_bar, I_bar,
-                                true, false, true, d_y, d_b, d_a);
+          auto try_upper_fb = [&]() {
+            if (!(q_p > 0.0 && q_p < 1.0)) return false;
+            const double I = stan::math::inc_beta(phi, b_dbl, q_p);
+            if (!(I >= 0.0 && I < 1.0 && std::isfinite(I))) return false;
+            const double P = 1.0 - I;
+            if (!(P > 0.0)) return false;
+            double d_b = 0.0;
+            inc_beta_log_partials(phi, b_dbl, q_p, /*comp=*/true, I, P, true,
+                                  true, false, d_y, d_a, d_b);
+            use_comp = false;
+            return std::isfinite(d_y) && std::isfinite(d_a);
+          };
+          auto try_comp_fb = [&]() {
+            if (!(q_c > 0.0 && q_c < 1.0)) return false;
+            const double P = stan::math::inc_beta(b_dbl, phi, q_c);
+            if (!(P > 0.0 && std::isfinite(P))) return false;
+            double d_b = 0.0;
+            inc_beta_log_partials(b_dbl, phi, q_c, /*comp=*/false, P, P, true,
+                                  false, true, d_y, d_b, d_a);
+            use_comp = true;
+            return std::isfinite(d_y) && std::isfinite(d_a);
+          };
+          grad_ok = (mu >= phi) ? (try_upper_fb() || try_comp_fb())
+                                : (try_comp_fb() || try_upper_fb());
         } else {
-          if (!(q.p > 0.0 && q.p < 1.0)) return false;
-          const double I = stan::math::inc_beta(phi, b_dbl, q.p);
-          if (!(I > 0.0 && std::isfinite(I))) return false;
-          double d_b = 0.0;
-          inc_beta_log_partials(phi, b_dbl, q.p, /*comp=*/false, I, I, true,
-                                true, false, d_y, d_a, d_b);
+          if (q.p > 0.0 && q.p < 1.0) {
+            const double I = stan::math::inc_beta(phi, b_dbl, q.p);
+            if (I > 0.0 && std::isfinite(I)) {
+              double d_b = 0.0;
+              inc_beta_log_partials(phi, b_dbl, q.p, /*comp=*/false, I, I, true,
+                                    true, false, d_y, d_a, d_b);
+              grad_ok = std::isfinite(d_y) && std::isfinite(d_a);
+            }
+          }
         }
-        if (!std::isfinite(d_y) || !std::isfinite(d_a)) return false;
+        if (!grad_ok) return false;
         accum_row();
       }
       log_p += row_lp;
       continue;
     }
     if (need_grad) accum_row();
-    log_p += std::log(P);
+    log_p += row_lp;
   }
   ctx.out.data[0] = log_p;
   return true;

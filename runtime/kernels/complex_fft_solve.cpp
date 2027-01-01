@@ -36,6 +36,32 @@ inline Eigen::FFT<double>& cached_fft() {
 }
 #endif
 
+// Reset the thread-local plan cache on exception so a partial factorize()
+// (which populates twiddles before allocating factors) cannot poison future
+// calls on the same thread.
+inline void run_fft(bool inverse, Cplx* out, const Cplx* in, int n) {
+#if !defined(__MINGW32__)
+  Eigen::FFT<double>& fft = cached_fft();
+  try {
+    if (inverse) {
+      fft.inv(out, in, n);
+    } else {
+      fft.fwd(out, in, n);
+    }
+  } catch (...) {
+    fft = Eigen::FFT<double>();
+    throw;
+  }
+#else
+  Eigen::FFT<double> fft;
+  if (inverse) {
+    fft.inv(out, in, n);
+  } else {
+    fft.fwd(out, in, n);
+  }
+#endif
+}
+
 void unpack_cplx(const double* re, const double* im, Cplx* dst, int64_t len) {
   for (int64_t i = 0; i < len; ++i) dst[i] = Cplx(re[i], im[i]);
 }
@@ -62,16 +88,7 @@ void apply_fft1d_buf(const Cplx* in, Cplx* out, int64_t n, bool inverse) {
     if (n == 1) out[0] = in[0];
     return;
   }
-#if !defined(__MINGW32__)
-  Eigen::FFT<double>& fft = cached_fft();
-#else
-  Eigen::FFT<double> fft;
-#endif
-  if (inverse) {
-    fft.inv(out, in, static_cast<int>(n));
-  } else {
-    fft.fwd(out, in, static_cast<int>(n));
-  }
+  run_fft(inverse, out, in, static_cast<int>(n));
 }
 
 void apply_fft2d_buf(const Cplx* in, Cplx* out, int64_t r, int64_t c,
@@ -86,11 +103,6 @@ void apply_fft2d_buf(const Cplx* in, Cplx* out, int64_t r, int64_t c,
   Cplx* tmp = arena->alloc<Cplx>(static_cast<size_t>(len));
   Cplx* line_in = arena->alloc<Cplx>(static_cast<size_t>(max_dim));
   Cplx* line_out = arena->alloc<Cplx>(static_cast<size_t>(max_dim));
-#if !defined(__MINGW32__)
-  Eigen::FFT<double>& fft = cached_fft();
-#else
-  Eigen::FFT<double> fft;
-#endif
   if (!inverse) {
     // fft2: fft on each row first, then fft on each column.
     for (int64_t i = 0; i < r; ++i) {
@@ -98,7 +110,7 @@ void apply_fft2d_buf(const Cplx* in, Cplx* out, int64_t r, int64_t c,
         tmp[i] = in[i];
       } else {
         for (int64_t j = 0; j < c; ++j) line_in[j] = in[i + j * r];
-        fft.fwd(line_out, line_in, static_cast<int>(c));
+        run_fft(false, line_out, line_in, static_cast<int>(c));
         for (int64_t j = 0; j < c; ++j) tmp[i + j * r] = line_out[j];
       }
     }
@@ -106,7 +118,7 @@ void apply_fft2d_buf(const Cplx* in, Cplx* out, int64_t r, int64_t c,
       if (r <= 1) {
         out[j * r] = tmp[j * r];
       } else {
-        fft.fwd(out + j * r, tmp + j * r, static_cast<int>(r));
+        run_fft(false, out + j * r, tmp + j * r, static_cast<int>(r));
       }
     }
   } else {
@@ -115,7 +127,7 @@ void apply_fft2d_buf(const Cplx* in, Cplx* out, int64_t r, int64_t c,
       if (r <= 1) {
         tmp[j * r] = in[j * r];
       } else {
-        fft.inv(tmp + j * r, in + j * r, static_cast<int>(r));
+        run_fft(true, tmp + j * r, in + j * r, static_cast<int>(r));
       }
     }
     for (int64_t i = 0; i < r; ++i) {
@@ -123,7 +135,7 @@ void apply_fft2d_buf(const Cplx* in, Cplx* out, int64_t r, int64_t c,
         out[i] = tmp[i];
       } else {
         for (int64_t j = 0; j < c; ++j) line_in[j] = tmp[i + j * r];
-        fft.inv(line_out, line_in, static_cast<int>(c));
+        run_fft(true, line_out, line_in, static_cast<int>(c));
         for (int64_t j = 0; j < c; ++j) out[i + j * r] = line_out[j];
       }
     }

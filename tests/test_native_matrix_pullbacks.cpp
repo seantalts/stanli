@@ -1893,6 +1893,20 @@ static LibRun run_lib(uint16_t opcode, const std::vector<int>& idata,
   ctx.out = Desc{r.out.data(), out_len};
   ctx.idata = idata.data();
   ctx.n_idata = static_cast<int64_t>(idata.size());
+  std::vector<double> scratch;
+  if (k->scratch_size) {
+    KernelShape sh{};
+    sh.n_in = ctx.n_in;
+    for (int i = 0; i < ctx.n_in; ++i) sh.in_len[i] = ctx.in[i].len;
+    sh.out_len = out_len;
+    sh.idata = idata.data();
+    sh.n_idata = static_cast<int64_t>(idata.size());
+    const int64_t need = k->scratch_size(sh);
+    if (need > 0) {
+      scratch.assign(static_cast<size_t>(need), 0.0);
+      ctx.scratch = scratch.data();
+    }
+  }
   k->forward(ctx);
   std::vector<double> seed_copy = seed;
   // Matrix and vector results take a seed vector even when they have one
@@ -2040,6 +2054,51 @@ static void test_library_pullbacks() {
                  return std::vector<Var>{
                      stan::math::log_determinant_spd(as_mat(xs[0], n, n))};
                });
+      // Reuse one scratch buffer across multiple distinct SPD matrices and
+      // repeated backward sweeps to exercise the cached LDLT overwrite path.
+      const Kernel* kspd = find_kernel(OP_LOG_DETERMINANT_SPD);
+      expect_true("log_det_spd scratch registered",
+                  kspd && kspd->scratch_size != nullptr);
+      KernelShape sh{};
+      sh.n_in = 1;
+      sh.in_len[0] = n * n;
+      sh.out_len = 1;
+      const int id = n;
+      sh.idata = &id;
+      sh.n_idata = 1;
+      std::vector<double> scratch(static_cast<size_t>(kspd->scratch_size(sh)),
+                                  0.0);
+      for (int iter = 0; iter < 3; ++iter) {
+        std::vector<double> a_i = (iter == 1) ? ps : s;
+        for (int j = 0; j < n; ++j) a_i[j * n + j] += 0.5 * iter;
+        double out_v = 0.0;
+        std::vector<double> adj_i(static_cast<size_t>(n * n), 0.0);
+        KernelCtx ctx{};
+        ctx.n_in = 1;
+        ctx.in[0] = Desc{a_i.data(), n * n};
+        ctx.out = Desc{&out_v, 1};
+        ctx.idata = &id;
+        ctx.n_idata = 1;
+        ctx.scratch = scratch.data();
+        kspd->forward(ctx);
+        ctx.out_adj = 1.0;
+        ctx.in_adj[0] = Desc{adj_i.data(), n * n};
+        kspd->backward(ctx);
+        kspd->backward(ctx);
+        Eigen::Matrix<Var, -1, -1> vm = Eigen::Map<Mat>(a_i.data(), n, n);
+        Var ref = stan::math::log_determinant_spd(vm);
+        ref.grad();
+        expect_true("log_det_spd_reuse val " + std::to_string(iter),
+                    std::fabs(out_v - ref.val()) <=
+                        1e-12 * (1.0 + std::fabs(ref.val())));
+        double max_d = 0.0;
+        for (int j = 0; j < n * n; ++j)
+          max_d =
+              std::max(max_d, std::fabs(adj_i[j] - 2.0 * vm.data()[j].adj()));
+        expect_true("log_det_spd_reuse grad " + std::to_string(iter),
+                    max_d <= 1e-11 * (1.0 + std::fabs(ref.val())));
+        stan::math::recover_memory();
+      }
     }
     std::vector<double> L(n * n, 0.0);
     for (int c = 0; c < n; ++c)

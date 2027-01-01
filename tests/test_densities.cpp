@@ -3510,6 +3510,45 @@ int main() {
           "nb2_lccdf mixed batch grads finite",
           std::isfinite(r_mix.grad[0]) && std::isfinite(r_mix.grad[1]) &&
               std::isfinite(r_mix.grad[2]) && std::isfinite(r_mix.grad[3]));
+      // mu >> phi regime (q_c -> 1): must use q_p = phi/(phi+mu) with log1p(-I)
+      // to retain full precision on both value and gradient.
+      const double hmu = 1e12, hphi = 0.01;
+      auto r_hi = stanli::testutil::run_density(
+          OP_NEG_BINOMIAL_2_LCCDF, {{hmu}, {hphi}}, {true, true}, {0});
+      const double ref_hi = stan::math::neg_binomial_2_lccdf(0, hmu, hphi);
+      stan::math::var hmu_v = hmu, hphi_v = hphi;
+      stan::math::var hlp_v =
+          stan::math::neg_binomial_2_lccdf(0, hmu_v, hphi_v);
+      hlp_v.grad();
+      expect_true(
+          "nb2_lccdf mu>>phi value",
+          std::isfinite(r_hi.value) && std::fabs(r_hi.value - ref_hi) <=
+                                           1e-11 * (1.0 + std::fabs(ref_hi)));
+      expect_true("nb2_lccdf mu>>phi dmu",
+                  std::isfinite(r_hi.grad[0]) &&
+                      std::fabs(r_hi.grad[0] - hmu_v.adj()) <=
+                          1e-10 * (1e-15 + std::fabs(hmu_v.adj())));
+      expect_true("nb2_lccdf mu>>phi dphi",
+                  std::isfinite(r_hi.grad[1]) &&
+                      std::fabs(r_hi.grad[1] - hphi_v.adj()) <=
+                          1e-10 * (1.0 + std::fabs(hphi_v.adj())));
+      stan::math::recover_memory();
+      // Mixed batch combining upper-tail (y=60, mu=0.5, phi=2.0) and
+      // q_c == 1.0 (y=0, mu=1e14, phi=0.01) with gradients enabled.
+      const std::vector<double> xm = {0.5, 1e14};
+      const std::vector<double> xp = {2.0, 0.01};
+      auto r_xmix = stanli::testutil::run_density(
+          OP_NEG_BINOMIAL_2_LCCDF, {xm, xp}, {true, true}, {60, 0});
+      const double ref_xmix = comp_lp(60, xm[0], xp[0]) +
+                              stan::math::neg_binomial_2_lccdf(0, xm[1], xp[1]);
+      expect_true(
+          "nb2_lccdf extreme mixed grad finite",
+          std::isfinite(r_xmix.value) && std::isfinite(r_xmix.grad[0]) &&
+              std::isfinite(r_xmix.grad[1]) && std::isfinite(r_xmix.grad[2]) &&
+              std::isfinite(r_xmix.grad[3]));
+      expect_true("nb2_lccdf extreme mixed grad value",
+                  std::fabs(r_xmix.value - ref_xmix) <=
+                      1e-11 * (1.0 + std::fabs(ref_xmix)));
     }
     // Extreme-scale neg_binomial_2_lcdf must not overflow/underflow
     // (phi + mu)^2 in the chain rule.
