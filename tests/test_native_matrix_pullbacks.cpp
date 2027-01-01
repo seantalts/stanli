@@ -3511,6 +3511,64 @@ int main(int argc, char** argv) {
         }
       }
     }
+    // ARD sigma underflow (off-diagonal K underflows to 0 while sigma*d/dsigma
+    // is representable) and sigma-only Matern-3/2 non-finite scaled locations
+    // must fall back to replay rather than returning 0 or 2.
+    {
+      const Kernel& gp_k = *find_kernel(OP_GP_COV);
+      // Case A: exp_quad N=2, D=1, sigma=1e-150, rho=[1],
+      // x=[0, sqrt(200*log(10))], adj=1e250 => sigma_adj = 2.0.
+      {
+        const double sigma = 1e-150, rho = 1.0;
+        const double x[2] = {0.0, std::sqrt(200.0 * std::log(10.0))};
+        double out[4] = {};
+        double adj[4] = {0.0, 1e250, 0.0, 0.0};
+        double sadj = 0.0;
+        int dims[2] = {2, 1};
+        KernelCtx ctx;
+        ctx.n_in = 3;
+        ctx.idata = dims;
+        ctx.n_idata = 2;
+        ctx.eval_state = &es;
+        ctx.variant = GpCovMode{kGpExpQuad, true}.byte();
+        ctx.in[0] = {const_cast<double*>(x), 2};
+        ctx.in[1] = {const_cast<double*>(&sigma), 1};
+        ctx.in[2] = {const_cast<double*>(&rho), 1};
+        ctx.out = {out, 4};
+        ctx.out_adj_vec = {adj, 4};
+        ctx.in_adj[1] = {&sadj, 1};
+        gp_k.forward(ctx);
+        gp_k.backward(ctx);
+        expect_true("ard exp_quad sigma underflow fallback == 2.0",
+                    std::fabs(sadj - 2.0) < 1e-12);
+      }
+      // Case B: sigma-only matern32 with non-finite scaled location must
+      // match replay (NaN), not analytic 2.
+      for (const double xv : {std::numeric_limits<double>::infinity(), 1e308}) {
+        const double sigma = 1.0, rho = 0.1;
+        const double x[1] = {xv};
+        double out[1] = {};
+        double adj[1] = {1.0};
+        double sadj = 0.0;
+        int dims[2] = {1, 1};
+        KernelCtx ctx;
+        ctx.n_in = 3;
+        ctx.idata = dims;
+        ctx.n_idata = 2;
+        ctx.eval_state = &es;
+        ctx.variant = GpCovMode{kGpMatern32, true}.byte();
+        ctx.in[0] = {const_cast<double*>(x), 1};
+        ctx.in[1] = {const_cast<double*>(&sigma), 1};
+        ctx.in[2] = {const_cast<double*>(&rho), 1};
+        ctx.out = {out, 1};
+        ctx.out_adj_vec = {adj, 1};
+        ctx.in_adj[1] = {&sadj, 1};
+        gp_k.forward(ctx);
+        gp_k.backward(ctx);
+        expect_true("ard matern32 sigma-only non-finite scaled x gives NaN",
+                    std::isnan(sadj));
+      }
+    }
     // 20-state birth-death CTMC at dt=16 (||dt*Q||_1 ~ 304) stays accurate
     // against matrix_exp(dt * Q) * p0.
     {

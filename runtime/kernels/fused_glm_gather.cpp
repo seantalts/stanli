@@ -1533,11 +1533,11 @@ void fused_glm_fwd(KernelCtx& ctx) {
               const float64x2_t yd = vcvtq_f64_s64(vmovl_s32(vld1_s32(y + i)));
               const float64x2_t nd = vcvtq_f64_s64(vmovl_s32(vld1_s32(tr + i)));
               const float64x2_t c = vbslq_f64(neg, yd, vsubq_f64(yd, nd));
-              const float64x2_t num = vbslq_f64(neg, u, one);
+              const float64x2_t tail = vdivq_f64(vmulq_f64(nd, u), u1);
               const float64x2_t lv =
                   vsubq_f64(vmulq_f64(c, th), vmulq_f64(nd, l));
               const float64x2_t dv =
-                  vsubq_f64(yd, vdivq_f64(vmulq_f64(nd, num), u1));
+                  vbslq_f64(neg, vsubq_f64(c, tail), vaddq_f64(c, tail));
               vst1q_f64(lp + i, lv);
               vst1q_f64(d + i, dv);
               vst1q_f64(eta + i, th);
@@ -1561,9 +1561,9 @@ void fused_glm_fwd(KernelCtx& ctx) {
               const double l = fglm::log1p_unit(u);
               const bool neg = th < 0.0;
               const double c = neg ? yd : (yd - nd);
-              const double num = neg ? u : 1.0;
+              const double tail = (nd * u) / u1;
               lp[i] = c * th - nd * l;
-              d[i] = yd - (nd * num) / u1;
+              d[i] = neg ? (c - tail) : (c + tail);
             }
           }
           for (int64_t j = 0; j < m; ++j) {
@@ -1575,7 +1575,7 @@ void fused_glm_fwd(KernelCtx& ctx) {
                 const double em = std::exp(-th);
                 const double l = std::log1p(em);
                 lp[j] = (yd - nd) * th - nd * l;
-                d[j] = yd - nd / (1.0 + em);
+                d[j] = (yd - nd) + (nd * em) / (1.0 + em);
               } else if (th < -fglm::kCutoff) {
                 const double em = std::exp(th);
                 const double l = std::log1p(em);

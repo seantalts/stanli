@@ -894,6 +894,13 @@ bool gp_cov_ard_bwd(KernelCtx& ctx, GpCovMode mode, bool has_jitter,
         x_s[k * N + i] = v;
       }
     }
+  } else if (sigma_active) {
+    for (int64_t i = 0; i < N; ++i) {
+      for (int64_t k = 0; k < D; ++k) {
+        const double v = x_raw[i * D + k] / rho_ptr[k];
+        if (!std::isfinite(v)) return false;
+      }
+    }
   }
 
   const double* __restrict out = ctx.out.data;
@@ -906,7 +913,7 @@ bool gp_cov_ard_bwd(KernelCtx& ctx, GpCovMode mode, bool has_jitter,
     alignas(64) double coeff_buf[kChunk];
     const double root_3 = std::sqrt(3.0);
     const double root_5 = std::sqrt(5.0);
-    auto run_ard = [&](auto fam_tag) {
+    auto run_ard = [&](auto fam_tag) -> bool {
       constexpr GpCov Fam = decltype(fam_tag)::value;
       for (int64_t j = 0; j < N; ++j) {
         const double* __restrict out_j = out + j * N;
@@ -937,7 +944,10 @@ bool gp_cov_ard_bwd(KernelCtx& ctx, GpCovMode mode, bool has_jitter,
           for (int64_t t = 0; t < m; ++t) {
             const int64_t i = i0 + t;
             const double k_ij = out_j[i];
-            const double w = k_ij * (adj[i * N + j] + adj_j[i]);
+            const double adj_sym = adj[i * N + j] + adj_j[i];
+            if (sigma_active && !std::isnormal(k_ij) && adj_sym != 0.0)
+              return false;
+            const double w = k_ij * adj_sym;
             chunk_cov += w;
             if (rho_active) {
               if constexpr (Fam == kGpExpQuad) {
@@ -969,15 +979,17 @@ bool gp_cov_ard_bwd(KernelCtx& ctx, GpCovMode mode, bool has_jitter,
           }
         }
       }
+      return true;
     };
-    if (mode.family == kGpExpQuad)
-      run_ard(std::integral_constant<GpCov, kGpExpQuad>{});
-    else if (mode.family == kGpExponential)
-      run_ard(std::integral_constant<GpCov, kGpExponential>{});
-    else if (mode.family == kGpMatern32)
-      run_ard(std::integral_constant<GpCov, kGpMatern32>{});
-    else
-      run_ard(std::integral_constant<GpCov, kGpMatern52>{});
+    const bool ok =
+        mode.family == kGpExpQuad
+            ? run_ard(std::integral_constant<GpCov, kGpExpQuad>{})
+        : mode.family == kGpExponential
+            ? run_ard(std::integral_constant<GpCov, kGpExponential>{})
+        : mode.family == kGpMatern32
+            ? run_ard(std::integral_constant<GpCov, kGpMatern32>{})
+            : run_ard(std::integral_constant<GpCov, kGpMatern52>{});
+    if (!ok) return false;
   }
 
   double diag_adj_sum = 0.0;

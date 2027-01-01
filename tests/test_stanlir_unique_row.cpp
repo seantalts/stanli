@@ -932,6 +932,49 @@ void test_gather_intercept_collapse() {
       ",\"y\":" + json_ints(y) + "}";
   Compiled big = compile(mir, data_big, true, JitEnv::Interp);
   expect_true("gather intercept U > N/4: not collapsed", big.collapsed == 0);
+
+  // Positive-tail cancellation regression: y == trials == 12 at eta == 26
+  // (exercises both NEON and scalar tail paths of BinomialLogit).
+  {
+    const int Nt = 10;
+    std::string Xt = "[";
+    std::vector<int> yt(Nt, 12), trt(Nt, 12), grpt(Nt, 1);
+    for (int n = 0; n < Nt; ++n) {
+      Xt += (n ? "," : "") + std::string("[1,0,0]");
+    }
+    Xt += "]";
+    const std::string dt =
+        "{\"N\":" + std::to_string(Nt) + ",\"K\":3,\"G\":2,\"X\":" + Xt +
+        ",\"grp\":" + json_ints(grpt) + ",\"trials\":" + json_ints(trt) +
+        ",\"y\":" + json_ints(yt) + "}";
+    Compiled toff = compile(mir, dt, false, JitEnv::Interp);
+    Compiled ton = compile(mir, dt, true, JitEnv::Interp);
+    // eta = 26.0 via alpha = 26.0 (all others 0).
+    const std::vector<double> qt = {26.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    const Eval wt = eval(*toff.ex, qt), gt = eval(*ton.ex, qt);
+    const double want_dalpha = static_cast<double>(Nt) * 12.0 *
+                               std::exp(-26.0) / (1.0 + std::exp(-26.0));
+    agree("binomial_logit eta=26 tail parity", gt, wt, 1e-12, 1e-10);
+    expect_true("binomial_logit eta=26 d/dalpha matches analytic",
+                std::fabs(gt.grad[0] - want_dalpha) <= 1e-12 * want_dalpha);
+  }
+
+  // Out-of-support binomial_logit (y > trials) throws cleanly rather than
+  // crashing or returning finite lp.
+  {
+    std::vector<int> y_bad = y;
+    y_bad[0] = trials[0] + 1;
+    const std::string data_bad =
+        "{\"N\":" + std::to_string(N) + ",\"K\":" + std::to_string(K) +
+        ",\"G\":" + std::to_string(G) + ",\"X\":" + Xs +
+        ",\"grp\":" + json_ints(grp) + ",\"trials\":" + json_ints(trials) +
+        ",\"y\":" + json_ints(y_bad) + "}";
+    Compiled boff = compile(mir, data_bad, false, JitEnv::Interp);
+    Compiled bon = compile(mir, data_bad, true, JitEnv::Interp);
+    const Eval wb = eval(*boff.ex, q), gb = eval(*bon.ex, q);
+    expect_true("binomial_logit out-of-support throws matching baseline",
+                !gb.error.empty() && !wb.error.empty());
+  }
 }
 
 int main() {
