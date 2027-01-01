@@ -7848,6 +7848,7 @@ void test_stage2b_lowering_contracts_source() {
           run_source("stage2b_call_arg_once", code, data, {2.0}, native != 0);
       expect_true("stage2b_call_arg_once runs: " + r.error, r.error.empty());
       close("stage2b_call_arg_once lp", r.lp, 310.0, 1e-10);
+      expect_eq("stage2b_call_arg_once grad size", r.grad.size(), size_t{1});
       if (r.grad.size() == 1)
         close("stage2b_call_arg_once grad", r.grad[0], 193.0, 1e-10);
     }
@@ -7879,6 +7880,7 @@ void test_stage2b_lowering_contracts_source() {
           run_source("stage2b_lowering_tx", code, data, {1.5}, native != 0);
       expect_true("stage2b_lowering_tx runs: " + r.error, r.error.empty());
       close("stage2b_lowering_tx lp", r.lp, 23.0, 1e-10);
+      expect_eq("stage2b_lowering_tx grad size", r.grad.size(), size_t{1});
       if (r.grad.size() == 1)
         close("stage2b_lowering_tx grad", r.grad[0], 6.0, 1e-10);
     }
@@ -7917,6 +7919,7 @@ void test_stage2b_lowering_contracts_source() {
           run_source("stage2b_reduction_plan", code, data, theta, native != 0);
       expect_true("stage2b_reduction_plan runs: " + r.error, r.error.empty());
       close("stage2b_reduction_plan lp", r.lp, want_lp, 1e-10);
+      expect_eq("stage2b_reduction_plan grad size", r.grad.size(), size_t{9});
       if (r.grad.size() == 9) {
         close("stage2b_reduction_plan d/ds (compensated mean)", r.grad[0], 0.5,
               1e-12);
@@ -7984,12 +7987,40 @@ void test_stage2b_lowering_contracts_source() {
                                       {1.0, -2.0}, native != 0);
       expect_true("stage2b_dyn_mn_empty runs: " + re.error, re.error.empty());
       close("stage2b_dyn_mn_empty lp", re.lp, -2.5, 1e-12);
+      expect_eq("stage2b_dyn_mn_empty grad size", re.grad.size(), size_t{2});
     }
     // Negative count rejects in dynamic multinomial_logit_lpmf.
     const SourceRun rbad =
         run_source("stage2b_dyn_mn_neg", empty_mn,
                    R"({"N":2,"k_in":2,"ns":[-1,2]})", {1.0, -2.0}, false);
     expect_true("stage2b_dyn_mn_neg rejects", !rbad.error.empty());
+
+    // Zero count with wide finite logits [1e308, -1e308] must not produce
+    // 0 * (-inf) = NaN in dynamic or static multinomial_logit_lpmf.
+    const std::string wide_mn = R"(
+      data { int N; int k_in; array[N] int ns; }
+      parameters { vector[N] beta; }
+      model {
+        int k = k_in;
+        if (beta[1] < -1e309) k = 1;
+        target += multinomial_logit_lpmf(ns[1:k] | beta[1:k]);
+      }
+    )";
+    for (int native = 0; native <= 1; ++native) {
+      if (native && !jit_available()) break;
+      const SourceRun rw = run_source("stage2b_dyn_mn_wide_zero", wide_mn,
+                                      R"({"N":2,"k_in":2,"ns":[1,0]})",
+                                      {1e308, -1e308}, native != 0);
+      expect_true("stage2b_dyn_mn_wide_zero runs: " + rw.error,
+                  rw.error.empty());
+      close("stage2b_dyn_mn_wide_zero lp", rw.lp, 0.0, 1e-12);
+      expect_eq("stage2b_dyn_mn_wide_zero grad size", rw.grad.size(),
+                size_t{2});
+      if (rw.grad.size() == 2) {
+        close("stage2b_dyn_mn_wide_zero grad[0]", rw.grad[0], 0.0, 1e-12);
+        close("stage2b_dyn_mn_wide_zero grad[1]", rw.grad[1], 0.0, 1e-12);
+      }
+    }
   }
 }
 #endif
