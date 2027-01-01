@@ -2215,6 +2215,36 @@ void suite_kernels(EvidenceReporter& rep) {
                          cl.dyn_args[0].matrix_leaf && cl.dyn_args[0].active,
                      "P3-B CallbackArgLayout fields");
   }
+  // T2 #11: bind_dyn_kernel_site validates whitelist & derives placeholders.
+  {
+    KernelSite bad;
+    rep.record_check(!bind_dyn_kernel_site(stanli::OP_LDLT_D, 0, 1, 0, &bad),
+                     "bind_dyn_kernel_site rejects non-whitelisted opcode");
+    rep.record_check(!bind_dyn_kernel_site(stanli::OP_CHOLESKY, 0, 2, 1, &bad),
+                     "bind_dyn_kernel_site rejects wrong n_in");
+    KernelSite chol, tri, dot, mean_s;
+    rep.record_check(
+        bind_dyn_kernel_site(stanli::OP_CHOLESKY, 0, 1, 1, &chol) &&
+            chol.opcode == stanli::OP_CHOLESKY && chol.n_in == 1 &&
+            chol.idata.size() == 1 && chol.adjoint_mask == 1 &&
+            chol.forward != nullptr,
+        "bind_dyn_kernel_site binds OP_CHOLESKY");
+    rep.record_check(
+        bind_dyn_kernel_site(stanli::OP_MDIVIDE_LEFT_TRI_LOW, 0, 2, 3, &tri) &&
+            tri.opcode == stanli::OP_MDIVIDE_LEFT_TRI_LOW && tri.n_in == 2 &&
+            tri.idata.size() == 2 && tri.adjoint_mask == 3 &&
+            tri.forward != nullptr,
+        "bind_dyn_kernel_site binds OP_MDIVIDE_LEFT_TRI_LOW");
+    rep.record_check(bind_dyn_kernel_site(stanli::OP_DOT, 2, 2, 1, &dot) &&
+                         dot.opcode == stanli::OP_DOT && dot.n_in == 2 &&
+                         dot.variant == 2 && dot.adjoint_mask == 1 &&
+                         dot.forward != nullptr,
+                     "bind_dyn_kernel_site binds OP_DOT(kDotEigen)");
+    rep.record_check(bind_dyn_kernel_site(stanli::OP_MEAN, 0, 1, 0, &mean_s) &&
+                         mean_s.opcode == stanli::OP_MEAN && mean_s.n_in == 1 &&
+                         mean_s.forward != nullptr,
+                     "bind_dyn_kernel_site binds OP_MEAN");
+  }
   rep.end_case();
 }
 

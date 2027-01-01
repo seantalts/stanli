@@ -2257,12 +2257,71 @@ class Lowerer {
   ValueId runtime_cols(const Val& v);
   ValueId runtime_len(const Val& v);
   struct Selection;
-  // One-shot memo for operands already evaluated by a conservative
-  // any_arg_may_contain_dyn() peek so fallthrough lowering never re-evaluates
-  // them.
-  std::map<const Expr*, Val> pre_eval_;
-  const Expr* skip_bounded_expr_ = nullptr;
-  Val fallthrough_with_pre_eval(const Expr& e, vector<Val> args);
+  // Call-local argument cache for Lowerer::call(). Evaluates e.args
+  // left-to-right at most once without heap allocation for typical arities,
+  // eliminating recursive call() redispatch, pre_eval_, and skip_bounded_expr_.
+  struct CallArgFrame {
+    const Expr* call = nullptr;
+    CallArgFrame* prev = nullptr;
+    Val inline_vals[6];
+    bool inline_consumed[6] = {};
+    vector<Val> overflow_vals;
+    vector<uint8_t> overflow_consumed;
+    bool evaluated = false;
+    bool any_dyn = false;
+
+    Val& slot(size_t k) {
+      return k < 6 ? inline_vals[k] : overflow_vals[k - 6];
+    }
+    bool consumed(size_t k) const {
+      return k < 6 ? inline_consumed[k] : overflow_consumed[k - 6] != 0;
+    }
+    void mark_consumed(size_t k) {
+      if (k < 6)
+        inline_consumed[k] = true;
+      else
+        overflow_consumed[k - 6] = 1;
+    }
+  };
+  CallArgFrame* call_args_ = nullptr;
+
+  struct CallArgScope {
+    Lowerer& L;
+    CallArgFrame frame;
+    CallArgScope(Lowerer& lowerer, const Expr& e) : L(lowerer) {
+      frame.call = &e;
+      frame.prev = L.call_args_;
+    }
+    ~CallArgScope() {
+      if (L.call_args_ == &frame) L.call_args_ = frame.prev;
+    }
+    bool eval_once() {
+      if (!frame.evaluated) {
+        const size_t n = frame.call->args.size();
+        if (n > 6) {
+          frame.overflow_vals.resize(n - 6);
+          frame.overflow_consumed.assign(n - 6, 0);
+        }
+        bool dyn = false;
+        for (size_t k = 0; k < n; ++k) {
+          Val v = L.expr(frame.call->args[k]);
+          if (v.is_dyn()) dyn = true;
+          frame.slot(k) = std::move(v);
+        }
+        frame.evaluated = true;
+        frame.any_dyn = dyn;
+        L.call_args_ = &frame;
+      }
+      return frame.any_dyn;
+    }
+    vector<Val> copy_args() {
+      const size_t n = frame.call->args.size();
+      vector<Val> out;
+      out.reserve(n);
+      for (size_t k = 0; k < n; ++k) out.push_back(frame.slot(k));
+      return out;
+    }
+  };
   EvalExprOptions base_eval_opts(bool allow_rng, WaRng* rng) const;
 
   // --- First-class kDyn container lowering (Option 2 Phase 3) ---
@@ -2298,15 +2357,18 @@ class Lowerer {
                       const Val& rhs);
   optional<Val> try_dyn_shape_query(const Expr& e, const BuiltinSpec& q,
                                     const Val& v);
-  optional<Val> try_dyn_reduction(const Expr& e,
+  optional<Val> try_dyn_reduction(const Expr& e, CallArgScope& arg_scope,
                                   bool include_1d_slices = false);
-  optional<Val> try_dyn_linalg(const Expr& e);
-  optional<Val> try_dyn_elementwise(const Expr& e);
+  optional<Val> try_dyn_linalg(const Expr& e, CallArgScope& arg_scope);
+  optional<Val> try_dyn_elementwise(const Expr& e, CallArgScope& arg_scope);
   optional<Val> try_dyn_density(const Expr& e, const DensitySpec* spec,
                                 const vector<Val>& evaluated);
   optional<Val> try_dyn_rep_append(const Expr& e, const BuiltinSpec& slice,
                                    const Val& a);
-  optional<Val> try_dyn_matrix_fn(const Expr& e);
+  ValueId emit_dyn_kernel(uint16_t opcode, uint8_t variant,
+                          const vector<ValueId>& ins, uint8_t adjoint_mask,
+                          Type out_type, const string& label);
+  optional<Val> try_dyn_matrix_fn(const Expr& e, CallArgScope& arg_scope);
 
   // --- scopes and flags
   void push_scope() { scopes_.emplace_back(&scope_log_, scopes_.size()); }
@@ -2652,7 +2714,7 @@ class Lowerer {
   // Matrix library functions that the graph lowering builds from several
   // kernels (tcrossprod, quad_form_diag, the GP covariances,
   // csr_matrix_times_vector, gaussian_dlm_obs_lpdf), with the same kernels.
-  optional<Val> matrix_function(const Expr& e);
+  optional<Val> matrix_function(const Expr& e, CallArgScope& arg_scope);
 
   // --- whole-model programs (lower_mir_model)
   // A parameter read: the free values from the kParamsIn live-in through
@@ -3004,9 +3066,12 @@ class Lowerer {
   // the loop's lowering can change is kept. The module grows only by
   // appends (Builder::Mark); value_sets_ is restored from value_set_log_,
   // and data_names_, data_at_ and data_scalars_ lose the values made since.
-  struct LoopSnapshot {
+  struct SnapshotState {
+    // Structural marks and undo-log cursors.
     Builder::Mark module;
     ScopeMark scopes;
+    size_t value_set_log = 0, origin_log = 0;
+    // Copied lowering state.
     vector<Frame> frames;
     vector<Val> results;
     vector<string> assigned_outer;
@@ -3018,38 +3083,89 @@ class Lowerer {
     Val expr_view;
     string reduce_sum_notice;
     ValueId params_in;
-    size_t rejects = 0, extent_versions = 0, value_set_log = 0;
-    size_t reduce_sum_fallbacks = 0, reduce_sum_chunks = 0, param_vals = 0;
-    size_t columns = 0, column_info = 0, ins = 0, rolled = 0;
-    size_t grad_values = 0, grad_partials = 0, grad_bodies = 0;
+    size_t rejects = 0, extent_versions = 0;
     RegionId reject_region;
     bool track_target = false, prebinding = false;
-    // Lowerer loop/statement/versioning logs and deferred/Jacobian state.
-    size_t int_loops = 0, seen_stmts = 0;
-    size_t versioned_stmts = 0, versioned_lists = 0, origin_log = 0;
     string last_deferred;
     bool jacobian_terms = false;
     bool used_rng = false;
     size_t csr_memo_cursor = 0;
     size_t int_memo_cursor = 0;
     int64_t init_free_cursor = 0;
-    size_t init_outputs = 0;
     std::map<string, DeferredInit> deferred_inits;
     std::map<pair<RegionId, string>, Val> deferred_region_cache;
+    // Append-only vector cursors.
+    size_t reduce_sum_fallbacks = 0, reduce_sum_chunks = 0, param_vals = 0;
+    size_t columns = 0, column_info = 0, ins = 0, rolled = 0;
+    size_t grad_values = 0, grad_partials = 0, grad_bodies = 0;
+    size_t int_loops = 0, seen_stmts = 0;
+    size_t versioned_stmts = 0, versioned_lists = 0;
+    size_t init_outputs = 0;
   };
-  void sync_snapshot(LoopSnapshot& at, bool restore);
-  LoopSnapshot take_snapshot();
-  void restore_snapshot(const LoopSnapshot& at);
-  struct OpenSnapshot {
-    Lowerer& L;
-    std::unique_ptr<LoopSnapshot> at;
-    ~OpenSnapshot() {
-      if (!at) return;
-      L.release_scopes();
-      if (--L.open_snapshots_ == 0) L.value_set_log_.clear();
+  void sync_snapshot(SnapshotState& at, bool restore);
+  SnapshotState take_snapshot();
+  void restore_snapshot(const SnapshotState& at);
+
+  // Move-only RAII transaction owning a Builder::Mark, ScopeMark, and
+  // Lowerer rollback checkpoint. Always balances release_scopes() and
+  // open_snapshots_ on commit, rollback, or scope exit.
+  class LoweringTransaction {
+   public:
+    LoweringTransaction() = default;
+    explicit LoweringTransaction(Lowerer& lowerer, bool active = true)
+        : L_(&lowerer) {
+      if (active) {
+        state_ = std::make_unique<SnapshotState>(L_->take_snapshot());
+        ++L_->open_snapshots_;
+      }
     }
+    LoweringTransaction(const LoweringTransaction&) = delete;
+    LoweringTransaction& operator=(const LoweringTransaction&) = delete;
+    LoweringTransaction(LoweringTransaction&& o) noexcept
+        : L_(o.L_), state_(std::move(o.state_)) {
+      o.L_ = nullptr;
+    }
+    LoweringTransaction& operator=(LoweringTransaction&& o) noexcept {
+      if (this != &o) {
+        commit();
+        L_ = o.L_;
+        state_ = std::move(o.state_);
+        o.L_ = nullptr;
+      }
+      return *this;
+    }
+    ~LoweringTransaction() { commit(); }
+
+    explicit operator bool() const noexcept { return state_ != nullptr; }
+    const SnapshotState& state() const { return *state_; }
+
+    // Restore state to the checkpoint while keeping the transaction open for
+    // repeatable retries (e.g., for_stmt / lower_body_with_seeding).
+    void rewind() {
+      if (!state_) return;
+      L_->restore_snapshot(*state_);
+    }
+
+    // Restore state to the checkpoint and release the transaction immediately.
+    void rollback() {
+      if (!state_) return;
+      L_->restore_snapshot(*state_);
+      commit();
+    }
+
+    // Keep any emitted IR/bindings and release the owned scope mark.
+    void commit() noexcept {
+      if (!state_) return;
+      state_.reset();
+      L_->release_scopes();
+      if (--L_->open_snapshots_ == 0) L_->value_set_log_.clear();
+    }
+
+   private:
+    Lowerer* L_ = nullptr;
+    std::unique_ptr<SnapshotState> state_;
   };
-  // LoopSnapshots taken and not yet released.
+  // Active LoweringTransactions not yet committed/rolled back.
   int open_snapshots_ = 0;
   // The loops that stayed rolled, in order: a loop that refuses after
   // another lowering of it stayed rolled goes back to lower_model, which
@@ -3926,7 +4042,6 @@ void Lowerer::for_stmt(const Stmt& s) {
   const bool stable_loop = temp_mir_depth_ == 0;
   const bool known_trips =
       roll_first_ && stable_loop && lo.known && hi.known && !moving_bound;
-  OpenSnapshot open{*this, nullptr};
   const auto on_stmt_stack = [&](const Stmt* target, size_t end_trim = 0) {
     return std::any_of(
         stmt_stack_.begin(), stmt_stack_.end() - (ptrdiff_t)end_trim,
@@ -3936,16 +4051,14 @@ void Lowerer::for_stmt(const Stmt& s) {
       known_trips
           ? std::max<int64_t>(0, (int64_t)hi.kv[0] - (int64_t)lo.kv[0] + 1)
           : 0;
-  if (known_trips && unroll_loops_ && runtime_ifs_ == 0 &&
+  const bool can_snapshot =
+      known_trips && unroll_loops_ && runtime_ifs_ == 0 &&
       refusal_catchers_ == 0 &&
       !(stmt_stack_.size() > 1 && on_stmt_stack(self, 1)) &&
-      std::find(rolled_.begin(), rolled_.end(), self) == rolled_.end()) {
-    if (known_trips_n <= kUnrollRetryMax &&
-        (!exits || known_trips_n <= kUnrollMax)) {
-      open.at = std::make_unique<LoopSnapshot>(take_snapshot());
-      ++open_snapshots_;
-    }
-  }
+      std::find(rolled_.begin(), rolled_.end(), self) == rolled_.end() &&
+      known_trips_n <= kUnrollRetryMax &&
+      (!exits || known_trips_n <= kUnrollMax);
+  LoweringTransaction tx(*this, can_snapshot);
   ScopeRestore<UnrollContext> restore(unroll_);
   ScopeRestore<bool> keep_outcomes(rolled_outcomes_);
   bool outcomes_for_self = rolled_outcomes_;
@@ -3963,7 +4076,7 @@ void Lowerer::for_stmt(const Stmt& s) {
     const bool straight =
         outermost && !exits && !branches(body, funs_, &seen_branch);
     const bool can_unroll_self =
-        (bool)open.at || (unroll_loops_ && unroll_loops_->count(self) != 0);
+        (bool)tx || (unroll_loops_ && unroll_loops_->count(self) != 0);
     outcomes_for_self = !opts.in_write_array &&
                         (!can_unroll_self || straight || body_while ||
                          (carries_state(s) &&
@@ -3975,10 +4088,10 @@ void Lowerer::for_stmt(const Stmt& s) {
       unroll_.loop = self;
       unroll_.mark = int_loops_.size();
       unroll_.can_unroll =
-          (bool)open.at || (unroll_loops_ && refusal_catchers_ == 0 &&
-                            unroll_loops_->count(self) == 0 &&
-                            known_trips_n <= kUnrollRetryMax &&
-                            (!exits || known_trips_n <= kUnrollMax));
+          (bool)tx || (unroll_loops_ && refusal_catchers_ == 0 &&
+                       unroll_loops_->count(self) == 0 &&
+                       known_trips_n <= kUnrollRetryMax &&
+                       (!exits || known_trips_n <= kUnrollMax));
       // A loop that may exit early leaves its flags and results unknown
       // after it; unrolled, known values keep them known.
       if (exits) int_loops_.push_back(self);
@@ -3997,7 +4110,7 @@ void Lowerer::for_stmt(const Stmt& s) {
       }
     }
     if (!caught) break;
-    if (!open.at || caught->refused_loop != self) {
+    if (!tx || caught->refused_loop != self) {
       throw std::move(*caught);
     }
     // Shared priority rule with every outer lowering retry driver.
@@ -4005,33 +4118,33 @@ void Lowerer::for_stmt(const Stmt& s) {
         *caught, int_loops_, *unroll_loops_, version_stmts_ != nullptr);
     const Stmt* nested = plan.nested_loop;
     if (nested && nested != self) {
-      // Handle locally only if `nested` neither stayed rolled before open.at
+      // Handle locally only if `nested` neither stayed rolled before tx
       // nor is still active on stmt_stack_ (e.g. a recursive outer call);
       // otherwise lower_model must restart so earlier uses unroll it too.
-      if (std::find(rolled_.begin(), rolled_.begin() + open.at->rolled,
-                    nested) != rolled_.begin() + open.at->rolled ||
+      if (std::find(rolled_.begin(), rolled_.begin() + tx.state().rolled,
+                    nested) != rolled_.begin() + tx.state().rolled ||
           on_stmt_stack(nested)) {
         throw std::move(*caught);
       }
-      restore_snapshot(*open.at);
+      tx.rewind();
       unroll_loops_->insert(nested);
       continue;
     }
     if (!nested && plan.version_stmt) {
       const Stmt* v = plan.version_stmt;
       // Handle locally only if `v` is strictly inside `self` and was never
-      // lowered before open.at.
+      // lowered before tx.
       if (!version_stmts_ || version_stmts_->count(v) || on_stmt_stack(v) ||
           std::find(seen_stmts_.begin(),
-                    seen_stmts_.begin() + open.at->seen_stmts,
-                    v) != seen_stmts_.begin() + open.at->seen_stmts) {
+                    seen_stmts_.begin() + tx.state().seen_stmts,
+                    v) != seen_stmts_.begin() + tx.state().seen_stmts) {
         throw std::move(*caught);
       }
-      restore_snapshot(*open.at);
+      tx.rewind();
       version_stmts_->insert(v);
       continue;
     }
-    restore_snapshot(*open.at);
+    tx.rollback();
     unroll_loops_->insert(self);
     unroll_ = restore.saved;
     rolled_outcomes_ = keep_outcomes.saved;
@@ -4042,10 +4155,11 @@ void Lowerer::for_stmt(const Stmt& s) {
     unroll_for_scoped(*this, s, first, last);
     return;
   }
+  tx.commit();
   if (known_trips) rolled_.push_back(self);
 }
 
-void Lowerer::sync_snapshot(LoopSnapshot& at, bool restore) {
+void Lowerer::sync_snapshot(SnapshotState& at, bool restore) {
   auto cp = [&](auto& mem, auto& snap) {
     if (restore)
       mem = snap;
@@ -4099,8 +4213,8 @@ void Lowerer::sync_snapshot(LoopSnapshot& at, bool restore) {
   sz(init_outputs_, at.init_outputs);
 }
 
-Lowerer::LoopSnapshot Lowerer::take_snapshot() {
-  LoopSnapshot at;
+Lowerer::SnapshotState Lowerer::take_snapshot() {
+  SnapshotState at;
   at.module = b_.mark();
   at.scopes = mark_scopes();
   at.value_set_log = value_set_log_.size();
@@ -4109,7 +4223,7 @@ Lowerer::LoopSnapshot Lowerer::take_snapshot() {
   return at;
 }
 
-void Lowerer::restore_snapshot(const LoopSnapshot& at) {
+void Lowerer::restore_snapshot(const SnapshotState& at) {
   b_.rollback(at.module);
   const uint32_t first_value = (uint32_t)at.module.types;
   for (size_t k = value_set_log_.size(); k-- > at.value_set_log;) {
@@ -4133,7 +4247,7 @@ void Lowerer::restore_snapshot(const LoopSnapshot& at) {
         ++it;
     }
   }
-  sync_snapshot(const_cast<LoopSnapshot&>(at), true);
+  sync_snapshot(const_cast<SnapshotState&>(at), true);
 }
 
 void Lowerer::unroll(const Stmt& s, long k, long hi) {
@@ -6284,11 +6398,14 @@ const Val* Lowerer::lookup_extern_int_array(const Expr& e, Binding* b) {
 Val Lowerer::expr(const Expr& e) {
   if (mir::is_complex_leaf(e.unsized.leaf))
     refuse("complex numbers are not supported yet");
-  if (!pre_eval_.empty()) {
-    if (const auto it = pre_eval_.find(&e); it != pre_eval_.end()) {
-      Val cached = std::move(it->second);
-      pre_eval_.erase(it);
-      return cached;
+  if (call_args_ != nullptr) {
+    const auto& args = call_args_->call->args;
+    for (size_t k = 0; k < args.size(); ++k) {
+      if (&args[k] == &e) {
+        if (call_args_->consumed(k)) break;
+        call_args_->mark_consumed(k);
+        return std::move(call_args_->slot(k));
+      }
     }
   }
   Val r;
@@ -6793,28 +6910,19 @@ Val Lowerer::eval_extent_int(const Expr& e) {
   const bool may_fallback =
       e.kind != Expr::Var && (opts.fold_reals || in_prepare_data_ ||
                               fallback_int_ != nullptr || e.data_only);
-  struct SnapshotGuard {
-    Lowerer& L;
-    optional<LoopSnapshot> at;
-    SnapshotGuard(Lowerer& lowerer, bool enable) : L(lowerer) {
-      if (enable) {
-        ++L.open_snapshots_;
-        at = L.take_snapshot();
-      }
-    }
-    ~SnapshotGuard() {
-      if (at && --L.open_snapshots_ == 0) L.value_set_log_.clear();
-    }
-  } snap(*this, may_fallback);
+  LoweringTransaction tx(*this, may_fallback);
   const Val v = expr(e);
-  if (v.known && v.is_int && v.scalar()) return v;
+  if (v.known && v.is_int && v.scalar()) {
+    tx.commit();
+    return v;
+  }
   if (may_fallback) {
     bool ev_used_rng = false;
     optional<pair<MessageError, string>> deferred_err;
     if (optional<long> out = eval_concrete_int(e, had_prior_effect,
                                                &ev_used_rng, &deferred_err)) {
       const size_t saved_int_cursor = int_memo_cursor_;
-      if (snap.at) restore_snapshot(*snap.at);
+      tx.rollback();
       int_memo_cursor_ = saved_int_cursor;
       if (ev_used_rng) used_rng_ = true;
       if (deferred_err)
@@ -6826,11 +6934,12 @@ Val Lowerer::eval_extent_int(const Expr& e) {
       Expr literal = e;
       long out = 0;
       if (literalize_locals(&literal) && fallback_int_(literal, &out)) {
-        if (snap.at) restore_snapshot(*snap.at);
+        tx.rollback();
         return known_scalar((double)out, true);
       }
     }
   }
+  tx.commit();
   return v;
 }
 
@@ -7688,34 +7797,26 @@ optional<Val> Lowerer::ranged_reduction(const Expr& e) {
     return nullopt;
   }
 
-  const uint8_t ad_mask = ad ? 0x1 : 0x0;
-  const uint8_t grouping =
-      (uint8_t)(ad ? SumGrouping::InOrder : SumGrouping::Compensated);
+  const ReductionPlan plan = resolve_reduction_plan(
+      kind, ad ? 0x1u : 0x0u, arg.unsized.depth == 1, mir::eigen_leaf(arg));
   const auto empty_err = [&](const char* msg) {
     defer_invalid(msg);
     return known_scalar(0.0, false);
   };
   if (kind != ReductionKind::Min && kind != ReductionKind::Max) {
     if (range.base.static_len() == 0) {
-      if (kind == ReductionKind::Sum) return known_scalar(0.0, false);
-      if (kind == ReductionKind::Prod) return known_scalar(1.0, false);
-      if (kind == ReductionKind::LogSumExp)
-        return known_scalar(minmax_empty_val(true), false);
-      return empty_err(empty_moment_msg(kind));
+      if (plan.empty_is_error) return empty_err(empty_moment_msg(kind));
+      return known_scalar(plan.empty_value, false);
     }
-    uint16_t op = 0;
-    if (!reduction_kernel_op(kind, &op))
-      refuse_cat(name, ": unsupported reduction kernel");
-    const uint8_t grp =
-        (kind == ReductionKind::Sum || kind == ReductionKind::Mean) ? grouping
-                                                                    : 0;
-    return ranged_kernel(op, {range}, Val{}, grp, ad_mask, name);
+    if (plan.kernel_op == 0) refuse_cat(name, ": unsupported reduction kernel");
+    return ranged_kernel(plan.kernel_op, {range}, Val{}, plan.variant,
+                         plan.ad_mask, name);
   }
   // min / max on a runtime range: Stan returns +/-inf for an empty range,
   // first wins on ties, and non-AD propagates NaN.
   const bool is_max = kind == ReductionKind::Max;
-  const double empty_val = minmax_empty_val(is_max);
-  if (range.base.static_len() == 0) return known_scalar(empty_val, false);
+  if (range.base.static_len() == 0)
+    return known_scalar(plan.empty_value, false);
   const ValueId bv = materialize(range.base);
   Val out;
   out.v = if_one(
@@ -7724,10 +7825,10 @@ optional<Val> Lowerer::ranged_reduction(const Expr& e) {
         const ValueId lo0 = i32_sub1(b_, range.lo);
         const ValueId hi0 = i32_sub1(b_, range.hi);
         return emit_minmax_body(b_, lo0, range.lo, hi0, is_max,
-                                /*prop_nan=*/!ad,
+                                plan.propagate_nan,
                                 [&](ValueId i) { return b_.extract(bv, {i}); });
       },
-      [&] { return b_.constant(empty_val); });
+      [&] { return b_.constant(plan.empty_value); });
   return out;
 }
 
@@ -9510,8 +9611,10 @@ optional<Val> Lowerer::stdlib_call(const Expr& e, const mir::FunDef& f,
     Val v = expr(e.args[k]);
     if (v.is_dyn()) {
       any_dyn = true;
+      if (v.is_int && f.arg_views[k].leaf != UnsizedLeaf::Int)
+        v = to_dyn(v, v.dyn_rank(), Elem::F64);
+      vars.push_back(!v.is_int && autodiff(e.args[k]));
       args.push_back(std::move(v));
-      vars.push_back(autodiff(e.args[k]));
       continue;
     }
     if (!v.scalar()) {
@@ -9538,10 +9641,13 @@ optional<Val> Lowerer::stdlib_call(const Expr& e, const mir::FunDef& f,
   }
   if (any_dyn) {
     if (optional<Val> dd = try_dyn_density(e, nullptr, args)) return *dd;
-    refuse_cat(e.name, ": dynamic container unsupported in stdlib call");
+    // Non-elementwise, non-@grad/@vjp stdlib functions (e.g. dirichlet_lpdf,
+    // multinomial_logit_lpmf) can inline directly over dynamic arguments.
+    if (elementwise || f.grad_fn() || f.vjp_fn())
+      refuse_cat(e.name, ": dynamic container unsupported in stdlib call");
   }
   const bool propto = propto_active(e);
-  if (args.size() == 2 && !vars[1] &&
+  if (!any_dyn && args.size() == 2 && !vars[1] &&
       (f.name == "categorical_logit_lpmf" ||
        f.name == "multinomial_logit_lpmf") &&
       !args[0].scalar() && !args[1].scalar() && args[0].is_int &&
@@ -10417,27 +10523,6 @@ void Lowerer::refine_int_bounds(const Expr& cond, bool negate) {
     apply(cond.args[1].name, kFlip[(int)*rel], cond.args[0]);
 }
 
-Val Lowerer::fallthrough_with_pre_eval(const Expr& e, vector<Val> args) {
-  struct Guard {
-    Lowerer& L;
-    const Expr* prev_skip;
-    vector<const Expr*> keys;
-    ~Guard() {
-      L.skip_bounded_expr_ = prev_skip;
-      for (const Expr* k : keys) L.pre_eval_.erase(k);
-    }
-  } guard{*this, skip_bounded_expr_, {}};
-  skip_bounded_expr_ = &e;
-  const size_t n = std::min(e.args.size(), args.size());
-  guard.keys.reserve(n);
-  for (size_t k = 0; k < n; ++k) {
-    const Expr* key = &e.args[k];
-    pre_eval_[key] = std::move(args[k]);
-    guard.keys.push_back(key);
-  }
-  return call(e);
-}
-
 optional<Lowerer::RangeArgument> Lowerer::runtime_range(const Expr& arg) {
   // Matched on the syntax alone, so a call that is not ranged evaluates
   // nothing here.
@@ -10709,12 +10794,13 @@ optional<Val> Lowerer::dot_product_of_runtime_ranges(const Expr& e) {
   // An empty vector's range that passed its checks is empty, and so is the
   // other one once the sizes match: the dot of nothing.
   if (empty) return known_scalar(0.0, false);
-  // As the paired reduction: a double dot is Eigen's dot() (kDotEigen).
   const bool active[2] = {autodiff(e.args[0]), autodiff(e.args[1])};
-  const uint8_t variant = active[0] || active[1] ? 0 : kDotEigen;
-  return ranged_kernel(OP_DOT, {*rs[0], *rs[1]}, Val{}, variant,
-                       (uint8_t)((active[0] ? 1u : 0u) | (active[1] ? 2u : 0u)),
-                       e.name);
+  const uint8_t ad_mask =
+      (uint8_t)((active[0] ? 1u : 0u) | (active[1] ? 2u : 0u));
+  const ReductionPlan plan =
+      resolve_reduction_plan(ReductionKind::Dot, ad_mask);
+  return ranged_kernel(plan.kernel_op, {*rs[0], *rs[1]}, Val{}, plan.variant,
+                       plan.ad_mask, e.name);
 }
 
 Val Lowerer::paired_reduction(const Expr& e, const BuiltinSpec& paired,
@@ -10733,18 +10819,14 @@ Val Lowerer::paired_reduction(const Expr& e, const BuiltinSpec& paired,
     const Val d = elementwise_binary(BinaryOp::Sub, a, b, 0, false);
     return kernel(OP_DOT, {d, d}, Val{}, 0, 0x3, {}, e.name);
   }
-  // The Matrix<var> dot_self overload sums squares in source order and
-  // contributes (2 * seed) * x once, unlike a two-input dot product, so it
-  // takes variant 1.
-  // A double dot_product is Eigen's dot() (kDotEigen); Eigen 5 folds it
-  // with four fused multiply-add packet accumulators.
   const bool active = any_autodiff(e);
-  const uint8_t variant =
-      paired.arity == 1 && active && mir::eigen_leaf(e.args[0]) ? 1
-      : paired.arity == 2 && !active                            ? kDotEigen
-                                                                : 0;
-  return kernel(OP_DOT, {a, b}, Val{}, variant, variant == 1 ? 0x1 : 0x3, {},
-                e.name);
+  const ReductionKind rkind =
+      paired.arity == 1 ? ReductionKind::DotSelf : ReductionKind::Dot;
+  const ReductionPlan plan = resolve_reduction_plan(
+      rkind, active ? (paired.arity == 1 ? 0x1u : 0x3u) : 0u, false,
+      mir::eigen_leaf(e.args[0]));
+  return kernel(plan.kernel_op, {a, b}, Val{}, plan.variant,
+                plan.variant == 1 ? 0x1 : 0x3, {}, e.name);
 }
 
 bool Lowerer::literalize_locals(Expr* e) {
@@ -10795,8 +10877,8 @@ bool Lowerer::literalize_locals(Expr* e) {
   return true;
 }
 
-optional<Val> Lowerer::matrix_function(const Expr& e) {
-  if (optional<Val> dm = try_dyn_matrix_fn(e)) return *dm;
+optional<Val> Lowerer::matrix_function(const Expr& e, CallArgScope& arg_scope) {
+  if (optional<Val> dm = try_dyn_matrix_fn(e, arg_scope)) return *dm;
   const auto vec_val = [](int64_t len) {
     return make_vec_val(ViewKind::Vector, len);
   };
@@ -11157,15 +11239,16 @@ Val Lowerer::call(const Expr& e) {
     refuse_cat("internal function ", e.name);
   }
   if (e.fn_suffix == mir::FnSuffix::Rng) return rng(e);
-  if (skip_bounded_expr_ != &e) {
-    if (optional<Val> dr = try_dyn_reduction(e)) return *dr;
-    if (optional<Val> dl = try_dyn_linalg(e)) return *dl;
-    if (optional<Val> de = try_dyn_elementwise(e)) return *de;
+  CallArgScope arg_scope(*this, e);
+  if (optional<Val> dr = try_dyn_reduction(e, arg_scope)) return *dr;
+  if (optional<Val> dl = try_dyn_linalg(e, arg_scope)) return *dl;
+  if (optional<Val> de = try_dyn_elementwise(e, arg_scope)) return *de;
+  if (!arg_scope.frame.evaluated) {
     if (optional<Val> red = ranged_reduction(e)) return *red;
     if (optional<Val> dot = dot_product_of_runtime_ranges(e)) return *dot;
     // Catch reductions over mixed expressions containing runtime 1D slices
     // (e.g. sum(mu[2:] + z[idx+1:idx+n])) that ranged loops declined.
-    if (optional<Val> dr = try_dyn_reduction(e, true)) return *dr;
+    if (optional<Val> dr = try_dyn_reduction(e, arg_scope, true)) return *dr;
   }
   CallableTransformSpec transform_spec;
   if (callable_transform(e.name, &transform_spec))
@@ -11176,7 +11259,7 @@ Val Lowerer::call(const Expr& e) {
       return eval_shape_query(*q, e.args[0]);
   if (e.name == "eval" && e.args.size() == 1) return expr(e.args[0]);
 
-  if (optional<Val> m = matrix_function(e)) return *m;
+  if (optional<Val> m = matrix_function(e, arg_scope)) return *m;
   const FunctionSpec* registered = function_spec(e);
   const BuiltinSpec* builtin =
       registered != nullptr ? registered->builtin() : nullptr;
@@ -11227,23 +11310,16 @@ Val Lowerer::call(const Expr& e) {
         (void)builtin_layout(*reduction, {shape_of(a, false)}, e.name,
                              any_autodiff(e));
       });
-      const bool var_array = reduction->opcode == OP_VARIANCE &&
-                             e.args[0].unsized.depth == 1 &&
-                             autodiff(e.args[0]);
-      // The mean of values without autodiff is compensated, so that
-      // cancelling terms keep their remainder.
-      const uint8_t variant =
-          var_array ? kVarianceOfVarArray
-          : reduction->opcode == OP_MEAN && !autodiff(e.args[0])
-              ? (uint8_t)SumGrouping::Compensated
-              : (uint8_t)SumGrouping::InOrder;
+      const ReductionPlan plan = resolve_reduction_plan(
+          classify_reduction(e.name), autodiff(e.args[0]) ? 0x1u : 0x0u,
+          e.args[0].unsized.depth == 1, mir::eigen_leaf(e.args[0]));
       if (opts.fold_reals && reduction->opcode == OP_MEAN && a.known &&
           a.static_len() > 0 && (int64_t)a.kv.size() == a.static_len())
-        return known_scalar(reduce_row_value(ReduceOp::Sum, variant, 0,
+        return known_scalar(reduce_row_value(ReduceOp::Sum, plan.variant, 0,
                                              a.kv.data(), a.static_len()) /
                                 static_cast<double>(a.static_len()),
                             false);
-      return kernel(reduction->opcode, {a}, Val{}, variant,
+      return kernel(reduction->opcode, {a}, Val{}, plan.variant,
                     reduction->activity_mask, {}, e.name);
     }
   }

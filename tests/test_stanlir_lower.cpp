@@ -7802,6 +7802,196 @@ void test_audit_regressions_source() {
     }
   }
 }
+
+void test_stage2b_lowering_contracts_source() {
+  // 1. Evaluate-once call dispatch: effectful _lp UDF passed to diag_matrix,
+  //    quad_form_diag, sum, and dot_product (both static and dynamic) must
+  //    evaluate strictly once without recursive redispatch (Bug B4).
+  {
+    const std::string code = R"(
+      functions {
+        vector bump_lp(vector v, real s) {
+          target += 10.0 * s;
+          return s * v;
+        }
+      }
+      data { int N; int k_in; vector[N] v; matrix[N, N] M; }
+      parameters { real s; }
+      model {
+        int k = k_in;
+        if (s > 1e9) k = 1;
+        // Static arguments: diag_matrix + quad_form_diag + sum + dot_product.
+        matrix[N, N] D_st = diag_matrix(bump_lp(v, s));
+        matrix[N, N] Q_st = quad_form_diag(M, bump_lp(v, s));
+        real s_st = sum(bump_lp(v, s));
+        real dp_st = dot_product(bump_lp(v, s), v);
+        // Dynamic arguments: diag_matrix + quad_form_diag + sum + dot_product.
+        matrix[k, k] D_dy = diag_matrix(bump_lp(v[1:k], s));
+        matrix[k, k] Q_dy = quad_form_diag(M[1:k, 1:k], bump_lp(v[1:k], s));
+        real s_dy = sum(bump_lp(v[1:k], s));
+        real dp_dy = dot_product(bump_lp(v[1:k], s), v[1:k]);
+        target += trace(D_st) + trace(Q_st) + s_st + dp_st
+                  + trace(D_dy) + trace(Q_dy) + s_dy + dp_dy;
+      }
+    )";
+    // N=3, k=2, v=[1,2,3], M=I_3, s=2.0:
+    // 8 calls to bump_lp -> 8 * 10 * s = 80*s
+    // static: trace(D_st)=6s, trace(Q_st)=(1+4+9)s^2=14s^2, s_st=6s, dp_st=14s
+    // dynamic (k=2): trace(D_dy)=3s, trace(Q_dy)=(1+4)s^2=5s^2, s_dy=3s,
+    // dp_dy=5s total lp(s) = 19*s^2 + 117*s; at s=2: lp = 76 + 234 = 310, d/ds
+    // = 76 + 117 = 193.
+    const std::string data =
+        R"({"N":3,"k_in":2,"v":[1.0,2.0,3.0],"M":[[1,0,0],[0,1,0],[0,0,1]]})";
+    for (int native = 0; native <= 1; ++native) {
+      if (native && !jit_available()) break;
+      const SourceRun r =
+          run_source("stage2b_call_arg_once", code, data, {2.0}, native != 0);
+      expect_true("stage2b_call_arg_once runs: " + r.error, r.error.empty());
+      close("stage2b_call_arg_once lp", r.lp, 310.0, 1e-10);
+      if (r.grad.size() == 1)
+        close("stage2b_call_arg_once grad", r.grad[0], 193.0, 1e-10);
+    }
+  }
+
+  // 2. LoweringTransaction RAII: nested speculative extent fallback inside a
+  //    loop and branch preserves enclosing scope bindings cleanly (Bug B5).
+  {
+    const std::string code = R"(
+      data { int N; int k_in; }
+      parameters { real x; }
+      model {
+        real acc = 0;
+        for (i in 1:N) {
+          int m = i;
+          if (x > 1e9) m = k_in;
+          vector[m] buf = rep_vector(x + i, m);
+          acc += sum(buf);
+        }
+        target += acc;
+      }
+    )";
+    // N=3, x=1.5: i=1 -> 1*(2.5)=2.5, i=2 -> 2*(3.5)=7.0, i=3 -> 3*(4.5)=13.5
+    // total = 23.0, d/dx = 1 + 2 + 3 = 6.0.
+    const std::string data = R"({"N":3,"k_in":1})";
+    for (int native = 0; native <= 1; ++native) {
+      if (native && !jit_available()) break;
+      const SourceRun r =
+          run_source("stage2b_lowering_tx", code, data, {1.5}, native != 0);
+      expect_true("stage2b_lowering_tx runs: " + r.error, r.error.empty());
+      close("stage2b_lowering_tx lp", r.lp, 23.0, 1e-10);
+      if (r.grad.size() == 1)
+        close("stage2b_lowering_tx grad", r.grad[0], 6.0, 1e-10);
+    }
+  }
+
+  // 3. ReductionPlan dynamic parity:
+  //    - cancellation-sensitive dynamic non-AD mean uses compensated OP_MEAN
+  //    - dynamic dot_product, dot_self, and 1D var-array variance match static.
+  {
+    const std::string code = R"(
+      data { int N; int k_in; vector[N] big; vector[N] w; }
+      parameters { real s; array[N] real xa; vector[N] xv; }
+      model {
+        int k = k_in;
+        if (s > 1e9) k = 2;
+        real m_dyn = mean(big[1:k]);
+        real dp_dyn = dot_product(xv[1:k], w[1:k]);
+        real ds_dyn = dot_self(xv[1:k]);
+        real var_dyn = variance(xa[1:k]);
+        target += s * m_dyn + dp_dyn + ds_dyn + var_dyn;
+      }
+    )";
+    // big=[1e16, 1.0, -1e16, 1.0] -> exact compensated mean = 0.5 (naive =
+    // 0.25). w=[1, 2, 3, 4], s=3.0, xa=[1, 2, 4, 5], xv=[1, -1, 2, 0] m_dyn =
+    // 0.5 -> s * m_dyn = 1.5, d/ds = 0.5 dp_dyn = 1 - 2 + 6 + 0 = 5.0 ds_dyn =
+    // 1 + 1 + 4 + 0 = 6.0 xa mean = 3.0, diffs = [-2,-1,1,2], ss = 10, var =
+    // 10/3 d(var)/d(xa) = 2*(xa - mean)/3 = [-4/3, -2/3, 2/3, 4/3]
+    const std::string data =
+        R"({"N":4,"k_in":4,"big":[1e16,1.0,-1e16,1.0],"w":[1.0,2.0,3.0,4.0]})";
+    const std::vector<double> theta = {3.0, 1.0,  2.0, 4.0, 5.0,
+                                       1.0, -1.0, 2.0, 0.0};
+    const double want_lp = 1.5 + 5.0 + 6.0 + 10.0 / 3.0;
+    for (int native = 0; native <= 1; ++native) {
+      if (native && !jit_available()) break;
+      const SourceRun r =
+          run_source("stage2b_reduction_plan", code, data, theta, native != 0);
+      expect_true("stage2b_reduction_plan runs: " + r.error, r.error.empty());
+      close("stage2b_reduction_plan lp", r.lp, want_lp, 1e-10);
+      if (r.grad.size() == 9) {
+        close("stage2b_reduction_plan d/ds (compensated mean)", r.grad[0], 0.5,
+              1e-12);
+        close("stage2b_reduction_plan d/dxa[1]", r.grad[1], -4.0 / 3.0, 1e-10);
+        close("stage2b_reduction_plan d/dxa[4]", r.grad[4], 4.0 / 3.0, 1e-10);
+        close("stage2b_reduction_plan d/dxv[1]", r.grad[5], 1.0 + 2.0, 1e-10);
+        close("stage2b_reduction_plan d/dxv[3]", r.grad[7], 3.0 + 4.0, 1e-10);
+      }
+    }
+  }
+
+  // 4. Dynamic dirichlet and multinomial_logit lowered via stdlib
+  // .stanfunctions:
+  //    covers normal, empty (k=0), propto pruning, row_vector overload, and
+  //    domain rejection on both interp & native.
+  {
+    const std::string code = R"(
+      data { int N; int k_in; array[N] int ns; vector[N] alpha; }
+      parameters { simplex[N] th; vector[N] beta; }
+      model {
+        int k = k_in;
+        if (beta[1] > 1e9) k = 0;
+        vector[k] ts = th[1:k] / sum(th[1:k]);
+        target += multinomial_logit_lpmf(ns[1:k] | beta[1:k]);
+        target += multinomial_logit_lupmf(ns[1:k] | beta[1:k]);
+        target += dirichlet_lupdf(ts | alpha[1:k]);
+        target += dirichlet_lpdf(ts' | alpha[1:k]');
+      }
+    )";
+    const std::string data =
+        R"({"N":3,"k_in":3,"ns":[2,0,1],"alpha":[1.5,2.5,3.5]})";
+    // Constrained th = [0.2, 0.3, 0.5] -> use unconstrained simplex coords via
+    // checking interp vs native parity and empty k=0 handling.
+    const SourceRun ri = run_source("stage2b_dyn_stdlib_dist", code, data,
+                                    {0.1, -0.2, 0.3, -0.4, 0.5}, false);
+    expect_true("stage2b_dyn_stdlib_dist interp: " + ri.error,
+                ri.error.empty());
+    if (jit_available()) {
+      const SourceRun rn = run_source("stage2b_dyn_stdlib_dist", code, data,
+                                      {0.1, -0.2, 0.3, -0.4, 0.5}, true);
+      expect_true("stage2b_dyn_stdlib_dist native: " + rn.error,
+                  rn.error.empty());
+      close("stage2b_dyn_stdlib_dist lp parity", rn.lp, ri.lp, 1e-12);
+      expect_eq("stage2b_dyn_stdlib_dist grad len", rn.grad.size(),
+                ri.grad.size());
+      for (size_t i = 0; i < std::min(rn.grad.size(), ri.grad.size()); ++i)
+        close("stage2b_dyn_stdlib_dist grad parity", rn.grad[i], ri.grad[i],
+              1e-11);
+    }
+    // Empty k=0 dynamic multinomial_logit_lpmf returns 0.
+    const std::string empty_mn = R"(
+      data { int N; int k_in; array[N] int ns; }
+      parameters { vector[N] beta; }
+      model {
+        int k = k_in;
+        if (beta[1] > 1e9) k = 1;
+        target += multinomial_logit_lpmf(ns[1:k] | beta[1:k])
+                  - 0.5 * dot_self(beta);
+      }
+    )";
+    for (int native = 0; native <= 1; ++native) {
+      if (native && !jit_available()) break;
+      const SourceRun re = run_source("stage2b_dyn_mn_empty", empty_mn,
+                                      R"({"N":2,"k_in":0,"ns":[1,2]})",
+                                      {1.0, -2.0}, native != 0);
+      expect_true("stage2b_dyn_mn_empty runs: " + re.error, re.error.empty());
+      close("stage2b_dyn_mn_empty lp", re.lp, -2.5, 1e-12);
+    }
+    // Negative count rejects in dynamic multinomial_logit_lpmf.
+    const SourceRun rbad =
+        run_source("stage2b_dyn_mn_neg", empty_mn,
+                   R"({"N":2,"k_in":2,"ns":[-1,2]})", {1.0, -2.0}, false);
+    expect_true("stage2b_dyn_mn_neg rejects", !rbad.error.empty());
+  }
+}
 #endif
 
 void test_laplace_ll_contracts() {
@@ -7912,6 +8102,8 @@ int main() {
       {"dyn_bspline_and_filter_regressions_source",
        test_dyn_bspline_and_filter_regressions_source},
       {"audit_regressions_source", test_audit_regressions_source},
+      {"stage2b_lowering_contracts_source",
+       test_stage2b_lowering_contracts_source},
 #endif
       {"log_sum_exp_nan", test_log_sum_exp_nan},
       {"slice_assign_in_place", test_slice_assign_in_place},

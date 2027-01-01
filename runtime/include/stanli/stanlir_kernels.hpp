@@ -126,6 +126,11 @@ struct DynKernelSpec {
 };
 
 const DynKernelSpec* dyn_kernel_spec(uint16_t opcode) noexcept;
+// Bind a fail-closed dynamic CallKernel site from the DynKernelSpec table.
+// Derives placeholder input lengths and idata from the spec and returns false
+// if `opcode` is not whitelisted or disallowed.
+bool bind_dyn_kernel_site(uint16_t opcode, uint8_t variant, int n_in,
+                          uint8_t adjoint_mask, KernelSite* site);
 bool is_dyn_solver_opcode(uint16_t opcode) noexcept;
 
 // Optional dynamic-op execution telemetry (compiled out unless
