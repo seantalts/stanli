@@ -190,8 +190,29 @@ optional<Val> Lowerer::parallel_reduce_sum(const Expr& e, const mir::FunDef& f,
   if (chunks > policy.max_chunks)
     return decline("partition exceeds reduce_sum_max_chunks");
 
+  // When the slice is a live operand (not compile-time data) and the partial
+  // sum body never mentions the `start` or `end` parameter names, every chunk
+  // of equal length produces an identical StanLirProgram and can share one
+  // lowered + JIT-compiled program instead of lowering once per chunk.
+  const bool share_by_len = [&] {
+    if (slice.known || f.arg_names.size() < 3) return false;
+    const string& start_name = f.arg_names[1];
+    const string& end_name = f.arg_names[2];
+    auto uses_bound = [&](const mir::Expr& ex) {
+      return ex.kind == Expr::Var &&
+             (ex.name == start_name || ex.name == end_name);
+    };
+    std::set<string> seen;
+    auto no_stmt_hit = [](const mir::Stmt&) { return false; };
+    for (const mir::Stmt& st : f.body)
+      if (mir::any_mir_stmt(st, nullptr, &seen, false, no_stmt_hit, uses_bound))
+        return false;
+    return true;
+  }();
+  std::map<int64_t, std::shared_ptr<const StanLirProgram>> program_by_len;
+
   struct Chunk {
-    LowerResult r;
+    std::shared_ptr<const StanLirProgram> program;
     vector<ReduceSumSpec::Window> windows;
   };
   string why;
@@ -199,11 +220,12 @@ optional<Val> Lowerer::parallel_reduce_sum(const Expr& e, const mir::FunDef& f,
     const ParForPartition partition{n, total};
     const int64_t first = fixed ? c * grain : partition.begin(c);
     const int64_t last = fixed ? std::min(n, first + grain) : partition.end(c);
+    const int64_t chunk_len = last - first;
     vector<Val> chunk_args = view;
     vector<bool> live(args.size(), false);
     Val& part = chunk_args[0];
-    part.mut_raw_dims()[0] = last - first;
-    part.set_raw_len((last - first) * elem);
+    part.mut_raw_dims()[0] = chunk_len;
+    part.set_raw_len(chunk_len * elem);
     if (slice.known)
       part.kv.assign(slice.kv.begin() + first * elem,
                      slice.kv.begin() + last * elem);
@@ -221,20 +243,29 @@ optional<Val> Lowerer::parallel_reduce_sum(const Expr& e, const mir::FunDef& f,
           {operand_of[k], k == 0 ? first * elem : 0, len, at, (bool)vars[k]});
       at += len;
     }
-    out.r =
+    if (share_by_len) {
+      auto it = program_by_len.find(chunk_len);
+      if (it != program_by_len.end()) {
+        out.program = it->second;
+        return out;
+      }
+    }
+    LowerResult lr =
         lower_reduce_chunk(funs_, f, chunk_args, live, vars, propto,
                            pullback_depth_ > 0, *passes_, opts.higher_order);
-    if (!out.r.ok) {
-      why = out.r.why;
+    if (!lr.ok) {
+      why = lr.why;
       return nullopt;
     }
+    out.program = std::move(lr.program);
+    if (share_by_len) program_by_len[chunk_len] = out.program;
     return out;
   };
   optional<Chunk> first_chunk = lower_chunk(0, chunks);
   if (!first_chunk) return decline("child lowering: " + why);
   if (policy.min_chunk_ns > 0) {
     const double min_ns = double(policy.min_chunk_ns);
-    const double chunk_ns = program_work_ns(*first_chunk->r.program);
+    const double chunk_ns = program_work_ns(*first_chunk->program);
     const int64_t affordable =
         fixed ? (chunk_ns >= min_ns ? chunks : 0)
               : std::min<int64_t>(chunks, int64_t(chunk_ns * chunks / min_ns));
@@ -256,7 +287,7 @@ optional<Val> Lowerer::parallel_reduce_sum(const Expr& e, const mir::FunDef& f,
   vector<bool> active(operands.size(), false);
   const auto add_child = [&](Chunk& chunk) {
     ReduceSumSpec::Child child;
-    child.program = chunk.r.program;
+    child.program = std::move(chunk.program);
     for (const auto& w : chunk.windows) {
       if (w.active) active[(size_t)w.input] = true;
       child.windows.push_back(w);
@@ -270,35 +301,97 @@ optional<Val> Lowerer::parallel_reduce_sum(const Expr& e, const mir::FunDef& f,
     add_child(*chunk);
   }
 
-  // At most six operands: the first ones pack into one vector.
+  // KernelShape allows at most 6 inputs. Pack the smallest operands within each
+  // activity class so active/inactive operands are never mixed (avoiding
+  // spurious adjoint allocation/merges) and large operands stay zero-copy.
   if (inputs.size() > 6) {
-    const size_t packed = inputs.size() - 5;
-    vector<int64_t> offset(packed, 0);
-    vector<ValueId> parts;
-    int64_t len = 0;
-    bool any = false;
-    for (size_t k = 0; k < packed; ++k) {
-      offset[k] = len;
-      len += inputs[k].scalar() ? 1 : inputs[k].static_len();
-      parts.push_back(inputs[k].v);
-      any = any || active[k];
-    }
-    Val joined = make_vec_val(ViewKind::Vector, len);
-    joined.v = b_.concat(parts);
-    for (auto& child : spec->children)
-      for (auto& w : child.windows) {
-        if ((size_t)w.input < packed) {
-          w.offset += offset[(size_t)w.input];
-          w.input = 0;
-        } else {
-          w.input -= (int)packed - 1;
+    const auto elem_len = [&](size_t k) -> int64_t {
+      return inputs[k].scalar() ? 1 : inputs[k].static_len();
+    };
+    vector<size_t> act_idx, inact_idx;
+    for (size_t k = 0; k < inputs.size(); ++k)
+      (active[k] ? act_idx : inact_idx).push_back(k);
+    const auto by_len = [&](size_t a, size_t b) {
+      const int64_t la = elem_len(a), lb = elem_len(b);
+      return la != lb ? la < lb : a < b;
+    };
+    std::sort(act_idx.begin(), act_idx.end(), by_len);
+    std::sort(inact_idx.begin(), inact_idx.end(), by_len);
+
+    const auto pack_cost = [&](const vector<size_t>& grp, size_t slots) {
+      if (grp.size() <= slots) return int64_t{0};
+      const size_t n_pack = grp.size() - slots + 1;
+      int64_t cost = 0;
+      for (size_t i = 0; i < n_pack; ++i) cost += elem_len(grp[i]);
+      return cost;
+    };
+    size_t best_a = 0, best_b = 0;
+    if (act_idx.empty()) {
+      best_b = 6;
+    } else if (inact_idx.empty()) {
+      best_a = 6;
+    } else {
+      int64_t best_cost = std::numeric_limits<int64_t>::max();
+      for (size_t sa = 1; sa <= 5; ++sa) {
+        const size_t sb = 6 - sa;
+        if (sa > act_idx.size() && sb > inact_idx.size()) continue;
+        const size_t eff_a = std::min(sa, act_idx.size());
+        const size_t eff_b = std::min(sb, inact_idx.size());
+        const int64_t c =
+            pack_cost(act_idx, eff_a) + pack_cost(inact_idx, eff_b);
+        if (c < best_cost) {
+          best_cost = c;
+          best_a = eff_a;
+          best_b = eff_b;
         }
       }
-    inputs.erase(inputs.begin(), inputs.begin() + (ptrdiff_t)packed);
-    inputs.insert(inputs.begin(), joined);
-    vector<bool> kept{any};
-    kept.insert(kept.end(), active.begin() + (ptrdiff_t)packed, active.end());
-    active = std::move(kept);
+    }
+
+    vector<Val> new_inputs;
+    vector<bool> new_active;
+    vector<int> new_slot(inputs.size(), -1);
+    vector<int64_t> extra_off(inputs.size(), 0);
+    const auto emit_group = [&](const vector<size_t>& grp, size_t slots,
+                                bool is_act) {
+      if (grp.empty()) return;
+      size_t start_direct = 0;
+      if (grp.size() > slots) {
+        const size_t n_pack = grp.size() - slots + 1;
+        vector<ValueId> parts;
+        parts.reserve(n_pack);
+        int64_t total = 0;
+        const int slot = static_cast<int>(new_inputs.size());
+        for (size_t i = 0; i < n_pack; ++i) {
+          const size_t k = grp[i];
+          new_slot[k] = slot;
+          extra_off[k] = total;
+          total += elem_len(k);
+          parts.push_back(inputs[k].v);
+        }
+        Val joined = make_vec_val(ViewKind::Vector, total);
+        joined.v = b_.concat(parts);
+        new_inputs.push_back(joined);
+        new_active.push_back(is_act);
+        start_direct = n_pack;
+      }
+      for (size_t i = start_direct; i < grp.size(); ++i) {
+        const size_t k = grp[i];
+        new_slot[k] = static_cast<int>(new_inputs.size());
+        extra_off[k] = 0;
+        new_inputs.push_back(inputs[k]);
+        new_active.push_back(is_act);
+      }
+    };
+    emit_group(act_idx, best_a, true);
+    emit_group(inact_idx, best_b, false);
+    for (auto& child : spec->children)
+      for (auto& w : child.windows) {
+        const size_t old = static_cast<size_t>(w.input);
+        w.offset += extra_off[old];
+        w.input = new_slot[old];
+      }
+    inputs = std::move(new_inputs);
+    active = std::move(new_active);
   }
   uint8_t mask = ad_mask_of(active);
   reduce_sum_chunks_.push_back(chunks);
@@ -351,40 +444,85 @@ Val Lowerer::map_rect(const Expr& e) {
                    {"map_rect: job parameters and int data sizes mismatch"});
     const bool shared_var = autodiff(e.args[1]);
     const bool jobs_var = autodiff(e.args[2]);
-    const ValueId acc0 =
+    const ValueId buf0 =
         b_.dyn_alloc({c0()}, Elem::F64, DynInitKind::Zero, ValueId{}, false);
-    const ValueId res = dyn_1d_loop(b_, acc0, n, [&](ValueId j, ValueId acc) {
-      const ValueId j1 = i32_add(b_, j, c1());
-      Expr j_idx;
-      j_idx.kind = Expr::IndexSingle;
-      j_idx.args.push_back(make_temp_var_expr("__mr_j", true, false, false));
-      TempBindingGuard guard(*this);
-      guard.bind("__mr_j", Binding{make_val(j1, true), false}, false);
-      const optional<Val> j_arg = try_dyn_indexed(jd, {j_idx});
-      const optional<Val> r_arg = try_dyn_indexed(rd, {j_idx});
-      const optional<Val> i_arg = try_dyn_indexed(id, {j_idx});
-      if (!j_arg || !r_arg || !i_arg)
-        refuse("map_rect: failed to slice dynamic shard");
-      check_inline_depth();
-      const optional<Val> out =
-          callee_body(f, {shared, *j_arg, *r_arg, *i_arg},
-                      {shared_var, jobs_var, false, false}, frame().propto);
-      if (!out || out->kind != ViewKind::Vector)
-        refuse("map_rect: callback result is not a vector");
-      const Val sv = to_dyn(to_real(*out), 1, Elem::F64);
-      const ValueId cur_n = b_.dyn_dim(acc, 0);
-      const ValueId add_n = b_.dyn_dim(sv.v, 0);
-      const ValueId new_n = i32_add(b_, cur_n, add_n);
-      ValueId next =
-          b_.dyn_alloc({new_n}, Elem::F64, DynInitKind::Zero, ValueId{}, false);
-      next = dyn_1d_loop(b_, next, cur_n, [&](ValueId k, ValueId a) {
-        return b_.dyn_store(a, {k}, b_.dyn_load(acc, {k}));
-      });
-      next = dyn_1d_loop(b_, next, add_n, [&](ValueId k, ValueId a) {
-        return b_.dyn_store(a, {i32_add(b_, cur_n, k)}, b_.dyn_load(sv.v, {k}));
-      });
-      return next;
-    });
+    const ValueId used0 = c0();
+    const auto [final_buf, final_used] = if_two(
+        b_, b_.cmp(CmpOp::Gt, n, c0()),
+        [&]() -> std::pair<ValueId, ValueId> {
+          const vector<ValueId> lo = b_.for_loop(
+              c0(), i32_sub1(b_, n), {buf0, used0},
+              [&](ValueId j, const vector<ValueId>& accs) {
+                const ValueId buf = accs[0];
+                const ValueId used = accs[1];
+                const ValueId j1 = i32_add(b_, j, c1());
+                Expr j_idx;
+                j_idx.kind = Expr::IndexSingle;
+                j_idx.args.push_back(
+                    make_temp_var_expr("__mr_j", true, false, false));
+                TempBindingGuard guard(*this);
+                guard.bind("__mr_j", Binding{make_val(j1, true), false}, false);
+                const optional<Val> j_arg = try_dyn_indexed(jd, {j_idx});
+                const optional<Val> r_arg = try_dyn_indexed(rd, {j_idx});
+                const optional<Val> i_arg = try_dyn_indexed(id, {j_idx});
+                if (!j_arg || !r_arg || !i_arg)
+                  refuse("map_rect: failed to slice dynamic shard");
+                check_inline_depth();
+                const optional<Val> out = callee_body(
+                    f, {shared, *j_arg, *r_arg, *i_arg},
+                    {shared_var, jobs_var, false, false}, frame().propto);
+                if (!out || out->kind != ViewKind::Vector)
+                  refuse("map_rect: callback result is not a vector");
+                const Val sv = to_dyn(to_real(*out), 1, Elem::F64);
+                const ValueId add_n = b_.dyn_dim(sv.v, 0);
+                const ValueId f_new =
+                    b_.binary(BinaryOp::Add, b_.cast(CastOp::ToF64, used),
+                              b_.cast(CastOp::ToF64, add_n));
+                reject_if_args(
+                    b_,
+                    b_.cmp(CmpOp::Gt, f_new,
+                           b_.constant(static_cast<double>(
+                               std::numeric_limits<int32_t>::max()))),
+                    MessageError::Domain,
+                    {"map_rect: output size exceeds int32 range"});
+                const ValueId new_used = i32_add(b_, used, add_n);
+                const ValueId cap = b_.dyn_dim(buf, 0);
+                const ValueId grown = if_one(
+                    b_, b_.cmp(CmpOp::Gt, new_used, cap),
+                    [&] {
+                      const ValueId f_dbl =
+                          b_.binary(BinaryOp::Mul, b_.cast(CastOp::ToF64, cap),
+                                    b_.constant(2.0));
+                      const ValueId f_min =
+                          b_.binary(BinaryOp::Fmax, f_dbl, b_.constant(16.0));
+                      const ValueId f_need =
+                          b_.binary(BinaryOp::Fmax, f_min, f_new);
+                      const ValueId f_clamped =
+                          b_.binary(BinaryOp::Fmin, f_need,
+                                    b_.constant(static_cast<double>(
+                                        std::numeric_limits<int32_t>::max())));
+                      const ValueId new_cap = b_.cast(CastOp::ToI32, f_clamped);
+                      ValueId next =
+                          b_.dyn_alloc({new_cap}, Elem::F64, DynInitKind::Zero,
+                                       ValueId{}, false);
+                      next = dyn_1d_loop(
+                          b_, next, used, [&](ValueId k, ValueId a) {
+                            return b_.dyn_store(a, {k}, b_.dyn_load(buf, {k}));
+                          });
+                      return next;
+                    },
+                    [&] { return buf; });
+                const ValueId written =
+                    dyn_1d_loop(b_, grown, add_n, [&](ValueId k, ValueId a) {
+                      return b_.dyn_store(a, {i32_add(b_, used, k)},
+                                          b_.dyn_load(sv.v, {k}));
+                    });
+                return vector<ValueId>{written, new_used};
+              });
+          return {lo[0], lo[1]};
+        },
+        [&]() -> std::pair<ValueId, ValueId> { return {buf0, used0}; });
+    const ValueId res = b_.dyn_view(final_buf, c0(), final_used, Elem::F64);
     return make_dyn_val(res, ViewKind::Vector, ViewKind::Flat, 1, false, 0);
   }
   const vector<int64_t> job_dims = array_dims(jobs);
@@ -407,21 +545,6 @@ Val Lowerer::map_rect(const Expr& e) {
   const int64_t job_width = job_dims[1];
   const int64_t real_width = real_dims[1];
 
-  const auto append_dyn_vec = [&](ValueId acc, const Val& chunk) {
-    const Val sv = to_dyn(to_real(chunk), 1, Elem::F64);
-    const ValueId cur_n = b_.dyn_dim(acc, 0);
-    const ValueId add_n = b_.dyn_dim(sv.v, 0);
-    const ValueId new_n = i32_add(b_, cur_n, add_n);
-    ValueId next =
-        b_.dyn_alloc({new_n}, Elem::F64, DynInitKind::Zero, ValueId{}, false);
-    next = dyn_1d_loop(b_, next, cur_n, [&](ValueId k, ValueId a) {
-      return b_.dyn_store(a, {k}, b_.dyn_load(acc, {k}));
-    });
-    next = dyn_1d_loop(b_, next, add_n, [&](ValueId k, ValueId a) {
-      return b_.dyn_store(a, {i32_add(b_, cur_n, k)}, b_.dyn_load(sv.v, {k}));
-    });
-    return next;
-  };
   const bool shared_var = autodiff(e.args[1]);
   const bool jobs_var = autodiff(e.args[2]);
   vector<Val> outs;
@@ -457,9 +580,42 @@ Val Lowerer::map_rect(const Expr& e) {
     outs.push_back(*out);
   }
   if (any_dyn_out) {
+    // Two-pass pre-sized concat: compute prefix offsets and total length once,
+    // allocate one DynBuf, and copy each shard directly into its slice (O(S)).
+    vector<Val> svs;
+    vector<ValueId> lens;
+    vector<ValueId> offs;
+    svs.reserve(outs.size());
+    lens.reserve(outs.size());
+    offs.reserve(outs.size());
+    ValueId total = c0();
+    ValueId f_total = b_.constant(0.0);
+    for (const Val& out : outs) {
+      if (!out.is_dyn() && out.static_len() == 0) continue;
+      const Val sv = to_dyn(to_real(out), 1, Elem::F64);
+      const ValueId len_v = b_.dyn_dim(sv.v, 0);
+      offs.push_back(total);
+      lens.push_back(len_v);
+      svs.push_back(sv);
+      total = i32_add(b_, total, len_v);
+      f_total =
+          b_.binary(BinaryOp::Add, f_total, b_.cast(CastOp::ToF64, len_v));
+    }
+    reject_if_args(
+        b_,
+        b_.cmp(CmpOp::Gt, f_total,
+               b_.constant(
+                   static_cast<double>(std::numeric_limits<int32_t>::max()))),
+        MessageError::Domain, {"map_rect: output size exceeds int32 range"});
     ValueId acc =
-        b_.dyn_alloc({c0()}, Elem::F64, DynInitKind::Zero, ValueId{}, false);
-    for (const Val& out : outs) acc = append_dyn_vec(acc, out);
+        b_.dyn_alloc({total}, Elem::F64, DynInitKind::Zero, ValueId{}, false);
+    for (size_t j = 0; j < svs.size(); ++j) {
+      const ValueId sv_v = svs[j].v;
+      const ValueId off_v = offs[j];
+      acc = dyn_1d_loop(b_, acc, lens[j], [&](ValueId k, ValueId a) {
+        return b_.dyn_store(a, {i32_add(b_, off_v, k)}, b_.dyn_load(sv_v, {k}));
+      });
+    }
     return make_dyn_val(acc, ViewKind::Vector, ViewKind::Flat, 1, false, 0);
   }
   vector<ValueId> parts;

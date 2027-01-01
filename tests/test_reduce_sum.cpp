@@ -30,6 +30,7 @@
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_builder.hpp>
 #include <stanli/stanlir_core.hpp>
+#include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_kernels.hpp>
 
 #include <stanli/stanlir.hpp>
@@ -1049,9 +1050,111 @@ void native_parallel_rounding_order() {
   }
 }
 
+void solver_work_estimate_floors() {
+  using namespace stanli;
+  using namespace stanli::ir;
+  auto eval_elems = [](uint16_t opcode) {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::vec(3), true, true);
+    KernelSite ks;
+    ks.opcode = opcode;
+    ks.n_in = 1;
+    ks.in_len[0] = 3;
+    ks.out_len = 3;
+    const uint32_t sid = b.add_site(ks);
+    const ValueId y = b.call_kernel(sid, {x}, {Type::vec(3)})[0];
+    b.set_results({b.extract(y, {b.constant_i32(0)})});
+    return estimate_work(m, &fn, 1).kernel_elements;
+  };
+  expect_true("OP_ADD keeps small element count", eval_elems(OP_ADD) < 100.0);
+  expect_true("OP_ODE floor >= 125000 elems", eval_elems(OP_ODE) >= 125000.0);
+  expect_true("OP_ODE_ADJOINT floor >= 125000 elems",
+              eval_elems(OP_ODE_ADJOINT) >= 125000.0);
+  expect_true("OP_DAE floor >= 125000 elems", eval_elems(OP_DAE) >= 125000.0);
+  expect_true("OP_LAPLACE_MARGINAL floor >= 125000 elems",
+              eval_elems(OP_LAPLACE_MARGINAL) >= 125000.0);
+  expect_true("OP_ALGEBRA_SOLVER floor >= 62500 elems",
+              eval_elems(OP_ALGEBRA_SOLVER) >= 62500.0);
+  expect_true("OP_QUADRATURE floor >= 50000 elems",
+              eval_elems(OP_QUADRATURE) >= 50000.0);
+  expect_true("OP_WIENER_LPDF floor >= 3125 elems",
+              eval_elems(OP_WIENER_LPDF) >= 3125.0);
+}
+
+void shared_program_concurrent_4t() {
+  using namespace stanli;
+  if (!thread_safe_build()) return;
+  constexpr int64_t kChunkLen = 4;
+  constexpr size_t kChildren = 16;
+  constexpr int64_t kTotal = kChunkLen * static_cast<int64_t>(kChildren);
+
+  OpList child_op;
+  const int s_x = child_op.add_slot(kChunkLen, true);
+  const int s_s = child_op.add_slot(kChunkLen, true);
+  const int s_out = child_op.add_slot(1, false);
+  child_op.add_op(OP_DOT, {s_x, s_s}, s_out);
+  std::vector<std::vector<double>> cdata(child_op.slots.size());
+  std::shared_ptr<const ir::StanLirProgram> shared_prog =
+      lower_oplist(child_op, cdata).program;
+
+  auto spec = std::make_shared<ReduceSumSpec>();
+  for (size_t c = 0; c < kChildren; ++c) {
+    ReduceSumSpec::Child ch;
+    ch.program = shared_prog;
+    ch.windows.push_back(
+        {0, static_cast<int64_t>(c) * kChunkLen, kChunkLen, 0, true});
+    ch.windows.push_back({1, 0, kChunkLen, kChunkLen, true});
+    spec->children.push_back(std::move(ch));
+  }
+
+  OpList g;
+  const int p_x = g.add_slot(kTotal, true);
+  const int p_s = g.add_slot(kChunkLen, true);
+  const int p_out = g.add_slot(1, false);
+  g.add_op(OP_REDUCE_SUM, {p_x, p_s}, p_out);
+  g.ops.back().udata = spec.get();
+  g.udata_pool.push_back(spec);
+  g.result_slot = p_out;
+
+  OpListRunner ex1(g), ex4a(g), ex4b(g);
+  ReduceExecutionContext t1(1), t4a(4), t4b(4);
+  ex1.executor().set_reduce_context(&t1);
+  ex4a.executor().set_reduce_context(&t4a);
+  ex4b.executor().set_reduce_context(&t4b);
+
+  auto set_pt = [&](OpListRunner& r) {
+    for (int64_t i = 0; i < kTotal; ++i)
+      r.params_data()[i] = 0.1 * static_cast<double>(i - 30);
+    for (int64_t j = 0; j < kChunkLen; ++j)
+      r.params_data()[kTotal + j] = 0.5 + 0.25 * static_cast<double>(j);
+  };
+  set_pt(ex1);
+  set_pt(ex4a);
+  set_pt(ex4b);
+
+  std::vector<double> g1(static_cast<size_t>(kTotal + kChunkLen));
+  const double lp1 = ex1.gradient(g1.data());
+  std::atomic<bool> ok{true};
+  auto worker = [&](OpListRunner& r) {
+    std::vector<double> gr(static_cast<size_t>(kTotal + kChunkLen));
+    for (int rep = 0; rep < 30; ++rep) {
+      const double lp = r.gradient(gr.data());
+      if (lp != lp1 || gr != g1) ok = false;
+    }
+  };
+  std::thread ta(worker, std::ref(ex4a)), tb(worker, std::ref(ex4b));
+  ta.join();
+  tb.join();
+  expect_true("shared child program 4T concurrent bitwise == 1T", ok.load());
+}
+
 int main() {
   using namespace stanli;
 
+  solver_work_estimate_floors();
+  shared_program_concurrent_4t();
   native_parallel_gradient_tiles();
   native_parallel_rounding_order();
 
