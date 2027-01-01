@@ -920,33 +920,46 @@ STANLI_BLOCK_NOINLINE void block_lbeta(const double* a, const double* b,
     const double* sb = b + off;
     double* dst = out + off;
     if (m >= jit_tier1::kMinBlockN) {
-      bool all_small_y = true;
-      bool all_both_big = true;
-      for (int i = 0; i < m; ++i) {
-        const double av = sa[i], bv = sb[i];
-        if (all_small_y &&
-            !(av > 0.0 && bv > 0.0 && av < kLbetaStirlingUseful &&
-              bv < kLbetaStirlingUseful))
-          all_small_y = false;
-        if (all_both_big &&
-            !(av >= kLbetaStirlingUseful && bv >= kLbetaStirlingUseful &&
-              std::isfinite(av + bv)))
-          all_both_big = false;
-        if (!all_small_y && !all_both_big) break;
-      }
-      if (all_small_y) {
-        alignas(64) double ab[kB], t1[kB], t2[kB], t3[kB];
-        for (int i = 0; i < m; ++i) ab[i] = sa[i] + sb[i];
-        block_lgamma(sa, t1, m);
-        block_lgamma(sb, t2, m);
-        block_lgamma(ab, t3, m);
-        for (int i = 0; i < m; ++i) dst[i] = (t1[i] + t2[i]) - t3[i];
-        continue;
-      }
-      if (all_both_big) {
-        if (const auto fp = jit_tier1::dispatch_op<jit_tier1::BlockBinaryFn>(
-                jit_tier1::Op::block_lbeta)) {
+      if (const auto fp = jit_tier1::dispatch_op<jit_tier1::BlockBinaryFn>(
+              jit_tier1::Op::block_lbeta)) {
+        bool all_both_big = true;
+        int nbig = 0;
+        for (int i = 0; i < m; ++i) {
+          const double av = sa[i], bv = sb[i];
+          if (av >= kLbetaStirlingUseful && bv >= kLbetaStirlingUseful &&
+              std::isfinite(av + bv)) {
+            ++nbig;
+          } else {
+            all_both_big = false;
+          }
+        }
+        if (all_both_big) {
           call_jit(fp, sa, sb, dst, m);
+          continue;
+        }
+        // Pack mixed Stirling-regime pairs for the JIT vector path instead of
+        // calling 3x block_lgamma (which is slower than lbeta_unchecked_scalar
+        // across K=16..64 on x86-64).
+        if (nbig >= jit_tier1::kMinBlockN / 2) {
+          alignas(64) double pa[kB], pb[kB], po[kB];
+          int idx[kB];
+          int pos = 0;
+          for (int i = 0; i < m; ++i) {
+            const double av = sa[i], bv = sb[i];
+            if (av >= kLbetaStirlingUseful && bv >= kLbetaStirlingUseful &&
+                std::isfinite(av + bv)) {
+              idx[pos] = i;
+              pa[pos] = av;
+              pb[pos] = bv;
+              ++pos;
+            } else {
+              dst[i] = (av < 0.0 || bv < 0.0)
+                           ? std::numeric_limits<double>::quiet_NaN()
+                           : lbeta_unchecked_scalar(av, bv);
+            }
+          }
+          call_jit(fp, pa, pb, po, pos);
+          for (int j = 0; j < pos; ++j) dst[idx[j]] = po[j];
           continue;
         }
       }

@@ -40,8 +40,8 @@ void pb_check_args_array(string fn, array[] int y, vector theta) {
   }
 }
 
-// Probability-space DP when theta is well inside (0, 1) and min(theta)^n,
-// (1 - max(theta))^n are strictly above exp(-600) so neither 1 - theta nor
+// Probability-space DP when theta is well inside (0, 1) and prod(theta),
+// prod(1 - theta) are strictly above exp(-600) so neither 1 - theta nor
 // any DP entry / 1/dp adjoint loses precision, underflows, or overflows.
 // When flip != 0, computes the distribution of n - S = sum(1 - theta[i])
 // without forming 1.0 - (1.0 - theta[i]).
@@ -82,9 +82,9 @@ int pb_linear_safe(vector theta) {
   if (n == 0) return 0;
   real lo = min(theta);
   real hi = max(theta);
-  if (lo >= 1e-3 && hi <= 1.0 - 1e-3 && n * log(lo) > -600.0 &&
-      n * log1m(hi) > -600.0)
-    return 1;
+  if (lo >= 1e-3 && hi <= 1.0 - 1e-3) {
+    if (sum(log(theta)) > -600.0 && sum(log1m(theta)) > -600.0) return 1;
+  }
   return 0;
 }
 
