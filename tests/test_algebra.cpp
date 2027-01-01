@@ -264,5 +264,62 @@ int main() {
     }
   }
 
+  // Regression: algebra_bwd matches Stan Math's partialPivLu().solve(adj) on
+  // a singular Jacobian without throwing (solve_newton.hpp / solve_powell.hpp).
+  {
+    CompiledModel scm =
+        compile_model(slurp("tests/fixtures/algebra_shared.mir"), DataMap{});
+    const AlgebraSpec* sing_spec = nullptr;
+    for (const ir::KernelSite* site : testutil::direct_sites(scm.program)) {
+      if (site->opcode != OP_ALGEBRA_SOLVER || (site->variant & 1u) == 0)
+        continue;
+      const auto* sp = static_cast<const AlgebraSpec*>(site->udata.get());
+      if (sp && sp->prog != nullptr) {
+        sing_spec = sp;
+        break;
+      }
+    }
+    expect_true("found active algebra spec for singular-J test",
+                sing_spec != nullptr);
+    if (sing_spec) {
+      const int64_t n = sing_spec->prog->n_outputs();
+      const int64_t n_th = sing_spec->prog->callback.n_theta;
+      const Kernel* kernel = find_kernel(OP_ALGEBRA_SOLVER);
+      std::vector<double> guess(static_cast<size_t>(n), 0.5);
+      std::vector<double> theta(static_cast<size_t>(std::max<int64_t>(1, n_th)),
+                                1.0);
+      std::vector<double> sol(static_cast<size_t>(n), 0.5);
+      // Singular J: rank-1 all-ones (or 0 for n == 1).
+      std::vector<double> J_sing(static_cast<size_t>(n * n),
+                                 n == 1 ? 0.0 : 1.0);
+      std::vector<double> g_adj(static_cast<size_t>(n), 0.0);
+      std::vector<double> th_adj(theta.size(), 0.0);
+      std::vector<double> w(static_cast<size_t>(n), 0.0);
+      w[0] = 1.0;
+      KernelCtx ctx;
+      ctx.n_in = 2;
+      ctx.in[0] = Desc{guess.data(), n};
+      ctx.in[1] = Desc{theta.data(), static_cast<int64_t>(theta.size())};
+      ctx.out = Desc{sol.data(), n};
+      ctx.variant = 1u;
+      ctx.scratch = J_sing.data();
+      ctx.udata = sing_spec;
+      ctx.in_adj[0] = Desc{g_adj.data(), n};
+      ctx.in_adj[1] = Desc{th_adj.data(), static_cast<int64_t>(th_adj.size())};
+      ctx.out_adj_vec = Desc{w.data(), n};
+      bool threw = false;
+      try {
+        kernel->backward(ctx);
+      } catch (...) {
+        threw = true;
+      }
+      expect_true("singular J algebra_bwd matches Stan Math (does not throw)",
+                  !threw);
+      expect_true("singular J guess_adj untouched",
+                  std::all_of(g_adj.begin(), g_adj.end(),
+                              [](double v) { return v == 0.0; }));
+    }
+  }
+
   return finish("test_algebra");
 }

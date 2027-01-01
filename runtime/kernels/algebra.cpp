@@ -101,21 +101,46 @@ class AlgebraSystem {
   AlgebraSystem(const AlgebraSpec& spec, CallbackRunner& cb, const double* y)
       : spec_(spec), cb_(cb), y_(y) {
     if (!spec.prog) missing_callback_program("algebraic system");
+    fast_cb_ = cb_.fast();
   }
 
   // F(x) on doubles: Stan Math's double calls of the system.
   Eigen::VectorXd values(const Eigen::VectorXd& x) {
     Eigen::VectorXd f(static_cast<Eigen::Index>(spec_.prog->n_outputs()));
-    run_callback(cb_, 0.0, x.data(), nullptr, y_, spec_.x_r.data(), f.data());
+    if (!CallbackRunner::call_values_flat(fast_cb_, spec_.prog->callback, 0.0,
+                                          x.data(), nullptr, y_,
+                                          spec_.x_r.data(), f.data())) {
+      run_callback(cb_, 0.0, x.data(), nullptr, y_, spec_.x_r.data(), f.data());
+    }
     return f;
   }
   // F(x) and J = dF/dx, as Stan Math's jacobian() takes them from a var
   // evaluation: J(r, c) is x_c's adjoint after the sweep of row r.
   void jacobian(const double* x, Eigen::VectorXd& f, Eigen::MatrixXd& J) {
-    const Eigen::Index n_x = spec_.prog->callback.n_y;
+    const ir::CallbackLayout& L = spec_.prog->callback;
+    const Eigen::Index n_x = L.n_y;
+    const Eigen::Index n_out =
+        static_cast<Eigen::Index>(spec_.prog->n_outputs());
+    f.resize(n_out);
+    J.resize(n_out, n_x);
+    if (fast_cb_.has_jac()) {
+      J_row_.resize(static_cast<size_t>(n_out * n_x));
+      const double t = 0.0;
+      const double* inputs[4] = {&t, x, nullptr, nullptr};
+      double* cols[4] = {nullptr, J_row_.data(), nullptr, nullptr};
+      const int64_t stride[4] = {0, n_x, 0, 0};
+      size_t n_in = 2;
+      if (L.n_theta > 0) inputs[n_in++] = y_;
+      if (L.n_xr > 0) inputs[n_in++] = spec_.x_r.data();
+      const ir::JacobianIo io{inputs, f.data(), cols, stride};
+      CallbackRunner::call_jac_flat(fast_cb_, io, cb_);
+      const Eigen::Map<const Eigen::Matrix<double, Eigen::Dynamic,
+                                           Eigen::Dynamic, Eigen::RowMajor>>
+          J_rm(J_row_.data(), n_out, n_x);
+      J = J_rm;
+      return;
+    }
     cb_.pack(0.0, x, nullptr, y_, spec_.x_r.data());
-    f.resize(static_cast<Eigen::Index>(spec_.prog->n_outputs()));
-    J.resize(f.size(), n_x);
     cb_.jacobian_rows(f.data(), [&](size_t r, const double* g) {
       for (Eigen::Index c = 0; c < n_x; ++c)
         J((Eigen::Index)r, c) = 0.0 + g[1 + c];
@@ -126,6 +151,8 @@ class AlgebraSystem {
   const AlgebraSpec& spec_;
   CallbackRunner& cb_;
   const double* y_;
+  ir::FastCallbackFn fast_cb_;
+  std::vector<double> J_row_;
 };
 
 // Stan Math's hybrj_functor_solver: every evaluation takes F and its

@@ -598,6 +598,106 @@ model {
   }
 }
 
+void test_dae_direct_jac_and_parity() {
+  // 1. Nonlinear 3-state Robertson-style DAE: verify interp and JIT are
+  //    bit-identical (both take the analytical IDASetJacFn path).
+  {
+    CompiledModel cm = compile_source("dae_direct_jac_robertson", R"(
+functions {
+  vector robertson_res(real t, vector yy, vector yp, vector k) {
+    vector[3] res;
+    res[1] = yp[1] + k[1] * yy[1] - k[2] * yy[2] * yy[3];
+    res[2] = yp[2] - k[1] * yy[1] + k[2] * yy[2] * yy[3] + k[3] * square(yy[2]);
+    res[3] = yy[1] + yy[2] + yy[3] - 1.0;
+    return res;
+  }
+}
+parameters {
+  vector<lower=-0.5, upper=0.5>[3] log_k;
+}
+model {
+  vector[3] k = [0.04, 1.0e4, 3.0e7]' .* exp(log_k);
+  vector[3] yy0 = [1.0, 0.0, 0.0]';
+  vector[3] yp0 = [-k[1], k[1], 0.0]';
+  array[3] vector[3] sol = dae_tol(robertson_res, yy0, yp0, 0.0,
+                                   {0.4, 4.0, 40.0}, 1e-10, 1e-10, 10000, k);
+  target += sol[1, 1] + 1e4 * sol[2, 2] + sol[3, 3];
+})");
+    const ir::StanLirProgram& prog = *cm.program.program;
+    const std::vector<double> p{0.1, -0.05, 0.08};
+    const Eval interp = eval_interp(prog, p);
+    const Eval jit = eval_jit(prog, p, "dae_direct_jac_robertson");
+    expect_true("dae direct jac interp/jit lp bitwise equal",
+                interp.lp == jit.lp && std::isfinite(jit.lp));
+    expect_true("dae direct jac interp/jit grad size match",
+                interp.grad.size() == jit.grad.size());
+    for (size_t i = 0; i < interp.grad.size() && i < jit.grad.size(); ++i) {
+      expect_true("dae direct jac interp/jit grad[" + std::to_string(i) +
+                      "] bitwise equal",
+                  interp.grad[i] == jit.grad[i] && std::isfinite(jit.grad[i]));
+    }
+  }
+
+  // 2. Callback reject() thrown inside a DAE solve unwinds cleanly as a
+  //    StanliRejectionError / runtime_error without crashing or poisoning
+  //    state.
+  {
+    CompiledModel cm = compile_source("dae_direct_jac_reject", R"(
+functions {
+  vector bad_res(real t, vector yy, vector yp, real k) {
+    if (t > 0.05) reject("boom");
+    vector[1] res;
+    res[1] = yp[1] - k * yy[1];
+    return res;
+  }
+}
+parameters { real k; }
+model {
+  array[2] vector[1] sol = dae_tol(bad_res, [1.0]', [k]', 0.0,
+                                   {0.2, 0.5}, 1e-8, 1e-8, 1000, k);
+  target += sol[2, 1];
+})");
+    const ir::StanLirProgram& prog = *cm.program.program;
+    bool threw_reject = false;
+    try {
+      (void)eval_jit(prog, {-0.5}, "dae_direct_jac_reject");
+    } catch (const std::exception& e) {
+      threw_reject = std::string(e.what()).find("boom") != std::string::npos;
+    }
+    expect_true("dae reject propagates cleanly through IDAS callbacks",
+                threw_reject);
+  }
+
+  // 3. Algebra solver with data-only x_r and zero active theta (n_theta == 0,
+  //    n_xr > 0) checks direct Jacobian input slot packing.
+  {
+    CompiledModel cm = compile_source("algebra_no_theta_with_xr", R"(
+functions {
+  vector sys(vector x, real a) {
+    return [x[1] * x[1] - a]';
+  }
+}
+data { real a; }
+parameters { real z; }
+model {
+  vector[1] x = solve_newton_tol(sys, [1.5]', 1e-10, 1e-10, 100, a);
+  vector[1] y = solve_powell_tol(sys, [1.5]', 1e-10, 1e-10, 100, a);
+  target += -0.5 * square(z) + x[1] + y[1];
+})",
+                                      R"({"a": 4.0})");
+    const ir::StanLirProgram& prog = *cm.program.program;
+    const Eval interp = eval_interp(prog, {0.3});
+    const Eval jit = eval_jit(prog, {0.3}, "algebra_no_theta_with_xr");
+    expect_true("algebra n_theta=0 xr>0 lp == -0.045 + 4",
+                std::fabs(jit.lp - (-0.5 * 0.09 + 4.0)) < 1e-9);
+    expect_true("algebra n_theta=0 xr>0 interp/jit lp bitwise equal",
+                interp.lp == jit.lp);
+    expect_true("algebra n_theta=0 xr>0 interp/jit grad bitwise equal",
+                interp.grad.size() == 1 && jit.grad.size() == 1 &&
+                    interp.grad[0] == jit.grad[0]);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -609,5 +709,6 @@ int main() {
   test_truthful_vjp_in_ode();
   test_rk45_step_budget_resets_per_observation();
   test_kinsol_repeated_solves_bitwise_fresh();
+  test_dae_direct_jac_and_parity();
   return finish("test_solver_runtime");
 }

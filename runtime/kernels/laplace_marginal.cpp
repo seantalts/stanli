@@ -173,6 +173,48 @@ Eigen::SparseMatrix<double> eval_neg_hessian(LikelihoodPrimal& lik,
   return W;
 }
 
+bool extract_diag_if_diagonal(const Eigen::SparseMatrix<double>& W,
+                              Eigen::VectorXd& diag) {
+  const Eigen::Index n = W.rows();
+  diag.setZero(n);
+  for (Eigen::Index k = 0; k < W.outerSize(); ++k) {
+    for (Eigen::SparseMatrix<double>::InnerIterator it(W, k); it; ++it) {
+      if (it.row() != it.col()) {
+        if (it.value() != 0.0) return false;
+        continue;
+      }
+      diag[it.row()] = it.value();
+    }
+  }
+  return true;
+}
+
+bool extract_diag_blocks_if_block_diag(const Eigen::SparseMatrix<double>& W,
+                                       int block_size,
+                                       std::vector<double>& blocks) {
+  const Eigen::Index n = W.rows();
+  const Eigen::Index b = block_size;
+  const Eigen::Index n_blocks = n / b;
+  blocks.assign(static_cast<size_t>(n_blocks * b * b), 0.0);
+  const Eigen::Index bb = b * b;
+  for (Eigen::Index k = 0; k < W.outerSize(); ++k) {
+    for (Eigen::SparseMatrix<double>::InnerIterator it(W, k); it; ++it) {
+      const Eigen::Index r = it.row();
+      const Eigen::Index c = it.col();
+      const Eigen::Index br = r / b;
+      const Eigen::Index bc = c / b;
+      if (br != bc) {
+        if (it.value() != 0.0) return false;
+        continue;
+      }
+      const Eigen::Index lr = r - br * b;
+      const Eigen::Index lc = c - bc * b;
+      blocks[static_cast<size_t>(br * bb + lc * b + lr)] = it.value();
+    }
+  }
+  return true;
+}
+
 struct Factor {
   int solver_used = 1;
   double log_det_B = 0.0;
@@ -185,16 +227,71 @@ struct Factor {
 
 Factor factorize_one(const Eigen::MatrixXd& K,
                      const Eigen::SparseMatrix<double>& W, int solver,
-                     int block_size) {
+                     int block_size, Eigen::MatrixXd* cached_K_root = nullptr) {
   const Eigen::Index n = K.rows();
   Factor f;
   f.solver_used = solver;
   f.W = W;
+  const bool small_blocks =
+      block_size > 1 && block_size <= 16 && (n % block_size == 0);
   if (solver == 1) {
+    Eigen::VectorXd d;
+    if (block_size == 1 && extract_diag_if_diagonal(W, d)) {
+      f.W_r.resize(n, n);
+      f.W_r.reserve(n);
+      for (Eigen::Index i = 0; i < n; ++i) {
+        const double w = d[i];
+        if (!std::isfinite(w) || w < 0.0)
+          throw std::domain_error(
+              "laplace_marginal: solver 1 requires non-negative Hessian diag");
+        if (w > 0.0) {
+          const double s = std::sqrt(w);
+          d[i] = s;
+          f.W_r.insert(i, i) = s;
+        } else {
+          d[i] = 0.0;
+        }
+      }
+      f.W_r.makeCompressed();
+      Eigen::MatrixXd B(n, n);
+      for (Eigen::Index j = 0; j < n; ++j) {
+        const double dj = d[j];
+        const double* kc = K.data() + j * n;
+        double* bc = B.data() + j * n;
+        for (Eigen::Index i = 0; i < n; ++i) bc[i] = (kc[i] * d[i]) * dj;
+        bc[j] += 1.0;
+      }
+      const auto llt = llt_with_jitter(B, "B = I + W^(1/2) K W^(1/2)");
+      f.L = llt.matrixL();
+      f.log_det_B = 2.0 * f.L.diagonal().array().log().sum();
+      return f;
+    }
     f.W_r = compute_w_sqrt(W, block_size);
-    Eigen::MatrixXd B = Eigen::MatrixXd::Identity(n, n);
-    const Eigen::MatrixXd WrDense = f.W_r.toDense();
-    B.noalias() += WrDense * K * WrDense;
+    Eigen::MatrixXd B;
+    std::vector<double> wr_blocks;
+    if (small_blocks &&
+        extract_diag_blocks_if_block_diag(f.W_r, block_size, wr_blocks)) {
+      const Eigen::Index b = block_size;
+      const Eigen::Index n_blocks = n / b;
+      const Eigen::Index bb = b * b;
+      Eigen::MatrixXd T(n, n);
+      for (Eigen::Index cb = 0; cb < n_blocks; ++cb) {
+        const Eigen::Map<const Eigen::MatrixXd> Wr_blk(
+            wr_blocks.data() + static_cast<size_t>(cb * bb), b, b);
+        T.middleCols(cb * b, b).noalias() = K.middleCols(cb * b, b) * Wr_blk;
+      }
+      B.resize(n, n);
+      for (Eigen::Index rb = 0; rb < n_blocks; ++rb) {
+        const Eigen::Map<const Eigen::MatrixXd> Wr_blk(
+            wr_blocks.data() + static_cast<size_t>(rb * bb), b, b);
+        B.middleRows(rb * b, b).noalias() = Wr_blk * T.middleRows(rb * b, b);
+      }
+      B.diagonal().array() += 1.0;
+    } else {
+      B = Eigen::MatrixXd::Identity(n, n);
+      const Eigen::MatrixXd WrDense = f.W_r.toDense();
+      B.noalias() += WrDense * K * WrDense;
+    }
     const auto llt = llt_with_jitter(B, "B = I + W^(1/2) K W^(1/2)");
     f.L = llt.matrixL();
     f.log_det_B = 2.0 * f.L.diagonal().array().log().sum();
@@ -202,11 +299,57 @@ Factor factorize_one(const Eigen::MatrixXd& K,
   }
   if (solver == 2) {
     f.W_r = W;
-    const auto k_llt = llt_with_jitter(K, "covariance K");
-    f.K_root = k_llt.matrixL();
-    Eigen::MatrixXd B = Eigen::MatrixXd::Identity(n, n);
-    const Eigen::MatrixXd WDense = W.toDense();
-    B.noalias() += f.K_root.transpose() * WDense * f.K_root;
+    if (cached_K_root != nullptr && cached_K_root->rows() == n &&
+        cached_K_root->cols() == n) {
+      f.K_root = *cached_K_root;
+    } else {
+      const auto k_llt = llt_with_jitter(K, "covariance K");
+      f.K_root = k_llt.matrixL();
+      if (cached_K_root != nullptr) *cached_K_root = f.K_root;
+    }
+    Eigen::MatrixXd B;
+    Eigen::VectorXd w_diag;
+    std::vector<double> w_blocks;
+    if (block_size == 1 && extract_diag_if_diagonal(W, w_diag)) {
+      if ((w_diag.array() >= 0.0).all() && w_diag.allFinite()) {
+        const Eigen::VectorXd sq = w_diag.cwiseSqrt();
+        Eigen::MatrixXd S(n, n);
+        for (Eigen::Index j = 0; j < n; ++j) {
+          const double* kc = f.K_root.data() + j * n;
+          double* sc = S.data() + j * n;
+          for (Eigen::Index i = 0; i < n; ++i) sc[i] = kc[i] * sq[i];
+        }
+        B = Eigen::MatrixXd::Identity(n, n);
+        B.selfadjointView<Eigen::Lower>().rankUpdate(S.transpose());
+      } else {
+        Eigen::MatrixXd M(n, n);
+        for (Eigen::Index j = 0; j < n; ++j) {
+          const double* kc = f.K_root.data() + j * n;
+          double* mc = M.data() + j * n;
+          for (Eigen::Index i = 0; i < n; ++i) mc[i] = kc[i] * w_diag[i];
+        }
+        B = Eigen::MatrixXd::Identity(n, n);
+        B.noalias() += f.K_root.transpose().triangularView<Eigen::Upper>() * M;
+      }
+    } else if (small_blocks &&
+               extract_diag_blocks_if_block_diag(W, block_size, w_blocks)) {
+      const Eigen::Index b = block_size;
+      const Eigen::Index n_blocks = n / b;
+      const Eigen::Index bb = b * b;
+      Eigen::MatrixXd T(n, n);
+      for (Eigen::Index rb = 0; rb < n_blocks; ++rb) {
+        const Eigen::Map<const Eigen::MatrixXd> W_blk(
+            w_blocks.data() + static_cast<size_t>(rb * bb), b, b);
+        T.middleRows(rb * b, b).noalias() =
+            W_blk * f.K_root.middleRows(rb * b, b);
+      }
+      B = Eigen::MatrixXd::Identity(n, n);
+      B.noalias() += f.K_root.transpose().triangularView<Eigen::Upper>() * T;
+    } else {
+      B = Eigen::MatrixXd::Identity(n, n);
+      const Eigen::MatrixXd WDense = W.toDense();
+      B.noalias() += f.K_root.transpose() * WDense * f.K_root;
+    }
     const auto llt = llt_with_jitter(B, "B = I + K_root^T W K_root");
     f.L = llt.matrixL();
     f.log_det_B = 2.0 * f.L.diagonal().array().log().sum();
@@ -216,8 +359,34 @@ Factor factorize_one(const Eigen::MatrixXd& K,
   // Track permutation parity and U diagonal signs so SPD matrices whose
   // partial pivoting produces negative U pivots still yield log(det(B)).
   f.W_r = W;
-  Eigen::MatrixXd B = Eigen::MatrixXd::Identity(n, n);
-  B.noalias() += K * W.toDense();
+  Eigen::MatrixXd B;
+  Eigen::VectorXd w_diag;
+  std::vector<double> w_blocks;
+  if (block_size == 1 && extract_diag_if_diagonal(W, w_diag)) {
+    B.resize(n, n);
+    for (Eigen::Index j = 0; j < n; ++j) {
+      const double wj = w_diag[j];
+      const double* kc = K.data() + j * n;
+      double* bc = B.data() + j * n;
+      for (Eigen::Index i = 0; i < n; ++i) bc[i] = kc[i] * wj;
+      bc[j] += 1.0;
+    }
+  } else if (small_blocks &&
+             extract_diag_blocks_if_block_diag(W, block_size, w_blocks)) {
+    const Eigen::Index b = block_size;
+    const Eigen::Index n_blocks = n / b;
+    const Eigen::Index bb = b * b;
+    B.resize(n, n);
+    for (Eigen::Index cb = 0; cb < n_blocks; ++cb) {
+      const Eigen::Map<const Eigen::MatrixXd> W_blk(
+          w_blocks.data() + static_cast<size_t>(cb * bb), b, b);
+      B.middleCols(cb * b, b).noalias() = K.middleCols(cb * b, b) * W_blk;
+    }
+    B.diagonal().array() += 1.0;
+  } else {
+    B = Eigen::MatrixXd::Identity(n, n);
+    B.noalias() += K * W.toDense();
+  }
   f.LU.compute(B);
   const Eigen::ArrayXd u_diag = f.LU.matrixLU().diagonal().array();
   int sign = static_cast<int>(f.LU.permutationP().determinant());
@@ -242,13 +411,14 @@ Factor factorize_one(const Eigen::MatrixXd& K,
 // Requested solver first; thread-safe fallthrough 1 -> 2 -> 3 when enabled.
 Factor factorize_with_fallback(const Eigen::MatrixXd& K,
                                const Eigen::SparseMatrix<double>& W,
-                               const Options& opts) {
+                               const Options& opts,
+                               Eigen::MatrixXd* cached_K_root = nullptr) {
   int start = opts.solver;
   int end = opts.allow_fallthrough ? 3 : start;
   std::string last_err;
   for (int s = start; s <= end; ++s) {
     try {
-      return factorize_one(K, W, s, opts.hessian_block_size);
+      return factorize_one(K, W, s, opts.hessian_block_size, cached_K_root);
     } catch (const std::domain_error& e) {
       last_err = e.what();
       if (s == end) throw;
@@ -305,8 +475,11 @@ ModeEstimate find_mode(const Eigen::MatrixXd& K, LikelihoodPrimal& lik,
 
   Eigen::VectorXd a = Eigen::VectorXd::Zero(n);
   Eigen::VectorXd theta = Eigen::VectorXd::Zero(n);
+  Eigen::MatrixXd cached_K_root;
   if (opts.has_init_theta) {
     const auto k_llt = llt_with_jitter(K, "covariance K");
+    if (opts.solver == 2 || opts.allow_fallthrough)
+      cached_K_root = k_llt.matrixL();
     a = k_llt.solve(opts.theta_0);
     theta.noalias() = K * a;
   }
@@ -330,7 +503,7 @@ ModeEstimate find_mode(const Eigen::MatrixXd& K, LikelihoodPrimal& lik,
       cached_fac = Factor{};
       const Eigen::SparseMatrix<double> W =
           eval_neg_hessian(lik, theta, opts.hessian_block_size);
-      cached_fac = factorize_with_fallback(K, W, opts);
+      cached_fac = factorize_with_fallback(K, W, opts, &cached_K_root);
       have_cached_fac = true;
     }
     return cached_fac;
@@ -564,20 +737,54 @@ double laplace_marginal_value_and_grad(CovarianceProvider& cov,
     Eigen::MatrixXd A;
     Eigen::MatrixXd R;
     if (est.solver_used == 1) {
-      const Eigen::MatrixXd C =
-          est.L.triangularView<Eigen::Lower>().solve(est.W_r * K);
-      A = K - C.transpose() * C;
-      const Eigen::MatrixXd U =
-          est.L.triangularView<Eigen::Lower>().solve(est.W_r.toDense());
-      R = U.transpose() * U;
+      Eigen::VectorXd wr_diag;
+      if (opts.hessian_block_size == 1 &&
+          extract_diag_if_diagonal(est.W_r, wr_diag)) {
+        Eigen::MatrixXd WrK(n, n);
+        for (Eigen::Index j = 0; j < n; ++j) {
+          const double* kc = K.data() + j * n;
+          double* wc = WrK.data() + j * n;
+          for (Eigen::Index i = 0; i < n; ++i) wc[i] = wr_diag[i] * kc[i];
+        }
+        const Eigen::MatrixXd C =
+            est.L.triangularView<Eigen::Lower>().solve(WrK);
+        A = K - C.transpose() * C;
+        Eigen::MatrixXd WrD = Eigen::MatrixXd::Zero(n, n);
+        WrD.diagonal() = wr_diag;
+        const Eigen::MatrixXd U =
+            est.L.triangularView<Eigen::Lower>().solve(WrD);
+        R = U.transpose() * U;
+      } else {
+        const Eigen::MatrixXd C =
+            est.L.triangularView<Eigen::Lower>().solve(est.W_r * K);
+        A = K - C.transpose() * C;
+        const Eigen::MatrixXd U =
+            est.L.triangularView<Eigen::Lower>().solve(est.W_r.toDense());
+        R = U.transpose() * U;
+      }
     } else if (est.solver_used == 2) {
       const Eigen::MatrixXd C =
           est.L.triangularView<Eigen::Lower>().solve(est.K_root.transpose());
       A = C.transpose() * C;
-      const Eigen::MatrixXd WK = est.W_r * est.K_root;
-      const Eigen::MatrixXd M =
-          est.L.triangularView<Eigen::Lower>().solve(WK.transpose());
-      R = est.W_r.toDense() - M.transpose() * M;
+      Eigen::VectorXd w_diag;
+      if (opts.hessian_block_size == 1 &&
+          extract_diag_if_diagonal(est.W_r, w_diag)) {
+        Eigen::MatrixXd WK(n, n);
+        for (Eigen::Index j = 0; j < n; ++j) {
+          const double* kc = est.K_root.data() + j * n;
+          double* wc = WK.data() + j * n;
+          for (Eigen::Index i = 0; i < n; ++i) wc[i] = w_diag[i] * kc[i];
+        }
+        const Eigen::MatrixXd M =
+            est.L.triangularView<Eigen::Lower>().solve(WK.transpose());
+        R.noalias() = -(M.transpose() * M);
+        R.diagonal() += w_diag;
+      } else {
+        const Eigen::MatrixXd WK = est.W_r * est.K_root;
+        const Eigen::MatrixXd M =
+            est.L.triangularView<Eigen::Lower>().solve(WK.transpose());
+        R = est.W_r.toDense() - M.transpose() * M;
+      }
     } else {
       const Eigen::MatrixXd S = est.LU.solve(K);
       A = S;
@@ -965,29 +1172,29 @@ class GeneralLikelihood final : public LikelihoodPrimal,
 
   double value_and_grad(const Eigen::VectorXd& theta,
                         Eigen::VectorXd& g_theta) override {
-    std::vector<double> in((size_t)p_.primal_in_len, 0.0);
-    fill_base(in, theta);
+    primal_in_.assign((size_t)p_.primal_in_len, 0.0);
+    fill_base(primal_in_, theta);
     double out = 0.0;
-    run_fwd(primal_, in.data(), &out);
-    std::vector<double> grad((size_t)p_.primal_in_len, 0.0);
+    run_fwd(primal_, primal_in_.data(), &out);
+    primal_grad_.assign((size_t)p_.primal_in_len, 0.0);
     const double seed = 1.0;
-    run_bwd(primal_, &seed, grad.data(), nullptr);
-    g_theta = Eigen::Map<const Eigen::VectorXd>(grad.data() + p_.theta_off,
-                                                (Eigen::Index)p_.n_theta);
+    run_bwd(primal_, &seed, primal_grad_.data(), nullptr);
+    g_theta = Eigen::Map<const Eigen::VectorXd>(
+        primal_grad_.data() + p_.theta_off, (Eigen::Index)p_.n_theta);
     return out;
   }
 
   void neg_hessian_diag(const Eigen::VectorXd& theta,
                         Eigen::VectorXd& W_diag) override {
-    std::vector<double> in((size_t)p_.jvp_in_len, 0.0);
-    fill_base(in, theta);
-    std::fill_n(in.data() + p_.jvp_v1_off, (size_t)p_.n_theta, 1.0);
+    jvp_in_.assign((size_t)p_.jvp_in_len, 0.0);
+    fill_base(jvp_in_, theta);
+    std::fill_n(jvp_in_.data() + p_.jvp_v1_off, (size_t)p_.n_theta, 1.0);
     double out = 0.0;
-    run_fwd(jvp_, in.data(), &out);
-    std::vector<double> grad((size_t)p_.jvp_in_len, 0.0);
+    run_fwd(jvp_, jvp_in_.data(), &out);
+    jvp_grad_.assign((size_t)p_.jvp_in_len, 0.0);
     const double seed = 1.0;
-    run_bwd(jvp_, &seed, grad.data(), nullptr);
-    W_diag = -Eigen::Map<const Eigen::VectorXd>(grad.data() + p_.theta_off,
+    run_bwd(jvp_, &seed, jvp_grad_.data(), nullptr);
+    W_diag = -Eigen::Map<const Eigen::VectorXd>(jvp_grad_.data() + p_.theta_off,
                                                 (Eigen::Index)p_.n_theta);
   }
 
@@ -996,29 +1203,30 @@ class GeneralLikelihood final : public LikelihoodPrimal,
     const Eigen::Index n = (Eigen::Index)p_.n_theta;
     const int n_blocks = static_cast<int>(n) / block_size;
     W_block.resize(n, n);
-    std::vector<Eigen::Triplet<double>> trips;
-    trips.reserve((size_t)n * (size_t)block_size);
-    std::vector<double> in((size_t)p_.jvp_in_len, 0.0);
-    std::vector<double> grad((size_t)p_.jvp_in_len, 0.0);
+    trips_.clear();
+    trips_.reserve((size_t)n * (size_t)block_size);
+    jvp_in_.assign((size_t)p_.jvp_in_len, 0.0);
+    jvp_grad_.assign((size_t)p_.jvp_in_len, 0.0);
     const double seed = 1.0;
     for (int r = 0; r < block_size; ++r) {
-      fill_base(in, theta);
-      std::fill_n(in.data() + p_.jvp_v1_off, (size_t)p_.n_theta, 0.0);
+      fill_base(jvp_in_, theta);
+      std::fill_n(jvp_in_.data() + p_.jvp_v1_off, (size_t)p_.n_theta, 0.0);
       for (int k = 0; k < n_blocks; ++k)
-        in[(size_t)p_.jvp_v1_off + (size_t)(k * block_size + r)] = 1.0;
+        jvp_in_[(size_t)p_.jvp_v1_off + (size_t)(k * block_size + r)] = 1.0;
       double out = 0.0;
-      run_fwd(jvp_, in.data(), &out);
-      std::fill(grad.begin(), grad.end(), 0.0);
-      run_bwd(jvp_, &seed, grad.data(), nullptr);
+      run_fwd(jvp_, jvp_in_.data(), &out);
+      std::fill(jvp_grad_.begin(), jvp_grad_.end(), 0.0);
+      run_bwd(jvp_, &seed, jvp_grad_.data(), nullptr);
       for (int k = 0; k < n_blocks; ++k) {
         const int base = k * block_size;
         for (int i = 0; i < block_size; ++i) {
-          trips.emplace_back(base + i, base + r,
-                             -grad[(size_t)p_.theta_off + (size_t)(base + i)]);
+          trips_.emplace_back(
+              base + i, base + r,
+              -jvp_grad_[(size_t)p_.theta_off + (size_t)(base + i)]);
         }
       }
     }
-    W_block.setFromTriplets(trips.begin(), trips.end());
+    W_block.setFromTriplets(trips_.begin(), trips_.end());
   }
 
   void contract_s2_and_arg_hess(const Eigen::VectorXd& theta,
@@ -1030,48 +1238,48 @@ class GeneralLikelihood final : public LikelihoodPrimal,
           "GeneralLikelihood: missing second-order tangent program");
     const Eigen::Index n = (Eigen::Index)p_.n_theta;
     const int n_blocks = static_cast<int>(n) / block_size;
-    Eigen::VectorXd sum_theta = Eigen::VectorXd::Zero(n);
-    std::vector<double> sum_eta((size_t)std::max<int64_t>(0, eff_eta_len_),
-                                0.0);
-    std::vector<double> dyn_g((size_t)std::max<int64_t>(0, dyn_eta_len_), 0.0);
-    std::vector<double> in((size_t)p_.h2_in_len, 0.0);
-    std::vector<double> grad((size_t)p_.h2_in_len, 0.0);
+    sum_theta_.setZero(n);
+    sum_eta_.assign((size_t)std::max<int64_t>(0, eff_eta_len_), 0.0);
+    dyn_g_.assign((size_t)std::max<int64_t>(0, dyn_eta_len_), 0.0);
+    h2_in_.assign((size_t)p_.h2_in_len, 0.0);
+    h2_grad_.assign((size_t)p_.h2_in_len, 0.0);
     const double seed = 1.0;
     for (int r = 0; r < block_size; ++r) {
-      fill_base(in, theta);
-      std::fill_n(in.data() + p_.h2_v1_off, (size_t)p_.n_theta, 0.0);
-      std::fill_n(in.data() + p_.h2_v2_off, (size_t)p_.n_theta, 0.0);
+      fill_base(h2_in_, theta);
+      std::fill_n(h2_in_.data() + p_.h2_v1_off, (size_t)p_.n_theta, 0.0);
+      std::fill_n(h2_in_.data() + p_.h2_v2_off, (size_t)p_.n_theta, 0.0);
       for (int k = 0; k < n_blocks; ++k) {
         const int base = k * block_size;
-        in[(size_t)p_.h2_v1_off + (size_t)(base + r)] = 1.0;
+        h2_in_[(size_t)p_.h2_v1_off + (size_t)(base + r)] = 1.0;
         for (int i = 0; i < block_size; ++i)
-          in[(size_t)p_.h2_v2_off + (size_t)(base + i)] = A(base + i, base + r);
+          h2_in_[(size_t)p_.h2_v2_off + (size_t)(base + i)] =
+              A(base + i, base + r);
       }
       double out = 0.0;
-      run_fwd(h2_, in.data(), &out);
-      std::fill(grad.begin(), grad.end(), 0.0);
-      if (has_dyn_ && !dyn_g.empty())
-        std::fill(dyn_g.begin(), dyn_g.end(), 0.0);
-      run_bwd(h2_, &seed, grad.data(),
-              (has_dyn_ && !dyn_g.empty()) ? dyn_g.data() : nullptr);
-      sum_theta +=
-          Eigen::Map<const Eigen::VectorXd>(grad.data() + p_.theta_off, n);
+      run_fwd(h2_, h2_in_.data(), &out);
+      std::fill(h2_grad_.begin(), h2_grad_.end(), 0.0);
+      if (has_dyn_ && !dyn_g_.empty())
+        std::fill(dyn_g_.begin(), dyn_g_.end(), 0.0);
+      run_bwd(h2_, &seed, h2_grad_.data(),
+              (has_dyn_ && !dyn_g_.empty()) ? dyn_g_.data() : nullptr);
+      sum_theta_ +=
+          Eigen::Map<const Eigen::VectorXd>(h2_grad_.data() + p_.theta_off, n);
       if (p_.n_eta > 0 && p_.eta_off >= 0) {
         for (int64_t j = 0; j < p_.n_eta; ++j)
-          sum_eta[(size_t)j] += grad[(size_t)p_.eta_off + (size_t)j];
+          sum_eta_[(size_t)j] += h2_grad_[(size_t)p_.eta_off + (size_t)j];
       }
       if (has_dyn_) {
         for (int64_t j = 0; j < dyn_eta_len_; ++j)
-          sum_eta[(size_t)(p_.n_eta + j)] += dyn_g[(size_t)j];
+          sum_eta_[(size_t)(p_.n_eta + j)] += dyn_g_[(size_t)j];
       }
     }
     // Corrected RoFoF factor-of-2:
     //   grad_theta(sum_r v_r^T H w_r) = 2 * s2  => s2 = 0.5 * grad_theta
     //   grad_eta(sum_r v_r^T H w_r)   = -tr(A W_eta) => -0.5*tr = 0.5*grad_eta
-    s2 = 0.5 * sum_theta;
+    s2 = 0.5 * sum_theta_;
     if (arg_adj_out != nullptr && eff_eta_len_ > 0) {
       for (int64_t j = 0; j < eff_eta_len_; ++j)
-        arg_adj_out[j] += out_adj * (0.5 * sum_eta[(size_t)j]);
+        arg_adj_out[j] += out_adj * (0.5 * sum_eta_[(size_t)j]);
     }
   }
 
@@ -1081,37 +1289,38 @@ class GeneralLikelihood final : public LikelihoodPrimal,
                                         double* arg_adj_out) override {
     if (arg_adj_out == nullptr || eff_eta_len_ <= 0) return;
     const double seed = 1.0;
-    std::vector<double> dyn_g((size_t)std::max<int64_t>(0, dyn_eta_len_), 0.0);
+    dyn_g_.assign((size_t)std::max<int64_t>(0, dyn_eta_len_), 0.0);
     {
-      std::vector<double> in((size_t)p_.primal_in_len, 0.0);
-      fill_base(in, theta);
+      primal_in_.assign((size_t)p_.primal_in_len, 0.0);
+      fill_base(primal_in_, theta);
       double out = 0.0;
-      run_fwd(primal_, in.data(), &out);
-      std::vector<double> grad((size_t)p_.primal_in_len, 0.0);
-      run_bwd(primal_, &seed, grad.data(),
-              (has_dyn_ && !dyn_g.empty()) ? dyn_g.data() : nullptr);
+      run_fwd(primal_, primal_in_.data(), &out);
+      primal_grad_.assign((size_t)p_.primal_in_len, 0.0);
+      run_bwd(primal_, &seed, primal_grad_.data(),
+              (has_dyn_ && !dyn_g_.empty()) ? dyn_g_.data() : nullptr);
       for (int64_t j = 0; j < p_.n_eta; ++j)
-        arg_adj_out[j] += out_adj * grad[(size_t)p_.eta_off + (size_t)j];
+        arg_adj_out[j] +=
+            out_adj * primal_grad_[(size_t)p_.eta_off + (size_t)j];
       if (has_dyn_)
         for (int64_t j = 0; j < dyn_eta_len_; ++j)
-          arg_adj_out[p_.n_eta + j] += out_adj * dyn_g[(size_t)j];
+          arg_adj_out[p_.n_eta + j] += out_adj * dyn_g_[(size_t)j];
     }
     {
-      std::vector<double> in((size_t)p_.jvp_in_len, 0.0);
-      fill_base(in, theta);
-      std::copy_n(v.data(), (size_t)p_.n_theta, in.data() + p_.jvp_v1_off);
+      jvp_in_.assign((size_t)p_.jvp_in_len, 0.0);
+      fill_base(jvp_in_, theta);
+      std::copy_n(v.data(), (size_t)p_.n_theta, jvp_in_.data() + p_.jvp_v1_off);
       double out = 0.0;
-      run_fwd(jvp_, in.data(), &out);
-      std::vector<double> grad((size_t)p_.jvp_in_len, 0.0);
-      if (has_dyn_ && !dyn_g.empty())
-        std::fill(dyn_g.begin(), dyn_g.end(), 0.0);
-      run_bwd(jvp_, &seed, grad.data(),
-              (has_dyn_ && !dyn_g.empty()) ? dyn_g.data() : nullptr);
+      run_fwd(jvp_, jvp_in_.data(), &out);
+      jvp_grad_.assign((size_t)p_.jvp_in_len, 0.0);
+      if (has_dyn_ && !dyn_g_.empty())
+        std::fill(dyn_g_.begin(), dyn_g_.end(), 0.0);
+      run_bwd(jvp_, &seed, jvp_grad_.data(),
+              (has_dyn_ && !dyn_g_.empty()) ? dyn_g_.data() : nullptr);
       for (int64_t j = 0; j < p_.n_eta; ++j)
-        arg_adj_out[j] += out_adj * grad[(size_t)p_.eta_off + (size_t)j];
+        arg_adj_out[j] += out_adj * jvp_grad_[(size_t)p_.eta_off + (size_t)j];
       if (has_dyn_)
         for (int64_t j = 0; j < dyn_eta_len_; ++j)
-          arg_adj_out[p_.n_eta + j] += out_adj * dyn_g[(size_t)j];
+          arg_adj_out[p_.n_eta + j] += out_adj * dyn_g_[(size_t)j];
     }
   }
 
@@ -1139,6 +1348,12 @@ class GeneralLikelihood final : public LikelihoodPrimal,
   ir::StanLirRunner* primal_;
   ir::StanLirRunner* jvp_;
   ir::StanLirRunner* h2_;
+  mutable std::vector<double> primal_in_, primal_grad_;
+  mutable std::vector<double> jvp_in_, jvp_grad_;
+  mutable std::vector<double> h2_in_, h2_grad_;
+  mutable std::vector<double> sum_eta_, dyn_g_;
+  mutable Eigen::VectorXd sum_theta_;
+  mutable std::vector<Eigen::Triplet<double>> trips_;
 };
 
 // ---- Kernel state and covariance CallbackRunner wrapper -------------------
