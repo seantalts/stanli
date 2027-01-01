@@ -414,6 +414,9 @@ ValueId Builder::dyn_alloc(const std::vector<ValueId>& dims, Elem e,
 ValueId Builder::allocate_like(const Type& like,
                                const std::vector<ValueId>& dims,
                                DynInitKind init, ValueId fill_scalar) {
+  if (dims.size() != like.rank)
+    throw std::logic_error(
+        "StanLIR: allocate_like rank mismatch (dims.size() != like.rank)");
   return dyn_alloc(dims, like.elem, init, fill_scalar, like.has(kMatrixLeaf));
 }
 

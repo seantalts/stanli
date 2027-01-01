@@ -66,8 +66,9 @@ class Builder {
   ValueId dyn_alloc(const std::vector<ValueId>& dims, Elem e = Elem::F64,
                     DynInitKind init = DynInitKind::Zero,
                     ValueId fill_scalar = ValueId{}, bool matrix_leaf = false);
-  // Shape/layout-preserving allocation helper: inherits kMatrixLeaf from
-  // `like`.
+  // Dynamic allocation helper that inherits element type and kMatrixLeaf from
+  // `like`. Requires dims.size() == like.rank (throws std::logic_error
+  // otherwise).
   ValueId allocate_like(const Type& like, const std::vector<ValueId>& dims,
                         DynInitKind init = DynInitKind::Zero,
                         ValueId fill_scalar = ValueId{});
@@ -167,7 +168,11 @@ class Builder {
   Mark mark() const;
   void rollback(const Mark& at);
 
-  // RAII scope guard that rolls back builder mutations unless committed.
+  // RAII scope guard that calls rollback() on scope exit unless committed.
+  // Same append-only contract as Mark: rollback truncates newly appended
+  // table entries, ops at the end of the captured region, and regions added
+  // since construction; in-place mutations to pre-existing values or regions
+  // are not journaled.
   class Transaction {
    public:
     explicit Transaction(Builder& b) : b_(&b), mark_(b.mark()) {}

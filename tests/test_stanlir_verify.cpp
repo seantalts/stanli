@@ -3925,6 +3925,10 @@ void test_core_contracts() {
                kAdjModeSupportsOverwrite[static_cast<size_t>(m)],
            "fixed AdjMode supports overwrite", adj_mode_name(m));
   }
+  expect(!adj_supports_overwrite(AdjMode::Count_, 0),
+         "AdjMode::Count_ does not support overwrite");
+  expect(!adj_supports_overwrite(static_cast<AdjMode>(kAdjModeCount + 1), 0),
+         "out-of-range AdjMode does not support overwrite");
 
   // 2. AdOptions::mode() 3-state contract and invalid combination rejection.
   {
@@ -3998,6 +4002,13 @@ void test_core_contracts() {
            "allocate_like preserves kMatrixLeaf=true");
     expect(!m.type(vec_like).has(kMatrixLeaf),
            "allocate_like preserves kMatrixLeaf=false");
+    bool threw_mismatch = false;
+    try {
+      (void)b.allocate_like(m.type(mat), {n});
+    } catch (const std::logic_error&) {
+      threw_mismatch = true;
+    }
+    expect(threw_mismatch, "allocate_like rejects mismatched rank");
   }
 
   // 5. is_costly_binary_op matches the 6 libm-backed binary ops.
@@ -4045,6 +4056,18 @@ void test_core_contracts() {
       expect(std::isfinite(out1) && out1 == 0.0,
              "Sqrt JVP at x=0, dx=1 is 0.0 (matches VJP)");
       expect(std::abs(out4 - 0.25) < 1e-12, "Sqrt JVP at x=4, dx=1 is 0.25");
+      double in_nzero[2] = {-0.0, 1.0};
+      double in_nan[2] = {std::numeric_limits<double>::quiet_NaN(), 1.0};
+      double in_inf[2] = {std::numeric_limits<double>::infinity(), 1.0};
+      double out_nzero = -1.0, out_nan = 0.0, out_inf = -1.0;
+      run.callback_forward(in_nzero, &out_nzero);
+      run.callback_forward(in_nan, &out_nan);
+      run.callback_forward(in_inf, &out_inf);
+      expect(std::isfinite(out_nzero) && out_nzero == 0.0,
+             "Sqrt JVP at x=-0.0, dx=1 is 0.0");
+      expect(std::isnan(out_nan), "Sqrt JVP at x=NaN, dx=1 is NaN");
+      expect(std::isfinite(out_inf) && out_inf == 0.0,
+             "Sqrt JVP at x=+Inf, dx=1 is 0.0");
     }
   }
 }
