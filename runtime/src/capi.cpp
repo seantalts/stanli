@@ -2877,9 +2877,11 @@ const char* stanli_reduce_sum_fallback(const stanli_model* m, int64_t i) {
   return m == nullptr ? nullptr : cstr_at(m->meta.reduce_sum_fallbacks, i);
 }
 
-static_assert(STANLI_N_SAMPLER_COLS == stanli::N_SAMPLER_COLS,
+static_assert(static_cast<int>(STANLI_N_SAMPLER_COLS) ==
+                  static_cast<int>(stanli::N_SAMPLER_COLS),
               "STANLI_N_SAMPLER_COLS must match stanli::N_SAMPLER_COLS");
-static_assert(STANLI_N_SUMMARY_STATS == stanli::N_SUMMARY_STATS,
+static_assert(static_cast<int>(STANLI_N_SUMMARY_STATS) ==
+                  static_cast<int>(stanli::N_SUMMARY_STATS),
               "STANLI_N_SUMMARY_STATS must match stanli::N_SUMMARY_STATS");
 
 const char* stanli_sampler_column_name(int i) {
