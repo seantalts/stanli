@@ -601,6 +601,22 @@ bool JitRunner::runs_native(uint32_t fn) const noexcept {
 #endif
   return false;
 }
+bool JitRunner::runs_native_udf(uint32_t fn) const noexcept {
+#ifdef STANLI_HAS_JIT
+  if (impl_->cpp && fn != kNone && impl_->fallback.empty() &&
+      fn < impl_->cpp->udf_slot.size()) {
+    const uint32_t slot = impl_->cpp->udf_slot[fn];
+    if (slot != kNone && slot < impl_->cpp->udf_has.size() &&
+        impl_->cpp->udf_has[slot]) {
+      const cppjit::ExecMem* em = impl_->cpp->current();
+      return em && slot < em->udf_fn.size() && em->udf_fn[slot] != nullptr;
+    }
+  }
+#else
+  (void)fn;
+#endif
+  return false;
+}
 const std::string& JitRunner::fallback() const noexcept {
   return impl_->fallback;
 }

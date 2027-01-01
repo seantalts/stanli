@@ -199,6 +199,9 @@ struct ExecMem {
 #endif
   void* fn[STANLI_JIT_FUNCTION_ENTRY_COUNT] = {nullptr, nullptr, nullptr,
                                                nullptr};
+  // Compiled callable_udf forward/backward entries in this same slab, indexed
+  // by Code::udf_slot[fn_idx]. Null entries fall back to the trampoline.
+  std::vector<void*> udf_fn;
   // That epoch, or 0 when no entry is installed (is_current compares it).
   uint64_t epoch = 0;
 };
@@ -233,6 +236,11 @@ struct Code {
   // Per entry: the machine code (empty bytes: no such entry).
   veclift::Code fn[STANLI_JIT_FUNCTION_ENTRY_COUNT];
   bool has[STANLI_JIT_FUNCTION_ENTRY_COUNT] = {false, false, false, false};
+  // Reachable callable_udf forward/backward functions compiled alongside the
+  // entry slots (all-zero skip mask). udf_slot[fn_idx] maps to udf_fn/udf_has.
+  std::vector<veclift::Code> udf_fn;
+  std::vector<uint8_t> udf_has;
+  std::vector<uint32_t> udf_slot;
   const Module* m = nullptr;
   // Fill-once Arg ops skipped at compile time expect the module's own data;
   // with other data bound, run() declines.
@@ -325,6 +333,9 @@ void h_copy(double* dst, const double* src, int64_t n) noexcept;
 void h_zero(double* dst, int64_t n) noexcept;
 int32_t h_copy_parallel(IrFrame* f, const CopyParallelSlot* s) noexcept;
 int32_t h_dyn_op(IrFrame* f, uint32_t fn_idx, uint32_t op_id) noexcept;
+int32_t h_call_udf_jit(IrFrame* f, uint32_t fn_idx, uint32_t op_id,
+                       const void* code_ptr) noexcept;
+int32_t h_udf_poll(IrFrame* f) noexcept;
 int32_t h_dyn_assign(IrFrame* f, const DynAssignSlot* s) noexcept;
 int32_t h_message(IrFrame* f, const MessageSlot* s) noexcept;
 int32_t h_insert_vec(IrFrame* f, const InsertVecSlot* s) noexcept;

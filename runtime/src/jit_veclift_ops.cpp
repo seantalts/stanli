@@ -520,8 +520,46 @@ bool Emitter::lower(OpId oi, const Op& op, int depth) {
     case OpKind::DynScatterAssign:
     case OpKind::DynMaterialize:
     case OpKind::DynNarrowToStatic:
-    case OpKind::CallUdf:
       return emit_dyn_helper(oi);
+    case OpKind::CallUdf: {
+      if (op.sub == static_cast<uint16_t>(CallUdfMode::ReadTarget)) {
+        if (op.n_out != 1) return false;
+        const Value prefix = b().load(Type::F64, F_, fo::lp_prefix, kFrameTag);
+        const Value eff =
+            b().add(b().add(prefix, getk(kKeyLp)), getk(kKeyLpComp));
+        put(out(op, 0), 0, eff);
+        return true;
+      }
+      if (op.sub == static_cast<uint16_t>(CallUdfMode::AccumLpAdj)) {
+        if (op.n_in != 1) return false;
+        if (has_cell(in(op, 0))) {
+          const mj::Block has_adj = block(), done = block();
+          b().br_cond(b().cmp(Cond::Ne, A_, ci(0)), has_adj, {}, done, {});
+          b().set_block(has_adj);
+          const Value adj_v = load_adj(coff(in(op, 0)) * 8);
+          const Value cur = b().load(Type::F64, F_, fo::lp_adj, kFrameTag);
+          b().store(b().add(cur, adj_v), F_, fo::lp_adj, kFrameTag);
+          b().br(done, {});
+          b().set_block(done);
+        }
+        return true;
+      }
+      if (target_.isa == mj::Isa::Wasm) return emit_dyn_helper(oi);
+      flush();
+      forget_frame();
+      tape_credit_ = {};
+      last_adj_ = LastAdj{};
+      const Value rc =
+          b().call((const void*)&h_call_udf_jit, mj::sig_of(&h_call_udf_jit),
+                   {F_, ci32((int32_t)fn_idx_), ci32((int32_t)oi.v),
+                    ptr(static_cast<const void*>(&code_))});
+      check_rc(rc);
+      for (int k = 0; k < op.n_out; ++k) {
+        const ValueId ov = out(op, k);
+        forget_range(voff(ov), voff(ov) + slot_len(ov));
+      }
+      return true;
+    }
     case OpKind::Insert:
       return lower_insert(op);
     case OpKind::CallKernel:

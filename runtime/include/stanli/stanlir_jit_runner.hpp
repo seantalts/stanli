@@ -201,6 +201,9 @@ class JitRunner {
   // has an entry for `fn` and has not failed. Always false on wasm, which
   // compiles in the background of the browser.
   bool runs_native(uint32_t fn) const noexcept;
+  // Whether callable_udf forward/backward function `fn` compiled to native
+  // code for CallUdf dispatch (false on fallback or wasm).
+  bool runs_native_udf(uint32_t fn) const noexcept;
   // Why not: "disabled", "not_built", "exec_unavailable", "below_threshold",
   // "too_large", "unsupported: ..." or "error: ..."; empty when compiled.
   const std::string& fallback() const noexcept;

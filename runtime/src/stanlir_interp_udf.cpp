@@ -168,6 +168,163 @@ inline std::unique_ptr<UdfActivation> udf_acquire(const Module& m,
   return act;
 }
 
+inline void udf_check_overhead_budget(const UdfActivationPool& pool,
+                                      size_t extra_bytes) {
+  const size_t extra =
+      pool.retained.capacity() * sizeof(std::unique_ptr<UdfActivation>) +
+      pool.free_list.capacity() * sizeof(std::unique_ptr<UdfActivation>) +
+      pool.active_stack.capacity() * sizeof(UdfActivation*) + extra_bytes;
+  if (pool.live_bytes + extra > pool.byte_limit)
+    throw std::runtime_error(
+        "StanLIR: recursive UDF activation memory budget exceeded");
+}
+
+inline void udf_check_budget(const UdfActivationPool& pool,
+                             size_t next_total_depth, size_t extra_bytes) {
+  if (pool.interrupt_check && pool.interrupt_check())
+    throw std::runtime_error("StanLIR: recursive UDF execution interrupted");
+  if (next_total_depth > pool.depth_limit)
+    throw std::runtime_error("StanLIR: recursive UDF depth limit exceeded");
+  udf_check_overhead_budget(pool, extra_bytes);
+}
+
+inline UdfActivation* udf_setup_forward(
+    const Module& m, UdfActivationPool& pool, IrFrame& parent_f, OpId oi,
+    size_t next_total_depth, size_t extra_bytes,
+    std::unique_ptr<UdfActivation>& owned_out) {
+  const Op op = m.op(oi);
+  if (op.aux >= m.functions.size())
+    throw std::logic_error("StanLIR: CallUdf callee out of range");
+  const Function& callee = m.functions[op.aux];
+  if (!callee.callable_udf)
+    throw std::logic_error("StanLIR: CallUdf callee not callable_udf");
+  if (static_cast<size_t>(op.n_in) != callee.params.size() ||
+      static_cast<size_t>(op.n_out) != callee.results.size())
+    throw std::logic_error("StanLIR: CallUdf forward arity mismatch");
+  udf_check_budget(pool, next_total_depth, extra_bytes);
+  std::unique_ptr<UdfActivation> owned = udf_acquire(m, pool);
+  UdfActivation* act = owned.get();
+  try {
+    act->fn_idx = op.aux;
+    act->bwd_fn = callee.udf_bwd_fn;
+    act->is_lp = (op.law & kCallUdfLp) != 0;
+    act->compensated = (op.law & kCallUdfCompensated) != 0;
+    act->bind_frame(m, parent_f);
+    act->frame.lp_prefix = parent_f.effective_lp();
+    act->frame.lp = 0.0;
+    act->frame.lp_comp = 0.0;
+    act->frame.skip_adj_zero_prefix = 0;
+    for (int k = 0; k < op.n_in; ++k)
+      udf_copy_val(m, parent_f, m.in(op, k), act->frame,
+                   callee.params[static_cast<size_t>(k)]);
+    udf_charge(pool, *act);
+  } catch (...) {
+    udf_drop(pool, std::move(owned));
+    throw;
+  }
+  owned_out = std::move(owned);
+  return act;
+}
+
+inline void udf_finish_forward(const Module& m, UdfActivationPool& pool,
+                               const Op& done_op, UdfActivation& act,
+                               std::unique_ptr<UdfActivation>& owned,
+                               IrFrame& parent_f, size_t extra_bytes) {
+  const Function& callee = m.functions[done_op.aux];
+  if (act.is_lp) {
+    const double delta = act.frame.lp + act.frame.lp_comp;
+    if (act.compensated)
+      fold_add(parent_f.lp, delta, parent_f.lp_comp);
+    else
+      parent_f.lp += delta;
+  }
+  for (int k = 0; k < done_op.n_out; ++k)
+    udf_copy_val(m, act.frame, callee.results[static_cast<size_t>(k)], parent_f,
+                 m.out(done_op, k));
+  udf_charge(pool, act);
+  pool.retained.push_back(std::move(owned));
+  pool.act_cursor = pool.retained.size();
+  udf_check_overhead_budget(pool, extra_bytes);
+}
+
+inline UdfActivation* udf_setup_backward(
+    const Module& m, UdfActivationPool& pool, uint32_t parent_fn,
+    IrFrame& parent_f, OpId oi, size_t next_total_depth, size_t extra_bytes,
+    double& entry_lp_adj_out, std::unique_ptr<UdfActivation>& owned_out) {
+  const Op op = m.op(oi);
+  if (op.aux >= m.functions.size())
+    throw std::logic_error("StanLIR: CallUdf callee out of range");
+  const Function& callee = m.functions[op.aux];
+  if (!callee.callable_udf)
+    throw std::logic_error("StanLIR: CallUdf callee not callable_udf");
+  if (callee.udf_bwd_fn == kNone || callee.udf_bwd_fn >= m.functions.size())
+    throw std::logic_error("StanLIR: CallUdf missing udf_bwd_fn");
+  udf_check_budget(pool, next_total_depth, extra_bytes);
+  std::unique_ptr<UdfActivation> owned;
+  UdfActivation* act = nullptr;
+  if (parent_f.multi_sweep) {
+    if (pool.act_cursor == 0)
+      throw std::logic_error("StanLIR: CallUdf activation cursor underflow");
+    act = pool.retained[--pool.act_cursor].get();
+    if (act->fn_idx != op.aux)
+      throw std::logic_error(
+          "StanLIR: CallUdf activation callee mismatch (multi_sweep)");
+    act->rewind_for_sweep();
+  } else {
+    if (pool.retained.empty())
+      throw std::logic_error("StanLIR: CallUdf retained activation underflow");
+    owned = std::move(pool.retained.back());
+    pool.retained.pop_back();
+    act = owned.get();
+    if (act->fn_idx != op.aux) {
+      udf_recycle(pool, std::move(owned));
+      throw std::logic_error("StanLIR: CallUdf activation callee mismatch");
+    }
+    act->frame.tape.rewind_cursors();
+    for (KernelStateStack& s : act->state_stacks) s.rewind_cursor();
+  }
+  const uint32_t bwd_fn = callee.udf_bwd_fn;
+  const Function& bfn = m.functions[bwd_fn];
+  try {
+    entry_lp_adj_out = (op.law & kCallUdfLp) ? parent_f.lp_adj : 0.0;
+    if (act->adj.size() < static_cast<size_t>(bfn.n_adj))
+      act->adj.resize(static_cast<size_t>(bfn.n_adj), 0.0);
+    if (!act->adj.empty())
+      std::memset(act->adj.data(), 0,
+                  static_cast<size_t>(bfn.n_adj) * sizeof(double));
+    act->bind_frame(m, parent_f);
+    act->frame.lp_adj = entry_lp_adj_out;
+    act->frame.skip_adj_zero_prefix = 1;
+    const size_t n_res = callee.results.size();
+    for (size_t k = 0; k < n_res; ++k)
+      udf_accum_adj(m, parent_fn, parent_f, m.in(op, static_cast<int>(k)),
+                    bwd_fn, act->frame, callee.results[k]);
+    udf_charge(pool, *act);
+  } catch (...) {
+    if (owned) udf_drop(pool, std::move(owned));
+    throw;
+  }
+  owned_out = std::move(owned);
+  return act;
+}
+
+inline void udf_finish_backward(const Module& m, UdfActivationPool& pool,
+                                const Op& done_op, uint32_t done_exec_fn,
+                                UdfActivation& act,
+                                std::unique_ptr<UdfActivation>& owned,
+                                double entry_lp_adj, uint32_t parent_fn,
+                                IrFrame& parent_f) {
+  const Function& callee = m.functions[done_op.aux];
+  const size_t n_res = callee.results.size();
+  for (size_t k = 0; k < callee.params.size(); ++k)
+    udf_accum_adj(m, done_exec_fn, act.frame, callee.params[k], parent_fn,
+                  parent_f, m.in(done_op, static_cast<int>(n_res + k)));
+  if (done_op.law & kCallUdfLp)
+    parent_f.lp_adj += (act.frame.lp_adj - entry_lp_adj);
+  udf_charge(pool, act);
+  if (owned) udf_recycle(pool, std::move(owned));
+}
+
 }  // namespace
 
 int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
@@ -235,50 +392,36 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
           udf_recycle(pool, std::move(stack.back().owned));
         stack.pop_back();
       }
-      pool.reset_all();
+      // Never reset retained activations while native ancestors are alive
+      // (multi_sweep borrows parent frames from pool.retained).
+      if (pool.active_depth == 0) pool.reset_all();
     }
   } guard{pool, act_stack};
 
   size_t cont_bytes = 0;
   auto check_overhead_budget = [&]() {
-    size_t extra =
-        act_stack.capacity() * sizeof(StackEntry) +
-        pool.retained.capacity() * sizeof(std::unique_ptr<UdfActivation>) +
-        pool.free_list.capacity() * sizeof(std::unique_ptr<UdfActivation>) +
-        cont_bytes;
-    if (pool.live_bytes + extra > pool.byte_limit)
-      throw std::runtime_error(
-          "StanLIR: recursive UDF activation memory budget exceeded");
+    udf_check_overhead_budget(
+        pool, act_stack.capacity() * sizeof(StackEntry) + cont_bytes);
   };
   auto check_budget = [&](size_t next_depth) {
-    if (pool.interrupt_check && pool.interrupt_check())
-      throw std::runtime_error("StanLIR: recursive UDF execution interrupted");
-    if (next_depth > pool.depth_limit)
-      throw std::runtime_error("StanLIR: recursive UDF depth limit exceeded");
-    check_overhead_budget();
+    udf_check_budget(pool, pool.active_depth + next_depth,
+                     act_stack.capacity() * sizeof(StackEntry) + cont_bytes);
   };
 
   auto push_forward = [&](uint32_t parent_fn, IrFrame& parent_f, OpId oi) {
     (void)parent_fn;
     const Op op = m.op(oi);
-    if (op.aux >= m.functions.size())
-      throw std::logic_error("StanLIR: CallUdf callee out of range");
-    const Function& callee = m.functions[op.aux];
-    if (!callee.callable_udf)
-      throw std::logic_error("StanLIR: CallUdf callee not callable_udf");
-    if (static_cast<size_t>(op.n_in) != callee.params.size() ||
-        static_cast<size_t>(op.n_out) != callee.results.size())
-      throw std::logic_error("StanLIR: CallUdf forward arity mismatch");
-    check_budget(act_stack.size() + 1);
-    std::unique_ptr<UdfActivation> owned = udf_acquire(m, pool);
-    UdfActivation* act = owned.get();
+    std::unique_ptr<UdfActivation> owned;
+    UdfActivation* act = udf_setup_forward(
+        m, pool, parent_f, oi, pool.active_depth + act_stack.size() + 1,
+        act_stack.capacity() * sizeof(StackEntry) + cont_bytes, owned);
     StackEntry e;
     e.owned = std::move(owned);
     e.act = act;
     e.exec_fn = op.aux;
     e.call_oi = oi;
     RegFrame rf;
-    rf.region_id = callee.body.v;
+    rf.region_id = m.functions[op.aux].body.v;
     rf.kind = RegFrame::Body;
     try {
       e.regs.push_back(rf);
@@ -287,65 +430,26 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
       udf_drop(pool, std::move(e.owned));
       throw;
     }
-    act->fn_idx = op.aux;
-    act->bwd_fn = callee.udf_bwd_fn;
-    act->is_lp = (op.law & kCallUdfLp) != 0;
-    act->compensated = (op.law & kCallUdfCompensated) != 0;
-    act->bind_frame(m, parent_f);
-    act->frame.lp_prefix = parent_f.effective_lp();
-    act->frame.lp = 0.0;
-    act->frame.lp_comp = 0.0;
-    act->frame.skip_adj_zero_prefix = 0;
-    for (int k = 0; k < op.n_in; ++k)
-      udf_copy_val(m, parent_f, m.in(op, k), act->frame,
-                   callee.params[static_cast<size_t>(k)]);
-    udf_charge(pool, *act);
   };
 
   auto push_backward = [&](uint32_t parent_fn, IrFrame& parent_f, OpId oi) {
     const Op op = m.op(oi);
-    if (op.aux >= m.functions.size())
-      throw std::logic_error("StanLIR: CallUdf callee out of range");
-    const Function& callee = m.functions[op.aux];
-    if (!callee.callable_udf)
-      throw std::logic_error("StanLIR: CallUdf callee not callable_udf");
-    if (callee.udf_bwd_fn == kNone || callee.udf_bwd_fn >= m.functions.size())
-      throw std::logic_error("StanLIR: CallUdf missing udf_bwd_fn");
-    check_budget(act_stack.size() + 1);
     std::unique_ptr<UdfActivation> owned;
-    UdfActivation* act = nullptr;
-    if (caller_frame.multi_sweep) {
-      if (pool.act_cursor == 0)
-        throw std::logic_error("StanLIR: CallUdf activation cursor underflow");
-      act = pool.retained[--pool.act_cursor].get();
-      if (act->fn_idx != op.aux)
-        throw std::logic_error(
-            "StanLIR: CallUdf activation callee mismatch (multi_sweep)");
-      act->rewind_for_sweep();
-    } else {
-      if (pool.retained.empty())
-        throw std::logic_error(
-            "StanLIR: CallUdf retained activation underflow");
-      owned = std::move(pool.retained.back());
-      pool.retained.pop_back();
-      act = owned.get();
-      if (act->fn_idx != op.aux) {
-        udf_recycle(pool, std::move(owned));
-        throw std::logic_error("StanLIR: CallUdf activation callee mismatch");
-      }
-      act->frame.tape.rewind_cursors();
-      for (KernelStateStack& s : act->state_stacks) s.rewind_cursor();
-    }
-    const uint32_t bwd_fn = callee.udf_bwd_fn;
-    const Function& bfn = m.functions[bwd_fn];
+    double entry_lp_adj = 0.0;
+    UdfActivation* act = udf_setup_backward(
+        m, pool, parent_fn, parent_f, oi,
+        pool.active_depth + act_stack.size() + 1,
+        act_stack.capacity() * sizeof(StackEntry) + cont_bytes, entry_lp_adj,
+        owned);
+    const uint32_t bwd_fn = m.functions[op.aux].udf_bwd_fn;
     StackEntry e;
     e.owned = std::move(owned);
     e.act = act;
     e.exec_fn = bwd_fn;
     e.call_oi = oi;
-    e.entry_lp_adj = (op.law & kCallUdfLp) ? parent_f.lp_adj : 0.0;
+    e.entry_lp_adj = entry_lp_adj;
     RegFrame rf;
-    rf.region_id = bfn.body.v;
+    rf.region_id = m.functions[bwd_fn].body.v;
     rf.kind = RegFrame::Body;
     try {
       e.regs.push_back(rf);
@@ -354,19 +458,6 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
       udf_drop(pool, std::move(e.owned));
       throw;
     }
-    if (act->adj.size() < static_cast<size_t>(bfn.n_adj))
-      act->adj.resize(static_cast<size_t>(bfn.n_adj), 0.0);
-    if (!act->adj.empty())
-      std::memset(act->adj.data(), 0,
-                  static_cast<size_t>(bfn.n_adj) * sizeof(double));
-    act->bind_frame(m, parent_f);
-    act->frame.lp_adj = (op.law & kCallUdfLp) ? parent_f.lp_adj : 0.0;
-    act->frame.skip_adj_zero_prefix = 1;
-    const size_t n_res = callee.results.size();
-    for (size_t k = 0; k < n_res; ++k)
-      udf_accum_adj(m, parent_fn, parent_f, m.in(op, static_cast<int>(k)),
-                    bwd_fn, act->frame, callee.results[k]);
-    udf_charge(pool, *act);
   };
 
   try {
@@ -408,33 +499,13 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
         IrFrame& parent_f =
             act_stack.empty() ? caller_frame : act_stack.back().act->frame;
         if (!is_bwd) {
-          const Function& callee = m.functions[done_op.aux];
-          if (done.act->is_lp) {
-            const double delta = done.act->frame.lp + done.act->frame.lp_comp;
-            if (done.act->compensated)
-              fold_add(parent_f.lp, delta, parent_f.lp_comp);
-            else
-              parent_f.lp += delta;
-          }
-          for (int k = 0; k < done_op.n_out; ++k)
-            udf_copy_val(m, done.act->frame,
-                         callee.results[static_cast<size_t>(k)], parent_f,
-                         m.out(done_op, k));
-          udf_charge(pool, *done.act);
-          pool.retained.push_back(std::move(done.owned));
-          pool.act_cursor = pool.retained.size();
-          check_overhead_budget();
+          udf_finish_forward(
+              m, pool, done_op, *done.act, done.owned, parent_f,
+              act_stack.capacity() * sizeof(StackEntry) + cont_bytes);
         } else {
-          const Function& callee = m.functions[done_op.aux];
-          const size_t n_res = callee.results.size();
-          for (size_t k = 0; k < callee.params.size(); ++k)
-            udf_accum_adj(m, done.exec_fn, done.act->frame, callee.params[k],
-                          parent_fn, parent_f,
-                          m.in(done_op, static_cast<int>(n_res + k)));
-          if (done_op.law & kCallUdfLp)
-            parent_f.lp_adj += (done.act->frame.lp_adj - done.entry_lp_adj);
-          udf_charge(pool, *done.act);
-          if (done.owned) udf_recycle(pool, std::move(done.owned));
+          udf_finish_backward(m, pool, done_op, done.exec_fn, *done.act,
+                              done.owned, done.entry_lp_adj, parent_fn,
+                              parent_f);
         }
         continue;
       }
@@ -627,6 +698,121 @@ int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
     }
 
     check_overhead_budget();
+    guard.committed = true;
+    return 0;
+  } catch (...) {
+    caller_frame.exception = std::current_exception();
+    return 1;
+  }
+}
+
+int32_t udf_poll_active(IrFrame& frame) noexcept {
+  if (!frame.udf_ctx) return 0;
+  auto& pool = *static_cast<UdfActivationPool*>(frame.udf_ctx);
+  if (pool.active_depth == 0) return 0;
+  try {
+    if (pool.interrupt_check && pool.interrupt_check())
+      throw std::runtime_error("StanLIR: recursive UDF execution interrupted");
+    if (!pool.active_stack.empty() &&
+        &pool.active_stack.back()->frame == &frame)
+      udf_charge(pool, *pool.active_stack.back());
+    udf_check_overhead_budget(pool, 0);
+    return 0;
+  } catch (...) {
+    frame.exception = std::current_exception();
+    return 1;
+  }
+}
+
+int32_t exec_call_udf_native(const Module& m, uint32_t caller_fn,
+                             IrFrame& caller_frame, OpId call_op,
+                             const void* resolve_ctx, ResolveUdfFn resolve_fn,
+                             CallUdfFn call_fn) noexcept {
+  const Op op = m.op(call_op);
+  if (op.sub == static_cast<uint16_t>(CallUdfMode::ReadTarget)) {
+    const ValueId out_v = m.out(op, 0);
+    caller_frame.vals[m.val_offset[out_v.v]] = caller_frame.effective_lp();
+    return 0;
+  }
+  if (op.sub == static_cast<uint16_t>(CallUdfMode::AccumLpAdj)) {
+    const Function& cfn = m.functions[caller_fn];
+    const uint32_t c = udf_adj_cell_of(cfn, m.in(op, 0));
+    if (c != kNone && caller_frame.adj)
+      caller_frame.lp_adj += caller_frame.adj[cfn.adj_cell_offset[c]];
+    return 0;
+  }
+  const bool is_bwd = op.sub == static_cast<uint16_t>(CallUdfMode::Backward);
+
+  // Bind a single pool across all descendants when the caller has none.
+  UdfActivationPool local_pool;
+  struct LocalPoolBindGuard {
+    IrFrame& frame;
+    void* prev;
+    bool bound;
+    ~LocalPoolBindGuard() {
+      if (bound) frame.udf_ctx = prev;
+    }
+  } pool_bind{caller_frame, caller_frame.udf_ctx,
+              caller_frame.udf_ctx == nullptr};
+  if (pool_bind.bound) caller_frame.udf_ctx = &local_pool;
+  UdfActivationPool& pool =
+      *static_cast<UdfActivationPool*>(caller_frame.udf_ctx);
+
+  // Fall back cleanly to the iterative trampoline on depth cap or missing
+  // native entry (and for invalid callee metadata so exact errors are thrown).
+  const bool valid_callee =
+      op.aux < m.functions.size() && m.functions[op.aux].callable_udf &&
+      (!is_bwd || (m.functions[op.aux].udf_bwd_fn != kNone &&
+                   m.functions[op.aux].udf_bwd_fn < m.functions.size()));
+  const uint32_t target_fn =
+      valid_callee ? (is_bwd ? m.functions[op.aux].udf_bwd_fn : op.aux) : kNone;
+  const void* fn_ptr = (valid_callee && resolve_fn && call_fn &&
+                        pool.active_depth < kMaxNativeUdfDepth)
+                           ? resolve_fn(resolve_ctx, target_fn)
+                           : nullptr;
+  if (!fn_ptr) {
+    return exec_call_udf_trampoline(m, caller_fn, caller_frame, call_op);
+  }
+
+  std::unique_ptr<UdfActivation> owned;
+  struct NativeUnwindGuard {
+    UdfActivationPool& pool;
+    std::unique_ptr<UdfActivation>& owned;
+    bool pushed = false;
+    bool committed = false;
+    ~NativeUnwindGuard() {
+      if (pushed) {
+        pool.active_stack.pop_back();
+        --pool.active_depth;
+      }
+      if (owned) udf_recycle(pool, std::move(owned));
+      // Only reset retained activations once the outermost native call unwinds
+      // so multi_sweep parents borrowed from pool.retained stay valid.
+      if (!committed && pool.active_depth == 0) pool.reset_all();
+    }
+  } guard{pool, owned};
+
+  try {
+    double entry_lp_adj = 0.0;
+    UdfActivation* act =
+        is_bwd
+            ? udf_setup_backward(m, pool, caller_fn, caller_frame, call_op,
+                                 pool.active_depth + 1, 0, entry_lp_adj, owned)
+            : udf_setup_forward(m, pool, caller_frame, call_op,
+                                pool.active_depth + 1, 0, owned);
+    pool.active_stack.push_back(act);
+    guard.pushed = true;
+    ++pool.active_depth;
+    const int32_t rc = call_fn(fn_ptr, &act->frame);
+    if (rc != 0) [[unlikely]] {
+      caller_frame.exception = act->frame.exception;
+      return 1;
+    }
+    if (!is_bwd)
+      udf_finish_forward(m, pool, op, *act, owned, caller_frame, 0);
+    else
+      udf_finish_backward(m, pool, op, target_fn, *act, owned, entry_lp_adj,
+                          caller_fn, caller_frame);
     guard.committed = true;
     return 0;
   } catch (...) {

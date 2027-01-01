@@ -18,6 +18,7 @@ namespace stanli {
 namespace ir {
 
 inline constexpr size_t kMaxUdfDepth = 100000;
+inline constexpr size_t kMaxNativeUdfDepth = 64;
 inline constexpr size_t kMaxActivationBytes = 256ull * 1024ull * 1024ull;
 
 struct UdfActivation {
@@ -60,6 +61,7 @@ struct UdfActivation {
     frame.exception = nullptr;
     frame.reverse_ready = false;
     frame.skip_adj_zero_prefix = 0;
+    frame.ctx_bound = 0;
   }
 
   size_t approx_bytes() const noexcept;
@@ -70,6 +72,9 @@ struct UdfActivation {
 struct UdfActivationPool {
   std::vector<std::unique_ptr<UdfActivation>> free_list;
   std::vector<std::unique_ptr<UdfActivation>> retained;
+  // Currently active native-JIT activations on the C++ call stack (top = back).
+  std::vector<UdfActivation*> active_stack;
+  size_t active_depth = 0;
   size_t act_cursor = 0;
   // Total bytes across active, retained, AND free_list activations.
   size_t live_bytes = 0;
@@ -88,6 +93,19 @@ struct UdfActivationPool {
 
 int32_t exec_call_udf_trampoline(const Module& m, uint32_t caller_fn,
                                  IrFrame& caller_frame, OpId call_op);
+
+// Native JIT dispatch callbacks (resolved once per call to avoid TOCTOU).
+using ResolveUdfFn = const void* (*)(const void* ctx, uint32_t fn_idx) noexcept;
+using CallUdfFn = int32_t (*)(const void* fn_ptr,
+                              IrFrame* child_frame) noexcept;
+
+int32_t exec_call_udf_native(const Module& m, uint32_t caller_fn,
+                             IrFrame& caller_frame, OpId call_op,
+                             const void* resolve_ctx, ResolveUdfFn resolve_fn,
+                             CallUdfFn call_fn) noexcept;
+
+// Enforces interrupt_check and byte_limit for the active native UDF frame.
+int32_t udf_poll_active(IrFrame& frame) noexcept;
 
 }  // namespace ir
 }  // namespace stanli
