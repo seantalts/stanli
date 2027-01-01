@@ -739,10 +739,12 @@ bool Lowerer::try_dyn_declare(const Stmt& s) {
   const bool is_int = is_arr && type.elem_base == "SInt";
   const bool var_type =
       !s.decl_data_only && frame().locals && !opts.in_write_array && !is_int;
-  if (s.has_init && s.init.kind != Expr::Unsupported) {
-    // Validate declared dimensions in order before evaluating the initializer,
-    // then compare directly against the initializer's shape instead of
-    // allocating a throwaway sentinel-filled buffer.
+  if (dims.size() == 1 && s.has_init && s.init.kind != Expr::Unsupported) {
+    // For 1D declarations (no product-overflow hazard), validate the declared
+    // dimension before evaluating the initializer, then compare directly
+    // against the initializer's shape instead of allocating a throwaway
+    // sentinel-filled buffer. Multi-dim declarations keep dyn_alloc_val so
+    // checked_dyn_product overflow rejection runs before initializer effects.
     vector<ValueId> checked_dims;
     checked_dims.reserve(dims.size());
     for (ValueId d : dims)

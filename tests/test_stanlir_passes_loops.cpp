@@ -6582,6 +6582,274 @@ void test_plan_vectorizable_loops_readonly() {
   }
 }
 
+void test_fuse_dyn_1d_loops_soundness() {
+  auto count_kind = [](const Module& m, uint32_t fn, OpKind k) {
+    int n = 0;
+    auto walk = [&](auto&& self, RegionId r) -> void {
+      for (OpId oi : m.region(r).ops) {
+        const Op op = m.op(oi);
+        if (op.kind == k) ++n;
+        for (int j = 0; j < op.n_regions; ++j) self(self, op.region_id(j));
+      }
+    };
+    walk(walk, m.functions[fn].body);
+    return n;
+  };
+  auto emit_canonical_prod = [](Builder& b, ValueId n, auto&& elem_fn) {
+    const ValueId buf = b.dyn_alloc({n}, Elem::F64, DynInitKind::Zero);
+    const ValueId cond = b.cmp(CmpOp::Gt, n, b.constant_i32(0));
+    return b.if_else(
+        cond,
+        [&]() -> std::vector<ValueId> {
+          const ValueId hi = b.binary(BinaryOp::ISub, n, b.constant_i32(1));
+          const auto fo = b.for_loop(
+              b.constant_i32(0), hi, {buf},
+              [&](ValueId iv,
+                  const std::vector<ValueId>& c) -> std::vector<ValueId> {
+                return {b.dyn_store(c[0], {iv}, elem_fn(iv, hi))};
+              });
+          return {fo[0]};
+        },
+        [&]() -> std::vector<ValueId> { return {buf}; })[0];
+  };
+  PassOptions opt;
+
+  // 1a. Returned DynAlloc must NOT be deleted as dead.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId a =
+        b.dyn_alloc({b.constant_i32(3)}, Elem::F64, DynInitKind::Zero);
+    b.set_results({a});
+    pass_fuse_loops(m, fn, opt, kFuseElementwise);
+    expect_true("ret_dyn_alloc: verify",
+                verify_module(m, IrStage::High, nullptr, "ret_dyn_alloc"));
+    expect_eq("ret_dyn_alloc: kept", count_kind(m, fn, OpKind::DynAlloc), 1);
+  }
+
+  // 1b. Returned producer If/For buffer with an eligible consumer must NOT be
+  //     deleted.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId n = b.constant_i32(3);
+    const ValueId prod =
+        emit_canonical_prod(b, n, [&](ValueId iv, ValueId) -> ValueId {
+          return b.cast(CastOp::ToF64, iv);
+        });
+    const ValueId hi = b.binary(BinaryOp::ISub, n, b.constant_i32(1));
+    const auto sum = b.for_loop(
+        b.constant_i32(0), hi, {b.constant(0.0)},
+        [&](ValueId iv, const std::vector<ValueId>& c) -> std::vector<ValueId> {
+          return {b.binary(BinaryOp::Add, c[0], b.dyn_load(prod, {iv}))};
+        });
+    b.target_add(sum[0]);
+    b.set_results({prod});
+    pass_fuse_loops(m, fn, opt, kFuseElementwise);
+    expect_true("ret_prod: verify",
+                verify_module(m, IrStage::High, nullptr, "ret_prod"));
+    expect_eq("ret_prod: kept DynAlloc", count_kind(m, fn, OpKind::DynAlloc),
+              1);
+  }
+
+  // 1c. Returned DynDim(DynAlloc(n), 0) must update Function::results cleanly.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId n = b.constant_i32(4);
+    const ValueId a = b.dyn_alloc({n}, Elem::F64, DynInitKind::Zero);
+    const ValueId d = b.dyn_dim(a, 0);
+    b.set_results({d});
+    pass_fuse_loops(m, fn, opt, kFuseElementwise);
+    expect_true("ret_dyndim: verify",
+                verify_module(m, IrStage::High, nullptr, "ret_dyndim"));
+    expect_eq("ret_dyndim: result updated to n", m.functions[fn].results[0].v,
+              n.v);
+    expect_eq("ret_dyndim: DynAlloc removed",
+              count_kind(m, fn, OpKind::DynAlloc), 0);
+  }
+
+  // 2. Producer loop whose body uses the same `hi = n - 1` value as the For
+  //    upper bound must hoist `hi` instead of leaving a dangling reference.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId n = b.constant_i32(4);
+    const ValueId prod =
+        emit_canonical_prod(b, n, [&](ValueId iv, ValueId hi) -> ValueId {
+          return b.cast(CastOp::ToF64, b.binary(BinaryOp::IAdd, iv, hi));
+        });
+    const ValueId hi = b.binary(BinaryOp::ISub, n, b.constant_i32(1));
+    const auto sum = b.for_loop(
+        b.constant_i32(0), hi, {b.constant(0.0)},
+        [&](ValueId iv, const std::vector<ValueId>& c) -> std::vector<ValueId> {
+          return {b.binary(BinaryOp::Add, c[0], b.dyn_load(prod, {iv}))};
+        });
+    b.target_add(sum[0]);
+    const int n_fused = pass_fuse_loops(m, fn, opt, kFuseElementwise);
+    expect_true("shared_hi_hoist: fused", n_fused > 0);
+    expect_true("shared_hi_hoist: verify",
+                verify_module(m, IrStage::High, nullptr, "shared_hi_hoist"));
+    expect_eq("shared_hi_hoist: DynAlloc removed",
+              count_kind(m, fn, OpKind::DynAlloc), 0);
+    // sum_{i=0..3} (i + 3) = 3 + 4 + 5 + 6 = 18.0
+    const AdResult ad = build_reverse_ad(m, fn, AdOptions{});
+    layout_values(m);
+    InterpRunner r(m, ad, fn);
+    const double lp = r.gradient(nullptr, 1.0, nullptr);
+    expect_true("shared_hi_hoist: lp == 18", std::fabs(lp - 18.0) < 1e-12);
+  }
+
+  // 3. Asymmetric If(flag, longer_buf, DynAlloc(n)) must NOT be treated as
+  //    length n.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId flag =
+        b.cmp(CmpOp::Gt, b.param(Type::scalar()), b.constant(0.0));
+    const ValueId n2 = b.constant_i32(2);
+    const ValueId n4 = b.constant_i32(4);
+    const ValueId longer = b.dyn_alloc({n4}, Elem::F64, DynInitKind::Zero);
+    const ValueId shorter = b.dyn_alloc({n2}, Elem::F64, DynInitKind::Zero);
+    const ValueId mux = b.if_else(
+        flag, [&]() -> std::vector<ValueId> { return {longer}; },
+        [&]() -> std::vector<ValueId> { return {shorter}; })[0];
+    const ValueId mlen = b.dyn_dim(mux, 0);
+    const ValueId prod =
+        emit_canonical_prod(b, mlen, [&](ValueId iv, ValueId) -> ValueId {
+          return b.cast(CastOp::ToF64, iv);
+        });
+    const ValueId hi = b.binary(BinaryOp::ISub, n2, b.constant_i32(1));
+    const auto sum = b.for_loop(
+        b.constant_i32(0), hi, {b.constant(0.0)},
+        [&](ValueId iv, const std::vector<ValueId>& c) -> std::vector<ValueId> {
+          return {b.binary(BinaryOp::Add, c[0], b.dyn_load(prod, {iv}))};
+        });
+    b.target_add(sum[0]);
+    pass_fuse_loops(m, fn, opt, kFuseElementwise);
+    expect_true("asym_if: verify",
+                verify_module(m, IrStage::High, nullptr, "asym_if"));
+    // Producer must NOT have been fused into the n2 loop because mux has len 4
+    // when flag is true.
+    expect_true("asym_if: producer not fused",
+                count_kind(m, fn, OpKind::DynStore) > 0);
+  }
+
+  // 4. Future guard `if (n != m) Reject` AFTER both loops must NOT authorize
+  //    fusing producer(len 2) into consumer(len 3).
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId n = b.constant_i32(2);
+    const ValueId k = b.constant_i32(3);
+    const ValueId prod =
+        emit_canonical_prod(b, n, [&](ValueId iv, ValueId) -> ValueId {
+          return b.cast(CastOp::ToF64, iv);
+        });
+    const ValueId hi = b.binary(BinaryOp::ISub, k, b.constant_i32(1));
+    const auto sum = b.for_loop(
+        b.constant_i32(0), hi, {b.constant(0.0)},
+        [&](ValueId iv, const std::vector<ValueId>& c) -> std::vector<ValueId> {
+          return {b.binary(BinaryOp::Add, c[0], b.dyn_load(prod, {iv}))};
+        });
+    b.target_add(sum[0]);
+    b.if_else(
+        b.cmp(CmpOp::Ne, n, k),
+        [&]() -> std::vector<ValueId> {
+          b.reject("mismatch");
+          return {};
+        },
+        [&]() -> std::vector<ValueId> { return {}; });
+    pass_fuse_loops(m, fn, opt, kFuseElementwise);
+    expect_true("future_guard: verify",
+                verify_module(m, IrStage::High, nullptr, "future_guard"));
+    expect_true("future_guard: producer NOT fused across later Reject",
+                count_kind(m, fn, OpKind::DynStore) > 0);
+  }
+
+  // 5. If(false) yielding sentinel-filled alloc must NOT pass checked index
+  //    buffer recognizer.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId n = b.constant_i32(2);
+    const ValueId raw_buf =
+        b.dyn_alloc({n}, Elem::I32, DynInitKind::SentinelIntMin);
+    const ValueId fake_idx = b.if_else(
+        b.cmp(CmpOp::Gt, b.constant_i32(0), b.constant_i32(1)),
+        [&]() -> std::vector<ValueId> {
+          const ValueId hi = b.binary(BinaryOp::ISub, n, b.constant_i32(1));
+          return {b.for_loop(
+              b.constant_i32(0), hi, {raw_buf},
+              [&](ValueId iv,
+                  const std::vector<ValueId>& c) -> std::vector<ValueId> {
+                const ValueId v = b.constant_i32(1);
+                const ValueId oob = b.binary(
+                    BinaryOp::Or, b.cmp(CmpOp::Lt, v, b.constant_i32(1)),
+                    b.cmp(CmpOp::Gt, v, b.constant_i32(2)));
+                const ValueId ck = b.if_else(
+                    oob,
+                    [&]() -> std::vector<ValueId> {
+                      b.reject("oob");
+                      return {v};
+                    },
+                    [&]() -> std::vector<ValueId> { return {v}; })[0];
+                return {b.dyn_store(
+                    c[0], {iv},
+                    b.binary(BinaryOp::ISub, ck, b.constant_i32(1)))};
+              })[0]};
+        },
+        [&]() -> std::vector<ValueId> { return {raw_buf}; })[0];
+    const ValueId mat = b.constant_vec({1.0, 2.0});
+    const ValueId prod =
+        emit_canonical_prod(b, n, [&](ValueId iv, ValueId) -> ValueId {
+          return b.extract(mat, {b.dyn_load(fake_idx, {iv})});
+        });
+    const ValueId hi = b.binary(BinaryOp::ISub, n, b.constant_i32(1));
+    const auto sum = b.for_loop(
+        b.constant_i32(0), hi, {b.constant(0.0)},
+        [&](ValueId iv, const std::vector<ValueId>& c) -> std::vector<ValueId> {
+          return {b.binary(BinaryOp::Add, c[0], b.dyn_load(prod, {iv}))};
+        });
+    b.target_add(sum[0]);
+    pass_fuse_loops(m, fn, opt, kFuseElementwise);
+    expect_true("fake_idx: verify",
+                verify_module(m, IrStage::High, nullptr, "fake_idx"));
+    // Producer must NOT fuse using an uninitialized/non-canonical index buffer.
+    expect_true("fake_idx: producer NOT fused",
+                count_kind(m, fn, OpKind::DynStore) > 0);
+  }
+
+  // 6a. DynDim(DynAlloc(-1), 0) must NOT fold to -1; must still reject.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId neg = b.constant_i32(-1);
+    const ValueId a = b.dyn_alloc({neg}, Elem::F64, DynInitKind::Zero);
+    b.target_add(b.cast(CastOp::ToF64, b.dyn_dim(a, 0)));
+    pass_fuse_loops(m, fn, opt, kFuseElementwise);
+    expect_eq("neg_dynalloc: kept", count_kind(m, fn, OpKind::DynAlloc), 1);
+    const AdResult ad = build_reverse_ad(m, fn, AdOptions{});
+    layout_values(m);
+    InterpRunner r(m, ad, fn);
+    bool threw = false;
+    try {
+      (void)r.gradient(nullptr, 1.0, nullptr);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    expect_true("neg_dynalloc: still throws", threw);
+  }
+}
+
 int main() {
   return run_pass_cases(
       "test_stanlir_passes_loops",
@@ -6640,5 +6908,6 @@ int main() {
            test_has_observable_effect_rollback},
           {"plan_vectorizable_loops_readonly",
            test_plan_vectorizable_loops_readonly},
+          {"fuse_dyn_1d_loops_soundness", test_fuse_dyn_1d_loops_soundness},
       });
 }

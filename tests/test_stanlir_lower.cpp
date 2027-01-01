@@ -8187,6 +8187,45 @@ void test_dyn_fused_slice_matmul_and_fusion_source() {
       close("dyn_seg_thresh grad vs fd", ri.grad[k], fd, 1e-6);
     }
   }
+
+  // 4. Multi-dim initialized dynamic declaration must still validate product
+  //    overflow BEFORE running initializer side effects.
+  {
+    const std::string code = R"(
+      functions {
+        matrix bad_init(int n) {
+          reject("INIT_SIDE_EFFECT");
+          return rep_matrix(0.0, n, n);
+        }
+      }
+      data { int k_in; }
+      parameters { real x; }
+      model {
+        int k = k_in;
+        if (x > 1e9) k = 1;
+        matrix[k, k] M = bad_init(k);
+        target += M[1, 1] * x;
+      }
+    )";
+    const std::string data = R"({"k_in":2147483647})";
+    for (int native = 0; native <= 1; ++native) {
+      if (native && !jit_available()) break;
+      std::string err;
+      try {
+        const SourceRun r = run_source("dyn_multidim_overflow_order", code,
+                                       data, {0.5}, native != 0);
+        err = r.error;
+      } catch (const std::exception& e) {
+        err = e.what();
+      }
+      expect_true("dyn_multidim_overflow_order rejects", !err.empty());
+      expect_true("dyn_multidim_overflow_order rejects overflow: " + err,
+                  err.find("overflow") != std::string::npos);
+      expect_true(
+          "dyn_multidim_overflow_order rejects BEFORE initializer: " + err,
+          err.find("INIT_SIDE_EFFECT") == std::string::npos);
+    }
+  }
 }
 #endif
 

@@ -4160,22 +4160,51 @@ void test_dyn_store_pull_from_cell_contracts() {
 }
 
 void test_dyn_materialize_law_contracts() {
-  auto make_mat = [](uint8_t law) {
+  auto make_mat = [](uint8_t law, int src_kind) {
     Module m;
     Builder b(m);
     b.begin_function(FunctionRole::LogProb);
-    const ValueId src = b.constant_vec({1.0, 2.0});
+    ValueId src{};
+    if (src_kind == 0) {
+      src = b.constant_vec({1.0, 2.0});
+    } else if (src_kind == 1) {
+      src = b.param(Type::vec(2));
+    } else if (src_kind == 2) {
+      src = b.binary(BinaryOp::Add, b.param(Type::vec(2)),
+                     b.constant_vec({1.0, 2.0}));
+    } else {
+      const ValueId init = b.constant_vec({1.0, 2.0});
+      const auto out = b.for_loop(
+          b.constant_i32(0), b.constant_i32(1), {init},
+          [&](ValueId, const std::vector<ValueId>& c) -> std::vector<ValueId> {
+            const ValueId dv = b.dyn_materialize(c[0], Elem::F64);
+            const OpId oi{static_cast<uint32_t>(m.num_ops() - 1)};
+            m.set_op_law(oi, law);
+            b.target_add(b.dyn_load(dv, {b.constant_i32(0)}));
+            return {c[0]};
+          });
+      (void)out;
+      return m;
+    }
     const ValueId dv = b.dyn_materialize(src, Elem::F64);
     const OpId oi{static_cast<uint32_t>(m.num_ops() - 1)};
     m.set_op_law(oi, law);
     b.target_add(b.dyn_load(dv, {b.constant_i32(0)}));
     return m;
   };
-  expect_valid(make_mat(0), IrStage::High, "DynMaterialize law=0 valid");
-  expect_valid(make_mat(kDynMaterializeBorrow), IrStage::High,
-               "DynMaterialize kDynMaterializeBorrow valid");
-  expect_invalid(make_mat(0x2), IrStage::High,
+  expect_valid(make_mat(0, 0), IrStage::High, "DynMaterialize law=0 valid");
+  expect_valid(make_mat(kDynMaterializeBorrow, 0), IrStage::High,
+               "DynMaterialize kDynMaterializeBorrow Const valid");
+  expect_valid(make_mat(kDynMaterializeBorrow, 1), IrStage::High,
+               "DynMaterialize kDynMaterializeBorrow Arg valid");
+  expect_invalid(make_mat(0x2, 0), IrStage::High,
                  "DynMaterialize unknown law bit rejected", "unknown law bits");
+  expect_invalid(make_mat(kDynMaterializeBorrow, 2), IrStage::High,
+                 "DynMaterialize borrow mutable temp rejected",
+                 "must be Arg or Const");
+  expect_invalid(make_mat(kDynMaterializeBorrow, 3), IrStage::High,
+                 "DynMaterialize borrow loop-carried arg rejected",
+                 "must be Arg or Const");
 }
 
 int main() {

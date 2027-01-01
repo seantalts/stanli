@@ -6758,15 +6758,18 @@ int hoist_shared_loop_cones(Module& m, uint32_t fn_idx) {
 // Matches:
 //   %buf = DynAlloc(%n)
 //   %res = If (%n > 0) {
-//            %t = For(0, %n - 1, %buf) { (%iv, %acc) -> ...pure...,
-//            DynStore(%acc, %iv, %val); Yield } Yield(%t)
+//            %t = For(0, %n - 1, %buf) {
+//              (%iv, %acc) -> ...pure..., DynStore(%acc, %iv, %val); Yield
+//            }
+//            Yield(%t)
 //          } else {
 //            Yield(%buf)
 //          }
-// When %res is used only by DynDim(%res, 0) and DynLoad(%res, %c_iv) inside
-// matching-length For(0, %n - 1, ...) loops (either 1 load site, or 2 load
-// sites in opposite arms of the same If), clones the pure producer body inline
-// at each DynLoad site and eliminates the intermediate allocation and loop.
+// When %res has no non-operand uses (e.g., Function::results) and is used only
+// by DynDim(%res, 0) and DynLoad(%res, %c_iv) inside matching-length
+// For(0, %n - 1, ...) loops (either 1 load site, or 2 load sites in opposite
+// arms of the same If), clones the pure producer body inline at each DynLoad
+// site and eliminates the intermediate allocation and loop.
 int fuse_dyn_1d_loops_impl(Module& m, uint32_t fn_idx) {
   auto is_const_int = [](const Module& mod, const FnInfo& I, ValueId v,
                          int64_t* out) -> bool {
@@ -6791,6 +6794,14 @@ int fuse_dyn_1d_loops_impl(Module& m, uint32_t fn_idx) {
     *out_n = mod.in(op, 0);
     return true;
   };
+  auto is_fn_result = [&](ValueId v) -> bool {
+    const auto& res = m.functions[fn_idx].results;
+    return std::find(res.begin(), res.end(), v) != res.end();
+  };
+  auto has_non_operand_use = [&](const FnInfo& I, ValueId v) -> bool {
+    if (is_fn_result(v)) return true;
+    return v.v >= I.uses.size() || I.users[v.v].size() != I.uses[v.v];
+  };
   auto replace_uses_in_region = [&](auto&& self, RegionId r, ValueId from,
                                     ValueId to) -> void {
     for (OpId oi : m.region(r).ops) {
@@ -6811,85 +6822,35 @@ int fuse_dyn_1d_loops_impl(Module& m, uint32_t fn_idx) {
         self(self, op.region_id(j), from, to);
     }
   };
-  // Union-find over proven-equal integer values in a region (via DynAlloc
-  // length, DynDim(res, 0), and dominating `if (a != b) Reject`).
-  auto build_len_eq = [&](const FnInfo& I, RegionId r) {
-    const uint32_t nv = static_cast<uint32_t>(m.types.size());
-    std::vector<uint32_t> parent(nv);
-    for (uint32_t i = 0; i < nv; ++i) parent[i] = i;
-    auto find = [&](uint32_t x) -> uint32_t {
-      while (parent[x] != x) {
-        parent[x] = parent[parent[x]];
-        x = parent[x];
-      }
-      return x;
-    };
-    auto unite = [&](uint32_t a, uint32_t b) {
-      if (a >= nv || b >= nv) return;
-      a = find(a);
-      b = find(b);
-      if (a != b) parent[a] = b;
-    };
-    for (OpId oi : m.region(r).ops) {
-      const Op op = m.op(oi);
-      if (op.kind == OpKind::DynDim && op.aux == 0 && op.n_in == 1 &&
-          op.n_out == 1) {
-        const ValueId base = m.in(op, 0);
-        const ValueId dimv = m.out(op, 0);
-        const OpId bdoi = I.def(base);
-        if (bdoi.valid()) {
-          const Op bop = m.op(bdoi);
-          if (bop.kind == OpKind::DynAlloc && bop.n_in == 1 && bop.n_out == 1) {
-            unite(dimv.v, m.in(bop, 0).v);
-          } else if (bop.kind == OpKind::If && bop.n_in == 1 &&
-                     bop.n_out == 1) {
-            const Region& rr0 = m.region(bop, 0);
-            const Region& rr1 = m.region(bop, 1);
-            if (!rr1.ops.empty() &&
-                m.op(rr1.ops.back()).kind == OpKind::Yield &&
-                m.op(rr1.ops.back()).n_in == 1) {
-              const ValueId y1 = m.in(m.op(rr1.ops.back()), 0);
-              const OpId y1d = I.def(y1);
-              if (y1d.valid() && m.op(y1d).kind == OpKind::DynAlloc &&
-                  m.op(y1d).n_in == 1)
-                unite(dimv.v, m.in(m.op(y1d), 0).v);
-            } else if (rr0.ops.size() >= 2 &&
-                       m.op(rr0.ops[rr0.ops.size() - 2]).kind == OpKind::For &&
-                       m.op(rr0.ops[rr0.ops.size() - 2]).n_in == 3) {
-              const OpId fd = I.def(m.in(m.op(rr0.ops[rr0.ops.size() - 2]), 2));
-              if (fd.valid() && m.op(fd).kind == OpKind::DynAlloc &&
-                  m.op(fd).n_in == 1)
-                unite(dimv.v, m.in(m.op(fd), 0).v);
-            }
-          }
-        }
-      } else if (op.kind == OpKind::If && op.n_in == 1 && op.n_out == 1) {
-        // `dyn_check_nonneg_dim` / `check_idx_1_to` passthrough guards:
-        // If (cond) { Reject; Yield(x) } else { Yield(x) } -> out.
-        const Region& rr0 = m.region(op, 0);
-        const Region& rr1 = m.region(op, 1);
-        if (rr0.ops.size() == 2 && m.op(rr0.ops[0]).kind == OpKind::Reject &&
-            m.op(rr0.ops[1]).kind == OpKind::Yield &&
-            m.op(rr0.ops[1]).n_in == 1 && rr1.ops.size() == 1 &&
-            m.op(rr1.ops[0]).kind == OpKind::Yield &&
-            m.op(rr1.ops[0]).n_in == 1 &&
-            m.in(m.op(rr0.ops[1]), 0) == m.in(m.op(rr1.ops[0]), 0)) {
-          unite(m.out(op, 0).v, m.in(m.op(rr1.ops[0]), 0).v);
-        }
-      } else if (fuse_reject_only_if(m, op)) {
-        // Dominating `if (a != b) Reject` (0-output) proves a == b.
-        const ValueId cond = m.in(op, 0);
-        const OpId cdoi = I.def(cond);
-        if (cdoi.valid()) {
-          const Op cop = m.op(cdoi);
-          if (cop.kind == OpKind::Cmp && (CmpOp)cop.sub == CmpOp::Ne &&
-              cop.n_in == 2) {
-            unite(m.in(cop, 0).v, m.in(cop, 1).v);
-          }
-        }
-      }
+  auto replace_val_everywhere = [&](RegionId r, ValueId from, ValueId to) {
+    replace_uses_in_region(replace_uses_in_region, r, from, to);
+    for (ValueId& rv : m.functions[fn_idx].results)
+      if (rv == from) rv = to;
+  };
+  auto is_proven_nonneg = [&](const FnInfo& I, ValueId dv) -> bool {
+    int64_t cd = -1;
+    if (is_const_int(m, I, dv, &cd) && cd >= 0) return true;
+    const OpId ddoi = I.def(dv);
+    if (!ddoi.valid()) return false;
+    const Op dop = m.op(ddoi);
+    if (dop.kind == OpKind::DynDim) return true;
+    if (dop.kind == OpKind::If && dop.n_in == 1 && dop.n_out == 1) {
+      const Region& rr0 = m.region(dop, 0);
+      const Region& rr1 = m.region(dop, 1);
+      const OpId dc = I.def(m.in(dop, 0));
+      int64_t z = -1;
+      return rr0.ops.size() == 2 && m.op(rr0.ops[0]).kind == OpKind::Reject &&
+             m.op(rr0.ops[1]).kind == OpKind::Yield &&
+             m.op(rr0.ops[1]).n_in == 1 && rr1.ops.size() == 1 &&
+             m.op(rr1.ops[0]).kind == OpKind::Yield &&
+             m.op(rr1.ops[0]).n_in == 1 &&
+             m.in(m.op(rr0.ops[1]), 0) == m.in(m.op(rr1.ops[0]), 0) &&
+             dc.valid() && m.op(dc).kind == OpKind::Cmp &&
+             (CmpOp)m.op(dc).sub == CmpOp::Lt &&
+             m.in(m.op(dc), 0) == m.in(m.op(rr1.ops[0]), 0) &&
+             is_const_int(m, I, m.in(m.op(dc), 1), &z) && z == 0;
     }
-    return parent;
+    return false;
   };
   auto uf_find = [](std::vector<uint32_t>& p, uint32_t x) -> uint32_t {
     if (x >= p.size()) return x;
@@ -6899,38 +6860,159 @@ int fuse_dyn_1d_loops_impl(Module& m, uint32_t fn_idx) {
     }
     return x;
   };
-  // Check whether `idx_buf` is a 1D index buffer produced by
-  // `If(n>0){For(0..n-1)}` where every stored value is `checked1 - 1` and
-  // `checked1` is guarded by `if (!(raw >= 1 && raw <= ext)) Reject` (so 0 <=
-  // idx < ext holds for all elements).
-  auto is_checked_idx_buf = [&](const FnInfo& I, ValueId buf,
-                                std::vector<uint32_t>& uf, ValueId n,
-                                int64_t* out_ext) -> bool {
-    const OpId doi = I.def(buf);
-    if (!doi.valid() || m.op(doi).kind != OpKind::If || m.op(doi).n_out != 1)
+  auto uf_unite = [&](std::vector<uint32_t>& p, uint32_t a, uint32_t b) {
+    if (a >= p.size() || b >= p.size()) return;
+    a = uf_find(p, a);
+    b = uf_find(p, b);
+    if (a != b) p[a] = b;
+  };
+  // Verify that `if_oi` is a canonical dynamic 1D fill loop on BOTH arms:
+  //   %buf = DynAlloc(%dn)            (1D, law==1)
+  //   %res = If (%n > 0) {
+  //            [pre...]; %f = For(0, %hn - 1, %buf) -> %fo; Yield(%fo)
+  //          } else { Yield(%buf) }
+  // where %dn, %hn, and %n are all proven equal under `uf`, and the For body
+  // writes every element via a final DynStore(%acc, %iv, %val).
+  auto is_canonical_dyn_1d_if =
+      [&](const FnInfo& I, OpId if_oi, std::vector<uint32_t>& uf,
+          ValueId* out_n = nullptr, OpId* out_for = nullptr,
+          OpId* out_alloc = nullptr) -> bool {
+    if (!if_oi.valid()) return false;
+    const Op iop = m.op(if_oi);
+    if (iop.kind != OpKind::If || iop.n_in != 1 || iop.n_out != 1) return false;
+    const Type& rt = m.type(m.out(iop, 0));
+    if (!rt.is_dyn() || rt.rank != 1 || rt.has(kMatrixLeaf)) return false;
+    const OpId cdoi = I.def(m.in(iop, 0));
+    if (!cdoi.valid()) return false;
+    const Op cop = m.op(cdoi);
+    if (cop.kind != OpKind::Cmp || (CmpOp)cop.sub != CmpOp::Gt || cop.n_in != 2)
       return false;
-    const Op iop = m.op(doi);
+    int64_t zero = 0;
+    if (!is_const_int(m, I, m.in(cop, 1), &zero) || zero != 0) return false;
+    const ValueId n = m.in(cop, 0);
     const Region& r0 = m.region(iop, 0);
     const Region& r1 = m.region(iop, 1);
-    if (r0.ops.size() < 2 || r0.ops.size() > 3 || r1.ops.size() != 1)
+    if (r0.ops.size() < 2 || r1.ops.size() != 1) return false;
+    const OpId for_oi = r0.ops[r0.ops.size() - 2];
+    const Op fop = m.op(for_oi);
+    if (fop.kind != OpKind::For || fop.law != 0 || fop.n_in != 3 ||
+        fop.n_out != 1)
       return false;
-    const Op fop = m.op(r0.ops[r0.ops.size() - 2]);
-    if (fop.kind != OpKind::For || fop.n_in != 3 || fop.n_out != 1)
+    const Op y0 = m.op(r0.ops.back());
+    const Op y1 = m.op(r1.ops[0]);
+    const ValueId buf = m.in(fop, 2);
+    if (y0.kind != OpKind::Yield || y0.n_in != 1 ||
+        m.in(y0, 0) != m.out(fop, 0))
       return false;
-    const OpId adoi = I.def(m.in(fop, 2));
+    if (y1.kind != OpKind::Yield || y1.n_in != 1 || m.in(y1, 0) != buf)
+      return false;
+    int64_t flo = 0;
+    if (!is_const_int(m, I, m.in(fop, 0), &flo) || flo != 0) return false;
+    ValueId n_hi{};
+    if (!is_sub1(m, I, m.in(fop, 1), &n_hi) ||
+        uf_find(uf, n_hi.v) != uf_find(uf, n.v))
+      return false;
+    const OpId adoi = I.def(buf);
     if (!adoi.valid() || m.op(adoi).kind != OpKind::DynAlloc ||
-        m.op(adoi).n_in != 1)
+        m.op(adoi).law != 1 || m.op(adoi).n_in != 1 || m.op(adoi).n_out != 1 ||
+        uf_find(uf, m.in(m.op(adoi), 0).v) != uf_find(uf, n.v))
       return false;
-    if (uf_find(uf, m.in(m.op(adoi), 0).v) != uf_find(uf, n.v)) return false;
     const Region& fb = m.region(fop, 0);
-    if (fb.args.size() != 2 || fb.ops.size() < 3) return false;
-    const Op yop = m.op(fb.ops.back());
-    const Op sop = m.op(fb.ops[fb.ops.size() - 2]);
-    if (yop.kind != OpKind::Yield || yop.n_in != 1 ||
-        sop.kind != OpKind::DynStore || sop.law != 0 || sop.n_in != 3 ||
-        m.in(sop, 0) != fb.args[1] || m.in(sop, 1) != fb.args[0] ||
-        m.in(yop, 0) != m.out(sop, 0))
+    if (fb.args.size() != 2 || fb.ops.size() < 2) return false;
+    const Op by = m.op(fb.ops.back());
+    const Op bs = m.op(fb.ops[fb.ops.size() - 2]);
+    if (by.kind != OpKind::Yield || by.n_in != 1 ||
+        bs.kind != OpKind::DynStore || bs.law != 0 || bs.n_in != 3 ||
+        bs.n_out != 1 || m.in(bs, 0) != fb.args[1] ||
+        m.in(bs, 1) != fb.args[0] || m.in(by, 0) != m.out(bs, 0))
       return false;
+    // Ensure no earlier op in the loop body mutates acc.
+    for (size_t k = 0; k + 2 < fb.ops.size(); ++k) {
+      const Op x = m.op(fb.ops[k]);
+      if (x.kind == OpKind::DynStore || x.kind == OpKind::DynScatterAdd ||
+          x.kind == OpKind::DynScatterAssign)
+        return false;
+    }
+    if (out_n) *out_n = n;
+    if (out_for) *out_for = for_oi;
+    if (out_alloc) *out_alloc = adoi;
+    return true;
+  };
+  // Position-sensitive union-find step: only add facts established by `oi`
+  // before the operation whose safety they justify.
+  auto record_len_eq_op = [&](const FnInfo& I, OpId oi,
+                              std::vector<uint32_t>& uf) {
+    const Op op = m.op(oi);
+    if (op.kind == OpKind::DynDim && op.aux == 0 && op.n_in == 1 &&
+        op.n_out == 1) {
+      const ValueId base = m.in(op, 0);
+      const ValueId dimv = m.out(op, 0);
+      const OpId bdoi = I.def(base);
+      if (bdoi.valid()) {
+        const Op bop = m.op(bdoi);
+        if (bop.kind == OpKind::DynAlloc && bop.n_in == 1 && bop.n_out == 1 &&
+            bop.law == 1) {
+          uf_unite(uf, dimv.v, m.in(bop, 0).v);
+        } else {
+          ValueId bn{};
+          if (is_canonical_dyn_1d_if(I, bdoi, uf, &bn))
+            uf_unite(uf, dimv.v, bn.v);
+        }
+      }
+    } else if (op.kind == OpKind::If && op.n_in == 1 && op.n_out == 1) {
+      // `dyn_check_nonneg_dim` / `check_idx_1_to` passthrough guards:
+      // If (cond) { Reject; Yield(x) } else { Yield(x) } -> out.
+      const Region& rr0 = m.region(op, 0);
+      const Region& rr1 = m.region(op, 1);
+      if (rr0.ops.size() == 2 && m.op(rr0.ops[0]).kind == OpKind::Reject &&
+          m.op(rr0.ops[1]).kind == OpKind::Yield &&
+          m.op(rr0.ops[1]).n_in == 1 && rr1.ops.size() == 1 &&
+          m.op(rr1.ops[0]).kind == OpKind::Yield &&
+          m.op(rr1.ops[0]).n_in == 1 &&
+          m.in(m.op(rr0.ops[1]), 0) == m.in(m.op(rr1.ops[0]), 0)) {
+        uf_unite(uf, m.out(op, 0).v, m.in(m.op(rr1.ops[0]), 0).v);
+      }
+    } else if (fuse_reject_only_if(m, op)) {
+      // Dominating `if (a != b) Reject` (0-output) proves a == b for later ops.
+      const OpId cdoi = I.def(m.in(op, 0));
+      if (cdoi.valid()) {
+        const Op cop = m.op(cdoi);
+        if (cop.kind == OpKind::Cmp && (CmpOp)cop.sub == CmpOp::Ne &&
+            cop.n_in == 2) {
+          uf_unite(uf, m.in(cop, 0).v, m.in(cop, 1).v);
+        }
+      }
+    }
+  };
+  auto build_len_eq_before = [&](const FnInfo& I, RegionId r,
+                                 size_t limit_pos) {
+    const uint32_t nv = static_cast<uint32_t>(m.types.size());
+    std::vector<uint32_t> uf(nv);
+    for (uint32_t i = 0; i < nv; ++i) uf[i] = i;
+    const auto& rops = m.region(r).ops;
+    const size_t n = std::min(limit_pos, rops.size());
+    for (size_t k = 0; k < n; ++k) record_len_eq_op(I, rops[k], uf);
+    return uf;
+  };
+  // Check whether `idx_buf` is a canonical 1D index buffer defined strictly
+  // before `before_pos` in region `r` whose every element is guarded by
+  // `if (raw < 1 || raw > ext) Reject` followed by `raw - 1`.
+  auto is_checked_idx_buf = [&](const FnInfo& I, RegionId r, size_t before_pos,
+                                ValueId buf, std::vector<uint32_t>& uf,
+                                ValueId n, int64_t* out_ext) -> bool {
+    const OpId doi = I.def(buf);
+    if (!doi.valid() || I.op_region[doi.v] != r ||
+        I.op_pos[doi.v] >= before_pos)
+      return false;
+    ValueId bn{};
+    OpId for_oi{};
+    if (!is_canonical_dyn_1d_if(I, doi, uf, &bn, &for_oi) ||
+        uf_find(uf, bn.v) != uf_find(uf, n.v))
+      return false;
+    const Op fop = m.op(for_oi);
+    const Region& fb = m.region(fop, 0);
+    if (fb.ops.size() < 3) return false;
+    const Op sop = m.op(fb.ops[fb.ops.size() - 2]);
     const ValueId stored = m.in(sop, 2);
     const OpId sdoi = I.def(stored);
     if (!sdoi.valid()) return false;
@@ -6947,10 +7029,13 @@ int fuse_dyn_1d_loops_impl(Module& m, uint32_t fn_idx) {
     const Region& cr0 = m.region(cip, 0);
     const Region& cr1 = m.region(cip, 1);
     if (cr0.ops.size() != 2 || m.op(cr0.ops[0]).kind != OpKind::Reject ||
+        m.op(cr0.ops[1]).kind != OpKind::Yield || m.op(cr0.ops[1]).n_in != 1 ||
         cr1.ops.size() != 1 || m.op(cr1.ops[0]).kind != OpKind::Yield ||
+        m.op(cr1.ops[0]).n_in != 1 ||
         m.in(m.op(cr1.ops[0]), 0) != m.in(m.op(cr0.ops[1]), 0))
       return false;
     const ValueId checked_raw = m.in(m.op(cr1.ops[0]), 0);
+    if (m.type(checked_raw).elem != Elem::I32) return false;
     const OpId ooi = I.def(m.in(cip, 0));
     if (!ooi.valid() || m.op(ooi).kind != OpKind::Binary ||
         (BinaryOp)m.op(ooi).sub != BinaryOp::Or || m.op(ooi).n_in != 2)
@@ -6971,25 +7056,21 @@ int fuse_dyn_1d_loops_impl(Module& m, uint32_t fn_idx) {
     *out_ext = hi_b;
     return true;
   };
-  // Check whether `len(base) == n` holds via UF over dominating checks.
-  auto has_len_n = [&](const FnInfo& I, ValueId base, std::vector<uint32_t>& uf,
+  // Check whether `len(base) == n` holds strictly before `before_pos` in `r`.
+  auto has_len_n = [&](const FnInfo& I, RegionId r, size_t before_pos,
+                       ValueId base, std::vector<uint32_t>& uf,
                        ValueId n) -> bool {
     const OpId bdoi = I.def(base);
-    if (!bdoi.valid()) return false;
+    if (!bdoi.valid() || I.op_region[bdoi.v] != r ||
+        I.op_pos[bdoi.v] >= before_pos)
+      return false;
     const Op bop = m.op(bdoi);
-    if (bop.kind == OpKind::DynAlloc && bop.n_in == 1)
+    if (bop.kind == OpKind::DynAlloc && bop.n_in == 1 && bop.n_out == 1 &&
+        bop.law == 1)
       return uf_find(uf, m.in(bop, 0).v) == uf_find(uf, n.v);
-    if (bop.kind == OpKind::If && bop.n_out == 1) {
-      const Region& rr1 = m.region(bop, 1);
-      if (rr1.ops.size() == 1 && m.op(rr1.ops[0]).kind == OpKind::Yield &&
-          m.op(rr1.ops[0]).n_in == 1) {
-        const OpId y1d = I.def(m.in(m.op(rr1.ops[0]), 0));
-        if (y1d.valid() && m.op(y1d).kind == OpKind::DynAlloc &&
-            m.op(y1d).n_in == 1)
-          return uf_find(uf, m.in(m.op(y1d), 0).v) == uf_find(uf, n.v);
-      }
-    }
-    return false;
+    ValueId bn{};
+    return is_canonical_dyn_1d_if(I, bdoi, uf, &bn) &&
+           uf_find(uf, bn.v) == uf_find(uf, n.v);
   };
 
   int fused = 0;
@@ -6998,93 +7079,87 @@ int fuse_dyn_1d_loops_impl(Module& m, uint32_t fn_idx) {
     bool progress = false;
     for (RegionId r : I.regions) {
       if (I.in_pullback[r.v] || !I.region_has_dyn[r.v]) continue;
-      std::vector<uint32_t> uf = build_len_eq(I, r);
+      const uint32_t nv = static_cast<uint32_t>(m.types.size());
+      std::vector<uint32_t> uf(nv);
+      for (uint32_t i = 0; i < nv; ++i) uf[i] = i;
       const std::vector<OpId> rops = m.region(r).ops;
       for (size_t pi = 0; pi < rops.size() && !progress; ++pi) {
         const OpId if_oi = rops[pi];
-        const Op iop = m.op(if_oi);
-        if (iop.kind != OpKind::If || iop.n_in != 1 || iop.n_out != 1) continue;
-        const ValueId res = m.out(iop, 0);
-        const Type& rt = m.type(res);
-        if (!rt.is_dyn() || rt.rank != 1 || rt.has(kMatrixLeaf)) continue;
-        const OpId cdoi = I.def(m.in(iop, 0));
-        if (!cdoi.valid()) continue;
-        const Op cop = m.op(cdoi);
-        if (cop.kind != OpKind::Cmp || (CmpOp)cop.sub != CmpOp::Gt ||
-            cop.n_in != 2)
+        ValueId n{};
+        OpId for_oi{}, adoi{};
+        if (!is_canonical_dyn_1d_if(I, if_oi, uf, &n, &for_oi, &adoi)) {
+          record_len_eq_op(I, if_oi, uf);
           continue;
-        int64_t zero = 0;
-        if (!is_const_int(m, I, m.in(cop, 1), &zero) || zero != 0) continue;
-        const ValueId n = m.in(cop, 0);
+        }
+        const Op iop = m.op(if_oi);
+        const ValueId res = m.out(iop, 0);
+        if (has_non_operand_use(I, res)) {
+          record_len_eq_op(I, if_oi, uf);
+          continue;
+        }
         const Region& r0 = m.region(iop, 0);
-        const Region& r1 = m.region(iop, 1);
-        if (r0.ops.size() < 2 || r1.ops.size() != 1) continue;
+        const RegionId r0_id = iop.region_id(0);
         std::vector<OpId> r0_pre;
+        std::unordered_set<uint32_t> r0_hoisted;
         bool r0_pre_ok = true;
         for (size_t k = 0; k + 2 < r0.ops.size(); ++k) {
-          const Op po = m.op(r0.ops[k]);
+          const OpId poi = r0.ops[k];
+          const Op po = m.op(poi);
           ValueId sub_n{};
-          if (po.n_out == 1 && is_sub1(m, I, m.out(po, 0), &sub_n)) continue;
+          if (po.n_out == 1 && is_sub1(m, I, m.out(po, 0), &sub_n)) {
+            const ValueId pv = m.out(po, 0);
+            // Skip only if its sole use in the entire function is the dead
+            // For upper bound; otherwise hoist to avoid dangling references.
+            if (!has_non_operand_use(I, pv) && I.users[pv.v].size() == 1 &&
+                I.users[pv.v][0].first == for_oi &&
+                I.users[pv.v][0].second == 1) {
+              continue;
+            }
+            const auto in_avail = [&](ValueId v) {
+              return I.region_of(v) != r0_id || r0_hoisted.count(v.v) > 0;
+            };
+            if (in_avail(m.in(po, 0)) && in_avail(m.in(po, 1))) {
+              r0_pre.push_back(poi);
+              r0_hoisted.insert(pv.v);
+              continue;
+            }
+            r0_pre_ok = false;
+            break;
+          }
           if (po.kind == OpKind::Const && po.n_out == 1) {
-            r0_pre.push_back(r0.ops[k]);
+            r0_pre.push_back(poi);
+            r0_hoisted.insert(m.out(po, 0).v);
             continue;
           }
           if (po.kind == OpKind::Extract && po.n_in == 2 && po.n_out == 1) {
             const ValueId ebase = m.in(po, 0);
             const Type& bt = m.type(ebase);
             int64_t cix = 0;
-            if (!bt.is_dyn() && bt.rank >= 1 &&
-                I.region_of(ebase) != iop.region_id(0) &&
+            const bool base_avail =
+                I.region_of(ebase) != r0_id || r0_hoisted.count(ebase.v) > 0;
+            if (!bt.is_dyn() && bt.rank >= 1 && base_avail &&
                 is_const_int(m, I, m.in(po, 1), &cix) && cix >= 0 &&
                 cix < bt.size()) {
-              r0_pre.push_back(r0.ops[k]);
+              r0_pre.push_back(poi);
+              r0_hoisted.insert(m.out(po, 0).v);
               continue;
             }
           }
           r0_pre_ok = false;
           break;
         }
-        if (!r0_pre_ok) continue;
-        const OpId for_oi = r0.ops[r0.ops.size() - 2];
+        if (!r0_pre_ok) {
+          record_len_eq_op(I, if_oi, uf);
+          continue;
+        }
         const Op fop = m.op(for_oi);
-        if (fop.kind != OpKind::For || fop.law != 0 || fop.n_in != 3 ||
-            fop.n_out != 1)
-          continue;
-        const Op y0 = m.op(r0.ops.back());
-        const Op y1 = m.op(r1.ops[0]);
-        if (y0.kind != OpKind::Yield || y0.n_in != 1 ||
-            m.in(y0, 0) != m.out(fop, 0))
-          continue;
-        const ValueId buf = m.in(fop, 2);
-        if (y1.kind != OpKind::Yield || y1.n_in != 1 || m.in(y1, 0) != buf)
-          continue;
-        int64_t flo = 0;
-        if (!is_const_int(m, I, m.in(fop, 0), &flo) || flo != 0) continue;
-        ValueId n_hi{};
-        if (!is_sub1(m, I, m.in(fop, 1), &n_hi) ||
-            uf_find(uf, n_hi.v) != uf_find(uf, n.v))
-          continue;
-        const OpId adoi = I.def(buf);
-        if (!adoi.valid() || m.op(adoi).kind != OpKind::DynAlloc ||
-            m.op(adoi).law != 1 || m.op(adoi).n_in != 1 ||
-            m.op(adoi).n_out != 1 ||
-            uf_find(uf, m.in(m.op(adoi), 0).v) != uf_find(uf, n.v))
-          continue;
         const Region& body = m.region(fop, 0);
-        if (body.args.size() != 2 || body.ops.size() < 2) continue;
         const ValueId p_iv = body.args[0];
-        const ValueId p_acc = body.args[1];
-        const Op by = m.op(body.ops.back());
         const Op bs = m.op(body.ops[body.ops.size() - 2]);
-        if (by.kind != OpKind::Yield || by.n_in != 1 ||
-            bs.kind != OpKind::DynStore || bs.law != 0 || bs.n_in != 3 ||
-            bs.n_out != 1 || m.in(bs, 0) != p_acc || m.in(bs, 1) != p_iv ||
-            m.in(by, 0) != m.out(bs, 0))
-          continue;
         const ValueId p_val = m.in(bs, 2);
 
         // Verify producer body is pure & in-bounds (no Reject/TargetAdd/Call/
-        // trapping int div/OOB load).
+        // trapping int div/OOB load) using only facts dominating `if_oi`.
         bool body_ok = true;
         std::vector<ValueId> p_dyn_bases;
         for (size_t k = 0; k + 2 < body.ops.size() && body_ok; ++k) {
@@ -7108,7 +7183,7 @@ int fuse_dyn_1d_loops_impl(Module& m, uint32_t fn_idx) {
             }
             case OpKind::DynLoad: {
               if (x.law != 0 || x.n_in != 2 || m.in(x, 1) != p_iv ||
-                  !has_len_n(I, m.in(x, 0), uf, n)) {
+                  !has_len_n(I, r, pi, m.in(x, 0), uf, n)) {
                 body_ok = false;
                 break;
               }
@@ -7134,8 +7209,8 @@ int fuse_dyn_1d_loops_impl(Module& m, uint32_t fn_idx) {
                 break;
               }
               // Allow Extract(base, ri + col_off) where ri is loaded from a
-              // bounds-checked index buffer [0, ext) and 0 <= col_off,
-              // col_off + ext <= base.size().
+              // bounds-checked index buffer [0, ext) defined before `pi` and
+              // 0 <= col_off, col_off + ext <= base.size().
               {
                 ValueId ri = ix;
                 int64_t col_off = 0;
@@ -7151,7 +7226,8 @@ int fuse_dyn_1d_loops_impl(Module& m, uint32_t fn_idx) {
                 if (col_off >= 0 && col_off < bsz && rid.valid() &&
                     m.op(rid).kind == OpKind::DynLoad && m.op(rid).law == 0 &&
                     m.op(rid).n_in == 2 && m.in(m.op(rid), 1) == p_iv &&
-                    is_checked_idx_buf(I, m.in(m.op(rid), 0), uf, n, &ext) &&
+                    is_checked_idx_buf(I, r, pi, m.in(m.op(rid), 0), uf, n,
+                                       &ext) &&
                     ext <= bsz - col_off) {
                   break;
                 }
@@ -7164,7 +7240,10 @@ int fuse_dyn_1d_loops_impl(Module& m, uint32_t fn_idx) {
               break;
           }
         }
-        if (!body_ok) continue;
+        if (!body_ok) {
+          record_len_eq_op(I, if_oi, uf);
+          continue;
+        }
 
         // Inspect every use of `res` in the function.
         struct LoadUse {
@@ -7176,7 +7255,6 @@ int fuse_dyn_1d_loops_impl(Module& m, uint32_t fn_idx) {
         std::vector<OpId> dim_uses;
         std::vector<LoadUse> load_uses;
         bool uses_ok = true;
-        if (res.v >= I.uses.size()) continue;
         for (const auto& use : I.users[res.v]) {
           const OpId uoi = use.first;
           const Op uop = m.op(uoi);
@@ -7192,16 +7270,20 @@ int fuse_dyn_1d_loops_impl(Module& m, uint32_t fn_idx) {
               uses_ok = false;
               break;
             }
-            if (I.op_pos[top_oi.v] <= pi) {
+            const size_t top_pos = I.op_pos[top_oi.v];
+            if (top_pos <= pi) {
               uses_ok = false;
               break;
             }
+            // Use only length-equality facts established strictly BEFORE the
+            // consumer op `top_oi` (never future guards).
+            std::vector<uint32_t> uf_at_c = build_len_eq_before(I, r, top_pos);
             const Op cf = m.op(c_for);
             int64_t clo = 0;
             ValueId c_n{};
             if (cf.n_in < 2 || !is_const_int(m, I, m.in(cf, 0), &clo) ||
                 clo != 0 || !is_sub1(m, I, m.in(cf, 1), &c_n) ||
-                uf_find(uf, c_n.v) != uf_find(uf, n.v)) {
+                uf_find(uf_at_c, c_n.v) != uf_find(uf_at_c, n.v)) {
               uses_ok = false;
               break;
             }
@@ -7210,13 +7292,13 @@ int fuse_dyn_1d_loops_impl(Module& m, uint32_t fn_idx) {
               uses_ok = false;
               break;
             }
-            // Verify no DynLoad base in the producer is written by the
-            // consumer.
             bool alias = false;
             const RegionId cb_rid = cf.region_id(0);
             walk_region(m, cb_rid, [&](OpId woi, RegionId) {
               const Op wo = m.op(woi);
-              if (wo.kind == OpKind::DynStore) {
+              if (wo.kind == OpKind::DynStore ||
+                  wo.kind == OpKind::DynScatterAdd ||
+                  wo.kind == OpKind::DynScatterAssign) {
                 for (ValueId b : p_dyn_bases)
                   if (m.in(wo, 0) == b) alias = true;
               }
@@ -7225,12 +7307,7 @@ int fuse_dyn_1d_loops_impl(Module& m, uint32_t fn_idx) {
               for (ValueId b : p_dyn_bases)
                 if (m.in(cf, k) == b) alias = true;
             }
-            if (alias) {
-              uses_ok = false;
-              break;
-            }
-            // Ensure the DynLoad sits directly in the consumer For's body.
-            if (I.op_region[uoi.v] != cb_rid) {
+            if (alias || I.op_region[uoi.v] != cb_rid) {
               uses_ok = false;
               break;
             }
@@ -7240,34 +7317,39 @@ int fuse_dyn_1d_loops_impl(Module& m, uint32_t fn_idx) {
           uses_ok = false;
           break;
         }
-        if (!uses_ok || load_uses.empty()) continue;
-        // Allow either a single load site, or two load sites in opposite arms
-        // of the same If (e.g., normal_lpdf's is_inf(sigma) split).
+        if (!uses_ok || load_uses.empty()) {
+          record_len_eq_op(I, if_oi, uf);
+          continue;
+        }
         if (load_uses.size() == 2) {
           const RegionId pr0 = I.region_parent[load_uses[0].load_region.v];
           const RegionId pr1 = I.region_parent[load_uses[1].load_region.v];
-          if (!pr0.valid() || !pr1.valid() || pr0 == pr1) continue;
+          if (!pr0.valid() || !pr1.valid() || pr0 == pr1) {
+            record_len_eq_op(I, if_oi, uf);
+            continue;
+          }
           const OpId own0 = I.region_owner[pr0.v];
           const OpId own1 = I.region_owner[pr1.v];
-          if (!own0.valid() || own0 != own1 || m.op(own0).kind != OpKind::If)
+          if (!own0.valid() || own0 != own1 || m.op(own0).kind != OpKind::If) {
+            record_len_eq_op(I, if_oi, uf);
             continue;
+          }
         } else if (load_uses.size() > 2) {
+          record_len_eq_op(I, if_oi, uf);
           continue;
         }
 
-        // Rewrite DynDim(res, 0) uses to `n`.
+        // Rewrite DynDim(res, 0) uses (including Function::results) to `n`.
         for (const OpId doi : dim_uses) {
           const ValueId dv = m.out(m.op(doi), 0);
-          replace_uses_in_region(replace_uses_in_region, r, dv, n);
+          replace_val_everywhere(r, dv, n);
         }
-        // Hoist any loop-invariant Extract ops from r0 into `r` right before
-        // `if_oi` so cloned consumer loop bodies keep them outside the loop.
+        // Hoist all surviving pre-loop ops from r0 into `r` before `if_oi`.
         if (!r0_pre.empty()) {
           auto& r_ops_pre = m.region(r).ops;
           auto ins_it = std::find(r_ops_pre.begin(), r_ops_pre.end(), if_oi);
-          if (ins_it != r_ops_pre.end()) {
+          if (ins_it != r_ops_pre.end())
             r_ops_pre.insert(ins_it, r0_pre.begin(), r0_pre.end());
-          }
         }
         // Clone producer body inline right before each DynLoad(res, c_iv).
         for (const LoadUse& lu : load_uses) {
@@ -7286,8 +7368,7 @@ int fuse_dyn_1d_loops_impl(Module& m, uint32_t fn_idx) {
           if (pos_it == cb_ops.end()) continue;
           pos_it = cb_ops.erase(pos_it);
           cb_ops.insert(pos_it, cloned.begin(), cloned.end());
-          replace_uses_in_region(replace_uses_in_region, lu.load_region,
-                                 load_out, new_val);
+          replace_val_everywhere(lu.load_region, load_out, new_val);
         }
         // Remove producer If (and dead DynDim ops; DCE cleans up buf/cond).
         auto& r_ops = m.region(r).ops;
@@ -7306,8 +7387,9 @@ int fuse_dyn_1d_loops_impl(Module& m, uint32_t fn_idx) {
     }
     if (!progress) break;
   }
-  // Fold DynDim(DynAlloc(d0, ...), k) -> d_k and drop dead DynAlloc whose only
-  // uses were DynDim (common for `vector[n] x; x = expr;` after validation).
+  // Fold DynDim(DynAlloc(d), 0) -> d and drop dead 1D DynAlloc only when `d`
+  // is proven nonnegative and the allocation has no non-operand uses (such as
+  // Function::results).
   {
     const FnInfo I = analyze(m, fn_idx, /*activity=*/false);
     std::vector<OpId> dead_dims, dead_allocs;
@@ -7315,46 +7397,15 @@ int fuse_dyn_1d_loops_impl(Module& m, uint32_t fn_idx) {
       if (I.in_pullback[r.v] || !I.region_has_dyn[r.v]) continue;
       for (OpId aoi : m.region(r).ops) {
         const Op aop = m.op(aoi);
-        if (aop.kind != OpKind::DynAlloc || aop.n_out != 1 || aop.n_in != 1)
+        if (aop.kind != OpKind::DynAlloc || aop.n_out != 1 || aop.n_in != 1 ||
+            aop.law != 1)
           continue;
         const ValueId av = m.out(aop, 0);
-        if (av.v >= I.uses.size()) continue;
-        if (I.uses[av.v] == 0) {
-          // A zero-use 1D DynAlloc is dead once its dimension is known >= 0
-          // (validated by dyn_check_nonneg_dim, DynDim, or a nonneg constant).
-          const ValueId dv = m.in(aop, 0);
-          int64_t cd = -1;
-          bool nonneg = is_const_int(m, I, dv, &cd) && cd >= 0;
-          if (!nonneg) {
-            const OpId ddoi = I.def(dv);
-            if (ddoi.valid()) {
-              const Op dop = m.op(ddoi);
-              if (dop.kind == OpKind::DynDim) {
-                nonneg = true;
-              } else if (dop.kind == OpKind::If && dop.n_in == 1 &&
-                         dop.n_out == 1) {
-                const Region& rr0 = m.region(dop, 0);
-                const Region& rr1 = m.region(dop, 1);
-                const OpId dc = I.def(m.in(dop, 0));
-                int64_t z = -1;
-                nonneg =
-                    rr0.ops.size() == 2 &&
-                    m.op(rr0.ops[0]).kind == OpKind::Reject &&
-                    m.op(rr0.ops[1]).kind == OpKind::Yield &&
-                    rr1.ops.size() == 1 &&
-                    m.op(rr1.ops[0]).kind == OpKind::Yield &&
-                    m.in(m.op(rr0.ops[1]), 0) == m.in(m.op(rr1.ops[0]), 0) &&
-                    dc.valid() && m.op(dc).kind == OpKind::Cmp &&
-                    (CmpOp)m.op(dc).sub == CmpOp::Lt &&
-                    m.in(m.op(dc), 0) == m.in(m.op(rr1.ops[0]), 0) &&
-                    is_const_int(m, I, m.in(m.op(dc), 1), &z) && z == 0;
-              }
-            }
-          }
-          if (nonneg) {
-            dead_allocs.push_back(aoi);
-            ++fused;
-          }
+        if (has_non_operand_use(I, av)) continue;
+        if (!is_proven_nonneg(I, m.in(aop, 0))) continue;
+        if (I.users[av.v].empty()) {
+          dead_allocs.push_back(aoi);
+          ++fused;
           continue;
         }
         bool only_dim = true;
@@ -7370,8 +7421,7 @@ int fuse_dyn_1d_loops_impl(Module& m, uint32_t fn_idx) {
         }
         if (!only_dim) continue;
         for (const auto& rw : rewrites) {
-          replace_uses_in_region(replace_uses_in_region, r,
-                                 m.out(m.op(rw.first), 0), rw.second);
+          replace_val_everywhere(r, m.out(m.op(rw.first), 0), rw.second);
           dead_dims.push_back(rw.first);
         }
         dead_allocs.push_back(aoi);
