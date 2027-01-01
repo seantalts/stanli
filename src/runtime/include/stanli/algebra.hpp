@@ -1,0 +1,41 @@
+// Compile-time description of an algebra_solver call. The algebraic system
+// remains callable after lowering because the root finder chooses the unknown
+// vector values at runtime. Holds the compiled StanLIR program, data, and
+// tolerances.
+#ifndef STANLI_ALGEBRA_HPP
+#define STANLI_ALGEBRA_HPP
+
+#include <stanli/callback.hpp>
+
+#include <cstdint>
+#include <vector>
+
+namespace stanli {
+
+struct AlgebraSpec : RetainedCallback {
+  enum Solver { Powell, Newton };
+
+  std::string system_name;
+
+  // Variadic solve_* calls pack all active real callback arguments into the
+  // kernel's second input and all data reals into x_r. `args` reconstructs
+  // the original positional signature for the compiled callback.
+  bool variadic = false;
+  // Newton's first control is its scaling step, kept under the Powell name.
+  double relative_tolerance = 1e-10;
+  double function_tolerance = 1e-6;
+  int64_t max_num_steps = 1000;
+  Solver solver = Powell;
+
+  void select(const mir::AlgebraCall& call) {
+    solver = call.method == mir::AlgebraMethod::Newton ? Newton : Powell;
+    variadic = !call.legacy;
+    relative_tolerance = solver == Newton ? 1e-3 : 1e-10;
+    function_tolerance = 1e-6;
+    max_num_steps = call.legacy && solver == Powell ? 1000 : 200;
+  }
+};
+
+}  // namespace stanli
+
+#endif

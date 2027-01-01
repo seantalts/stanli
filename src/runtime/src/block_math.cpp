@@ -1,0 +1,1487 @@
+// Out-of-line implementations of the 64-lane block transcendental helpers
+// declared in <stanli/block_math.hpp>, plus the span entry points (exp_span,
+// log1p_span) and the scalar erfc_slope / log1p_exp_slope helpers declared in
+// <stanli/optable.hpp>.
+//
+// Compiled once with -fno-trapping-math and baseline ISA flags.
+#include <stanli/block_math.hpp>
+#include <stanli/jit_tier1.hpp>
+#include <stanli/optable.hpp>
+#include <stanli/pairwise_sum.hpp>
+
+#include <stan/math/prim/fun/Eigen.hpp>
+#include <stan/math/prim/fun/inv_logit.hpp>
+#include <stan/math/prim/fun/lgamma.hpp>
+#include <stan/math/prim/fun/log1p_exp.hpp>
+#include <stan/math/prim/fun/log_diff_exp.hpp>
+#include <stan/math/prim/fun/log_mix.hpp>
+#include <stan/math/prim/fun/log_sum_exp.hpp>
+#include <stan/math/prim/fun/multiply_log.hpp>
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <utility>
+
+namespace stanli {
+
+double erfc_slope(double x) noexcept {
+  return block_math::erfc_slope_scalar(x);
+}
+
+double log1p_exp_slope(double x) noexcept {
+  return std::fabs(x) <= 700.0 ? block_math::inv_logit_lane(x)
+                               : stan::math::inv_logit(x);
+}
+
+double pairwise_sum(const double* x, int64_t n) {
+  return pairwise_sum(0, n, [x](int64_t i) { return x[i]; });
+}
+
+double pairwise_dot(const double* a, const double* b, int64_t n) {
+  return pairwise_sum(0, n, [a, b](int64_t i) { return a[i] * b[i]; });
+}
+
+double pairwise_neg_sum(const double* x, int64_t n) {
+  return pairwise_sum(0, n, [x](int64_t i) { return -x[i]; });
+}
+
+double pairwise_masked_rev_dot(const double* a, const double* b,
+                               const double* mask, int64_t n) {
+  return pairwise_sum(0, n, [a, b, mask, n](int64_t j) {
+    const int64_t k = n - 1 - j;
+    return mask[k] != 0.0 ? a[k] * b[k] : 0.0;
+  });
+}
+
+double pairwise_sum_fn(int64_t begin, int64_t end,
+                       double (*fn)(const void*, int64_t), const void* ctx) {
+  return pairwise_sum(begin, end, [fn, ctx](int64_t i) { return fn(ctx, i); });
+}
+
+namespace block_math {
+
+static_assert(::stanli::kTwoOverSqrtPi == kTwoOverSqrtPi,
+              "kTwoOverSqrtPi mismatch between optable.hpp and "
+              "block_math_formulas.hpp");
+
+namespace {
+
+// UB-free pointer-range overlap test using std::less<const double*>.
+inline bool buffers_overlap(const double* a, const double* b, int nb) noexcept {
+  if (nb <= 0) return false;
+  const std::less<const double*> lt{};
+  return lt(a, b + nb) && lt(b, a + nb);
+}
+
+template <typename Fn>
+STANLI_BLOCK_ALWAYS_INLINE void for_each_chunk(int nb, Fn fn) noexcept {
+  for (int off = 0; off < nb; off += kB)
+    fn(off, (nb - off) < kB ? (nb - off) : kB);
+}
+
+// Run a unary/binary/ternary block helper safely over overlapping buffers by
+// staging kB-lane chunks in memmove order, or a full temp buffer on opposing
+// overlaps (possible only when multiple inputs exist).
+template <typename Fn, size_t... Is>
+inline void run_nary_overlap(const double* const (&ins)[sizeof...(Is)],
+                             double* out, int nb, Fn fn,
+                             std::index_sequence<Is...>) noexcept {
+  const std::less<const double*> lt{};
+  bool rev = false, fwd = false;
+  for (const double* p : ins) {
+    if (buffers_overlap(p, out, nb)) {
+      rev |= lt(p, out);
+      fwd |= lt(out, p);
+    }
+  }
+  if constexpr (sizeof...(Is) > 1) {
+    if (rev && fwd) {
+      alignas(64) double stack_tmp[512];
+      double* heap_tmp =
+          nb > 512 ? new double[static_cast<size_t>(nb)] : nullptr;
+      double* tmp = nb <= 512 ? stack_tmp : heap_tmp;
+      fn(ins[Is]..., tmp, nb);
+      std::memcpy(out, tmp, static_cast<size_t>(nb) * sizeof(double));
+      delete[] heap_tmp;
+      return;
+    }
+  }
+  alignas(64) double s[sizeof...(Is)][kB];
+  auto stage = [&](int off, int m) {
+    (std::memcpy(s[Is], ins[Is] + off, static_cast<size_t>(m) * sizeof(double)),
+     ...);
+    fn(s[Is]..., out + off, m);
+  };
+  if (rev) {
+    for (int end = nb; end > 0;) {
+      const int off = end > kB ? end - kB : 0;
+      stage(off, end - off);
+      end = off;
+    }
+  } else {
+    for_each_chunk(nb, stage);
+  }
+}
+
+template <typename Fn, typename... Args>
+inline void run_overlap(double* out, int nb, Fn fn, Args... ins) noexcept {
+  const double* const arr[sizeof...(Args)] = {ins...};
+  run_nary_overlap(arr, out, nb, fn,
+                   std::make_index_sequence<sizeof...(Args)>{});
+}
+
+// Unified Tier-1 JIT unary dispatch: checks dispatch_op() first, then stages
+// non-identical overlapping buffers safely through run_unary_overlap.
+template <class Fn, typename Invoke>
+inline bool dispatch_unary_call(const double* in, double* out, int nb,
+                                jit_tier1::Op op, Invoke&& invoke) noexcept {
+  if (nb >= jit_tier1::kMinBlockN) {
+    if (const auto fp = jit_tier1::dispatch_op<Fn>(op)) {
+      if (in != out && buffers_overlap(in, out, nb)) [[unlikely]] {
+        run_overlap(
+            out, nb,
+            [&](const double* s, double* d, int m) {
+              return invoke(fp, s, d, m);
+            },
+            in);
+        return true;
+      }
+      return invoke(fp, in, out, nb);
+    }
+  }
+  return false;
+}
+
+inline bool try_dispatch_unary(const double* in, double* out, int nb,
+                               jit_tier1::Op op) noexcept {
+  return dispatch_unary_call<jit_tier1::BlockUnaryFn>(
+      in, out, nb, op,
+      [](jit_tier1::BlockUnaryFn fp, const double* s, double* d, int m) {
+        call_jit(fp, s, d, m);
+        return true;
+      });
+}
+
+inline bool dispatch_unary_fallback(const double* in, double* out, int nb,
+                                    jit_tier1::Op op,
+                                    double (*fb)(double) noexcept) noexcept {
+  return dispatch_unary_call<jit_tier1::BlockUnaryFallbackFn>(
+      in, out, nb, op,
+      [fb](jit_tier1::BlockUnaryFallbackFn fp, const double* s, double* d,
+           int m) {
+        call_jit(fp, s, d, m, fb);
+        return true;
+      });
+}
+
+inline bool try_dispatch_binary(const double* a, const double* b, double* out,
+                                int nb, jit_tier1::Op op) noexcept {
+  if (nb >= jit_tier1::kMinBlockN) {
+    if (const auto fp = jit_tier1::dispatch_op<jit_tier1::BlockBinaryFn>(op)) {
+      if ((a != out && buffers_overlap(a, out, nb)) ||
+          (b != out && buffers_overlap(b, out, nb))) [[unlikely]] {
+        run_overlap(
+            out, nb,
+            [fp](const double* sa, const double* sb, double* d, int m) {
+              call_jit(fp, sa, sb, d, m);
+            },
+            a, b);
+      } else {
+        call_jit(fp, a, b, out, nb);
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+STANLI_BLOCK_NOINLINE double stan_inv_logit_fallback(double x) noexcept {
+  return stan::math::inv_logit(x);
+}
+
+STANLI_BLOCK_NOINLINE double stan_log1p_exp_fallback(double x) noexcept {
+  return stan::math::log1p_exp(x);
+}
+
+STANLI_BLOCK_NOINLINE double stan_lgamma_fallback(double x) noexcept {
+  return lgamma_fallback_scalar(x);
+}
+
+// Shared 3-region (|x| < kExpm1TinyMax / <= kExpTabMaxAbs / outside) chunked
+// dispatcher for block_expm1 and block_sinh.
+template <typename TinyFn, typename TabFn, typename FallbackFn>
+STANLI_BLOCK_ALWAYS_INLINE void run_hyperbolic_3region(
+    const double* in, double* out, int nb, TinyFn tiny_fn, TabFn tab_fn,
+    FallbackFn fallback_fn) noexcept {
+  for (int off = 0; off < nb; off += kB) {
+    const int m = (nb - off) < kB ? (nb - off) : kB;
+    const double* x = in + off;
+    double* y = out + off;
+    int tiny = 0, mid = 0, other = 0;
+    for (int i = 0; i < m; ++i) {
+      const double a = std::fabs(x[i]);
+      const bool ok = a <= kExpTabMaxAbs;
+      const bool t = a < kExpm1TinyMax;
+      tiny |= t ? 1 : 0;
+      mid |= (ok && !t) ? 1 : 0;
+      other |= ok ? 0 : 1;
+    }
+    if (!tiny && !other) {
+      STANLI_LANES
+      for (int i = 0; i < m; ++i) y[i] = tab_fn(x[i]);
+    } else if (!mid && !other) {
+      STANLI_LANES
+      for (int i = 0; i < m; ++i) y[i] = tiny_fn(x[i]);
+    } else {
+      if (mid) {
+        STANLI_LANES
+        for (int i = 0; i < m; ++i) {
+          const double v = x[i];
+          y[i] = tab_fn(std::fabs(v) <= kExpTabMaxAbs ? v : 0.0);
+        }
+      }
+      if (tiny) {
+        if (!mid) {
+          STANLI_LANES
+          for (int i = 0; i < m; ++i) {
+            const double v = x[i];
+            y[i] = tiny_fn(std::fabs(v) < kExpm1TinyMax ? v : 0.0);
+          }
+        } else {
+          STANLI_LANES
+          for (int i = 0; i < m; ++i) {
+            const double v = x[i];
+            const double tv = tiny_fn(std::fabs(v) < kExpm1TinyMax ? v : 0.0);
+            y[i] = std::fabs(v) < kExpm1TinyMax ? tv : y[i];
+          }
+        }
+      }
+      if (other) {
+        for (int i = 0; i < m; ++i) {
+          if (!(std::fabs(x[i]) <= kExpTabMaxAbs)) y[i] = fallback_fn(x[i]);
+        }
+      }
+    }
+  }
+}
+
+// Shared Cody-Waite trig block dispatcher for sin, cos, cos_slope, and tan.
+template <typename SmallFn, typename FastOkFn, typename FastFn,
+          typename FallbackFn>
+inline void run_trig_block(const double* in, double* out, int nb,
+                           SmallFn small_fn, FastOkFn fast_ok_fn,
+                           FastFn fast_fn, FallbackFn fallback_fn) noexcept {
+  if constexpr (!kBlockErfcLanes) {
+    for (int i = 0; i < nb; ++i) out[i] = fallback_fn(in[i]);
+    return;
+  }
+  int big = 0;
+  for (int i = 0; i < nb; ++i) big |= !(std::fabs(in[i]) <= kTrigPiO4);
+  if (!big) {
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      const double r = in[i];
+      const double r2 = r * r;
+      const double r4 = r2 * r2;
+      out[i] = small_fn(r, r2, r4);
+    }
+    return;
+  }
+  int special = 0;
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) {
+    const double v = in[i];
+    const bool range_ok = std::fabs(v) <= kTrigFastMax;
+    const double vx = range_ok ? v : 0.0;
+    const TrigRed t = trig_reduce(vx);
+    const bool ok = range_ok & fast_ok_fn(vx, t);
+    special |= ok ? 0 : 1;
+    out[i] = fast_fn(ok, vx, t);
+  }
+  if (special) [[unlikely]] {
+    for (int i = 0; i < nb; ++i) {
+      const double v = in[i];
+      const bool range_ok = std::fabs(v) <= kTrigFastMax;
+      if (!range_ok || !fast_ok_fn(v, trig_reduce(v))) out[i] = fallback_fn(v);
+    }
+  }
+}
+
+// Shared masked fast-path + rare scalar fallback dispatcher for unary blocks.
+STANLI_BLOCK_ALWAYS_INLINE void run_unary_checked(
+    const double* in, double* out, int nb, bool (*ok_fn)(double),
+    double (*fast_fn)(double), double (*fallback_fn)(double),
+    double safe_val = 0.0) noexcept {
+  int special = 0;
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) {
+    const double v = in[i];
+    const bool ok = ok_fn(v);
+    special |= ok ? 0 : 1;
+    out[i] = fast_fn(ok ? v : safe_val);
+  }
+  if (special) [[unlikely]] {
+    for (int i = 0; i < nb; ++i) {
+      const double v = in[i];
+      if (!ok_fn(v)) out[i] = fallback_fn(v);
+    }
+  }
+}
+
+template <int Sign>
+STANLI_BLOCK_ALWAYS_INLINE void run_sin_block(const double* in, double* out,
+                                              int nb) noexcept {
+  run_trig_block(
+      in, out, nb,
+      [](double r, double r2, double r4) {
+        const double sv = sin_estrin_lane(r, r2, r4, 0.0);
+        const double v = std::fabs(r) < kTrigNearZeroMax ? r : sv;
+        return Sign < 0 ? -v : v;
+      },
+      trig_fast_ok,
+      [](bool, double vx, const TrigRed& t) {
+        const double v = sin_fast_lane(vx, t);
+        return Sign < 0 ? -v : v;
+      },
+      [](double v) { return Sign < 0 ? -std::sin(v) : std::sin(v); });
+}
+
+// Shared 2-pass exp_normal + log1p_unit chunked loop for block_log1p_exp and
+// block_log_sum_exp.
+template <typename UnpackFn, typename FallbackFn>
+STANLI_BLOCK_ALWAYS_INLINE void run_exp_log1p_chunked(
+    double* out, int nb, UnpackFn unpack, FallbackFn fallback) noexcept {
+  alignas(64) double hi[kB], u[kB];
+  for (int off = 0; off < nb; off += kB) {
+    const int m = (nb - off) < kB ? (nb - off) : kB;
+    int special = 0;
+    STANLI_LANES
+    for (int i = 0; i < m; ++i) {
+      double h = 0.0, d = 0.0;
+      const bool ok = unpack(off + i, h, d);
+      special |= ok ? 0 : 1;
+      hi[i] = h;
+      u[i] = exp_normal(ok ? d : 0.0);
+    }
+    STANLI_LANES
+    for (int i = 0; i < m; ++i) out[off + i] = hi[i] + log1p_unit(u[i]);
+    if (special) [[unlikely]] {
+      for (int i = 0; i < m; ++i) {
+        double h = 0.0, d = 0.0;
+        if (!unpack(off + i, h, d)) out[off + i] = fallback(off + i);
+      }
+    }
+  }
+}
+
+template <typename OpFn>
+STANLI_BLOCK_ALWAYS_INLINE void eigen_unary_map(const double* in, double* out,
+                                                int nb, OpFn op) noexcept {
+  if (nb == kB) {
+    Eigen::Map<Eigen::Array<double, kB, 1>> y(out);
+    y = op(Eigen::Map<const Eigen::Array<double, kB, 1>>(in));
+    return;
+  }
+  Eigen::Map<Eigen::ArrayXd> y(out, nb);
+  y = op(Eigen::Map<const Eigen::ArrayXd>(in, nb));
+}
+
+double neg_erfc_slope(double x) noexcept { return -erfc_slope(x); }
+
+template <double (*LaneFn)(double), double (*FallbackFn)(double)>
+STANLI_BLOCK_ALWAYS_INLINE void run_unary_simple(const double* in, double* out,
+                                                 int nb) noexcept {
+  if constexpr (!kBlockErfcLanes) {
+    for (int i = 0; i < nb; ++i) out[i] = FallbackFn(in[i]);
+    return;
+  }
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) out[i] = LaneFn(in[i]);
+}
+
+// Write a lane function directly when `first` is true, or merge lanes with
+// `x[i] >= Lo` otherwise (used by block_lgamma and block_digamma).
+template <double (*LaneFn)(double), int Lo>
+STANLI_BLOCK_ALWAYS_INLINE void merge_ge_chunk(const double* x, double* y,
+                                               int m, bool& first) noexcept {
+  if (first) {
+    STANLI_LANES
+    for (int i = 0; i < m; ++i) y[i] = LaneFn(x[i]);
+    first = false;
+  } else {
+    STANLI_LANES
+    for (int i = 0; i < m; ++i) {
+      const double v = LaneFn(x[i]);
+      y[i] = x[i] >= static_cast<double>(Lo) ? v : y[i];
+    }
+  }
+}
+
+// Span runner over in[0, n) in chunks of kB lanes.
+using BlockFn = void (*)(const double*, double*, int) noexcept;
+using BinaryBlockFn = void (*)(const double*, const double*, double*,
+                               int) noexcept;
+
+STANLI_BLOCK_ALWAYS_INLINE bool unary_overlap_preamble(const double* in,
+                                                       double* out, int nb,
+                                                       BlockFn self) noexcept {
+  if (buffers_overlap(in, out, nb)) [[unlikely]] {
+    run_overlap(out, nb, self, in);
+    return true;
+  }
+  return false;
+}
+
+STANLI_BLOCK_ALWAYS_INLINE bool unary_preamble(const double* in, double* out,
+                                               int nb, jit_tier1::Op op,
+                                               BlockFn self) noexcept {
+  return try_dispatch_unary(in, out, nb, op) ||
+         unary_overlap_preamble(in, out, nb, self);
+}
+
+STANLI_BLOCK_ALWAYS_INLINE bool binary_overlap_preamble(
+    const double* a, const double* b, double* out, int nb,
+    BinaryBlockFn self) noexcept {
+  if (buffers_overlap(a, out, nb) || buffers_overlap(b, out, nb)) [[unlikely]] {
+    run_overlap(out, nb, self, a, b);
+    return true;
+  }
+  return false;
+}
+
+STANLI_BLOCK_ALWAYS_INLINE bool binary_preamble(const double* a,
+                                                const double* b, double* out,
+                                                int nb, jit_tier1::Op op,
+                                                BinaryBlockFn self) noexcept {
+  return try_dispatch_binary(a, b, out, nb, op) ||
+         binary_overlap_preamble(a, b, out, nb, self);
+}
+
+inline void run_span(BlockFn fn, const double* in, double* out,
+                     int64_t n) noexcept {
+  if constexpr (BlockMathPolicy::use_poly_all()) {
+    for (int64_t off = 0; off < n; off += kB) {
+      const int m = static_cast<int>(n - off < kB ? n - off : kB);
+      fn(in + off, out + off, m);
+    }
+  } else {
+    constexpr int kPacket = Eigen::internal::packet_traits<double>::size;
+    static_assert(kB % kPacket == 0, "a block holds whole packets");
+    alignas(64) double a[kB];
+    alignas(64) double b[kB];
+    for (int64_t off = 0; off < n; off += kB) {
+      const int m = static_cast<int>(n - off < kB ? n - off : kB);
+      const int padded = (m + kPacket - 1) / kPacket * kPacket;
+      std::memcpy(a, in + off, static_cast<size_t>(m) * sizeof(double));
+      for (int i = m; i < padded; ++i) a[i] = 1.0;
+      fn(a, b, padded);
+      std::memcpy(out + off, b, static_cast<size_t>(m) * sizeof(double));
+    }
+  }
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// lgamma integer table
+// ---------------------------------------------------------------------------
+
+const double* stan_lgamma_int_table() noexcept {
+  struct Table {
+    double v[kLgammaIntTableN];
+  };
+  static const Table kTable = []() {
+    Table t{};
+    t.v[0] = std::numeric_limits<double>::infinity();
+    for (int k = 1; k < kLgammaIntTableN; ++k)
+      t.v[k] = stan::math::lgamma(static_cast<double>(k));
+    return t;
+  }();
+  return kTable.v;
+}
+
+// ---------------------------------------------------------------------------
+// Canonical 64-lane block transcendental helpers
+// ---------------------------------------------------------------------------
+
+STANLI_BLOCK_NOINLINE void block_log(const double* in, double* out,
+                                     int nb) noexcept {
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_log, block_log)) return;
+  if constexpr (BlockMathPolicy::describe(BlockMathOp::Log).eval ==
+                BlockMathEval::Poly) {
+    run_unary_checked(
+        in, out, nb,
+        [](double x) {
+          return static_cast<bool>((x >= kMinNorm) & (x <= kMaxNorm));
+        },
+        log_normal, [](double x) { return std::log(x); }, 1.0);
+  } else {
+    eigen_unary_map(in, out, nb, [](const auto& x) { return x.log(); });
+  }
+}
+
+STANLI_BLOCK_NOINLINE void block_exp(const double* in, double* out,
+                                     int nb) noexcept {
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_exp, block_exp)) return;
+  if constexpr (BlockMathPolicy::describe(BlockMathOp::Exp).eval ==
+                BlockMathEval::Poly) {
+    run_unary_checked(
+        in, out, nb, [](double x) { return std::fabs(x) <= 700.0; },
+        exp_tab_no_tail, [](double x) { return std::exp(x); });
+  } else {
+    eigen_unary_map(in, out, nb, [](const auto& x) { return x.exp(); });
+  }
+}
+
+STANLI_BLOCK_NOINLINE void block_log1p_unchecked(const double* in, double* out,
+                                                 int nb) noexcept {
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_log1p_unchecked,
+                     block_log1p_unchecked))
+    return;
+  if constexpr (BlockMathPolicy::describe(BlockMathOp::Log1p).eval ==
+                BlockMathEval::Poly) {
+    int special = 0;
+    for (int i = 0; i < nb; ++i) {
+      const double u = in[i];
+      special |= ((u >= 0.0) & (u <= 1.0)) ? 0 : 1;
+    }
+    if (special) [[unlikely]] {
+      for (int i = 0; i < nb; ++i) {
+        const double u = in[i];
+        out[i] = !(u >= 0.0 && u <= 1.0) ? std::log1p(u)
+                 : u == 0.0              ? u
+                                         : log1p_unit(u);
+      }
+      return;
+    }
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      const double u = in[i];
+      const double r = log1p_unit(u);
+      out[i] = (u == 0.0) ? u : r;
+    }
+  } else {
+    eigen_unary_map(in, out, nb, [](const auto& x) { return x.log1p(); });
+  }
+}
+
+STANLI_BLOCK_NOINLINE void block_log1m_unchecked(const double* in, double* out,
+                                                 int nb) noexcept {
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_log1m_unchecked,
+                     block_log1m_unchecked))
+    return;
+#if defined(__wasm_simd128__)
+  formulas::ScalarOpsBase ops;
+  int special = 0;
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) {
+    const double x = in[i];
+    const bool ok = (x >= -1.0) & (x < 1.0);
+    special |= ok ? 0 : 1;
+    const double r = formulas::log1m_fast(ops, ok ? x : 0.0);
+    out[i] = (x == 0.0) ? -x : r;
+  }
+  if (special) [[unlikely]] {
+    for (int i = 0; i < nb; ++i) {
+      const double x = in[i];
+      if (!(x >= -1.0 && x < 1.0)) out[i] = std::isnan(x) ? -x : std::log1p(-x);
+    }
+  }
+#else
+  if constexpr (BlockMathPolicy::describe(BlockMathOp::Log1m).eval ==
+                BlockMathEval::ScalarLibm) {
+    for (int i = 0; i < nb; ++i) {
+      const double x = in[i];
+      out[i] = std::isnan(x) ? -x : std::log1p(-x);
+    }
+  } else {
+    alignas(64) double neg[kB];
+    for (int off = 0; off < nb; off += kB) {
+      const int m = (nb - off) < kB ? (nb - off) : kB;
+      int has_nan = 0;
+      STANLI_LANES
+      for (int i = 0; i < m; ++i) {
+        const double nx = -in[off + i];
+        neg[i] = nx;
+        has_nan |= std::isnan(nx) ? 1 : 0;
+      }
+      eigen_unary_map(neg, out + off, m,
+                      [](const auto& x) { return x.log1p(); });
+      if (has_nan) [[unlikely]] {
+        for (int i = 0; i < m; ++i) {
+          if (std::isnan(neg[i])) out[off + i] = neg[i];
+        }
+      }
+    }
+  }
+#endif
+}
+
+template <bool ScalarExp>
+STANLI_BLOCK_ALWAYS_INLINE void block_pow_lanes(const double* a,
+                                                const double* b, double b_val,
+                                                double* out, int nb) noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64) || \
+    (defined(__AVX2__) && defined(__FMA__))
+  alignas(64) double ph[kB];
+  alignas(64) double pl[kB];
+  alignas(64) uint8_t bad[kB];
+  for (int off = 0; off < nb; off += kB) {
+    const int m = (nb - off) < kB ? (nb - off) : kB;
+    const double* xa = a + off;
+    const double* xb = ScalarExp ? nullptr : (b + off);
+    double* y = out + off;
+    int special = 0;
+    STANLI_LANES
+    for (int i = 0; i < m; ++i) {
+      const double x = xa[i];
+      const double e = ScalarExp ? b_val : xb[i];
+      const bool x_ok =
+          (x >= kMinNorm) & (x <= kMaxNorm) & (std::fabs(x - 1.0) >= 0x1.0p-7);
+      const Dd la = log_dd_pow_lane(x_ok ? x : 2.0);
+      Dd prod = two_prod(e, la.hi);
+      prod.lo += e * la.lo;
+      prod = quick_two_sum(prod.hi, prod.lo);
+      const bool is_one = (x == 1.0);
+      const bool fast_ok = x_ok & (std::fabs(prod.hi) <= 700.0);
+      const bool ok = fast_ok | is_one;
+      special |= ok ? 0 : 1;
+      bad[i] = ok ? 0 : 1;
+      // exp(0.0 + 0.0) == 1.0 exactly, so x == 1.0 reuses the exp lane cleanly.
+      ph[i] = fast_ok ? prod.hi : 0.0;
+      pl[i] = fast_ok ? prod.lo : 0.0;
+    }
+    STANLI_LANES
+    for (int i = 0; i < m; ++i) y[i] = exp_dd_pow_lane(ph[i], pl[i]);
+    if (special) [[unlikely]] {
+      for (int i = 0; i < m; ++i) {
+        if (bad[i]) y[i] = std::pow(xa[i], ScalarExp ? b_val : xb[i]);
+      }
+    }
+  }
+#else
+  for (int i = 0; i < nb; ++i)
+    out[i] = std::pow(a[i], ScalarExp ? b_val : b[i]);
+#endif
+}
+
+STANLI_BLOCK_NOINLINE void block_pow(const double* a, const double* b,
+                                     double* out, int nb) noexcept {
+  if (binary_preamble(a, b, out, nb, jit_tier1::Op::block_pow, block_pow))
+    return;
+  block_pow_lanes<false>(a, b, 0.0, out, nb);
+}
+
+STANLI_BLOCK_NOINLINE void block_pow_scalar_exp(const double* a, double b,
+                                                double* out, int nb) noexcept {
+  if (buffers_overlap(a, out, nb)) [[unlikely]] {
+    run_overlap(
+        out, nb,
+        [b](const double* s, double* d, int m) {
+          block_pow_scalar_exp(s, b, d, m);
+        },
+        a);
+    return;
+  }
+  if (nb >= jit_tier1::kMinBlockN) {
+    if (const auto fp = jit_tier1::dispatch_op<jit_tier1::BlockBinaryFn>(
+            jit_tier1::Op::block_pow)) {
+      alignas(64) double bbuf[kB];
+      const int fill = nb < kB ? nb : kB;
+      for (int i = 0; i < fill; ++i) bbuf[i] = b;
+      for (int off = 0; off < nb; off += kB) {
+        const int m = (nb - off) < kB ? (nb - off) : kB;
+        call_jit(fp, a + off, bbuf, out + off, m);
+      }
+      return;
+    }
+  }
+  block_pow_lanes<true>(a, nullptr, b, out, nb);
+}
+
+STANLI_BLOCK_NOINLINE void block_expm1(const double* in, double* out,
+                                       int nb) noexcept {
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_expm1, block_expm1))
+    return;
+  run_hyperbolic_3region(in, out, nb, expm1_tiny_lane, expm1_tab_lane,
+                         [](double v) { return std::expm1(v); });
+}
+
+STANLI_BLOCK_NOINLINE void block_sinh(const double* in, double* out,
+                                      int nb) noexcept {
+  if (unary_overlap_preamble(in, out, nb, block_sinh)) return;
+  run_hyperbolic_3region(in, out, nb, sinh_tiny_lane, sinh_tab_lane,
+                         [](double v) { return std::sinh(v); });
+}
+
+STANLI_BLOCK_NOINLINE void block_cosh(const double* in, double* out,
+                                      int nb) noexcept {
+  if (unary_overlap_preamble(in, out, nb, block_cosh)) return;
+  run_unary_checked(
+      in, out, nb, [](double v) { return std::fabs(v) <= kExpTabMaxAbs; },
+      cosh_tab_lane, [](double v) { return std::cosh(v); });
+}
+
+STANLI_BLOCK_NOINLINE void block_tanh(const double* in, double* out,
+                                      int nb) noexcept {
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_tanh, block_tanh))
+    return;
+  for (int off = 0; off < nb; off += kB) {
+    const int m = (nb - off) < kB ? (nb - off) : kB;
+    const double* x = in + off;
+    double* y = out + off;
+    int tiny = 0, mid = 0, nan_flag = 0;
+    for (int i = 0; i < m; ++i) {
+      const double a = std::fabs(x[i]);
+      tiny |= (a < kExpm1TinyMax) ? 1 : 0;
+      mid |= (a >= kExpm1TinyMax) ? 1 : 0;
+      nan_flag |= (a == a) ? 0 : 1;
+    }
+    if (!tiny && !nan_flag) {
+      STANLI_LANES
+      for (int i = 0; i < m; ++i) y[i] = tanh_tab_lane(x[i]);
+    } else if (!mid && !nan_flag) {
+      STANLI_LANES
+      for (int i = 0; i < m; ++i) y[i] = tanh_tiny_lane(x[i]);
+    } else {
+      STANLI_LANES
+      for (int i = 0; i < m; ++i) {
+        const double v = x[i];
+        const double a = std::fabs(v);
+        const double rv = a < kExpm1TinyMax ? tanh_tiny_lane(v)
+                                            : tanh_tab_lane(a == a ? v : 0.0);
+        y[i] = (a == a) ? rv : v;
+      }
+    }
+  }
+}
+
+STANLI_BLOCK_NOINLINE void block_tanh_slope(const double* in, double* out,
+                                            int nb) noexcept {
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_tanh_slope,
+                     block_tanh_slope))
+    return;
+  run_unary_checked(
+      in, out, nb,
+      [](double v) {
+        const double a = std::fabs(v);
+        return a <= 350.0 || a >= 356.0;
+      },
+      [](double v) { return std::fabs(v) >= 356.0 ? 0.0 : tanh_slope_lane(v); },
+      [](double v) {
+        const double ch = std::cosh(v);
+        return 1.0 / (ch * ch);
+      });
+}
+
+#if defined(__aarch64__) || defined(_M_ARM64) || \
+    (defined(__AVX2__) && defined(__FMA__))
+// Partition small-domain lanes by (lo, i0/i1/u) so each sub-polynomial and
+// log_normal runs once in a branchless SIMD loop (bitwise identical to
+// lgamma_lane_small).
+STANLI_BLOCK_NOINLINE void block_lgamma_small_chunk(const double* x, double* y,
+                                                    int m,
+                                                    bool all_small) noexcept {
+  alignas(64) double lo_buf[kB], a_buf[kB], t_buf[kB], u_buf[kB];
+  uint8_t tag[kB];
+  int nlo = 0, na = 0, nt = 0, nu = 0;
+  for (int i = 0; i < m; ++i) {
+    const double xi = x[i];
+    if (!all_small && !(xi >= kLgammaLaneMin && xi < 2.0)) {
+      tag[i] = 0xff;
+      continue;
+    }
+    const uint32_t ix = static_cast<uint32_t>(double_bits(xi) >> 32);
+    const bool lo = ix <= veclift::math_tables::kLgammaLoMaxHi;
+    const bool i0 = lo ? ix >= veclift::math_tables::kLgammaLoI0Hi
+                       : ix >= veclift::math_tables::kLgammaHiI0Hi;
+    const bool i1 = !i0 && (lo ? ix >= veclift::math_tables::kLgammaLoI1Hi
+                               : ix >= veclift::math_tables::kLgammaHiI1Hi);
+    if (lo) lo_buf[nlo++] = xi;
+    const uint8_t kind = i0 ? 0 : i1 ? 1 : 2;
+    tag[i] = static_cast<uint8_t>((lo ? 4u : 0u) | kind);
+    if (i0)
+      a_buf[na++] = lo ? 1.0 - xi : 2.0 - xi;
+    else if (i1)
+      t_buf[nt++] = lo ? xi - (veclift::math_tables::kLgammaTC - 1.0)
+                       : xi - veclift::math_tables::kLgammaTC;
+    else
+      u_buf[nu++] = lo ? xi : xi - 1.0;
+  }
+  formulas::CoreScalarOps ops;
+  if (nlo) {
+    STANLI_LANES
+    for (int i = 0; i < nlo; ++i) lo_buf[i] = -log_normal(lo_buf[i]);
+  }
+  if (na) {
+    STANLI_LANES
+    for (int i = 0; i < na; ++i)
+      a_buf[i] = veclift::math_formulas::lgamma_small_a(ops, a_buf[i],
+                                                        a_buf[i] * a_buf[i]);
+  }
+  if (nt) {
+    STANLI_LANES
+    for (int i = 0; i < nt; ++i)
+      t_buf[i] = veclift::math_formulas::lgamma_small_t(ops, t_buf[i],
+                                                        t_buf[i] * t_buf[i]);
+  }
+  if (nu) {
+    STANLI_LANES
+    for (int i = 0; i < nu; ++i)
+      u_buf[i] = veclift::math_formulas::lgamma_small_u(ops, u_buf[i]);
+  }
+  int klo = 0, ka = 0, kt = 0, ku = 0;
+  for (int i = 0; i < m; ++i) {
+    const uint8_t tg = tag[i];
+    if (tg == 0xff) {
+      y[i] = 0.0;
+      continue;
+    }
+    const double r0 = (tg & 4u) ? lo_buf[klo++] : 0.0;
+    const uint8_t kind = tg & 3u;
+    const double ri = kind == 0   ? a_buf[ka++]
+                      : kind == 1 ? t_buf[kt++]
+                                  : u_buf[ku++];
+    y[i] = r0 + ri;
+  }
+}
+#endif
+
+STANLI_BLOCK_NOINLINE void block_lgamma(const double* in, double* out,
+                                        int nb) noexcept {
+  const double* tbl = stan_lgamma_int_table();
+  if (dispatch_unary_call<jit_tier1::BlockLgammaFn>(
+          in, out, nb, jit_tier1::Op::block_lgamma,
+          [tbl](jit_tier1::BlockLgammaFn fp, const double* s, double* d,
+                int m) {
+            call_jit(fp, s, d, m, tbl, &stan_lgamma_fallback);
+            return true;
+          }))
+    return;
+  if (unary_overlap_preamble(in, out, nb, block_lgamma)) return;
+  for (int off = 0; off < nb; off += kB) {
+    const int m = (nb - off) < kB ? (nb - off) : kB;
+    const double* x = in + off;
+    double* y = out + off;
+    int small = 0, mid = 0, big = 0, other = 0, whole = 0;
+    for (int i = 0; i < m; ++i) {
+      const double v = x[i];
+      const bool in_domain = v >= kLgammaLaneMin && v < kLgammaLaneMax;
+      small |= (in_domain && v < 2.0) ? 1 : 0;
+      mid |= (v >= 2.0 && v < 8.0) ? 1 : 0;
+      big |= (v >= 8.0 && v < kLgammaLaneMax) ? 1 : 0;
+      other |= in_domain ? 0 : 1;
+      whole |= (v >= 1.0 && v < 512.0 && v == std::floor(v)) ? 1 : 0;
+    }
+    bool first = true;
+    if (small) {
+#if defined(__aarch64__) || defined(_M_ARM64) || \
+    (defined(__AVX2__) && defined(__FMA__))
+      block_lgamma_small_chunk(x, y, m, !mid && !big && !other);
+#else
+      STANLI_LANES
+      for (int i = 0; i < m; ++i) y[i] = lgamma_lane_small(x[i]);
+#endif
+      first = false;
+    }
+    if (mid) merge_ge_chunk<lgamma_lane_mid, 2>(x, y, m, first);
+    if (big) merge_ge_chunk<lgamma_lane_big, 8>(x, y, m, first);
+    if (other) {
+      for (int i = 0; i < m; ++i) {
+        const double v = x[i];
+        if (!(v >= kLgammaLaneMin && v < kLgammaLaneMax))
+          y[i] = lgamma_fallback_scalar(v);
+      }
+    }
+    if (whole) {
+      for (int i = 0; i < m; ++i) {
+        const double v = x[i];
+        if (v >= 1.0 && v < 512.0 && v == std::floor(v))
+          y[i] = tbl[static_cast<size_t>(v)];
+      }
+    }
+  }
+}
+
+STANLI_BLOCK_NOINLINE void block_lbeta(const double* a, const double* b,
+                                       double* out, int nb) noexcept {
+  if ((a != out && buffers_overlap(a, out, nb)) ||
+      (b != out && buffers_overlap(b, out, nb))) [[unlikely]] {
+    run_overlap(out, nb, block_lbeta, a, b);
+    return;
+  }
+  for (int off = 0; off < nb; off += kB) {
+    const int m = (nb - off) < kB ? (nb - off) : kB;
+    const double* sa = a + off;
+    const double* sb = b + off;
+    double* dst = out + off;
+    if (m >= jit_tier1::kMinBlockN) {
+      if (const auto fp = jit_tier1::dispatch_op<jit_tier1::BlockBinaryFn>(
+              jit_tier1::Op::block_lbeta)) {
+        bool all_both_big = true;
+        int nbig = 0;
+        for (int i = 0; i < m; ++i) {
+          const double av = sa[i], bv = sb[i];
+          if (av >= kLbetaStirlingUseful && bv >= kLbetaStirlingUseful &&
+              std::isfinite(av + bv)) {
+            ++nbig;
+          } else {
+            all_both_big = false;
+          }
+        }
+        if (all_both_big) {
+          call_jit(fp, sa, sb, dst, m);
+          continue;
+        }
+        // Pack mixed Stirling-regime pairs for the JIT vector path instead of
+        // calling 3x block_lgamma (which is slower than lbeta_unchecked_scalar
+        // across K=16..64 on x86-64).
+        if (nbig >= jit_tier1::kMinBlockN / 2) {
+          alignas(64) double pa[kB], pb[kB], po[kB];
+          int idx[kB];
+          int pos = 0;
+          for (int i = 0; i < m; ++i) {
+            const double av = sa[i], bv = sb[i];
+            if (av >= kLbetaStirlingUseful && bv >= kLbetaStirlingUseful &&
+                std::isfinite(av + bv)) {
+              idx[pos] = i;
+              pa[pos] = av;
+              pb[pos] = bv;
+              ++pos;
+            } else {
+              dst[i] = (av < 0.0 || bv < 0.0)
+                           ? std::numeric_limits<double>::quiet_NaN()
+                           : lbeta_unchecked_scalar(av, bv);
+            }
+          }
+          call_jit(fp, pa, pb, po, pos);
+          for (int j = 0; j < pos; ++j) dst[idx[j]] = po[j];
+          continue;
+        }
+      }
+    }
+    for (int i = 0; i < m; ++i) {
+      if (sa[i] < 0.0 || sb[i] < 0.0) {
+        dst[i] = std::numeric_limits<double>::quiet_NaN();
+        continue;
+      }
+      dst[i] = lbeta_unchecked_scalar(sa[i], sb[i]);
+    }
+  }
+}
+
+STANLI_BLOCK_NOINLINE double lbeta_unchecked_scalar_fn(double a,
+                                                       double b) noexcept {
+  return lbeta_unchecked_scalar(a, b);
+}
+
+STANLI_BLOCK_NOINLINE void block_digamma(const double* in, double* out,
+                                         int nb) noexcept {
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_digamma, block_digamma))
+    return;
+  for (int off = 0; off < nb; off += kB) {
+    const int m = (nb - off) < kB ? (nb - off) : kB;
+    const double* x = in + off;
+    double* y = out + off;
+    int small = 0, big = 0, other = 0;
+    for (int i = 0; i < m; ++i) {
+      const double v = x[i];
+      const bool pos_fin = v > 0.0 && std::isfinite(v);
+      small |= (pos_fin && v < 2.0) ? 1 : 0;
+      big |= (pos_fin && v >= 2.0) ? 1 : 0;
+      other |= pos_fin ? 0 : 1;
+    }
+    bool first = true;
+    if (small) {
+      STANLI_LANES
+      for (int i = 0; i < m; ++i) y[i] = digamma_lane_small(x[i]);
+      first = false;
+    }
+    if (big) merge_ge_chunk<digamma_lane_big, 2>(x, y, m, first);
+    if (other) {
+      for (int i = 0; i < m; ++i) {
+        const double v = x[i];
+        if (!(v > 0.0 && std::isfinite(v))) y[i] = digamma_scalar(v);
+      }
+    }
+  }
+}
+
+STANLI_BLOCK_NOINLINE void block_log1p_exp(const double* in, double* out,
+                                           int nb) noexcept {
+  if (dispatch_unary_fallback(in, out, nb, jit_tier1::Op::block_log1p_exp,
+                              &stan_log1p_exp_fallback))
+    return;
+  if (unary_overlap_preamble(in, out, nb, block_log1p_exp)) return;
+  run_exp_log1p_chunked(
+      out, nb,
+      [in](int idx, double& h, double& d) {
+        const double x = in[idx];
+        const double a = std::fabs(x);
+        h = x > 0.0 ? x : 0.0;
+        d = -a;
+        return a <= 700.0;
+      },
+      [in](int idx) { return stan::math::log1p_exp(in[idx]); });
+}
+
+STANLI_BLOCK_NOINLINE void block_inv_logit(const double* in, double* out,
+                                           int nb) noexcept {
+  if (dispatch_unary_fallback(in, out, nb, jit_tier1::Op::block_inv_logit,
+                              &stan_inv_logit_fallback))
+    return;
+  if (unary_overlap_preamble(in, out, nb, block_inv_logit)) return;
+  run_unary_checked(
+      in, out, nb, [](double x) { return std::fabs(x) <= 700.0; },
+      inv_logit_lane, stan_inv_logit_fallback);
+}
+
+STANLI_BLOCK_NOINLINE void block_erfc(const double* in, double* out,
+                                      int nb) noexcept {
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_erfc, block_erfc))
+    return;
+  if constexpr (!kBlockErfcLanes) {
+    for (int i = 0; i < nb; ++i) out[i] = std::erfc(in[i]);
+    return;
+  }
+  for (int off = 0; off < nb; off += kB) {
+    const int m = (nb - off) < kB ? (nb - off) : kB;
+    const double* x = in + off;
+    double* y = out + off;
+    int near = 0, far = 0;
+    for (int i = 0; i < m; ++i) {
+      const bool n = std::fabs(x[i]) < kErfcNearMax;
+      near |= n ? 1 : 0;
+      far |= n ? 0 : 1;
+    }
+    if (!far) {
+      STANLI_LANES
+      for (int i = 0; i < m; ++i) y[i] = erfc_near(x[i]);
+    } else if (!near) {
+      STANLI_LANES
+      for (int i = 0; i < m; ++i) y[i] = erfc_far(x[i]);
+    } else {
+      alignas(64) double near_x[kB], near_y[kB], far_x[kB], far_y[kB];
+      int nn = 0, nf = 0;
+      for (int i = 0; i < m; ++i) {
+        const double xi = x[i];
+        if (std::fabs(xi) < kErfcNearMax)
+          near_x[nn++] = xi;
+        else
+          far_x[nf++] = xi;
+      }
+      STANLI_LANES
+      for (int i = 0; i < nn; ++i) near_y[i] = erfc_near(near_x[i]);
+      STANLI_LANES
+      for (int i = 0; i < nf; ++i) far_y[i] = erfc_far(far_x[i]);
+      int kn = 0, kf = 0;
+      for (int i = 0; i < m; ++i)
+        y[i] = std::fabs(x[i]) < kErfcNearMax ? near_y[kn++] : far_y[kf++];
+    }
+  }
+}
+
+STANLI_BLOCK_NOINLINE void block_erfc_slope(const double* in, double* out,
+                                            int nb) noexcept {
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_erfc_slope,
+                     block_erfc_slope))
+    return;
+  run_unary_simple<erfc_slope_lane, erfc_slope>(in, out, nb);
+}
+
+STANLI_BLOCK_NOINLINE void block_sin(const double* in, double* out,
+                                     int nb) noexcept {
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_sin, block_sin)) return;
+  run_sin_block<1>(in, out, nb);
+}
+
+STANLI_BLOCK_NOINLINE void block_cos(const double* in, double* out,
+                                     int nb) noexcept {
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_cos, block_cos)) return;
+  run_trig_block(
+      in, out, nb,
+      [](double r, double r2, double r4) {
+        return cos_estrin_lane(r, r2, r4, 0.0);
+      },
+      trig_fast_ok,
+      [](bool, double, const TrigRed& t) { return cos_fast_lane(t); },
+      [](double v) { return std::cos(v); });
+}
+
+STANLI_BLOCK_NOINLINE void block_cos_slope(const double* in, double* out,
+                                           int nb) noexcept {
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_cos_slope,
+                     block_cos_slope))
+    return;
+  run_sin_block<-1>(in, out, nb);
+}
+
+STANLI_BLOCK_NOINLINE void block_tan(const double* in, double* out,
+                                     int nb) noexcept {
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_tan, block_tan)) return;
+  run_trig_block(
+      in, out, nb,
+      [](double r, double r2, double r4) {
+        const double sv = sin_estrin_lane(r, r2, r4, 0.0);
+        const double cv = cos_estrin_lane(r, r2, r4, 0.0);
+        return std::fabs(r) < kTrigNearZeroMax ? r : (sv / cv);
+      },
+      [](double vx, const TrigRed& t) {
+        const bool pole = ((t.q & 1u) != 0) & (std::fabs(t.r_hi) < 1e-6);
+        return trig_fast_ok(vx, t) & !pole;
+      },
+      [](bool ok, double vx, const TrigRed& t) {
+        return tan_fast_lane(ok ? vx : 0.0,
+                             ok ? t : TrigRed{0.0, 0.0, 0.0, 0u});
+      },
+      [](double v) { return std::tan(v); });
+}
+
+STANLI_BLOCK_NOINLINE void block_atan(const double* in, double* out,
+                                      int nb) noexcept {
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_atan, block_atan))
+    return;
+  run_unary_simple<atan_lane, std::atan>(in, out, nb);
+}
+
+STANLI_BLOCK_NOINLINE void block_asin(const double* in, double* out,
+                                      int nb) noexcept {
+  if (unary_overlap_preamble(in, out, nb, block_asin)) return;
+  run_unary_checked(
+      in, out, nb, [](double v) { return std::fabs(v) <= 1.0; }, asin_fast_lane,
+      [](double v) { return std::asin(v); });
+}
+
+STANLI_BLOCK_NOINLINE void block_acos(const double* in, double* out,
+                                      int nb) noexcept {
+  if (unary_overlap_preamble(in, out, nb, block_acos)) return;
+  run_unary_checked(
+      in, out, nb, [](double v) { return std::fabs(v) <= 1.0; }, acos_fast_lane,
+      [](double v) { return std::acos(v); });
+}
+
+STANLI_BLOCK_NOINLINE void block_atan2(const double* a, const double* b,
+                                       double* out, int nb) noexcept {
+  if (binary_preamble(a, b, out, nb, jit_tier1::Op::block_atan2, block_atan2))
+    return;
+  auto ok = [](double y, double x) {
+    constexpr double kInf = std::numeric_limits<double>::infinity();
+    const double ay = std::fabs(y), ax = std::fabs(x);
+    return (ay > 0.0) & (ax > 0.0) & (ay < kInf) & (ax < kInf);
+  };
+  int special = 0;
+  for (int i = 0; i < nb; ++i) special |= ok(a[i], b[i]) ? 0 : 1;
+  if (!special) [[likely]] {
+#if defined(__aarch64__) || defined(__AVX2__)
+    STANLI_LANES
+#endif
+    for (int i = 0; i < nb; ++i) out[i] = atan2_fast_lane(a[i], b[i]);
+    return;
+  }
+  for (int i = 0; i < nb; ++i) {
+    const double y = a[i], x = b[i];
+    out[i] = ok(y, x) ? atan2_fast_lane(y, x) : std::atan2(y, x);
+  }
+}
+
+STANLI_BLOCK_NOINLINE void block_erf(const double* in, double* out,
+                                     int nb) noexcept {
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_erf, block_erf)) return;
+  if constexpr (!kBlockErfcLanes) {
+    for (int i = 0; i < nb; ++i) out[i] = std::erf(in[i]);
+    return;
+  }
+  for (int off = 0; off < nb; off += kB) {
+    const int m = (nb - off) < kB ? (nb - off) : kB;
+    const double* x = in + off;
+    double* y = out + off;
+    int near = 0, mid = 0, far = 0;
+    for (int i = 0; i < m; ++i) {
+      const double a = std::fabs(x[i]);
+      near |= (a < kErfNearMax) ? 1 : 0;
+      mid |= (a >= kErfNearMax && a < kErfOneMax) ? 1 : 0;
+      far |= !(a < kErfOneMax) ? 1 : 0;
+    }
+    if (!mid && !far) {
+      STANLI_LANES
+      for (int i = 0; i < m; ++i) y[i] = erf_near_lane(x[i]);
+    } else if (!near && !far) {
+      STANLI_LANES
+      for (int i = 0; i < m; ++i) {
+        const double v = x[i];
+        y[i] = std::copysign(1.0 - erfc_far(std::fabs(v)), v);
+      }
+    } else if (!mid) {
+      STANLI_LANES
+      for (int i = 0; i < m; ++i) {
+        const double v = x[i];
+        const double a = std::fabs(v);
+        const double nv = erf_near_lane(a < kErfNearMax ? v : 0.0);
+        const double fv = (a == a) ? std::copysign(1.0, v) : v;
+        y[i] = (a < kErfNearMax) ? nv : fv;
+      }
+    } else {
+      alignas(64) double mid_x[kB], mid_y[kB];
+      int nm = 0;
+      for (int i = 0; i < m; ++i) {
+        const double a = std::fabs(x[i]);
+        if (a >= kErfNearMax && a < kErfOneMax) mid_x[nm++] = x[i];
+      }
+      STANLI_LANES
+      for (int i = 0; i < nm; ++i) {
+        const double v = mid_x[i];
+        mid_y[i] = std::copysign(1.0 - erfc_far(std::fabs(v)), v);
+      }
+      int km = 0;
+      for (int i = 0; i < m; ++i) {
+        const double v = x[i];
+        const double a = std::fabs(v);
+        if (a < kErfNearMax)
+          y[i] = erf_near_lane(v);
+        else if (a < kErfOneMax)
+          y[i] = mid_y[km++];
+        else
+          y[i] = (a == a) ? std::copysign(1.0, v) : v;
+      }
+    }
+  }
+}
+
+STANLI_BLOCK_NOINLINE void block_erf_slope(const double* in, double* out,
+                                           int nb) noexcept {
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_erf_slope,
+                     block_erf_slope))
+    return;
+  run_unary_simple<erf_slope_lane, neg_erfc_slope>(in, out, nb);
+}
+
+static inline bool lse_fast_ok(double mx, double d) noexcept {
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  return (mx > -kInf) & (mx < kInf) & (d >= -700.0);
+}
+
+STANLI_BLOCK_NOINLINE void block_log_sum_exp(const double* a, const double* b,
+                                             double* out, int nb) noexcept {
+  if (binary_overlap_preamble(a, b, out, nb, block_log_sum_exp)) return;
+  run_exp_log1p_chunked(
+      out, nb,
+      [a, b](int idx, double& h, double& d) {
+        const double ai = a[idx], bi = b[idx];
+        h = ai > bi ? ai : bi;
+        d = -std::fabs(ai - bi);
+        return lse_fast_ok(h, d);
+      },
+      [a, b](int idx) { return stan::math::log_sum_exp(a[idx], b[idx]); });
+}
+
+static inline bool lde_fast_ok(double ai, double bi, double d) noexcept {
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  return (ai > -kInf) & (ai < kInf) & (bi > -kInf) & (d >= -700.0) &
+         (d <= -0.7);
+}
+
+STANLI_BLOCK_NOINLINE void block_log_diff_exp(const double* a, const double* b,
+                                              double* out, int nb) noexcept {
+  if (binary_overlap_preamble(a, b, out, nb, block_log_diff_exp)) return;
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  alignas(64) double e[kB], l1m[kB];
+  for (int off = 0; off < nb; off += kB) {
+    const int m = (nb - off) < kB ? (nb - off) : kB;
+    int special = 0;
+    STANLI_LANES
+    for (int i = 0; i < m; ++i) {
+      const double ai = a[off + i], bi = b[off + i];
+      const double d = bi - ai;
+      const bool ok = lde_fast_ok(ai, bi, d);
+      special |= ok ? 0 : 1;
+      e[i] = exp_normal(ok ? d : -1.0);
+    }
+    block_log1m_unchecked(e, l1m, m);
+    STANLI_LANES
+    for (int i = 0; i < m; ++i) out[off + i] = a[off + i] + l1m[i];
+    if (special) [[unlikely]] {
+      for (int i = 0; i < m; ++i) {
+        const double ai = a[off + i], bi = b[off + i];
+        const double d = bi - ai;
+        if (!lde_fast_ok(ai, bi, d)) {
+          if ((ai > -kInf) && (ai < kInf) && (d < -745.0))
+            out[off + i] = ai;
+          else
+            out[off + i] = stan::math::log_diff_exp(ai, bi);
+        }
+      }
+    }
+  }
+}
+
+STANLI_BLOCK_NOINLINE void block_multiply_log(const double* a, const double* b,
+                                              double* out, int nb) noexcept {
+  if (binary_overlap_preamble(a, b, out, nb, block_multiply_log)) return;
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  alignas(64) double lb[kB];
+  for (int off = 0; off < nb; off += kB) {
+    const int m = (nb - off) < kB ? (nb - off) : kB;
+    int special = 0;
+    STANLI_LANES
+    for (int i = 0; i < m; ++i) {
+      const double bi = b[off + i];
+      const bool ok = (bi >= kMinNorm) & (bi <= kMaxNorm);
+      special |= ok ? 0 : 1;
+      lb[i] = log_normal(ok ? bi : 1.0);
+    }
+    STANLI_LANES
+    for (int i = 0; i < m; ++i) {
+      out[off + i] = a[off + i] * lb[i];
+    }
+    if (special) [[unlikely]] {
+      for (int i = 0; i < m; ++i) {
+        const double ai = a[off + i];
+        const double bi = b[off + i];
+        if (!((bi >= kMinNorm) && (bi <= kMaxNorm))) {
+          if (ai == 0.0 && bi >= 0.0 && bi < kInf)
+            out[off + i] = bi == 0.0 ? 0.0 : (bi < 1.0 ? -ai : ai);
+          else
+            out[off + i] = stan::math::multiply_log(ai, bi);
+        }
+      }
+    }
+  }
+}
+
+struct LogMixArgs {
+  bool ag, ok;
+  double mx, mn, pi, d;
+};
+
+static inline LogMixArgs unpack_log_mix(double ti, double a,
+                                        double b) noexcept {
+  const bool ag = a > b;
+  const double mx = ag ? a : b;
+  const double mn = ag ? b : a;
+  const double pi = ag ? ti : 1.0 - ti;
+  const double d = mn - mx;
+  return {ag, log_mix_interior_ok(ti, mx, mn, d), mx, mn, pi, d};
+}
+
+STANLI_BLOCK_NOINLINE void block_log_mix(const double* th, const double* l1,
+                                         const double* l2, double* out,
+                                         int nb) noexcept {
+  if (buffers_overlap(th, out, nb) || buffers_overlap(l1, out, nb) ||
+      buffers_overlap(l2, out, nb)) [[unlikely]] {
+    run_overlap(out, nb, block_log_mix, th, l1, l2);
+    return;
+  }
+  alignas(64) double hi[kB], p[kB], e[kB];
+  for (int off = 0; off < nb; off += kB) {
+    const int m = (nb - off) < kB ? (nb - off) : kB;
+    int special = 0;
+    STANLI_LANES
+    for (int i = 0; i < m; ++i) {
+      const LogMixArgs x =
+          unpack_log_mix(th[off + i], l1[off + i], l2[off + i]);
+      special |= x.ok ? 0 : 1;
+      hi[i] = x.mx;
+      p[i] = x.ok ? x.pi : 0.5;
+      e[i] = exp_normal(x.ok ? x.d : 0.0);
+    }
+    STANLI_LANES
+    for (int i = 0; i < m; ++i) {
+      const double pi = p[i];
+      const double arg = pi + (1.0 - pi) * e[i];
+      const bool arg_ok = (arg >= kMinNorm) & (arg <= kLogMixHighArg);
+      special |= arg_ok ? 0 : 1;
+      out[off + i] = hi[i] + log_normal(arg_ok ? arg : 1.0);
+    }
+    if (special) [[unlikely]] {
+      for (int i = 0; i < m; ++i) {
+        const double ti = th[off + i], a = l1[off + i], b = l2[off + i];
+        const LogMixArgs x = unpack_log_mix(ti, a, b);
+        const double e_d = x.ok ? exp_normal(x.d) : 0.0;
+        const double arg = x.ok ? (x.pi + (1.0 - x.pi) * e_d) : 0.0;
+        if (!(x.ok && arg >= kMinNorm && arg <= kLogMixHighArg)) {
+          if (std::isnan(ti) || std::isnan(a) || std::isnan(b) || ti < 0.0 ||
+              ti > 1.0)
+            out[off + i] = std::numeric_limits<double>::quiet_NaN();
+          else if (x.ok && arg > kLogMixHighArg && arg <= 1.0) {
+            out[off + i] =
+                log_mix_high_arg_scalar(x.mx, x.ag ? (1.0 - ti) : ti, x.d, e_d);
+          } else
+            out[off + i] = stan::math::log_mix(ti, a, b);
+        }
+      }
+    }
+  }
+}
+
+STANLI_BLOCK_NOINLINE void block_logit(const double* in, double* out,
+                                       int nb) noexcept {
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_logit, block_logit))
+    return;
+  run_unary_checked(
+      in, out, nb,
+      [](double x) {
+        const double q = x / (1.0 - x);
+        return static_cast<bool>((q >= kMinNorm) & (q <= kMaxNorm));
+      },
+      [](double x) { return log_normal(x / (1.0 - x)); },
+      [](double x) { return std::log(x / (1.0 - x)); }, 0.5);
+}
+
+STANLI_BLOCK_NOINLINE void block_hypot(const double* a, const double* b,
+                                       double* out, int nb) noexcept {
+  if (binary_overlap_preamble(a, b, out, nb, block_hypot)) return;
+  for (int i = 0; i < nb; ++i) out[i] = std::hypot(a[i], b[i]);
+}
+
+STANLI_BLOCK_NOINLINE void block_phi(const double* in, double* out,
+                                     int nb) noexcept {
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_phi, block_phi)) return;
+  for (int off = 0; off < nb; off += kB) {
+    const int m = (nb - off) < kB ? (nb - off) : kB;
+    const double* x = in + off;
+    double* y = out + off;
+    if constexpr (!kBlockErfcLanes) {
+      for (int i = 0; i < m; ++i) {
+        const double v = x[i];
+        y[i] = v < kPhiUnderflowX  ? 0.0
+               : v > kPhiOverflowX ? 1.0
+                                   : 0.5 * std::erfc(-kPhiInvSqrtTwo * v);
+      }
+      continue;
+    }
+    alignas(64) double arg[kB];
+    STANLI_LANES
+    for (int i = 0; i < m; ++i) arg[i] = -kPhiInvSqrtTwo * x[i];
+    block_erfc(arg, y, m);
+    STANLI_LANES
+    for (int i = 0; i < m; ++i) {
+      const double v = x[i];
+      y[i] = v < kPhiUnderflowX ? 0.0 : (v > kPhiOverflowX ? 1.0 : 0.5 * y[i]);
+    }
+  }
+}
+
+STANLI_BLOCK_NOINLINE void block_inv_phi(const double* in, double* out,
+                                         int nb) noexcept {
+  if (unary_overlap_preamble(in, out, nb, block_inv_phi)) return;
+  for (int i = 0; i < nb; ++i) out[i] = inv_Phi_unchecked_scalar(in[i]);
+}
+
+// ---------------------------------------------------------------------------
+// Span entry points (previously block_spans.cpp)
+// ---------------------------------------------------------------------------
+
+void exp_span(const double* in, double* out, int64_t n) noexcept {
+  run_span(block_exp, in, out, n);
+}
+
+void log1p_span(const double* in, double* out, int64_t n) noexcept {
+  run_span(block_log1p_unchecked, in, out, n);
+}
+
+}  // namespace block_math
+}  // namespace stanli

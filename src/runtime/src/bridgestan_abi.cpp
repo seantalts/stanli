@@ -1,0 +1,706 @@
+// The BridgeStan C ABI over stanli.
+//
+// BridgeStan's premise is "a Stan model as a differentiable shared
+// library". Reference BridgeStan gets there by compiling the model into
+// the library; stanli ships one universal library and the model arrives
+// at construct time, as a manifest embedded in the data argument under
+// "__stanli" (see bs_model_construct), so the same clients work with no
+// C++ toolchain on the user's machine.
+//
+// The compatibility stance is narrow on purpose: every call either behaves
+// exactly as the reference header documents, or returns -1 with a message
+// saying what stanli cannot do. Nothing here serves a plausible number for
+// flags it did not implement -- a sampler that silently gets log_prob with
+// no Jacobian where it asked for one produces a wrong posterior and no
+// error, which is far worse than a refusal at load time.
+//
+// The unsupported set, all refusing honestly:
+//   * bs_log_density_hessian / ..._vector_product (no second derivatives),
+//   * any density flags other than propto=true, jacobian=true (that is the
+//     single quantity a stanli graph bakes in).
+//
+// One handle is evaluated from many threads -- walnutpie runs a jthread
+// per chain over a shared bs_model -- so every evaluation borrows an
+// executor from an ExecutorPool for the length of the call. The RNG is the
+// caller's, in a bs_rng handle, so two chains drawing generated quantities
+// through one model do not share a stream.
+// BS_PUBLIC is __declspec(dllimport) on Windows unless this is defined,
+// which would make these definitions, and any reference to them, look for
+// a DLL that does not exist. The build sets it for everything that links
+// the runtime; this keeps the file correct when compiled on its own.
+#ifndef BRIDGESTAN_EXPORT
+#define BRIDGESTAN_EXPORT 1
+#endif
+#include "../ext/bridgestan.h"
+
+#include <stanli/bridgestan_internal.hpp>
+#include <stanli/compile.hpp>
+#include <stanli/execution_report.hpp>
+#include <stanli/executor_pool.hpp>
+#include <stanli/stanlir_model_runner.hpp>
+#include <stanli/message_sink.hpp>
+#include <stanli/nuts.hpp>
+#include <stanli/optable.hpp>
+#include <stanli/rejection.hpp>
+#include <stanli/rng_draw.hpp>
+#include <stanli/whiten.hpp>
+
+#include "build_id.hpp"
+#include "bs_manifest_codec.hpp"
+#include "checked_size.hpp"
+#include "output_projection.hpp"
+#include "copy_doubles.hpp"
+#include "data_document.hpp"
+
+#include <boost/random/uniform_real_distribution.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+// The version of the reference header vendored in runtime/ext.
+#define STANLI_BS_VERSION_STR "2.9.0"
+
+namespace {
+
+void set_error(char** error_msg, const std::string& what) {
+  if (error_msg == nullptr) return;
+  char* p = static_cast<char*>(std::malloc(what.size() + 1));
+  if (p != nullptr) std::memcpy(p, what.c_str(), what.size() + 1);
+  *error_msg = p;
+}
+
+// Every refusal takes this shape: exactly -1, with a message that says
+// what stanli cannot do rather than what went wrong.
+int refuse(char** error_msg, const std::string& what) {
+  set_error(error_msg, what);
+  return -1;
+}
+
+template <typename Fn>
+int bs_guard(char** error_msg, const char* fn_name, Fn&& fn) {
+  try {
+    return fn();
+  } catch (const std::exception& e) {
+    return refuse(error_msg, e.what());
+  } catch (...) {
+    return refuse(error_msg, std::string("unknown error in ") + fn_name);
+  }
+}
+
+bool is_json_path(const std::string& s) {
+  return s.size() >= 5 && s.compare(s.size() - 5, 5, ".json") == 0;
+}
+
+const char kFlagLimitation[] =
+    "stanli's BridgeStan interface supports only propto=true, jacobian=true: "
+    "a stanli program bakes in the dropped constants and the "
+    "change-of-variables terms, so another combination needs a second "
+    "compilation of the model, which this interface does not make. stanli's "
+    "own optimize and laplace take jacobian = false";
+
+// `data` per the ABI: null or empty for no data, a path ending in ".json",
+// or a JSON literal.
+stanli::DataMap load_data(const char* data) {
+  if (data == nullptr || data[0] == '\0') return stanli::DataMap();
+  const std::string s(data);
+  return is_json_path(s) ? stanli::DataMap::from_json_file(s)
+                         : stanli::DataMap::from_json(s);
+}
+
+// A flat constrained block, split into the named values the init interpreter
+// reads. `theta` is bs_param_num(m, false, false) values: the constrained
+// parameters only, in CSV order, which is each parameter's serial order in
+// declaration order -- exactly what `views` describes.
+std::map<std::string, stanli::DataMap::Entry> inits_from_flat(
+    const stanli::CompiledModel& cm, const double* theta);
+
+std::string join_csv(const std::vector<std::string>& names) {
+  std::string s;
+  for (const auto& n : names) {
+    if (!s.empty()) s += ',';
+    s += n;
+  }
+  return s;
+}
+
+}  // namespace
+
+// The model handle. `class` rather than `struct` to match the reference
+// header's forward declaration.
+class bs_model {
+ public:
+  stanli::CompiledModel cm;  // graph moved out into ex
+  std::unique_ptr<stanli::Executor> ex;
+  std::unique_ptr<stanli::ExecutorPool> pool;
+  // Set when the manifest asked for a whitening: the free vector is z.
+  std::shared_ptr<const stanli::WhitenSpec> whiten;
+
+  template <typename Fn>
+  void unconstrain_with(double* out, Fn&& fn) const {
+    if (!whiten) return fn(out);
+    std::vector<double> q((size_t)whiten->n);
+    fn(q.data());
+    whiten->to_z(q.data(), out);
+  }
+  void unconstrain_json(const char* json, double* out) const {
+    unconstrain_with(out, [&](double* dst) {
+      stanli::unconstrain_inits_json(cm, json, dst);
+    });
+  }
+  void unconstrain_values(
+      const std::map<std::string, stanli::DataMap::Entry>& inits,
+      double* out) const {
+    unconstrain_with(
+        out, [&](double* dst) { stanli::unconstrain_inits(cm, inits, dst); });
+  }
+
+  // The write_array side: a second, forward-only graph plus its own pool.
+  // Each lease owns its runner over the one shared StanLIR program.
+  std::unique_ptr<stanli::Executor> wa_ex;
+  std::unique_ptr<stanli::ExecutorPool> wa_pool;
+
+  // Immutable output projection over CSV columns and their three sections.
+  stanli::OutputProjection proj;
+
+  std::string name = "stanli_model";
+  std::string info;
+  std::string unc_names;
+  // One per (include_tp, include_gq) combination, indexed below. Owned by
+  // the model and freed with it, as the header promises.
+  std::string names[4];
+
+  stanli::ExecutorPool::Lease acquire_with(
+      const std::unique_ptr<stanli::ExecutorPool>& p,
+      const double* theta_unc) const {
+    auto lease = p->acquire();
+    stanli::copy_doubles(lease->params_data(), theta_unc, lease->n_params());
+    return lease;
+  }
+
+  // Runs the write_array graph (or log_prob graph if there is none) and writes
+  // the selected sections directly into `out` with zero intermediate row copy.
+  void constrain_selected(const double* theta_unc, bool include_tp,
+                          bool include_gq, stanli::WaRng* rng,
+                          double* out) const {
+    auto lease = acquire_with(wa_pool ? wa_pool : pool, theta_unc);
+    // The compiled graph always evaluates the complete row. Discarded generated
+    // quantities therefore draw from a scratch stream when the caller did not
+    // request them.
+    stanli::WaRng scratch(1);
+    lease->run_forward_only(stanli::EvalState{rng == nullptr ? &scratch : rng});
+    proj.write_selected(std::as_const(*lease), include_tp, include_gq, out);
+  }
+
+  // The constrained parameters alone, from the log_prob graph, which runs
+  // the model block and checks the transformed parameters' bounds but runs
+  // no generated quantities.
+  void params_row(const double* theta_unc, double* out) const {
+    auto lease = acquire_with(pool, theta_unc);
+    lease->run_forward_only();
+    stanli::OutputProjection::copy_views(cm.views, std::as_const(*lease), out);
+  }
+
+  // forward(), or forward + reverse when grad is non-null.
+  double density(const double* theta_unc, double* grad) const {
+    auto lease = acquire_with(pool, theta_unc);
+    return grad == nullptr ? lease->forward() : lease->gradient(grad);
+  }
+};
+
+class bs_rng {
+ public:
+  explicit bs_rng(unsigned int seed) : rng(seed) {}
+  stanli::WaRng rng;
+};
+
+namespace stanli {
+
+namespace {
+
+std::shared_ptr<const WhitenSpec> read_whiten(
+    const stanli_rapidjson::Value& obj) {
+  return bs_manifest::decode_whiten(obj);
+}
+
+bool read_manifest(const stanli_rapidjson::Value& root, BsManifest* out,
+                   std::string* err) {
+  auto say = [&](const std::string& s) {
+    if (err != nullptr) *err = s;
+    return false;
+  };
+  auto text_field = [&](const char* key) -> const stanli_rapidjson::Value* {
+    const auto it = root.FindMember(key);
+    return it != root.MemberEnd() && it->value.IsString() ? &it->value
+                                                          : nullptr;
+  };
+  auto sv = [](const stanli_rapidjson::Value& v) {
+    return std::string(v.GetString(), v.GetStringLength());
+  };
+  if (!root.IsObject()) return say("manifest is not a JSON object");
+  const stanli_rapidjson::Value* id_field = text_field("build_id");
+  if (id_field == nullptr)
+    return say("manifest has no string \"build_id\" field");
+  const stanli_rapidjson::Value* mir_field = text_field("mir");
+  if (mir_field == nullptr) return say("manifest has no string \"mir\" field");
+  const std::string id = sv(*id_field);
+  // A stale pair must fail loudly. The MIR dialect and the lowering that
+  // reads it move together, so a manifest written by another build could
+  // lower to something subtly different rather than not lower at all.
+  if (id != runtime_build_id())
+    return say("manifest was written by a different stanli build: it says \"" +
+               id + "\", this runtime is \"" + std::string(runtime_build_id()) +
+               "\"");
+  out->build_id = id;
+  out->mir = sv(*mir_field);
+  const stanli_rapidjson::Value* name_field = text_field("name");
+  out->name = name_field != nullptr ? sv(*name_field) : std::string();
+  if (out->name.empty()) out->name = "stanli_model";
+  out->whiten = nullptr;
+  const auto whiten = root.FindMember("whiten");
+  if (whiten != root.MemberEnd()) {
+    try {
+      out->whiten = read_whiten(whiten->value);
+    } catch (const std::exception& e) {
+      return say(e.what());
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+bool bs_read_manifest(const std::string& text, BsManifest* out,
+                      std::string* err) {
+  stanli_rapidjson::Document root;
+  try {
+    root = parse_data_document(text);
+  } catch (const std::exception& e) {
+    if (err != nullptr)
+      *err = std::string("manifest is not valid JSON: ") + e.what();
+    return false;
+  }
+  return read_manifest(root, out, err);
+}
+
+}  // namespace stanli
+
+namespace {
+
+std::unique_ptr<stanli::Executor> whitened_executor(
+    const stanli::Executor& inner,
+    const std::shared_ptr<const stanli::WhitenSpec>& spec) {
+  if (spec->n != inner.n_params())
+    throw std::invalid_argument("the whitening has " + std::to_string(spec->n) +
+                                " parameters, the model has " +
+                                std::to_string(inner.n_params()));
+  return std::make_unique<stanli::Executor>(
+      stanli::whiten_program(inner.model(), spec));
+}
+
+bs_model* model_from_data(
+    const char* mir, stanli::DataMap dm, unsigned int seed, char** error_msg,
+    const char* name,
+    const std::shared_ptr<const stanli::WhitenSpec>& whiten = nullptr) {
+  try {
+    if (mir == nullptr) {
+      set_error(error_msg, "null MIR text");
+      return nullptr;
+    }
+    std::unique_ptr<bs_model> m(new bs_model());
+    if (name != nullptr && name[0] != '\0') m->name = name;
+    // Reference BridgeStan seeds transformed-data RNG calls with this, and
+    // so does stanli's compile: the section runs once here, at construction.
+    // BridgeStan always evaluates single-threaded, so skip OP_PAR_FOR
+    // outlining.
+    stanli::CompileOptions compile_options;
+    compile_options.outline_parfor = false;
+    m->cm = stanli::compile_model(mir, dm, seed, compile_options);
+    // param_names and param_constrain cover the whole section, so a model
+    // whose write_array could not be lowered is refused, with the reason.
+    if (m->cm.write_array) m->cm.write_array->require();
+    dm = stanli::DataMap();
+    auto init_exec = [&](std::unique_ptr<stanli::Executor>& ex,
+                         std::unique_ptr<stanli::ExecutorPool>& pool,
+                         auto&& prog) {
+      ex.reset(new stanli::Executor(std::move(prog)));
+      if (whiten) ex = whitened_executor(*ex, whiten);
+      pool.reset(new stanli::ExecutorPool(*ex));
+    };
+    init_exec(m->ex, m->pool, m->cm.program);
+    if (whiten) m->whiten = whiten;
+    if (m->cm.write_array && !m->cm.write_array->columns.empty()) {
+      auto& wa = *m->cm.write_array;
+      init_exec(m->wa_ex, m->wa_pool, wa.program);
+      m->proj.init(wa.columns, wa.n_tp_start, wa.n_gq_start);
+    }
+    stanli::report_execution_host("bridgestan", m->cm, m->wa_ex != nullptr,
+                                  "parameters_only");
+    if (m->proj.cols.empty()) {
+      // No write_array: the constrained parameters are the whole CSV, and
+      // there is no tp or gq section.
+      m->proj.init(m->cm.views, m->cm.views.size(), m->cm.views.size());
+    }
+
+    // The name strings the ABI hands out are owned by the model, so they
+    // are built once here rather than per call.
+    for (int f = 0; f < 4; ++f) {
+      const bool tp = (f & 1) != 0, gq = (f & 2) != 0;
+      m->names[(size_t)f] = join_csv(m->proj.names(tp, gq));
+    }
+    {
+      std::vector<std::string> flat;
+      if (m->whiten) {
+        for (int64_t i = 1; i <= m->whiten->n; ++i)
+          flat.push_back("z." + std::to_string(i));
+      } else {
+        for (const auto& p : m->cm.unc_params) p.append_names(flat);
+      }
+      m->unc_names = join_csv(flat);
+    }
+    m->info = "stanli runtime (build id " +
+              std::string(stanli::runtime_build_id()) +
+              ") implementing the BridgeStan C ABI " STANLI_BS_VERSION_STR
+              "; model \"" +
+              m->name + "\"; " + std::to_string(m->cm.n_unconstrained) +
+              " unconstrained parameters; -ffp-contract=off" +
+              // BridgeStan's info reports the make invocation, so clients
+              // (walnutpie among them) grep for the make-args spelling
+              // "STAN_THREADS=true" and refuse to run multi-chain without it.
+              (stanli::thread_safe_build() ? "; STAN_THREADS=true" : "") +
+              "; lp__ matches CmdStan exactly";
+    return m.release();
+  } catch (const std::exception& e) {
+    set_error(error_msg, e.what());
+    return nullptr;
+  } catch (...) {
+    set_error(error_msg, "unknown error constructing the model");
+    return nullptr;
+  }
+}
+
+}  // namespace
+
+bs_model* bs_model_from_mir(const char* mir, const char* data,
+                            unsigned int seed, char** error_msg,
+                            const char* name) {
+  stanli::DataMap dm;
+  try {
+    dm = load_data(data);
+  } catch (const std::exception& e) {
+    set_error(error_msg, e.what());
+    return nullptr;
+  }
+  return model_from_data(mir, std::move(dm), seed, error_msg, name);
+}
+
+extern "C" {
+
+const int bs_major_version = 2;
+const int bs_minor_version = 9;
+const int bs_patch_version = 0;
+
+bs_model* bs_model_construct(const char* data, unsigned int seed,
+                             char** error_msg) {
+  // The model arrives inside the data argument: the JSON carries the
+  // manifest under the reserved key "__stanli" (never a data variable:
+  // Stan identifiers begin with a letter). The key is validated,
+  // stripped, and the rest is the model's data. No filesystem, no
+  // dladdr, so one library serves every model, on every platform.
+  //
+  // This replaced the lib pair -- a per-model copy of the runtime with a
+  // sidecar manifest found through dladdr -- which cost ~29 MB per model
+  // and could not work on Windows. A caller that still hands us plain
+  // data gets an error saying where the model should have been.
+  auto fail = [&](const std::string& msg) -> bs_model* {
+    set_error(error_msg, msg);
+    return nullptr;
+  };
+  try {
+    if (data != nullptr && data[0] != '\0') {
+      // Same resolution rule as load_data: a path ending in ".json" means
+      // the file's contents, anything else is the JSON itself.
+      std::string text(data);
+      if (is_json_path(text)) {
+        std::ifstream f(text);
+        if (!f) return fail("could not read data file " + text);
+        std::ostringstream ss;
+        ss << f.rdbuf();
+        text = ss.str();
+      }
+      stanli_rapidjson::Document root = stanli::parse_data_document(text);
+      if (root.IsObject()) {
+        const auto member = root.FindMember("__stanli");
+        if (member != root.MemberEnd()) {
+          stanli::BsManifest man;
+          std::string err;
+          if (!stanli::read_manifest(member->value, &man, &err))
+            return fail("embedded __stanli manifest: " + err);
+          root.EraseMember(member);
+          return model_from_data(man.mir.c_str(),
+                                 stanli::data_from_document(root), seed,
+                                 error_msg, man.name.c_str(), man.whiten);
+        }
+      }
+    }
+  } catch (const std::exception& e) {
+    return fail(std::string("data argument: ") + e.what());
+  } catch (...) {
+    return fail("unknown error reading the embedded manifest");
+  }
+  return fail(
+      "the data argument carries no \"__stanli\" manifest: this "
+      "runtime takes the model embedded in the data JSON "
+      "(stanli.bridgestan_model() builds it), not a per-model "
+      "library");
+}
+
+void bs_model_destruct(bs_model* m) { delete m; }
+
+void bs_free_error_msg(char* error_msg) { std::free(error_msg); }
+
+const char* bs_name(const bs_model* m) { return m->name.c_str(); }
+
+const char* bs_model_info(const bs_model* m) { return m->info.c_str(); }
+
+const char* bs_param_names(const bs_model* m, bool include_tp,
+                           bool include_gq) {
+  return m->names[stanli::OutputProjection::flag_index(include_tp, include_gq)]
+      .c_str();
+}
+
+const char* bs_param_unc_names(const bs_model* m) {
+  return m->unc_names.c_str();
+}
+
+int bs_param_num(const bs_model* m, bool include_tp, bool include_gq) {
+  return (int)m->proj.count(include_tp, include_gq);
+}
+
+int bs_param_unc_num(const bs_model* m) { return (int)m->cm.n_unconstrained; }
+
+int bs_param_constrain(const bs_model* m, bool include_tp, bool include_gq,
+                       const double* theta_unc, double* theta, bs_rng* rng,
+                       char** error_msg) {
+  return bs_guard(error_msg, "bs_param_constrain", [&]() {
+    if (include_gq && rng == nullptr)
+      return refuse(error_msg,
+                    "bs_param_constrain needs a bs_rng when include_gq is "
+                    "true: generated quantities may draw from it");
+    // Neither block asked for: the log_prob graph gives the parameters
+    // without running generated quantities, and the write_array row gives
+    // them without running the model block. Either serves; the second is
+    // tried when the first is rejected.
+    if (!include_tp && !include_gq) {
+      try {
+        m->params_row(theta_unc, theta);
+        return 0;
+      } catch (const std::exception& e) {
+        if (stanli::ends_run(e)) throw;
+      }
+    }
+    // The write_array graph has no prefix that stops before generated
+    // quantities, so asking for transformed parameters runs them too.
+    m->constrain_selected(theta_unc, include_tp, include_gq,
+                          rng == nullptr ? nullptr : &rng->rng, theta);
+    return 0;
+  });
+}
+
+// Keep the implementation-only initialization helpers in C++ linkage. GCC
+// rejects a C++ declaration followed by a definition inside this exported
+// C-linkage block, while Clang accepts the mismatch.
+}  // extern "C"
+
+namespace {
+
+// The constrained columns as starting values, keyed as CmdStan's JSON names
+// them. The columns of an array of tuples come element by element, which is
+// how CmdStan's reader stores each leaf under its key.
+std::map<std::string, stanli::DataMap::Entry> inits_from_flat(
+    const stanli::CompiledModel& cm, const double* theta) {
+  std::map<std::string, std::pair<std::string, std::vector<int64_t>>> keys;
+  for (const auto& leaf : cm.param_leaves)
+    if (leaf.column < 0) keys[leaf.own.key()] = {leaf.init_key, leaf.own.dims};
+  std::map<std::string, stanli::DataMap::Entry> out;
+  int64_t at = 0;
+  for (const auto& view : cm.views) {
+    const auto found = keys.find(view.key());
+    const std::string& key =
+        found == keys.end() ? view.key() : found->second.first;
+    stanli::DataMap::Entry& e = out[key];
+    e.dims = found == keys.end() ? view.dims : found->second.second;
+    e.r.insert(e.r.end(), theta + at, theta + at + view.len);
+    at += view.len;
+  }
+  return out;
+}
+
+}  // namespace
+
+extern "C" {
+
+int bs_param_unconstrain(const bs_model* m, const double* theta,
+                         double* theta_unc, char** error_msg) {
+  return bs_guard(error_msg, "bs_param_unconstrain", [&]() {
+    int64_t declared = 0;
+    for (const auto& view : m->cm.views) declared += view.len;
+    if (declared != (int64_t)m->proj.count(false, false))
+      return refuse(error_msg,
+                    "the declared parameters hold " + std::to_string(declared) +
+                        " constrained values but this model reports " +
+                        std::to_string(m->proj.count(false, false)) +
+                        "; theta cannot be split");
+    m->unconstrain_values(inits_from_flat(m->cm, theta), theta_unc);
+    return 0;
+  });
+}
+
+int bs_param_unconstrain_json(const bs_model* m, const char* json,
+                              double* theta_unc, char** error_msg) {
+  return bs_guard(error_msg, "bs_param_unconstrain_json", [&]() {
+    m->unconstrain_json(json, theta_unc);
+    return 0;
+  });
+}
+
+int bs_param_initialize(const bs_model* m, const char* json, bs_rng* rng,
+                        double init_radius, int max_tries, bool jacobian,
+                        double* theta_unc, char** error_msg) {
+  return bs_guard(error_msg, "bs_param_initialize", [&]() {
+    if (!jacobian) return refuse(error_msg, kFlagLimitation);
+    if (json != nullptr) {
+      // An explicit point is taken as given: the retries below exist to find
+      // a random start in support, and silently replacing a point the caller
+      // chose would hide the real problem.
+      m->unconstrain_json(json, theta_unc);
+      double lp = 0;
+      try {
+        lp = m->density(theta_unc, nullptr);
+      } catch (const std::domain_error& e) {
+        return refuse(error_msg, std::string("the supplied starting point is "
+                                             "outside the model's support: ") +
+                                     e.what());
+      }
+      if (!std::isfinite(lp))
+        return refuse(error_msg,
+                      "the supplied starting point has a non-finite log "
+                      "density");
+      return 0;
+    }
+    if (rng == nullptr)
+      return refuse(error_msg, "bs_param_initialize needs a bs_rng");
+    if (!(init_radius >= 0.0))
+      return refuse(error_msg, "init_radius must be non-negative");
+
+    const int64_t n = m->cm.n_unconstrained;
+    std::vector<double> grad((size_t)n);
+    for (int t = 0; t < max_tries; ++t) {
+      if (init_radius == 0.0) {
+        std::fill_n(theta_unc, n, 0.0);
+      } else {
+        boost::random::uniform_real_distribution<double> unif(-init_radius,
+                                                              init_radius);
+        for (int64_t i = 0; i < n; ++i)
+          theta_unc[(size_t)i] = unif(rng->rng.gen());
+      }
+      double lp = 0;
+      try {
+        lp = m->density(theta_unc, nullptr);
+      } catch (const std::domain_error&) {
+        // A point out of the model's support is a rejected draw, not an
+        // error: that is exactly what the retries are for. Any other error
+        // (fatal_error, out_of_range, internal invariants) ends the run.
+        continue;
+      }
+      if (!std::isfinite(lp)) continue;
+      // Match initialize_point: check the gradient too, and treat any
+      // exception during gradient evaluation as fatal.
+      lp = m->density(theta_unc, grad.data());
+      if (!std::isfinite(lp)) continue;
+      if (std::all_of(grad.begin(), grad.end(),
+                      [](double x) { return std::isfinite(x); }))
+        return 0;
+    }
+    return refuse(error_msg,
+                  "initialization failed to find a point with finite log "
+                  "density and gradient in " +
+                      std::to_string(max_tries) + " attempts within [-" +
+                      std::to_string(init_radius) + ", " +
+                      std::to_string(init_radius) + ")");
+  });
+}
+
+int bs_log_density(const bs_model* m, bool propto, bool jacobian,
+                   const double* theta_unc, double* lp, char** error_msg) {
+  if (!propto || !jacobian) return refuse(error_msg, kFlagLimitation);
+  return bs_guard(error_msg, "bs_log_density", [&]() {
+    *lp = m->density(theta_unc, nullptr);
+    return 0;
+  });
+}
+
+int bs_log_density_gradient(const bs_model* m, bool propto, bool jacobian,
+                            const double* theta_unc, double* val, double* grad,
+                            char** error_msg) {
+  if (!propto || !jacobian) return refuse(error_msg, kFlagLimitation);
+  return bs_guard(error_msg, "bs_log_density_gradient", [&]() {
+    *val = m->density(theta_unc, grad);
+    return 0;
+  });
+}
+
+int bs_log_density_hessian(const bs_model*, bool, bool, const double*, double*,
+                           double*, double*, char** error_msg) {
+  return refuse(error_msg,
+                "bs_log_density_hessian is not available: stanli computes "
+                "first derivatives only");
+}
+
+int bs_log_density_hessian_vector_product(const bs_model*, bool, bool,
+                                          const double*, const double*, double*,
+                                          double*, char** error_msg) {
+  return refuse(error_msg,
+                "bs_log_density_hessian_vector_product is not available: "
+                "stanli computes first derivatives only");
+}
+
+bs_rng* bs_rng_construct(unsigned int seed, char** error_msg) {
+  try {
+    return new bs_rng(seed);
+  } catch (const std::exception& e) {
+    set_error(error_msg, e.what());
+    return nullptr;
+  }
+}
+
+void bs_rng_destruct(bs_rng* rng) { delete rng; }
+
+int bs_set_print_callback(STREAM_CALLBACK callback, char** error_msg) {
+  return bs_guard(error_msg, "bs_set_print_callback", [&]() {
+    if (callback == nullptr) {
+      stanli::set_message_sink(nullptr);
+      return 0;
+    }
+    stanli::set_message_sink([callback](const char* text, std::size_t len) {
+      // The sink delivers one line with no terminator; reference
+      // BridgeStan hands the client the bytes Stan wrote to the print
+      // stream, and Stan's print() ends its line. Put the newline back so
+      // a client concatenating chunks reconstructs the same text.
+      std::string line(text, len);
+      line.push_back('\n');
+      callback(line.data(), line.size());
+    });
+    return 0;
+  });
+}
+
+}  // extern "C"

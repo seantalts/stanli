@@ -1,0 +1,103 @@
+// Shared backward and scratch machinery for the density and CDF
+// kernel shards.
+//
+// Elementary continuous densities and CDFs are Stan functions in
+// runtime/stdlib, inlined as StanLIR. The remaining Stan Math-backed
+// special-function
+// and discrete CDFs live in densities_cdf_a.cpp (2 instantiations per CDF:
+// all-scalar fast path and all-vector broadcast path).
+//
+// The generated forwards are `<fn>_fwd_gen` in namespace stanli::dens,
+// which is a named namespace rather than an anonymous one because
+// densities.cpp registers symbols the shards define.
+#ifndef STANLI_KERNELS_DENSITIES_IMPL_HPP
+#define STANLI_KERNELS_DENSITIES_IMPL_HPP
+
+// Deliberately depend only on the kernel-facing layouts rather than on
+// Eigen or the program/runner headers.
+// <stan/math/prim.hpp>: otherwise any edit to those reinstantiates every
+// consumer, and this header would drag Eigen / Stan Math into callers such
+// as densities.cpp and stanlir_ad.cpp.
+#include <stanli/kernel_types.hpp>
+#include <stanli/optable.hpp>
+#include <stanli/pairwise_sum.hpp>
+
+#include <cstdint>
+#include <vector>
+
+namespace stanli {
+namespace dens {
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#define STANLI_NOINLINE __declspec(noinline)
+#else
+#define STANLI_NOINLINE __attribute__((noinline))
+#endif
+
+// One adjoint update for a scalar call. Not inlined, so that every caller
+// multiplies in the same operand order: on x86-64 and arm64 a NaN meeting a
+// NaN keeps the payload of the first operand (6d9af6ecf).
+STANLI_NOINLINE inline void accumulate_partial(double* adj, double out_adj,
+                                               double partial) {
+  *adj += out_adj * partial;
+}
+
+// accumulate_partial over the connected elements of a column. A result that
+// is not NaN does not depend on the operand order, so it is computed in
+// place; a NaN result is computed again by accumulate_partial itself, so
+// its payload is the one a scalar call gives.
+inline void accumulate_partials(double* adj, const double* out_adj,
+                                const double* partial, const double* connected,
+                                int64_t n) {
+  for (int64_t i = 0; i < n; ++i) {
+    if (connected[i] == 0.0) continue;
+    const double r = adj[i] + out_adj[i] * partial[i];
+    if (r == r)
+      adj[i] = r;
+    else
+      accumulate_partial(adj + i, out_adj[i], partial[i]);
+  }
+}
+
+// Partials for argument k live at scratch[sum of lens of args < k]. A scalar
+// argument paired with vector ones holds the already-summed partial.
+// Elementwise variant: column k is scratch[k * N .. k * N + N), each element
+// scaled by its own adjoint; a broadcast (len-1) argument sums its column.
+// A short column is added descending, as the executor's reverse sweep over
+// the scalar ops that the fused op replaces adds it; a long one pairwise.
+// Single out-of-line implementation shared by density_bwd<NArgs> wrappers so
+// the 6 template instantiations do not duplicate the loop body while keeping
+// distinct &density_bwd<NArgs> function pointers for AD recognition.
+STANLI_NOINLINE void density_bwd_n(KernelCtx& ctx, int n_args);
+
+template <int NArgs>
+void density_bwd(KernelCtx& ctx) {
+  density_bwd_n(ctx, NArgs);
+}
+
+// Elementwise ops need one partial per argument per element, even for
+// broadcast scalars (each element scales by its own adjoint).
+template <int NArgs>
+int64_t density_scratch(const KernelShape& shape) {
+  if (density_mode(shape).elementwise) return (NArgs + 1) * shape.out_len;
+  return sum_in_lens(shape) + 1;
+}
+
+// Declarations of everything the shards define, so registration in
+// densities.cpp can name them without seeing their bodies.
+#define STANLI_DECLARE_FWD(code, fn, ...) void fn##_fwd_gen(KernelCtx&);
+STANLI_GRID_CDF_LIST(STANLI_DECLARE_FWD)
+STANLI_INT_CDF_LIST(STANLI_DECLARE_FWD)
+STANLI_TWO_INT_CDF_LIST(STANLI_DECLARE_FWD)
+#undef STANLI_DECLARE_FWD
+
+// Pure-double GLM kernels (runtime/kernels/glm_kernels.cpp).
+void bernoulli_logit_glm_fwd(KernelCtx&);
+void poisson_log_glm_fwd(KernelCtx&);
+void normal_id_glm_fwd(KernelCtx&);
+void normal_id_glm_bwd(KernelCtx&);
+int64_t normal_id_glm_scratch(const KernelShape&);
+}  // namespace dens
+}  // namespace stanli
+
+#endif
