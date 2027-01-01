@@ -3,15 +3,15 @@
 ## TL;DR
 
 - For the median of <!--gen:benchmark_models-->415<!--/gen--> application models, Stanli computes
-  gradients **<!--gen:corpus_median-->4.34x<!--/gen--> faster** than CmdStan
-  (geometric mean <!--gen:corpus_geomean-->5.17x<!--/gen-->).
+  gradients **<!--gen:corpus_median-->4.80x<!--/gen--> faster** than CmdStan
+  (geometric mean <!--gen:corpus_geomean-->5.79x<!--/gen-->).
 - For the median model, [total sampling](#full-corpus) is
   **<!--gen:corpus_total_median-->39x<!--/gen--> faster**
-  (geometric mean <!--gen:corpus_total_geomean-->36x<!--/gen-->), mostly because CmdStan builds C++ code
+  (geometric mean <!--gen:corpus_total_geomean-->37x<!--/gen-->), mostly because CmdStan builds C++ code
   for each model. Stanli prepares the structure that depends on the data
   once, then reuses that plan and its buffers
   ([how it works](how-it-works.md#from-stan-source-to-a-stanlir-program)).
-- Stanli is as fast as CmdStan, or faster, on <!--gen:corpus_at_par-->415<!--/gen--> of the <!--gen:corpus_n_grad-->415<!--/gen--> models
+- Stanli is as fast as CmdStan, or faster, on <!--gen:corpus_at_par-->414<!--/gen--> of the <!--gen:corpus_n_grad-->414<!--/gen--> models
   that pass the numerical check.
 - Linear and multilevel regressions gain the most
   ([chart by kind of model](#by-kind)). Their observations are
@@ -57,433 +57,432 @@ The last column shows how many times faster Stanli's total sampling is.
 <!--gen:benchmark_table-->
 | Model | CmdStan / Stanli<br>gradient | Gradients | Stanli total<br>sampling (s) | CmdStan total<br>sampling (s) | CmdStan / Stanli<br>total sampling |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `ch12_m12_4` | 4.19e+03x | 18.6k | 0.0221 | 44.5 | 2.01e+03x |
-| `aalto_poisson_hurdle` | 423x | 6.92k | 0.0169 | 2.31 | 137x |
-| `ch12_m12_3` | 203x | 10.8k | 0.0123 | 1.6 | 130x |
-| `ch12_m12_3_alt` | 185x | 11k | 0.0119 | 1.58 | 134x |
-| `M0_model` | 135x | 7.46k | 0.0132 | 1.71 | 129x |
-| `examplemodels_dlm_nile` | 76.7x | 10.1k | 0.0306 | 9.94 | 324x |
-| `Mt_model` | 66.9x | 11k | 0.0188 | 2.68 | 142x |
-| `nes_logit_model` | 57.5x | 17.8k | 0.00969 | 2.06 | 213x |
-| <code>examplemodels_dlm_fx_</code><br><code>equicorr</code> | 34.6x | 28.5k | 7.02 | 250 | 35.6x |
-| `radon_pooled` | 34.1x | 9.33k | 0.116 | 4.72 | 40.7x |
-| `brms_com_poisson` | 31x | 42.5k | 0.0568 | 3.74 | 66x |
-| `aalto_poisson_simple` | 30.7x | 5.02k | 0.00892 | 1.56 | 175x |
-| `arK` | 30.5x | 59.1k | 0.0345 | 2.53 | 73.4x |
-| `dogs_hierarchical` | 29.1x | 9.37k | 0.0523 | 2.03 | 38.8x |
-| <code>casestudies_stanecon_</code><br><code>joint_iv</code> | 28.5x | 28.4k | 0.111 | 10.7 | 95.9x |
-| <code>examplemodels_dlm_fx_</code><br><code>factor</code> | 26.6x | 19k | 3.25 | 93.1 | 28.7x |
-| <code>radon_hierarchical_</code><br><code>intercept_centered</code> | 26x | 77.7k | 1.84 | 49.1 | 26.7x |
-| <code>radon_hierarchical_</code><br><code>intercept_noncentered</code> | 25.3x | 100k | 2.4 | 62.2 | 25.9x |
-| `ch12_m12_7` | 23x | 48.6k | 5.56 | 130 | 23.3x |
-| `ch12_m12_6` | 22.6x | 111k | 14 | 315 | 22.5x |
-| <code>radon_variable_</code><br><code>intercept_centered</code> | 22.1x | 50.6k | 1.06 | 24.9 | 23.3x |
-| <code>radon_variable_</code><br><code>intercept_noncentered</code> | 22x | 81.2k | 1.72 | 39.5 | 23x |
-| `radon_county_intercept` | 21.9x | 62.8k | 1.31 | 29.7 | 22.6x |
-| <code>radon_variable_slope_</code><br><code>centered</code> | 21.6x | 52.9k | 1.12 | 25.7 | 22.8x |
-| `ch12_m12_5` | 21.4x | 37.4k | 4.68 | 103 | 22x |
-| <code>radon_variable_slope_</code><br><code>noncentered</code> | 21.3x | 102k | 2.19 | 47.9 | 21.9x |
-| `gpcm_latent_reg_irt` | 19.5x | 69k | 5.46 | 103 | 18.9x |
-| `ctsem_ctsm` | 18.2x | 1.08M | 121 | 2.3e+03 | 19x |
-| `ctsem_ctsm_400` | 18x | 1.89M | 2.09e+03 | 3.77e+04 | 18.1x |
-| `brms_zi_asymlaplace` | 17.4x | 28.3k | 0.0196 | 2.54 | 130x |
-| `ch16_m16_1` | 16.5x | 301k | 0.51 | 10.3 | 20.1x |
-| <code>radon_partially_pooled_</code><br><code>noncentered</code> | 16.4x | 68.5k | 1.26 | 22.2 | 17.6x |
-| <code>radon_partially_pooled_</code><br><code>centered</code> | 15.9x | 47.3k | 0.897 | 15.5 | 17.2x |
-| `logearn_interaction_z` | 15.4x | 22k | 0.0476 | 2.51 | 52.6x |
-| `logearn_interaction` | 15.3x | 322k | 0.571 | 10.4 | 18.2x |
-| <code>radon_variable_</code><br><code>intercept_slope_centered</code> | 15.2x | 59.7k | 1.85 | 29.7 | 16.1x |
-| <code>radon_variable_</code><br><code>intercept_slope_</code><br><code>noncentered</code> | 15.1x | 125k | 3.93 | 60.6 | 15.4x |
-| `grsm_latent_reg_irt` | 14.9x | 63.1k | 3.49 | 55.5 | 15.9x |
-| `brms_custom_vreal` | 14.7x | 10.2k | 0.0118 | 2.34 | 198x |
-| `cm_ddm` | 14.3x | 44.5k | 187 | 2.66e+03 | 14.2x |
-| `cm_betadiscrete` | 13.6x | 9.91k | 1.71 | 26.4 | 15.4x |
-| `logearn_logheight_male` | 13.6x | 715k | 1.01 | 15.3 | 15.1x |
-| `brms_asymlaplace` | 13.3x | 23.4k | 0.0163 | 2.44 | 150x |
-| `logearn_height_male` | 13.2x | 189k | 0.275 | 5.26 | 19.1x |
-| `ch14_m14_5` | 13.2x | 12k | 0.0196 | 1.88 | 95.9x |
-| `hbayesdm_dd_hyperbolic` | 13.1x | 54.2k | 0.96 | 14.7 | 15.3x |
-| `dogs` | 12.6x | 20.7k | 0.126 | 4.05 | 32.2x |
-| `multi_occupancy` | 12.5x | 98.9k | 0.544 | 11.1 | 20.5x |
-| `brms_hurdle_lognormal` | 12.4x | 12.5k | 0.0151 | 2.42 | 160x |
-| `brms_acat` | 12.3x | 12.2k | 0.154 | 4.48 | 29x |
-| `brms_logistic_normal` | 12.2x | 13.6k | 0.0351 | 5.57 | 159x |
-| `rbioacc_odetk` | 12.1x | 20.4k | 0.431 | 10.4 | 24.2x |
-| `nes` | 11.4x | 90.8k | 0.599 | 8.68 | 14.5x |
-| `kidscore_interaction_c2` | 11.1x | 17.7k | 0.0248 | 1.96 | 78.9x |
-| `ch09_m5_8s` | 11x | 1.37M | 0.278 | 4.78 | 17.2x |
-| `ch09_m5_8s2` | 10.8x | 1.11M | 0.237 | 4.21 | 17.8x |
-| `brms_acat_cs` | 10.7x | 18.3k | 0.305 | 7.02 | 23x |
-| `kidscore_interaction_z` | 10.7x | 24k | 0.0298 | 2.08 | 69.9x |
-| `walker_rw1_model` | 10.6x | 16.9k | 0.151 | 6.01 | 39.7x |
-| `ch14_m14_6x` | 10.6x | 21.6k | 0.239 | 8.47 | 35.5x |
-| `ch14_m14_6` | 10.5x | 21.6k | 0.239 | 8.5 | 35.6x |
-| `kidscore_interaction` | 10.5x | 178k | 0.17 | 3.45 | 20.3x |
-| `kidscore_interaction_c` | 10.5x | 15.2k | 0.0227 | 1.94 | 85.3x |
-| `kidscore_mom_work` | 10.3x | 40.5k | 0.0447 | 2.07 | 46.3x |
-| `ch14_m14_4x` | 10x | 9.05k | 0.0156 | 1.77 | 113x |
-| `ch14_m14_4` | 9.68x | 9.05k | 0.0149 | 1.76 | 119x |
-| `examplemodels_ms` | 9.56x | 27.4k | 16.5 | 77.3 | 4.69x |
-| `rats_model` | 9.4x | 54.5k | 0.0427 | 2.14 | 50.1x |
-| `logearn_height` | 9.38x | 138k | 0.168 | 3.12 | 18.5x |
-| `log10earn_height` | 9.32x | 143k | 0.172 | 3.12 | 18.1x |
-| `earn_height` | 9.28x | 150k | 0.181 | 3.32 | 18.4x |
-| `brms_se` | 9.14x | 7.2k | 0.0102 | 2.33 | 229x |
-| `brms_binomial` | 9x | 7.52k | 0.0118 | 2.42 | 206x |
-| `rstanarm_glm_gaussian` | 8.96x | 14.9k | 0.0354 | 23.6 | 666x |
-| `brms_weights` | 8.84x | 9.98k | 0.0119 | 2.33 | 196x |
-| `brms_nonlinear` | 8.81x | 10.9k | 0.0128 | 2.74 | 214x |
-| `kidscore_momhsiq` | 8.77x | 90.5k | 0.0751 | 2.32 | 30.9x |
-| `brms_zi_poisson` | 8.69x | 11.5k | 0.0205 | 2.2 | 107x |
-| `normal_mixture_k` | 8.65x | 243k | 11 | 97.7 | 8.89x |
-| `examplemodels_arch1` | 8.45x | 13.8k | 0.0169 | 1.34 | 78.9x |
-| `brms_mo_simo_prior` | 8.44x | 21.3k | 0.0178 | 2.88 | 162x |
-| <code>casestudies_scr_</code><br><code>marginalized</code> | 8.28x | 15.7k | 3.54 | 31.4 | 8.89x |
-| `brms_mono` | 8.15x | 20.4k | 0.0178 | 2.85 | 160x |
-| `brms_fcor` | 8.14x | 9.87k | 0.0263 | 3.93 | 149x |
-| `logmesquite_logvash` | 8.13x | 93.7k | 0.0286 | 2.29 | 80.2x |
-| `logmesquite_logvas` | 7.95x | 92.3k | 0.0327 | 2.35 | 71.8x |
-| `brms_mv_rescor` | 7.78x | 13.3k | 0.0271 | 5.25 | 194x |
-| `mesquite` | 7.76x | 160k | 0.0492 | 2.17 | 44.1x |
-| `logmesquite` | 7.69x | 56.4k | 0.0244 | 2.02 | 82.6x |
-| `hdbayes_pwe_npp` | 7.68x | 28.1k | 0.0475 | 3.78 | 79.6x |
-| <code>stanguide_map_rect_</code><br><code>logistic</code> | 7.67x | 8.49k | 0.0114 | 2.54 | 223x |
-| `brms_spline_s` | 7.56x | 37.6k | 0.0197 | 3.36 | 170x |
-| `brms_car_icar` | 7.49x | 1.7M | 0.394 | 6.12 | 15.5x |
-| `brms_nl_noloop` | 7.43x | 52.6k | 0.0235 | 2.87 | 122x |
-| `low_dim_gauss_mix` | 7.42x | 14k | 0.208 | 3.5 | 16.8x |
-| `brms_car_esicar` | 7.38x | 28.9k | 0.0194 | 3.4 | 175x |
-| `sesame_one_pred_a` | 7.35x | 15.5k | 0.0127 | 1.61 | 128x |
-| `cm_exgaussian` | 7.35x | 14k | 0.0849 | 3.25 | 38.3x |
-| `oncobayes2_blrm_exnex_sa` | 7.35x | 25.3k | 0.0429 | 12.5 | 292x |
-| <code>low_dim_gauss_mix_</code><br><code>collapse</code> | 7.33x | 44.4k | 0.635 | 6.48 | 10.2x |
-| `kidscore_momiq` | 7.29x | 60.1k | 0.0446 | 1.89 | 42.4x |
-| `ch15_m15_8` | 7.25x | 10.7k | 0.0246 | 1.84 | 75.1x |
-| `brms_hurdle_gamma` | 7.12x | 13.3k | 0.0189 | 2.42 | 128x |
-| `ch15_m15_9` | 7.11x | 11.3k | 0.0247 | 2.01 | 81.4x |
-| `brms_gp_approx` | 7.1x | 34k | 0.0217 | 4.15 | 191x |
-| `brms_pois_fixed` | 7.06x | 24k | 0.0187 | 2.16 | 116x |
-| `brms_gp_matern32` | 7.05x | 133k | 0.555 | 10.3 | 18.5x |
-| `brms_lognormal` | 6.91x | 8.28k | 0.0108 | 2.55 | 237x |
-| `brms_re_pois` | 6.87x | 30k | 0.0174 | 3.4 | 195x |
-| `brms_pois_re` | 6.86x | 192k | 0.2 | 4.97 | 24.8x |
-| `multinma_ndmm_mspline` | 6.84x | 35.4k | 0.178 | 27.7 | 156x |
-| `brms_s_by` | 6.83x | 70.7k | 0.064 | 5.08 | 79.4x |
-| `brms_spline_t2` | 6.82x | 38.1k | 0.0291 | 3.88 | 133x |
-| `brms_pois_re2` | 6.81x | 173k | 0.299 | 5.99 | 20x |
-| `mlumr_survival_relaxed` | 6.75x | 96.9k | 1.96 | 18.6 | 9.52x |
-| `brms_mm` | 6.74x | 26.6k | 0.0187 | 3.57 | 190x |
-| `brms_wiener` | 6.71x | 14.7k | 0.0656 | 2.85 | 43.5x |
-| `bmgarch_bekk_arma` | 6.69x | 414k | 28 | 204 | 7.28x |
-| `brms_s_cc` | 6.64x | 30.5k | 0.0171 | 3.19 | 186x |
-| `logmesquite_logva` | 6.64x | 58.7k | 0.0185 | 2.02 | 109x |
-| `brms_zi_binomial` | 6.62x | 10.2k | 0.017 | 2.24 | 132x |
-| `walker_rw1_model_naive` | 6.59x | 453k | 1.19 | 11.1 | 9.35x |
-| `brms_invgaussian` | 6.52x | 16.3k | 0.0142 | 2.55 | 179x |
-| `brms_mm_weights` | 6.46x | 27.8k | 0.0191 | 3.57 | 187x |
-| `normal_mixture` | 6.46x | 7.96k | 0.116 | 2.03 | 17.5x |
-| `ch13_m13_7nc` | 6.46x | 7.88k | 0.00823 | 1.21 | 147x |
-| `brms_car` | 6.39x | 30.6k | 0.0216 | 3.27 | 151x |
-| <code>casestudies_gumbel_</code><br><code>copula</code> | 6.33x | 14.4k | 0.0915 | 2.21 | 24.1x |
-| `ch09_mp` | 6.32x | 38.9k | 0.00856 | 1.16 | 136x |
-| `brms_me` | 6.28x | 57.9k | 0.03 | 3.07 | 102x |
-| `brms_t2_by` | 6.25x | 36.4k | 0.0454 | 4.89 | 108x |
-| `kidscore_momhs` | 6.24x | 24.8k | 0.023 | 1.73 | 75.2x |
-| `brms_zi_negbin` | 6.2x | 20.5k | 0.0362 | 2.37 | 65.7x |
-| `election88_full` | 6.18x | 429k | 66.1 | 411 | 6.22x |
-| `beeguts_guts_sd` | 6.12x | 18.9k | 3.1 | 23.4 | 7.56x |
-| <code>oncobayes2_blrm_exnex_</code><br><code>combo2</code> | 6.09x | 34.3k | 0.153 | 13 | 85.5x |
-| `brms_gp_by_approx` | 6.02x | 37.2k | 0.0332 | 5.01 | 151x |
-| `brms_mmc` | 5.98x | 35.4k | 0.0355 | 6.06 | 171x |
-| `brms_re_slope` | 5.97x | 53.4k | 0.0334 | 5.88 | 176x |
-| <code>stanguide_integrate_1d_</code><br><code>normal</code> | 5.94x | 23.8k | 0.0749 | 2.61 | 34.9x |
-| `brms_re_gauss` | 5.93x | 29.1k | 0.0175 | 3.46 | 198x |
-| `brms_cumulative_cauchit` | 5.9x | 20.7k | 0.0231 | 2.56 | 111x |
-| `brms_mv_shared_re` | 5.89x | 36.8k | 0.0333 | 6.17 | 185x |
-| `brms_me2_nomecor` | 5.76x | 50.4k | 0.0415 | 3.41 | 82.2x |
-| `hbayesdm_gng_m4` | 5.73x | 67.7k | 4.58 | 33.2 | 7.25x |
-| <code>eight_schools_</code><br><code>noncentered</code> | 5.68x | 17.3k | 0.0103 | 2.27 | 221x |
-| `brms_gauss_re` | 5.68x | 41.3k | 0.0447 | 3.95 | 88.3x |
-| `seeds_centered_model` | 5.62x | 41.5k | 0.0249 | 2.75 | 110x |
-| `brms_dist_sigma_re` | 5.61x | 29.4k | 0.0234 | 3.83 | 164x |
-| `brms_gr_by` | 5.59x | 33.2k | 0.0197 | 3.85 | 196x |
-| <code>state_space_stochastic_</code><br><code>level_stochastic_</code><br><code>seasonal</code> | 5.59x | 1.03M | 3.91 | 25.6 | 6.55x |
-| `brms_cox_cens` | 5.57x | 22.1k | 0.0235 | 4.03 | 171x |
-| <code>examplemodels_reduce_</code><br><code>sum_redcard</code> | 5.57x | 9.7k | 0.104 | 2.36 | 22.7x |
-| `brms_dist_sigma` | 5.55x | 10.7k | 0.014 | 2.68 | 191x |
-| <code>ecoensemble_</code><br><code>hierarchical_</code><br><code>withdrivers_conj</code> | 5.54x | 192k | 9.7 | 74.5 | 7.67x |
-| `dogs_log` | 5.52x | 12.1k | 0.108 | 2.72 | 25.1x |
-| `brms_hurdle_pois` | 5.49x | 10.4k | 0.0192 | 2.21 | 115x |
-| `cm_logstudent` | 5.46x | 2.02M | 9.77 | 56 | 5.74x |
-| `GLM_Binomial_model` | 5.44x | 13.3k | 0.0124 | 2.3 | 185x |
-| <code>ecoensemble_</code><br><code>hierarchical_withdrivers</code> | 5.43x | 163k | 8.38 | 66 | 7.87x |
-| `brms_index_mi` | 5.41x | 18.6k | 0.0177 | 3.09 | 174x |
-| `ch15_m15_1` | 5.41x | 30.7k | 0.0189 | 2.21 | 117x |
-| `aalto_lin` | 5.4x | 18.2k | 0.00998 | 2.04 | 204x |
-| `brms_mixture` | 5.39x | 303k | 0.389 | 5.68 | 14.6x |
-| `aalto_lin_std` | 5.34x | 11k | 0.0103 | 2.28 | 221x |
-| `brms_arma` | 5.33x | 42.2k | 0.0424 | 3.36 | 79.3x |
-| `brms_mi_trunc_lb` | 5.32x | 37.9k | 0.0569 | 3.52 | 61.8x |
-| `ch15_m15_5` | 5.32x | 21.5k | 0.0162 | 2.23 | 138x |
-| `examplemodels_sur` | 5.31x | 30.2k | 0.136 | 4.82 | 35.4x |
-| `extra_hurdle_poisson` | 5.22x | 8.4k | 0.0102 | 1.47 | 144x |
-| `brms_mixture_theta` | 5.22x | 80.4k | 0.142 | 4.07 | 28.6x |
-| `ch15_m15_6` | 5.19x | 15.6k | 0.0116 | 1.92 | 166x |
-| `ldaK2` | 5.1x | 19.8k | 0.436 | 4.76 | 10.9x |
-| `brms_gev` | 5.08x | 12.2k | 0.0237 | 2.68 | 113x |
-| `brms_re_negbin` | 5.08x | 30.3k | 0.0267 | 3.68 | 138x |
-| `brms_gr_student` | 5.07x | 52.2k | 0.0302 | 4.14 | 137x |
-| <code>examplemodels_bym2_</code><br><code>islands</code> | 5.02x | 474k | 0.572 | 6.29 | 11x |
-| `brms_cumulative_probit` | 5.01x | 13.7k | 0.0234 | 2.63 | 112x |
-| `brms_hurdle_cumulative` | 4.9x | 11.2k | 0.0274 | 3.06 | 112x |
-| `brms_ar` | 4.9x | 10.4k | 0.017 | 3.12 | 183x |
-| `brms_negbin_re` | 4.87x | 66.7k | 0.186 | 4.8 | 25.7x |
-| `seeds_model` | 4.83x | 38.4k | 0.0234 | 2.49 | 106x |
-| `radon_county` | 4.83x | 48.8k | 1.03 | 5.95 | 5.76x |
-| `ch15_m15_2` | 4.83x | 32.4k | 0.0259 | 2.48 | 95.7x |
-| `brms_nlf` | 4.8x | 9.42k | 0.0154 | 2.82 | 183x |
-| `brms_cox` | 4.77x | 30.6k | 0.0256 | 3.08 | 120x |
-| `seeds_stanified_model` | 4.71x | 42.2k | 0.0248 | 2.41 | 97.2x |
-| `stanguide_copula` | 4.71x | 13.5k | 0.0805 | 4.18 | 52x |
-| `ch14_m14_1` | 4.71x | 37.6k | 0.0682 | 6.71 | 98.4x |
-| <code>casestudies_splines_b_</code><br><code>spline</code> | 4.71x | 120k | 0.074 | 3.34 | 45.1x |
-| `kilpisjarvi` | 4.67x | 1.12M | 0.179 | 2.35 | 13.2x |
-| `GLMM1_model` | 4.64x | 32.8k | 0.247 | 3.33 | 13.5x |
-| `brms_multinomial` | 4.62x | 12.9k | 0.0394 | 3.03 | 76.8x |
-| `brms_sar` | 4.58x | 10.9k | 0.0307 | 3 | 97.8x |
-| `brms_zoi_beta` | 4.57x | 12.1k | 0.0312 | 2.57 | 82.5x |
-| `ch13_m13_4nc` | 4.56x | 75.5k | 0.4 | 4.06 | 10.2x |
-| `ch13_m13_7` | 4.54x | 19.9k | 0.00824 | 1.18 | 143x |
-| `brms_categorical_re` | 4.54x | 34.6k | 0.0667 | 4.62 | 69.2x |
-| `rstanarm_polr` | 4.5x | 15.2k | 0.0395 | 4.93 | 125x |
-| `brms_me2` | 4.49x | 71.6k | 0.0799 | 5.98 | 74.8x |
-| `brms_zi_beta` | 4.47x | 10.2k | 0.0265 | 2.53 | 95.3x |
-| <code>oncobayes2_blrm_exnex_</code><br><code>combo3</code> | 4.4x | 33.5k | 0.583 | 14.6 | 25.1x |
-| `ch11_m_pois` | 4.39x | 6.85k | 0.00885 | 1.4 | 158x |
-| `brms_sar_error` | 4.38x | 11.4k | 0.0337 | 3.06 | 90.7x |
-| `brms_re_bern` | 4.38x | 27.4k | 0.0197 | 3.54 | 180x |
-| `brms_negbin_fixed` | 4.35x | 19.4k | 0.0512 | 2.59 | 50.6x |
-| `logmesquite_logvolume` | 4.34x | 12.4k | 0.0103 | 1.8 | 175x |
-| `hmm_gaussian` | 4.34x | 63.9k | 4.34 | 22.4 | 5.17x |
-| `brms_hurdle_negbin` | 4.31x | 15.2k | 0.0461 | 2.39 | 51.9x |
-| `brms_cumulative` | 4.3x | 9.89k | 0.0602 | 2.82 | 46.8x |
-| `brms_cens` | 4.3x | 10.8k | 0.0197 | 3.17 | 161x |
-| `brms_ma` | 4.28x | 11.1k | 0.0185 | 3.14 | 170x |
-| `cm_geg` | 4.21x | 54k | 0.873 | 6.54 | 7.49x |
-| `ldaK5` | 4.2x | 1.76M | 2.53e+03 | 1.06e+04 | 4.2x |
-| `ch14_m14_10` | 4.16x | 11.2k | 1.26 | 8.38 | 6.64x |
-| `brms_gp_by_gr` | 4.16x | 59.6k | 0.159 | 8.66 | 54.4x |
-| `Mh_model` | 4.15x | 53.8k | 0.524 | 4.35 | 8.31x |
-| `brms_sratio_cs` | 4.14x | 20.4k | 0.514 | 5.96 | 11.6x |
-| `ch15_m15_3` | 4.12x | 7.74k | 0.0666 | 1.75 | 26.3x |
-| `aalto_grp_prior_mean` | 4.08x | 19.3k | 0.0111 | 2.14 | 193x |
-| `hierarchical_gp` | 4.06x | 352k | 3.86 | 24.4 | 6.32x |
-| `ch14_m14_9` | 4.03x | 12.5k | 1.39 | 8.72 | 6.28x |
-| `ch09_m9_1` | 4.02x | 11.3k | 0.0167 | 2.04 | 122x |
-| `ch14_m14_3` | 4.01x | 65.2k | 0.368 | 6.66 | 18.1x |
-| <code>examplemodels_roaches_</code><br><code>overdispersion</code> | 4.01x | 1.45M | 2.23 | 11.5 | 5.16x |
-| `ch09_m9_1_chains4` | 4.01x | 11.3k | 0.0161 | 2.04 | 127x |
-| `hbayesdm_prl_rp` | 3.99x | 49.6k | 2.61 | 14 | 5.38x |
-| `eight_schools_centered` | 3.99x | 32.4k | 0.0117 | 1.92 | 165x |
-| `brms_rate` | 3.99x | 7.8k | 0.0114 | 2.46 | 216x |
-| `nn_rbm1bJ100` † | 3.99x | 5k | 596 | 2.36e+03 | 3.96x |
-| `ch15_m15_4` | 3.98x | 8.81k | 0.0626 | 1.74 | 27.8x |
-| `rstanarm_glmer_bernoulli` | 3.94x | 57.3k | 0.28 | 15.4 | 55.2x |
-| `brms_cratio_cs` | 3.94x | 13.7k | 0.366 | 5.01 | 13.7x |
-| `brms_pois_trunc_ub` | 3.93x | 21.9k | 0.156 | 2.89 | 18.6x |
-| `bayesdfa_dfa_gp` | 3.92x | 86.1k | 0.238 | 32.5 | 136x |
-| `covid19imperial_v2` | 3.91x | 473k | 44.2 | 180 | 4.07x |
-| `blr` | 3.91x | 32.4k | 0.0166 | 2.14 | 129x |
-| `Mth_model` | 3.89x | 33.9k | 0.88 | 6.8 | 7.73x |
-| `brms_gp_expquad` | 3.88x | 52.4k | 0.215 | 7.38 | 34.3x |
-| <code>casestudies_mvgam_beta_</code><br><code>var</code> | 3.88x | 630k | 8.02 | 44.1 | 5.5x |
-| `aalto_grp_aov` | 3.87x | 12.5k | 0.00972 | 2.03 | 209x |
-| `brms_mi_nhanes` | 3.87x | 312k | 0.165 | 4.16 | 25.2x |
-| <code>examplemodels_hmm_</code><br><code>marginal</code> | 3.86x | 33.7k | 0.22 | 4.9 | 22.2x |
-| `ch14_m14_11` | 3.85x | 12.7k | 2.21 | 11.6 | 5.26x |
-| `covid19imperial_v3` | 3.85x | 473k | 44.9 | 178 | 3.96x |
-| `examplemodels_sir_negbin` | 3.82x | 11.7k | 0.259 | 3.85 | 14.8x |
-| `examplemodels_kidney` | 3.81x | 183k | 0.47 | 4.62 | 9.83x |
-| `ctsem_ctsm_post4_100` | 3.75x | 616k | 7.16e+03 | 2.69e+04 | 3.76x |
-| `lsat_model` | 3.71x | 40.8k | 1.07 | 6.46 | 6.04x |
-| `brms_pois_trunc_both` | 3.69x | 21.9k | 0.204 | 3.28 | 16.1x |
-| `ch14_m14_7` | 3.65x | 143k | 1.34 | 13.4 | 10x |
-| `brms_poisson` | 3.63x | 9.85k | 0.0108 | 1.91 | 177x |
-| `sir` | 3.62x | 127k | 8.99 | 35.5 | 3.95x |
-| `ch15_m15_7` | 3.62x | 28k | 0.111 | 7.08 | 63.7x |
-| `bym2_offset_only` | 3.61x | 202k | 6.22 | 26.1 | 4.19x |
-| `ch09_m9_2` | 3.6x | 46.7k | 0.00976 | 1.41 | 145x |
-| `dogs_nonhierarchical` | 3.59x | 56.4k | 0.701 | 8.84 | 12.6x |
-| `cm_bisa` | 3.58x | 27.9k | 0.376 | 4.44 | 11.8x |
-| <code>casestudies_mixedsolver_</code><br><code>twocpt</code> † | 3.58x | 5k | 59.9 | 222 | 3.71x |
-| `Survey_model` | 3.58x | 11.1k | 0.215 | 2.64 | 12.2x |
-| `ch16_m16_4` | 3.57x | 35.3k | 0.0632 | 2.03 | 32.1x |
-| `brms_gamma` | 3.56x | 9.45k | 0.0144 | 2.6 | 180x |
-| `cm_exwald` | 3.55x | 68k | 2.55 | 12.4 | 4.86x |
-| `diamonds` | 3.54x | 1.51M | 14.2 | 52.9 | 3.73x |
-| <code>mlumr_survival_mspline_</code><br><code>relaxed</code> | 3.53x | 63.3k | 1.83 | 13.7 | 7.52x |
-| `ch11_m11_5` | 3.52x | 29.3k | 0.132 | 2.48 | 18.8x |
-| `soil_incubation` | 3.52x | 203k | 2.65 | 11.5 | 4.35x |
-| `brms_cens_interval` | 3.52x | 8.94k | 0.0213 | 2.61 | 123x |
-| `Mtbh_model` | 3.51x | 34.3k | 0.463 | 5.79 | 12.5x |
-| `brms_sratio` | 3.5x | 10.4k | 0.235 | 3.24 | 13.8x |
-| `bayesdfa_dfa` | 3.49x | 171k | 0.185 | 32.2 | 174x |
-| `cm_lba2` | 3.48x | 140k | 5.98 | 24.5 | 4.1x |
-| `accel_gp` | 3.47x | 1.5M | 4.01 | 18.7 | 4.66x |
-| `brms_shifted_lognormal` | 3.46x | 15.1k | 0.0178 | 2.79 | 157x |
-| `aalto_binomb` | 3.46x | 5.61k | 0.00856 | 1.28 | 150x |
-| `ch11_m11_9` | 3.46x | 5.08k | 0.00915 | 1.49 | 163x |
-| `brms_cumulative_cs` | 3.45x | 22.3k | 0.414 | 4.99 | 12.1x |
-| `ch13_m13_4b` | 3.44x | 34.4k | 0.162 | 2.8 | 17.3x |
-| `ch09_m9_3` | 3.41x | 10.8k | 0.00878 | 1.41 | 160x |
-| `brms_cratio` | 3.4x | 10.4k | 0.23 | 3.17 | 13.8x |
-| `gp_pois_regr` | 3.39x | 396k | 0.345 | 6.2 | 17.9x |
-| `stanguide_cjs_history` | 3.38x | 60.8k | 0.0166 | 1.86 | 112x |
-| `ch13_m13_4` | 3.36x | 34.4k | 0.163 | 2.92 | 17.9x |
-| `ch13_m13_6` | 3.35x | 36.1k | 0.17 | 2.93 | 17.3x |
-| `brms_sratio_plain` | 3.35x | 15.4k | 0.346 | 3.72 | 10.8x |
-| `iohmm_reg` | 3.35x | 462k | 48.3 | 166 | 3.43x |
-| `aalto_grp_prior_mean_var` | 3.33x | 59.3k | 0.0229 | 3.03 | 132x |
-| `brms_unstr` | 3.32x | 46.4k | 0.103 | 6.77 | 65.4x |
-| `rmsb_ormcon_probit` | 3.31x | 31.9k | 1.78 | 15.4 | 8.64x |
-| `brms_student` | 3.3x | 12.7k | 0.0165 | 2.71 | 164x |
-| <code>examplemodels_radon_</code><br><code>group</code> | 3.3x | 244k | 0.524 | 4.31 | 8.23x |
-| `rmsb_ormcon_logistic` | 3.26x | 30.8k | 1.39 | 14 | 10.1x |
-| `ch14_m14_8nc` | 3.25x | 263k | 0.311 | 5.99 | 19.3x |
-| `bmgarch_ccc` | 3.24x | 62.2k | 2.99 | 23.7 | 7.93x |
-| `ch14_m14_2` | 3.22x | 135k | 1.02 | 9.81 | 9.61x |
-| `accel_splines` | 3.22x | 1.86M | 5.6 | 21.5 | 3.84x |
-| <code>examplemodels_irt_</code><br><code>multilevel</code> | 3.22x | 887k | 2.16 | 9.94 | 4.6x |
-| `hier_2pl` | 3.21x | 59.4k | 8.04 | 32.2 | 4x |
-| `ch13_m13_5` | 3.21x | 18.9k | 0.081 | 2.45 | 30.3x |
-| `cm_loggamma` | 3.2x | 226k | 4.09 | 16.1 | 3.95x |
-| `pilots` | 3.2x | 551k | 0.171 | 2.68 | 15.7x |
-| `lotka_volterra` | 3.19x | 75.1k | 1.44 | 7.72 | 5.38x |
-| `ch13_m13_1` | 3.18x | 18.5k | 0.0174 | 1.92 | 110x |
-| `prophet` | 3.18x | 1.66M | 38.4 | 126 | 3.27x |
-| `surgical_model` | 3.16x | 22.2k | 0.0145 | 2.23 | 154x |
-| `ch11_m11_4` | 3.16x | 16.5k | 0.0707 | 2.17 | 30.6x |
-| <code>examplemodels_sum_to_</code><br><code>zero_binomial</code> | 3.15x | 27.9k | 0.139 | 3.84 | 27.6x |
-| `cm_choco` | 3.14x | 15.1k | 0.387 | 4.81 | 12.4x |
-| `cm_logweibull` | 3.13x | 90.4k | 1.1 | 6.54 | 5.93x |
-| `wells_dist` | 3.08x | 26.5k | 0.367 | 2.8 | 7.63x |
-| `irt_2pl` | 3.04x | 61.4k | 0.732 | 5.14 | 7.03x |
-| `brms_mi_lognormal` | 3.02x | 14.8k | 0.0205 | 3.47 | 169x |
-| `cm_lba1` | 3.01x | 145k | 4.49 | 16.9 | 3.75x |
-| `GLMM_Poisson_model` | 2.97x | 75.6k | 0.0553 | 3.02 | 54.7x |
-| `cm_gamma` | 2.96x | 2.01M | 23 | 71.1 | 3.09x |
-| `ch13_m13_2` | 2.93x | 22.9k | 0.021 | 2.11 | 100x |
-| `brms_gp` | 2.91x | 47.3k | 0.407 | 7.14 | 17.5x |
-| `hmm_drive_1` | 2.9x | 39.6k | 2.12 | 10.1 | 4.74x |
-| `brms_trunc` | 2.83x | 27.2k | 0.0784 | 2.6 | 33.1x |
-| `brms_mi` | 2.82x | 15.1k | 0.0159 | 2.72 | 171x |
-| `ch13_m13_3` | 2.82x | 27.8k | 0.026 | 2.02 | 77.5x |
-| `nn_rbm1bJ10` | 2.8x | 2.03M | 146 | 412 | 2.83x |
-| `brms_frechet` | 2.8x | 33.2k | 0.0451 | 2.9 | 64.3x |
-| `brms_weights_trunc` | 2.79x | 25.1k | 0.0767 | 2.65 | 34.5x |
-| <code>examplemodels_cjs_cov_</code><br><code>raneff</code> | 2.79x | 47.5k | 4.67 | 16.4 | 3.52x |
-| `brms_weibull` | 2.77x | 10.3k | 0.0201 | 2.76 | 137x |
-| `stanguide_changepoint` | 2.77x | 7.05k | 0.636 | 3.86 | 6.06x |
-| `hdbayes_lm_npp` | 2.77x | 88.7k | 0.0869 | 6.48 | 74.6x |
-| `cm_invgaussian` | 2.75x | 68.7k | 254 | 699 | 2.75x |
-| <code>casestudies_birthdays_</code><br><code>hsgp</code> | 2.72x | 269k | 3.67 | 15.1 | 4.13x |
-| `ch11_m11_10` | 2.72x | 10.7k | 0.0112 | 2.24 | 201x |
-| <code>examplemodels_probit_</code><br><code>multi_good</code> | 2.71x | 71.2k | 10.9 | 34.5 | 3.17x |
-| `brms_cosy` | 2.69x | 14.7k | 0.0438 | 5.53 | 126x |
-| `examplemodels_stagnant2` | 2.69x | 56.7k | 0.0272 | 2.05 | 75.4x |
-| `cm_lognormal` | 2.69x | 68k | 1.99 | 8.63 | 4.33x |
-| <code>epinow2_estimate_</code><br><code>infections</code> | 2.67x | 87.8k | 1.66 | 17.4 | 10.5x |
-| `hmm_example` | 2.67x | 25.1k | 0.274 | 3.86 | 14.1x |
-| `cm_lnr` | 2.66x | 41.9k | 3.37 | 12.6 | 3.74x |
-| `brms_ar_cov` | 2.65x | 11.2k | 0.039 | 6.2 | 159x |
-| `bones_model` | 2.63x | 14.7k | 0.31 | 3.28 | 10.6x |
-| `losscurve_sislob` | 2.61x | 21.3k | 0.0313 | 3.18 | 102x |
-| `cm_weibull` | 2.61x | 2.03M | 24 | 66.3 | 2.76x |
-| `brms_categorical` | 2.61x | 11k | 0.0153 | 3.17 | 206x |
-| `logistic_regression_rhs` | 2.6x | 137k | 5.45 | 17.9 | 3.29x |
-| `hmm_drive_0` | 2.59x | 24.5k | 1.36 | 7.46 | 5.49x |
-| <code>examplemodels_covid_</code><br><code>sens_spec</code> | 2.59x | 51k | 0.0354 | 2.82 | 79.5x |
-| `hbayesdm_igt_pvl_delta` | 2.59x | 112k | 2.24 | 9.76 | 4.36x |
-| `aalto_lin_std_t` | 2.58x | 13k | 0.0126 | 2.52 | 201x |
-| <code>examplemodels_irt_1pl_</code><br><code>hier</code> | 2.57x | 27.3k | 0.0528 | 2.35 | 44.6x |
-| `2pl_latent_reg_irt` | 2.57x | 51.2k | 2.83 | 12.6 | 4.46x |
-| `brms_cumulative_cloglog` | 2.57x | 20.3k | 0.0351 | 2.53 | 72x |
-| `gp_regr` | 2.56x | 8.82k | 0.0209 | 4.79 | 230x |
-| `GLM_Poisson_model` | 2.56x | 29.5k | 0.0211 | 2.31 | 110x |
-| <code>examplemodels_stochvol_</code><br><code>optimized</code> | 2.56x | 99.2k | 0.871 | 4.64 | 5.33x |
-| `dugongs_model` | 2.56x | 33.4k | 0.0225 | 2.01 | 89.3x |
-| `arma11` | 2.55x | 11.2k | 0.0329 | 1.96 | 59.7x |
-| `brms_mv_norescor` | 2.52x | 11.6k | 0.0147 | 2.3 | 157x |
-| `ch11_m11_8` | 2.47x | 50.9k | 0.0199 | 1.89 | 94.9x |
-| `examplemodels_mr_ss` | 2.46x | 9.59k | 2.31 | 7.78 | 3.38x |
-| <code>examplemodels_cjs_mnl_</code><br><code>ran</code> | 2.46x | 30.9k | 0.285 | 4.25 | 14.9x |
-| `Mb_model` | 2.46x | 11k | 0.251 | 2.82 | 11.2x |
-| `cm_invgamma` | 2.43x | 79k | 1.19 | 5.94 | 5x |
-| <code>examplemodels_planetary_</code><br><code>motion</code> | 2.41x | 5.15k | 0.364 | 3.58 | 9.85x |
-| `cm_rdm` | 2.38x | 67.7k | 6.98 | 20.2 | 2.9x |
-| `brms_threading` | 2.34x | 11.8k | 0.0126 | 2.22 | 176x |
-| `ch09_m9_4` | 2.33x | 1.55M | 0.213 | 1.92 | 9.01x |
-| `brms_exgaussian` | 2.32x | 25.1k | 0.0315 | 2.8 | 88.9x |
-| `brms_mv_subset` | 2.32x | 12.1k | 0.014 | 2.3 | 165x |
-| `multinma_smoking_re` | 2.31x | 120k | 0.178 | 16.5 | 92.7x |
-| `ch11_m11_7` | 2.3x | 7.03k | 0.00949 | 1.77 | 187x |
-| `cm_lnr_bench` | 2.29x | 40.1k | 7.28 | 20.6 | 2.83x |
-| `brms_vonmises` | 2.29x | 730k | 0.5 | 3.63 | 7.27x |
-| `ch09_m9_5` | 2.28x | 398k | 0.061 | 1.57 | 25.7x |
-| `one_comp_mm_elim_abs` | 2.28x | 18.9k | 3.83 | 10.9 | 2.85x |
-| `Rate_3_model` | 2.26x | 5.2k | 0.00857 | 1.28 | 149x |
-| `brms_beta` | 2.26x | 8.99k | 0.0223 | 2.74 | 123x |
-| `brms_dirichlet` | 2.25x | 12.6k | 0.0845 | 3.38 | 40x |
-| `brms_gaussian` | 2.22x | 10.9k | 0.0114 | 2.11 | 185x |
-| `Rate_5_model` | 2.22x | 5.33k | 0.00843 | 1.38 | 164x |
-| `rstanarm_glmer_nb_count` | 2.19x | 221k | 1.07 | 17.7 | 16.6x |
-| `garch11` | 2.16x | 23.3k | 0.1 | 2.08 | 20.7x |
-| `cm_betagate` | 2.15x | 11.8k | 0.315 | 3.71 | 11.8x |
-| `wells_dae_model` | 2.14x | 24.2k | 0.249 | 2.56 | 10.3x |
-| `brms_custom_vint` | 2.14x | 10.5k | 0.0388 | 2.41 | 62.2x |
-| `wells_interaction_model` | 2.13x | 32.1k | 0.325 | 2.71 | 8.32x |
-| <code>wells_interaction_c_</code><br><code>model</code> | 2.13x | 11.2k | 0.119 | 2.37 | 19.9x |
-| `brms_skewnormal` | 2.13x | 15.5k | 0.0292 | 2.85 | 97.7x |
-| `kronecker_gp` | 2.12x | 2M | 218 | 471 | 2.16x |
-| `brms_bernoulli` | 2.11x | 8.63k | 0.0106 | 2.07 | 195x |
-| `aalto_binom2` | 2.09x | 7.7k | 0.00928 | 1.39 | 149x |
-| <code>examplemodels_gp_fit_</code><br><code>multi_output</code> | 2.06x | 334k | 26.6 | 61 | 2.29x |
-| `aalto_gpareto` | 2.05x | 9.37k | 0.0112 | 1.81 | 162x |
-| <code>examplemodels_ode_one_</code><br><code>comp_mm</code> | 2.05x | 21.6k | 2.3 | 7.22 | 3.14x |
-| `wells_daae_c_model` | 2.03x | 17.6k | 0.195 | 2.58 | 13.3x |
-| `wells_dist100ars_model` | 2.02x | 19.1k | 0.188 | 2.4 | 12.8x |
-| `ch14_m14_8` | 2.02x | 204k | 0.35 | 4.38 | 12.5x |
-| `wells_dist100_model` | 2.02x | 11.5k | 0.112 | 2.19 | 19.5x |
-| `Rate_2_model` | 2.01x | 7.31k | 0.00943 | 1.42 | 150x |
-| `wells_dae_inter_model` | 2x | 12.8k | 0.15 | 2.45 | 16.3x |
-| `Rate_1_model` | 1.98x | 4.69k | 0.00821 | 1.25 | 153x |
-| `cm_invweibull` | 1.96x | 87.1k | 1.59 | 6.24 | 3.92x |
-| `ch11_m11_6` | 1.95x | 16.7k | 0.017 | 1.98 | 116x |
-| `ch12_m12_1` | 1.95x | 11.8k | 0.0179 | 2.21 | 123x |
-| `brms_discrete_weibull` | 1.94x | 31.8k | 0.0745 | 2.41 | 32.4x |
-| `aalto_binom` | 1.94x | 5.11k | 0.00836 | 1.25 | 150x |
-| <code>epinow2_estimate_</code><br><code>secondary</code> | 1.93x | 42.6k | 0.481 | 9.46 | 19.7x |
-| `wells_dae_c_model` | 1.92x | 16.5k | 0.18 | 2.51 | 13.9x |
-| `brms_beta_binomial` | 1.88x | 10.4k | 0.0412 | 2.6 | 63.2x |
-| `stanguide_ode_adjoint` | 1.86x | 23.4k | 3.41 | 9.58 | 2.81x |
-| `Rate_4_model` | 1.84x | 8.3k | 0.00928 | 1.39 | 150x |
-| `ch11_m11_11` | 1.83x | 143k | 0.0609 | 2.67 | 43.9x |
-| `brms_negbinomial` | 1.71x | 1.49M | 1.29 | 4.39 | 3.42x |
-| `aalto_bern` | 1.69x | 5.11k | 0.00885 | 1.44 | 162x |
-| `examplemodels_ssm` | 1.68x | 186k | 0.101 | 2.32 | 22.9x |
-| `ch12_m12_2` | 1.6x | 64.2k | 0.0564 | 3.14 | 55.7x |
+| `ch12_m12_4` | 4.24e+03x | 18.6k | 0.021 | 43.9 | 2.09e+03x |
+| `aalto_poisson_hurdle` | 429x | 6.92k | 0.0147 | 2.22 | 152x |
+| `ch12_m12_3` | 214x | 10.8k | 0.0128 | 1.51 | 118x |
+| `ch12_m12_3_alt` | 193x | 11k | 0.0119 | 1.6 | 134x |
+| `M0_model` | 147x | 7.46k | 0.0126 | 1.64 | 130x |
+| `examplemodels_dlm_nile` | 109x | 10.1k | 0.0284 | 7.92 | 279x |
+| `Mt_model` | 68.8x | 11k | 0.0179 | 2.51 | 140x |
+| `nes_logit_model` | 59.4x | 17.8k | 0.00946 | 2.14 | 227x |
+| `radon_pooled` | 38.6x | 9.33k | 0.116 | 5.26 | 45.4x |
+| `arK` | 38.3x | 59.1k | 0.0332 | 2.57 | 77.2x |
+| <code>examplemodels_dlm_fx_</code><br><code>factor</code> | 31.5x | 19k | 2.91 | 97.3 | 33.4x |
+| `brms_com_poisson` | 31.5x | 42.5k | 0.0573 | 3.89 | 67.9x |
+| `aalto_poisson_simple` | 30.6x | 5.02k | 0.00828 | 1.48 | 178x |
+| <code>casestudies_stanecon_</code><br><code>joint_iv</code> | 30x | 28.4k | 0.109 | 10.4 | 95.5x |
+| `dogs_hierarchical` | 29x | 9.37k | 0.0522 | 1.96 | 37.6x |
+| <code>radon_hierarchical_</code><br><code>intercept_centered</code> | 27.9x | 77.7k | 1.89 | 53.5 | 28.4x |
+| <code>radon_hierarchical_</code><br><code>intercept_noncentered</code> | 27.5x | 100k | 2.46 | 68.6 | 27.9x |
+| <code>radon_variable_slope_</code><br><code>centered</code> | 23.3x | 52.9k | 1.15 | 27.7 | 24.1x |
+| `radon_county_intercept` | 23.2x | 62.8k | 1.34 | 32 | 23.9x |
+| <code>radon_variable_slope_</code><br><code>noncentered</code> | 23.2x | 102k | 2.2 | 52.2 | 23.8x |
+| `ch12_m12_7` | 23.1x | 48.6k | 5.55 | 131 | 23.6x |
+| `ch12_m12_6` | 23.1x | 111k | 13.8 | 314 | 22.8x |
+| <code>radon_variable_</code><br><code>intercept_centered</code> | 23x | 50.6k | 1.09 | 26.2 | 24x |
+| <code>radon_variable_</code><br><code>intercept_noncentered</code> | 22.9x | 81.2k | 1.76 | 41.9 | 23.9x |
+| `ch12_m12_5` | 22x | 37.4k | 4.72 | 104 | 22.1x |
+| `brms_zi_asymlaplace` | 20.6x | 28.3k | 0.0191 | 2.6 | 136x |
+| `ctsem_ctsm` | 20.1x | 1.08M | 108 | 2.25e+03 | 20.9x |
+| `gpcm_latent_reg_irt` | 19.8x | 69k | 5.1 | 102 | 20.1x |
+| <code>examplemodels_dlm_fx_</code><br><code>equicorr</code> | 19.7x | 28.5k | 13.2 | 267 | 20.3x |
+| `logearn_interaction` | 19.5x | 322k | 0.582 | 12.9 | 22.2x |
+| `ctsem_ctsm_400` | 19.5x | 1.89M | 1.9e+03 | 3.72e+04 | 19.5x |
+| `logearn_interaction_z` | 19.3x | 22k | 0.0482 | 2.69 | 55.9x |
+| `cm_ddm` | 18.2x | 44.5k | 148 | 2.67e+03 | 18x |
+| `ch16_m16_1` | 18.1x | 301k | 0.508 | 10.9 | 21.4x |
+| <code>radon_partially_pooled_</code><br><code>centered</code> | 17.5x | 47.3k | 0.873 | 16.7 | 19.1x |
+| `logearn_height_male` | 17.4x | 189k | 0.283 | 6.54 | 23.1x |
+| `logearn_logheight_male` | 16.8x | 715k | 1.04 | 19.1 | 18.4x |
+| <code>radon_partially_pooled_</code><br><code>noncentered</code> | 16.8x | 68.5k | 1.29 | 23.2 | 18.1x |
+| `brms_custom_vreal` | 16.7x | 10.2k | 0.0128 | 2.36 | 184x |
+| `brms_asymlaplace` | 16.2x | 23.4k | 0.017 | 2.55 | 150x |
+| <code>radon_variable_</code><br><code>intercept_slope_</code><br><code>noncentered</code> | 16.1x | 125k | 4.04 | 66.8 | 16.5x |
+| <code>radon_variable_</code><br><code>intercept_slope_centered</code> | 15.9x | 59.7k | 1.91 | 31.9 | 16.7x |
+| `hbayesdm_dd_hyperbolic` | 15.4x | 54.2k | 0.937 | 16.6 | 17.7x |
+| `grsm_latent_reg_irt` | 15.1x | 63.1k | 3.42 | 55.7 | 16.3x |
+| `nes` | 14.9x | 90.8k | 0.603 | 10.8 | 18x |
+| `dogs` | 14.6x | 20.7k | 0.122 | 3.89 | 31.7x |
+| `kidscore_interaction_z` | 14.5x | 24k | 0.03 | 2.22 | 74.1x |
+| `rbioacc_odetk` | 14.4x | 20.4k | 0.408 | 11.1 | 27.1x |
+| `ch14_m14_5` | 14.4x | 12k | 0.0188 | 1.78 | 94.5x |
+| `brms_logistic_normal` | 14.1x | 13.6k | 0.0331 | 5.44 | 164x |
+| `brms_hurdle_lognormal` | 13.9x | 12.5k | 0.0153 | 2.47 | 161x |
+| `kidscore_interaction_c` | 13.9x | 15.2k | 0.0229 | 2.05 | 89.3x |
+| `multi_occupancy` | 13.7x | 98.9k | 0.537 | 11.4 | 21.3x |
+| `cm_betadiscrete` | 13.7x | 9.91k | 1.7 | 26.4 | 15.5x |
+| `kidscore_interaction_c2` | 13.4x | 17.7k | 0.0245 | 2.03 | 82.6x |
+| `kidscore_mom_work` | 13.4x | 40.5k | 0.045 | 2.27 | 50.5x |
+| `brms_acat` | 13.4x | 12.2k | 0.146 | 4.52 | 31x |
+| `kidscore_interaction` | 13.4x | 178k | 0.172 | 4.02 | 23.4x |
+| `brms_acat_cs` | 13.1x | 18.3k | 0.263 | 7.15 | 27.2x |
+| `ch09_m5_8s` | 12.6x | 1.37M | 0.281 | 5.08 | 18.1x |
+| `earn_height` | 12x | 150k | 0.181 | 3.66 | 20.2x |
+| `ch09_m5_8s2` | 11.9x | 1.11M | 0.241 | 4.42 | 18.3x |
+| `logearn_height` | 11.6x | 138k | 0.169 | 3.5 | 20.8x |
+| `log10earn_height` | 11.3x | 143k | 0.174 | 3.53 | 20.3x |
+| `kidscore_momhsiq` | 11.2x | 90.5k | 0.0763 | 2.53 | 33.2x |
+| `ch14_m14_6x` | 11.2x | 21.6k | 0.232 | 7.49 | 32.2x |
+| `ch14_m14_6` | 11x | 21.6k | 0.237 | 7.51 | 31.7x |
+| `walker_rw1_model` | 10.9x | 16.9k | 0.151 | 6.25 | 41.3x |
+| `brms_se` | 10.9x | 7.2k | 0.00989 | 2.37 | 240x |
+| `brms_weights` | 10.6x | 9.98k | 0.013 | 2.35 | 181x |
+| `logmesquite_logvas` | 10.4x | 92.3k | 0.031 | 2.39 | 77.3x |
+| `examplemodels_ms` | 10.4x | 27.4k | 7.79 | 81.3 | 10.4x |
+| `rats_model` | 10.4x | 54.5k | 0.0419 | 2.21 | 52.7x |
+| `mesquite` | 10.3x | 160k | 0.0474 | 2.29 | 48.3x |
+| `logmesquite` | 10.2x | 56.4k | 0.0226 | 2.28 | 101x |
+| `brms_zi_poisson` | 10.2x | 11.5k | 0.0194 | 2.24 | 116x |
+| `brms_nonlinear` | 10.2x | 10.9k | 0.0131 | 2.73 | 208x |
+| `ch14_m14_4x` | 10.1x | 9.05k | 0.0151 | 1.65 | 109x |
+| `logmesquite_logvash` | 10.1x | 93.7k | 0.0282 | 2.32 | 82.2x |
+| `brms_mono` | 10.1x | 20.4k | 0.0187 | 2.82 | 150x |
+| `ch14_m14_4` | 10.1x | 9.05k | 0.0149 | 1.65 | 111x |
+| `normal_mixture_k` | 9.97x | 243k | 10.3 | 105 | 10.2x |
+| `brms_mo_simo_prior` | 9.76x | 21.3k | 0.0186 | 2.87 | 155x |
+| `examplemodels_arch1` | 9.66x | 13.8k | 0.0165 | 1.36 | 82.4x |
+| `brms_binomial` | 9.61x | 7.52k | 0.0116 | 2.41 | 208x |
+| `sesame_one_pred_a` | 9.23x | 15.5k | 0.0126 | 1.66 | 131x |
+| `brms_fcor` | 9.15x | 9.87k | 0.0293 | 3.9 | 133x |
+| `hdbayes_pwe_npp` | 9.09x | 28.1k | 0.0456 | 3.91 | 85.8x |
+| `bmgarch_bekk_arma` | 9.06x | 414k | 21.4 | 207 | 9.71x |
+| `rstanarm_glm_gaussian` | 8.96x | 14.9k | 0.031 | 23.6 | 760x |
+| `brms_car_icar` | 8.92x | 1.7M | 0.388 | 6.63 | 17.1x |
+| `brms_spline_s` | 8.82x | 37.6k | 0.0196 | 3.37 | 172x |
+| `cm_exgaussian` | 8.65x | 14k | 0.0852 | 3.2 | 37.6x |
+| `low_dim_gauss_mix` | 8.58x | 14k | 0.194 | 3.6 | 18.6x |
+| `brms_nl_noloop` | 8.57x | 52.6k | 0.0252 | 2.87 | 114x |
+| `logmesquite_logva` | 8.46x | 58.7k | 0.0177 | 2.18 | 123x |
+| `brms_hurdle_gamma` | 8.45x | 13.3k | 0.0178 | 2.45 | 138x |
+| `brms_car_esicar` | 8.44x | 28.9k | 0.0194 | 3.44 | 178x |
+| <code>low_dim_gauss_mix_</code><br><code>collapse</code> | 8.38x | 44.4k | 0.598 | 6.85 | 11.5x |
+| `brms_gp_matern32` | 8.27x | 133k | 0.583 | 10.5 | 17.9x |
+| `brms_wiener` | 8.19x | 14.7k | 0.0651 | 2.96 | 45.4x |
+| `brms_mm_weights` | 8.18x | 27.8k | 0.0191 | 3.61 | 189x |
+| `ch15_m15_9` | 8.15x | 11.3k | 0.0243 | 1.85 | 76.2x |
+| <code>casestudies_scr_</code><br><code>marginalized</code> | 8.13x | 15.7k | 3.55 | 31.5 | 8.88x |
+| `brms_lognormal` | 8.12x | 8.28k | 0.0128 | 2.54 | 198x |
+| `brms_re_pois` | 8.11x | 30k | 0.0174 | 3.42 | 196x |
+| `ch15_m15_8` | 8.11x | 10.7k | 0.0241 | 1.68 | 69.9x |
+| `brms_gp_approx` | 8.01x | 34k | 0.0237 | 4.19 | 176x |
+| `brms_mm` | 7.94x | 26.6k | 0.0204 | 3.61 | 177x |
+| `brms_pois_re2` | 7.87x | 173k | 0.302 | 5.95 | 19.7x |
+| `brms_mv_rescor` | 7.82x | 13.3k | 0.0278 | 5.15 | 185x |
+| `brms_pois_re` | 7.79x | 192k | 0.201 | 4.84 | 24.2x |
+| `brms_spline_t2` | 7.75x | 38.1k | 0.0283 | 3.81 | 135x |
+| `mlumr_survival_relaxed` | 7.74x | 96.9k | 1.9 | 20.3 | 10.7x |
+| `kidscore_momhs` | 7.73x | 24.8k | 0.0235 | 1.8 | 76.5x |
+| `normal_mixture` | 7.73x | 7.96k | 0.107 | 2.1 | 19.6x |
+| `oncobayes2_blrm_exnex_sa` | 7.7x | 25.3k | 0.041 | 12.3 | 299x |
+| `brms_invgaussian` | 7.69x | 16.3k | 0.014 | 2.7 | 192x |
+| `kidscore_momiq` | 7.68x | 60.1k | 0.0453 | 1.98 | 43.8x |
+| <code>stanguide_map_rect_</code><br><code>logistic</code> | 7.64x | 8.49k | 0.0101 | 2.32 | 229x |
+| `brms_s_by` | 7.62x | 70.7k | 0.0635 | 4.97 | 78.2x |
+| `brms_zi_binomial` | 7.59x | 10.2k | 0.017 | 2.28 | 134x |
+| <code>casestudies_gumbel_</code><br><code>copula</code> | 7.47x | 14.4k | 0.0901 | 2.35 | 26.1x |
+| `election88_full` | 7.41x | 429k | 65.7 | 485 | 7.39x |
+| `brms_pois_fixed` | 7.4x | 24k | 0.018 | 2.19 | 121x |
+| `brms_s_cc` | 7.39x | 30.5k | 0.0186 | 3.14 | 169x |
+| `brms_me` | 7.33x | 57.9k | 0.0304 | 3.05 | 100x |
+| `hbayesdm_gng_m4` | 7.31x | 67.7k | 4.2 | 36.3 | 8.64x |
+| `brms_cumulative_cauchit` | 7.24x | 20.7k | 0.023 | 2.6 | 113x |
+| `brms_car` | 7.22x | 30.6k | 0.0223 | 3.32 | 149x |
+| `brms_re_slope` | 7.17x | 53.4k | 0.0342 | 5.81 | 170x |
+| `brms_mv_shared_re` | 7.13x | 36.8k | 0.0336 | 6.12 | 182x |
+| `brms_gauss_re` | 7.08x | 41.3k | 0.0479 | 3.73 | 77.9x |
+| `brms_t2_by` | 7.07x | 36.4k | 0.0427 | 4.81 | 113x |
+| `brms_re_gauss` | 7.06x | 29.1k | 0.0177 | 3.48 | 197x |
+| `dogs_log` | 7.06x | 12.1k | 0.101 | 2.63 | 26.1x |
+| `brms_mmc` | 7.02x | 35.4k | 0.0352 | 6.13 | 174x |
+| `brms_gr_by` | 6.96x | 33.2k | 0.0211 | 3.85 | 182x |
+| `multinma_ndmm_mspline` | 6.94x | 35.4k | 0.176 | 27.6 | 157x |
+| <code>oncobayes2_blrm_exnex_</code><br><code>combo2</code> | 6.69x | 34.3k | 0.148 | 12.8 | 86.6x |
+| `ch13_m13_7nc` | 6.66x | 7.88k | 0.00704 | 1.13 | 161x |
+| `brms_me2_nomecor` | 6.65x | 50.4k | 0.0418 | 3.36 | 80.4x |
+| <code>ecoensemble_</code><br><code>hierarchical_</code><br><code>withdrivers_conj</code> | 6.6x | 192k | 9.34 | 81.2 | 8.69x |
+| <code>ecoensemble_</code><br><code>hierarchical_withdrivers</code> | 6.6x | 163k | 8.04 | 72.4 | 9x |
+| `ldaK5` | 6.57x | 1.76M | 1.77e+03 | 1.17e+04 | 6.6x |
+| `brms_index_mi` | 6.52x | 18.6k | 0.0177 | 3.1 | 175x |
+| `brms_gp_by_approx` | 6.5x | 37.2k | 0.0359 | 4.96 | 138x |
+| `brms_gev` | 6.46x | 12.2k | 0.0255 | 2.75 | 108x |
+| `ch09_mp` | 6.45x | 38.9k | 0.00766 | 1.08 | 141x |
+| `brms_dist_sigma` | 6.44x | 10.7k | 0.0136 | 2.69 | 197x |
+| `seeds_centered_model` | 6.4x | 41.5k | 0.0219 | 2.81 | 128x |
+| `brms_cox_cens` | 6.35x | 22.1k | 0.0243 | 4.06 | 167x |
+| `brms_hurdle_pois` | 6.34x | 10.4k | 0.0187 | 2.26 | 121x |
+| <code>stanguide_integrate_1d_</code><br><code>normal</code> | 6.27x | 23.8k | 0.0731 | 2.74 | 37.4x |
+| `walker_rw1_model_naive` | 6.24x | 453k | 1.24 | 11.1 | 8.95x |
+| `cm_logstudent` | 6.23x | 2.02M | 9.66 | 62.9 | 6.51x |
+| `ch15_m15_1` | 6.23x | 30.7k | 0.0186 | 2.09 | 112x |
+| `brms_dist_sigma_re` | 6.21x | 29.4k | 0.0259 | 3.88 | 150x |
+| `GLM_Binomial_model` | 6.19x | 13.3k | 0.0124 | 2.18 | 175x |
+| <code>state_space_stochastic_</code><br><code>level_stochastic_</code><br><code>seasonal</code> | 6.09x | 1.03M | 3.91 | 27.4 | 7.01x |
+| `brms_mi_trunc_lb` | 6.08x | 37.9k | 0.0562 | 3.54 | 63x |
+| <code>eight_schools_</code><br><code>noncentered</code> | 6.04x | 17.3k | 0.00996 | 2.08 | 209x |
+| `brms_zi_negbin` | 6.02x | 20.5k | 0.0407 | 2.49 | 61.2x |
+| `brms_gr_student` | 5.98x | 52.2k | 0.0297 | 4.15 | 140x |
+| `ch15_m15_6` | 5.77x | 15.6k | 0.0108 | 1.81 | 168x |
+| `brms_cox` | 5.74x | 30.6k | 0.0252 | 3.09 | 123x |
+| `brms_mixture_theta` | 5.71x | 80.4k | 0.145 | 4.14 | 28.5x |
+| <code>examplemodels_reduce_</code><br><code>sum_redcard</code> | 5.7x | 9.7k | 0.102 | 2.37 | 23.2x |
+| `brms_nlf` | 5.66x | 9.42k | 0.0153 | 2.81 | 183x |
+| `ch15_m15_5` | 5.63x | 21.5k | 0.0147 | 2.12 | 144x |
+| `seeds_model` | 5.63x | 38.4k | 0.0207 | 2.59 | 125x |
+| `brms_sar` | 5.58x | 10.9k | 0.0317 | 3.11 | 98.1x |
+| `aalto_lin_std` | 5.56x | 11k | 0.00985 | 2.18 | 222x |
+| `brms_sar_error` | 5.55x | 11.4k | 0.0337 | 3.25 | 96.4x |
+| `extra_hurdle_poisson` | 5.55x | 8.4k | 0.0106 | 1.43 | 134x |
+| `aalto_lin` | 5.54x | 18.2k | 0.0099 | 1.94 | 196x |
+| `seeds_stanified_model` | 5.48x | 42.2k | 0.0216 | 2.47 | 114x |
+| `brms_cumulative_probit` | 5.47x | 13.7k | 0.0234 | 2.62 | 112x |
+| `ch13_m13_4nc` | 5.47x | 75.5k | 0.393 | 4.23 | 10.8x |
+| `brms_arma` | 5.43x | 42.2k | 0.0445 | 3.36 | 75.6x |
+| `ch14_m14_1` | 5.38x | 37.6k | 0.0645 | 5.66 | 87.7x |
+| `rstanarm_polr` | 5.35x | 15.2k | 0.0382 | 5.3 | 139x |
+| <code>examplemodels_hmm_</code><br><code>marginal</code> | 5.33x | 33.7k | 0.177 | 5 | 28.3x |
+| `ch11_m_pois` | 5.32x | 6.85k | 0.00908 | 1.31 | 145x |
+| `soil_incubation` | 5.31x | 203k | 2.92 | 17.5 | 5.97x |
+| `ch15_m15_2` | 5.29x | 32.4k | 0.0251 | 2.33 | 93.1x |
+| `brms_re_bern` | 5.29x | 27.4k | 0.0193 | 3.54 | 184x |
+| `bmgarch_ccc` | 5.28x | 62.2k | 2.07 | 23.3 | 11.3x |
+| `brms_ar` | 5.26x | 10.4k | 0.0183 | 3.14 | 172x |
+| `radon_county` | 5.25x | 48.8k | 1.03 | 6.41 | 6.24x |
+| `GLMM1_model` | 5.25x | 32.8k | 0.238 | 3.27 | 13.7x |
+| `Mh_model` | 5.22x | 53.8k | 0.528 | 4.92 | 9.31x |
+| `kilpisjarvi` | 5.21x | 1.12M | 0.185 | 2.54 | 13.7x |
+| `brms_me2` | 5.2x | 71.6k | 0.0806 | 5.85 | 72.6x |
+| `examplemodels_sur` | 5.14x | 30.2k | 0.14 | 5 | 35.7x |
+| `brms_hurdle_cumulative` | 5.12x | 11.2k | 0.0276 | 3.05 | 110x |
+| `brms_mixture` | 5.11x | 303k | 0.452 | 5.79 | 12.8x |
+| `logmesquite_logvolume` | 5.04x | 12.4k | 0.0102 | 1.81 | 176x |
+| `stanguide_copula` | 5.02x | 13.5k | 0.0759 | 4.32 | 56.9x |
+| `ctsem_ctsm_post4_100` | 5.01x | 616k | 4.88e+03 | 2.45e+04 | 5.03x |
+| <code>examplemodels_bym2_</code><br><code>islands</code> | 5.01x | 474k | 0.569 | 6.38 | 11.2x |
+| `ldaK2` | 5x | 19.8k | 0.454 | 4.67 | 10.3x |
+| `brms_zoi_beta` | 4.97x | 12.1k | 0.0287 | 2.58 | 90.1x |
+| `brms_multinomial` | 4.88x | 12.9k | 0.0402 | 2.96 | 73.7x |
+| `brms_categorical_re` | 4.87x | 34.6k | 0.0684 | 4.6 | 67.3x |
+| `examplemodels_sir_negbin` | 4.83x | 11.7k | 0.308 | 4.42 | 14.3x |
+| `ch13_m13_7` | 4.81x | 19.9k | 0.00776 | 1.11 | 143x |
+| `brms_zi_beta` | 4.78x | 10.2k | 0.0254 | 2.56 | 101x |
+| `brms_rate` | 4.76x | 7.8k | 0.0112 | 2.56 | 228x |
+| `bayesdfa_dfa_gp` | 4.72x | 86.1k | 0.225 | 25.4 | 113x |
+| `cm_geg` | 4.72x | 54k | 0.868 | 6.77 | 7.8x |
+| `brms_mi_nhanes` | 4.7x | 312k | 0.159 | 3.97 | 25x |
+| `bayesdfa_dfa` | 4.63x | 171k | 0.157 | 25.1 | 160x |
+| <code>examplemodels_roaches_</code><br><code>overdispersion</code> | 4.61x | 1.45M | 2.19 | 12.8 | 5.85x |
+| `lotka_volterra` | 4.6x | 75.1k | 1.74 | 10.9 | 6.28x |
+| `brms_cens` | 4.6x | 10.8k | 0.0195 | 3.29 | 168x |
+| <code>casestudies_splines_b_</code><br><code>spline</code> | 4.58x | 120k | 0.0749 | 3.54 | 47.3x |
+| `rstanarm_glmer_nb_count` | 4.57x | 221k | 0.536 | 18 | 33.5x |
+| `hierarchical_gp` | 4.56x | 352k | 3.87 | 25.5 | 6.59x |
+| `hmm_gaussian` | 4.55x | 63.9k | 4.42 | 23.5 | 5.32x |
+| `examplemodels_kidney` | 4.52x | 183k | 0.442 | 4.01 | 9.07x |
+| `ch15_m15_3` | 4.52x | 7.74k | 0.0679 | 1.71 | 25.1x |
+| `brms_re_negbin` | 4.52x | 30.3k | 0.0335 | 3.7 | 110x |
+| `brms_sratio_cs` | 4.51x | 20.4k | 0.502 | 6.05 | 12x |
+| `ch11_m11_5` | 4.51x | 29.3k | 0.132 | 2.44 | 18.5x |
+| `brms_negbin_re` | 4.48x | 66.7k | 0.223 | 4.55 | 20.4x |
+| `hbayesdm_prl_rp` | 4.48x | 49.6k | 2.53 | 15 | 5.95x |
+| <code>oncobayes2_blrm_exnex_</code><br><code>combo3</code> | 4.47x | 33.5k | 0.584 | 14.4 | 24.6x |
+| `sir` | 4.47x | 127k | 10.6 | 50.1 | 4.73x |
+| `ch11_m11_9` | 4.46x | 5.08k | 0.00825 | 1.39 | 168x |
+| `lsat_model` | 4.43x | 40.8k | 1.04 | 7.14 | 6.88x |
+| `ch14_m14_10` | 4.4x | 11.2k | 1.25 | 8.31 | 6.64x |
+| `ch15_m15_4` | 4.39x | 8.81k | 0.0651 | 1.67 | 25.7x |
+| `blr` | 4.38x | 32.4k | 0.0164 | 2.02 | 123x |
+| `ch13_m13_4` | 4.38x | 34.4k | 0.164 | 3.01 | 18.4x |
+| `brms_gp_by_gr` | 4.38x | 59.6k | 0.17 | 8.36 | 49.3x |
+| `brms_ma` | 4.37x | 11.1k | 0.0214 | 3.14 | 147x |
+| `brms_cratio_cs` | 4.36x | 13.7k | 0.349 | 4.96 | 14.2x |
+| `brms_hurdle_negbin` | 4.36x | 15.2k | 0.0519 | 2.43 | 46.8x |
+| `ch14_m14_3` | 4.35x | 65.2k | 0.376 | 6.33 | 16.8x |
+| `ch13_m13_4b` | 4.35x | 34.4k | 0.165 | 2.82 | 17.1x |
+| `bym2_offset_only` | 4.29x | 202k | 6.05 | 28.7 | 4.75x |
+| `ch13_m13_6` | 4.29x | 36.1k | 0.172 | 2.92 | 17x |
+| `ch14_m14_11` | 4.28x | 12.7k | 2.2 | 12.2 | 5.55x |
+| `ch09_m9_1_chains4` | 4.23x | 11.3k | 0.0159 | 1.95 | 123x |
+| `brms_cumulative` | 4.23x | 9.89k | 0.0603 | 2.86 | 47.4x |
+| `brms_gp_expquad` | 4.19x | 52.4k | 0.227 | 6.81 | 30x |
+| `ch09_m9_1` | 4.18x | 11.3k | 0.0161 | 1.95 | 121x |
+| `cm_exwald` | 4.15x | 68k | 2.55 | 13.7 | 5.37x |
+| `brms_pois_trunc_ub` | 4.14x | 21.9k | 0.161 | 2.95 | 18.4x |
+| `ch14_m14_7` | 4.13x | 143k | 1.3 | 12.6 | 9.71x |
+| `ch16_m16_4` | 4.11x | 35.3k | 0.0628 | 1.94 | 31x |
+| `aalto_binomb` | 4.1x | 5.61k | 0.00809 | 1.22 | 151x |
+| `cm_bisa` | 4.1x | 27.9k | 0.379 | 4.34 | 11.4x |
+| `aalto_grp_aov` | 4.09x | 12.5k | 0.00946 | 1.94 | 205x |
+| `brms_poisson` | 4.09x | 9.85k | 0.0102 | 1.98 | 194x |
+| `brms_cumulative_cs` | 4.08x | 22.3k | 0.388 | 5.06 | 13x |
+| `brms_gamma` | 4.08x | 9.45k | 0.015 | 2.62 | 174x |
+| `eight_schools_centered` | 4.07x | 32.4k | 0.011 | 1.78 | 162x |
+| `aalto_grp_prior_mean` | 4.07x | 19.3k | 0.011 | 2.2 | 200x |
+| <code>casestudies_mvgam_beta_</code><br><code>var</code> | 4.05x | 630k | 7.74 | 44.5 | 5.75x |
+| `ch14_m14_9` | 4.04x | 12.5k | 1.39 | 8.53 | 6.14x |
+| `nn_rbm1bJ100` † | 4.02x | 5k | 608 | 2.43e+03 | 4x |
+| `rstanarm_glmer_bernoulli` | 4x | 57.3k | 0.281 | 15.4 | 54.7x |
+| `stanguide_cjs_history` | 4x | 60.8k | 0.0152 | 1.92 | 127x |
+| `Mth_model` | 3.99x | 33.9k | 0.894 | 6.69 | 7.48x |
+| `prophet` | 3.96x | 1.66M | 36.5 | 148 | 4.06x |
+| `Mtbh_model` | 3.92x | 34.3k | 0.453 | 5.47 | 12.1x |
+| `irt_2pl` | 3.89x | 61.4k | 0.727 | 5.71 | 7.85x |
+| `brms_shifted_lognormal` | 3.88x | 15.1k | 0.0179 | 2.82 | 157x |
+| `cm_lba2` | 3.88x | 140k | 6.03 | 26.7 | 4.43x |
+| <code>mlumr_survival_mspline_</code><br><code>relaxed</code> | 3.87x | 63.3k | 1.8 | 14.1 | 7.84x |
+| `accel_gp` | 3.86x | 1.5M | 4.07 | 20 | 4.92x |
+| `brms_cens_interval` | 3.83x | 8.94k | 0.0223 | 2.7 | 121x |
+| `covid19imperial_v2` | 3.8x | 473k | 43.8 | 171 | 3.9x |
+| `brms_pois_trunc_both` | 3.79x | 21.9k | 0.209 | 3.13 | 14.9x |
+| `covid19imperial_v3` | 3.78x | 473k | 44 | 171 | 3.89x |
+| <code>examplemodels_sum_to_</code><br><code>zero_binomial</code> | 3.77x | 27.9k | 0.135 | 3.92 | 29.1x |
+| `aalto_grp_prior_mean_var` | 3.77x | 59.3k | 0.0218 | 2.95 | 135x |
+| `dogs_nonhierarchical` | 3.75x | 56.4k | 0.674 | 8.3 | 12.3x |
+| `ch14_m14_2` | 3.75x | 135k | 1.01 | 9.16 | 9.1x |
+| `cm_loggamma` | 3.71x | 226k | 4.14 | 18.3 | 4.43x |
+| `accel_splines` | 3.71x | 1.86M | 5.71 | 24.1 | 4.22x |
+| `brms_sratio_plain` | 3.71x | 15.4k | 0.335 | 3.81 | 11.4x |
+| `ch15_m15_7` | 3.69x | 28k | 0.108 | 5.93 | 54.7x |
+| <code>examplemodels_irt_</code><br><code>multilevel</code> | 3.69x | 887k | 2.15 | 10.9 | 5.06x |
+| `brms_student` | 3.68x | 12.7k | 0.0167 | 2.7 | 161x |
+| `Survey_model` | 3.67x | 11.1k | 0.215 | 2.55 | 11.9x |
+| `rmsb_ormcon_probit` | 3.63x | 31.9k | 1.76 | 15.4 | 8.74x |
+| `gp_pois_regr` | 3.62x | 396k | 0.351 | 5.81 | 16.6x |
+| `wells_dist` | 3.6x | 26.5k | 0.364 | 3.01 | 8.28x |
+| `ch13_m13_1` | 3.59x | 18.5k | 0.0169 | 1.78 | 105x |
+| `brms_sratio` | 3.59x | 10.4k | 0.232 | 3.26 | 14x |
+| `cm_choco` | 3.58x | 15.1k | 0.382 | 4.61 | 12.1x |
+| `hier_2pl` | 3.57x | 59.4k | 7.78 | 33.6 | 4.32x |
+| `cm_logweibull` | 3.55x | 90.4k | 1.09 | 6.63 | 6.09x |
+| `brms_mi_lognormal` | 3.54x | 14.8k | 0.0224 | 3.45 | 154x |
+| `brms_cratio` | 3.54x | 10.4k | 0.232 | 3.24 | 14x |
+| <code>casestudies_mixedsolver_</code><br><code>twocpt</code> † | 3.53x | 5k | 61.5 | 224 | 3.64x |
+| `GLMM_Poisson_model` | 3.53x | 75.6k | 0.0542 | 2.9 | 53.6x |
+| `brms_negbin_fixed` | 3.52x | 19.4k | 0.064 | 2.44 | 38.1x |
+| `diamonds` | 3.52x | 1.51M | 14.2 | 52.5 | 3.69x |
+| `rmsb_ormcon_logistic` | 3.5x | 30.8k | 1.41 | 14 | 9.94x |
+| `surgical_model` | 3.5x | 22.2k | 0.0141 | 2.38 | 169x |
+| `ch13_m13_5` | 3.47x | 18.9k | 0.0822 | 2.33 | 28.4x |
+| <code>examplemodels_cjs_cov_</code><br><code>raneff</code> | 3.47x | 47.5k | 4.61 | 18.5 | 4.02x |
+| `pilots` | 3.46x | 551k | 0.17 | 2.77 | 16.3x |
+| `ch14_m14_8nc` | 3.46x | 263k | 0.312 | 5.55 | 17.8x |
+| `ch09_m9_3` | 3.45x | 10.8k | 0.00854 | 1.32 | 155x |
+| `ch11_m11_4` | 3.44x | 16.5k | 0.0726 | 2.02 | 27.9x |
+| <code>examplemodels_radon_</code><br><code>group</code> | 3.43x | 244k | 0.519 | 4.49 | 8.65x |
+| `hdbayes_lm_npp` | 3.42x | 88.7k | 0.0767 | 6.66 | 86.8x |
+| `ch13_m13_2` | 3.41x | 22.9k | 0.0208 | 1.98 | 95.6x |
+| `cm_lba1` | 3.4x | 145k | 4.43 | 18.2 | 4.12x |
+| `brms_trunc` | 3.4x | 27.2k | 0.0796 | 2.63 | 33x |
+| `stanguide_changepoint` | 3.38x | 7.05k | 0.618 | 3.74 | 6.04x |
+| `iohmm_reg` | 3.36x | 462k | 48.4 | 166 | 3.42x |
+| `ch09_m9_2` | 3.35x | 46.7k | 0.0101 | 1.34 | 133x |
+| `cm_gamma` | 3.33x | 2.01M | 23.6 | 80.1 | 3.4x |
+| `brms_weights_trunc` | 3.32x | 25.1k | 0.0783 | 2.68 | 34.2x |
+| `ch13_m13_3` | 3.28x | 27.8k | 0.026 | 1.9 | 73.3x |
+| `brms_frechet` | 3.28x | 33.2k | 0.0457 | 2.92 | 63.9x |
+| `brms_mi` | 3.27x | 15.1k | 0.0165 | 2.74 | 166x |
+| `GLM_Poisson_model` | 3.25x | 29.5k | 0.0204 | 2.2 | 108x |
+| `brms_weibull` | 3.23x | 10.3k | 0.0207 | 2.78 | 135x |
+| `brms_gp` | 3.2x | 47.3k | 0.438 | 7.2 | 16.4x |
+| `ch11_m11_10` | 3.19x | 10.7k | 0.0111 | 2.07 | 186x |
+| `brms_cumulative_cloglog` | 3.15x | 20.3k | 0.0347 | 2.57 | 74.1x |
+| `brms_unstr` | 3.14x | 46.4k | 0.117 | 6.68 | 57.3x |
+| `cm_lnr` | 3.13x | 41.9k | 3.35 | 13.9 | 4.13x |
+| `bones_model` | 3.11x | 14.7k | 0.31 | 3.19 | 10.3x |
+| `cm_lognormal` | 3.08x | 68k | 1.99 | 9.09 | 4.58x |
+| <code>examplemodels_stochvol_</code><br><code>optimized</code> | 3.06x | 99.2k | 0.814 | 4.99 | 6.13x |
+| `hmm_drive_1` | 3x | 39.6k | 2.14 | 9.82 | 4.6x |
+| `logistic_regression_rhs` | 2.98x | 137k | 5.78 | 20.8 | 3.6x |
+| <code>examplemodels_probit_</code><br><code>multi_good</code> | 2.97x | 71.2k | 10.2 | 34.8 | 3.41x |
+| `brms_negbinomial` | 2.97x | 16.3k | 0.0209 | 2.27 | 109x |
+| `cm_weibull` | 2.97x | 2.03M | 24 | 74.2 | 3.09x |
+| `hbayesdm_igt_pvl_delta` | 2.96x | 112k | 2.16 | 10.2 | 4.73x |
+| `cm_invgaussian` | 2.95x | 68.7k | 259 | 769 | 2.97x |
+| `examplemodels_stagnant2` | 2.93x | 56.7k | 0.0274 | 2.22 | 81x |
+| `arma11` | 2.92x | 11.2k | 0.0327 | 1.86 | 56.9x |
+| `nn_rbm1bJ10` | 2.92x | 2.03M | 147 | 432 | 2.93x |
+| `brms_mv_norescor` | 2.91x | 11.6k | 0.0138 | 2.36 | 171x |
+| `2pl_latent_reg_irt` | 2.9x | 51.2k | 2.83 | 13.1 | 4.64x |
+| <code>epinow2_estimate_</code><br><code>infections</code> | 2.89x | 87.8k | 1.6 | 17.4 | 10.9x |
+| `brms_cosy` | 2.88x | 14.7k | 0.0438 | 5.48 | 125x |
+| `brms_ar_cov` | 2.87x | 11.2k | 0.0376 | 6.14 | 163x |
+| `losscurve_sislob` | 2.83x | 21.3k | 0.0307 | 3.19 | 104x |
+| <code>examplemodels_irt_1pl_</code><br><code>hier</code> | 2.81x | 27.3k | 0.0508 | 2.5 | 49.2x |
+| `brms_vonmises` | 2.8x | 730k | 0.495 | 3.92 | 7.92x |
+| `gp_regr` | 2.79x | 8.82k | 0.021 | 4.32 | 206x |
+| <code>examplemodels_cjs_mnl_</code><br><code>ran</code> | 2.79x | 30.9k | 0.284 | 4.25 | 15x |
+| `dugongs_model` | 2.75x | 33.4k | 0.0224 | 1.89 | 84.2x |
+| <code>examplemodels_covid_</code><br><code>sens_spec</code> | 2.75x | 51k | 0.0347 | 2.86 | 82.3x |
+| `hmm_example` | 2.75x | 25.1k | 0.279 | 3.59 | 12.9x |
+| `aalto_lin_std_t` | 2.74x | 13k | 0.012 | 2.38 | 198x |
+| <code>casestudies_birthdays_</code><br><code>hsgp</code> | 2.71x | 269k | 3.73 | 14.9 | 3.99x |
+| `brms_mv_subset` | 2.71x | 12.1k | 0.0146 | 2.4 | 164x |
+| `Mb_model` | 2.71x | 11k | 0.252 | 2.69 | 10.7x |
+| `examplemodels_mr_ss` | 2.71x | 9.59k | 2.24 | 8.2 | 3.65x |
+| `ch11_m11_8` | 2.67x | 50.9k | 0.02 | 1.83 | 91.6x |
+| `cm_invgamma` | 2.66x | 79k | 1.18 | 5.91 | 5.02x |
+| `brms_categorical` | 2.66x | 11k | 0.0143 | 3.05 | 214x |
+| `hmm_drive_0` | 2.65x | 24.5k | 1.36 | 7.08 | 5.22x |
+| `cm_lnr_bench` | 2.64x | 40.1k | 7.46 | 23 | 3.08x |
+| `cm_rdm` | 2.63x | 67.7k | 6.99 | 21.7 | 3.1x |
+| `brms_threading` | 2.61x | 11.8k | 0.0122 | 2.27 | 185x |
+| `multinma_smoking_re` | 2.6x | 120k | 0.174 | 16.2 | 93x |
+| `ch11_m11_7` | 2.6x | 7.03k | 0.00994 | 1.68 | 169x |
+| `brms_exgaussian` | 2.59x | 25.1k | 0.0344 | 2.79 | 81.1x |
+| `aalto_gpareto` | 2.58x | 9.37k | 0.0105 | 1.81 | 171x |
+| `brms_gaussian` | 2.49x | 10.9k | 0.0127 | 2.21 | 174x |
+| `cm_betagate` | 2.49x | 11.8k | 0.309 | 3.54 | 11.4x |
+| `brms_beta` | 2.47x | 8.99k | 0.0225 | 2.75 | 122x |
+| `brms_skewnormal` | 2.37x | 15.5k | 0.0285 | 2.86 | 100x |
+| `garch11` | 2.36x | 23.3k | 0.105 | 1.97 | 18.8x |
+| `brms_dirichlet` | 2.36x | 12.6k | 0.0856 | 3.35 | 39.1x |
+| `brms_custom_vint` | 2.35x | 10.5k | 0.0391 | 2.57 | 65.7x |
+| `one_comp_mm_elim_abs` | 2.34x | 18.9k | 3.82 | 11.2 | 2.92x |
+| `ch09_m9_5` | 2.34x | 398k | 0.0619 | 1.5 | 24.2x |
+| <code>examplemodels_planetary_</code><br><code>motion</code> | 2.33x | 5.15k | 0.383 | 3.65 | 9.54x |
+| `ch09_m9_4` | 2.32x | 1.55M | 0.22 | 1.88 | 8.53x |
+| `brms_bernoulli` | 2.3x | 8.63k | 0.0103 | 2.13 | 206x |
+| `Rate_3_model` | 2.25x | 5.2k | 0.00757 | 1.24 | 163x |
+| <code>examplemodels_gp_fit_</code><br><code>multi_output</code> | 2.22x | 334k | 26.7 | 65.6 | 2.46x |
+| `kronecker_gp` | 2.21x | 2M | 221 | 497 | 2.25x |
+| `cm_invweibull` | 2.21x | 87.1k | 1.63 | 6.49 | 3.99x |
+| `ch11_m11_6` | 2.19x | 16.7k | 0.0168 | 1.92 | 114x |
+| `Rate_5_model` | 2.19x | 5.33k | 0.00847 | 1.34 | 158x |
+| `ch14_m14_8` | 2.19x | 204k | 0.35 | 4.04 | 11.6x |
+| `aalto_binom2` | 2.18x | 7.7k | 0.00875 | 1.34 | 153x |
+| `wells_dae_model` | 2.17x | 24.2k | 0.25 | 2.74 | 11x |
+| <code>wells_interaction_c_</code><br><code>model</code> | 2.13x | 11.2k | 0.122 | 2.38 | 19.6x |
+| `wells_interaction_model` | 2.11x | 32.1k | 0.329 | 2.78 | 8.46x |
+| `Rate_2_model` | 2.11x | 7.31k | 0.00926 | 1.36 | 147x |
+| `brms_discrete_weibull` | 2.1x | 31.8k | 0.0762 | 2.47 | 32.4x |
+| <code>epinow2_estimate_</code><br><code>secondary</code> | 2.08x | 42.6k | 0.478 | 9.38 | 19.6x |
+| <code>examplemodels_ode_one_</code><br><code>comp_mm</code> | 2.08x | 21.6k | 2.31 | 7.36 | 3.18x |
+| `wells_dist100ars_model` | 2.07x | 19.1k | 0.189 | 2.45 | 13x |
+| `wells_daae_c_model` | 2.05x | 17.6k | 0.195 | 2.76 | 14.1x |
+| `ch11_m11_11` | 2.05x | 143k | 0.0618 | 2.46 | 39.8x |
+| `ch12_m12_1` | 2x | 11.8k | 0.0187 | 2.08 | 111x |
+| `wells_dist100_model` | 1.99x | 11.5k | 0.112 | 2.28 | 20.4x |
+| `wells_dae_inter_model` | 1.99x | 12.8k | 0.151 | 2.6 | 17.2x |
+| `brms_beta_binomial` | 1.98x | 10.4k | 0.0416 | 2.64 | 63.5x |
+| `Rate_1_model` | 1.96x | 4.69k | 0.00815 | 1.21 | 149x |
+| `wells_dae_c_model` | 1.93x | 16.5k | 0.18 | 2.65 | 14.7x |
+| `aalto_binom` | 1.91x | 5.11k | 0.00809 | 1.21 | 150x |
+| `Rate_4_model` | 1.87x | 8.3k | 0.00829 | 1.36 | 164x |
+| `examplemodels_ssm` | 1.86x | 186k | 0.103 | 2.39 | 23.1x |
+| `stanguide_ode_adjoint` | 1.85x | 23.4k | 3.46 | 9.1 | 2.63x |
+| `aalto_bern` | 1.76x | 5.11k | 0.00846 | 1.37 | 163x |
+| `ch12_m12_2` | 1.71x | 64.2k | 0.057 | 2.88 | 50.5x |
 <!--/gen-->
 
 <!--gen:benchmark_table_notes-->
-Run `31dfa78c0795e25c` (2026-12-28).
+Run `63e47a9b07441081` (2026-12-31).
 
 † The reference run did not finish, so this model uses 5,000 gradients at the fixed points.
 <!--/gen-->
 
 <!--gen:benchmark_failures-->
-### Fails the numerical check
+### Not measured
 
-No model fails.
+- `beeguts_guts_sd`: failed; beeguts_guts_sd/gradient/0/stanli: failed (event 1894)
 <!--/gen-->
 
 ### CmdStan with loop vectorization
@@ -494,20 +493,20 @@ This comparison turns it on for CmdStan. Stanli is unchanged
 is in the [evidence README](../output/corpus-performance-vectorized/README.md).
 
 <!--gen:benchmark_vectorized_summary-->
-With loop vectorization on, the median model's gradient is 4.02x faster in Stanli than in CmdStan, against 4.40x for default CmdStan. The speedup changes by more than 10% on 138 of 357 models: it shrinks on 130 and grows on 8. These 10 models change most, in how many times faster Stanli's gradient is:
+With loop vectorization on, the median model's gradient is 4.33x faster in Stanli than in CmdStan, against 4.80x for default CmdStan. The speedup changes by more than 10% on 167 of 414 models: it shrinks on 166 and grows on 1. These 10 models change most, in how many times faster Stanli's gradient is:
 
 | Model | Default CmdStan | Vectorized CmdStan |
 | --- | ---: | ---: |
-| `radon_pooled` | 34.1x | 8.26x |
-| `brms_nonlinear` | 8.81x | 3.64x |
-| `dogs` | 12.6x | 5.56x |
-| `blr` | 3.91x | 1.81x |
-| `brms_nl_noloop` | 7.43x | 3.6x |
-| `ch14_m14_5` | 13.2x | 6.47x |
-| `election88_full` | 6.18x | 3.06x |
-| `logistic_regression_rhs` | 2.6x | 1.31x |
-| `ch14_m14_4x` | 10x | 5.19x |
-| `ch14_m14_4` | 9.68x | 5.17x |
+| `radon_pooled` | 38.6x | 9.41x |
+| `brms_nonlinear` | 10.2x | 3.72x |
+| `brms_nl_noloop` | 8.57x | 3.58x |
+| `dogs` | 14.6x | 6.13x |
+| `blr` | 4.38x | 1.85x |
+| `casestudies_splines_b_spline` | 4.58x | 2.08x |
+| `brms_dist_sigma` | 6.44x | 3.01x |
+| `election88_full` | 7.41x | 3.52x |
+| `examplemodels_sum_to_zero_binomial` | 3.77x | 1.83x |
+| `brms_gamma` | 4.08x | 2.01x |
 <!--/gen-->
 
 <a id="how-we-measure"></a>
@@ -627,6 +626,7 @@ between the engines. The table is in
 | `examplemodels_gp_fit_multi_output` | log density | 3e-7 | it factors a covariance with condition number 5.6e10: after a 1-ULP nudge of the inputs, CmdStan's gradient moves by up to 3.9e-5 and its log density by up to 1.6e-8, and stanli's log density moves by up to 7.2e-8; stanli and CmdStan differ by up to 2.3e-5 in the gradient and 7.7e-8 in the log density |
 | `kronecker_gp` | log density | 1e-9 | eigenvectors_sym of a covariance with eigenvalue gaps near 1e-17: against a 160-digit reference CmdStan's d/d var1 is -27.2 where the truth is -11.44 |
 | `nn_rbm1bJ100` | log density and gradient | 1e-8 | at the fixed points each gradient entry is a sum over 60,000 rows that cancel: after a 1-ULP nudge of the inputs, CmdStan's gradient moves by up to 2.1e-9, and stanli and CmdStan differ by up to 2.2e-9 |
+| `rbioacc_odetk` | log density and gradient | 3e-8 | kinked linear-interpolation RHS under ARKODE ode_rk45 (stan-dev/math PR #3453): adaptive step-control differences across the piecewise-linear forcing kink shift gradients by up to ~7.6e-9 while lp agrees to ~1.5e-11 (matching the 4x mismatch floor) |
 <!--/gen-->
 
 If a point is non-finite in both engines, the harness drops the point and
@@ -711,9 +711,9 @@ So are the stock and patched MIR for a loop over a scalar normal likelihood.
 ### Runs
 
 <!--gen:benchmark_runs-->
-CmdStan stanc and build times for 415 of 415 models were reused from the build cache and not remeasured. 42 models were timed again because the 1-minute load average was above 6, or because the slowest paired round took more than 1.25 times as long as the fastest. `aalto_binomb`, `arma11`, `brms_ma`, `brms_zoi_beta`, `bym2_offset_only`, `casestudies_birthdays_hsgp`, `casestudies_gumbel_copula`, `casestudies_mixedsolver_twocpt`, `casestudies_mvgam_beta_var`, `casestudies_scr_marginalized`, `casestudies_splines_b_spline`, `casestudies_stanecon_joint_iv`, `ch09_m5_8s`, `ch09_m5_8s2`, `ch09_m9_1`, `ch09_m9_1_chains4`, `ch09_m9_2`, `ch09_m9_3`, `ch09_m9_4`, `ch09_m9_5`, `ch09_mp`, `ch11_m11_10`, `ch11_m11_11`, `ch11_m11_4`, `ch11_m11_5`, `ch11_m11_6`, `ch11_m11_7`, `ch11_m11_8`, `ch11_m11_9`, `ch11_m_pois`, `ch12_m12_1`, `ch12_m12_2`, `ch12_m12_3`, `ch12_m12_3_alt`, `ch12_m12_4`, `ch12_m12_5`, `ch12_m12_6`, `ch12_m12_7`, `ch13_m13_1`, `ch13_m13_2`, `log10earn_height`, `sesame_one_pred_a` are from run `d87405bfd315928d` (2026-12-28). The rerun was flagged again for `arma11`, `ch09_m9_2`, `ch09_m9_3`, `sesame_one_pred_a`.
+CmdStan stanc and build times for 23 of 415 models were reused from the build cache and not remeasured. 11 models were timed again because the 1-minute load average was above 6, or because the slowest paired round took more than 1.25 times as long as the fastest. `brms_gr_student`, `brms_hurdle_cumulative`, `brms_hurdle_gamma`, `brms_hurdle_lognormal`, `brms_hurdle_negbin`, `brms_hurdle_pois`, `brms_index_mi`, `brms_invgaussian`, `brms_logistic_normal`, `logearn_height` are from run `aec8838c62f1b106` (2027-01-01). `arma11` is from run `5554a7c6a2c8466b` (2027-01-01).
 
-Stanli timings in the loop-vectorization comparison are from the default run (358 of 415 models covered by the earlier vectorized CmdStan runs). The CmdStan timings with loop vectorization are reused from run `937801ca404cae01` (2026-11-13). `brms_gauss_re`, `brms_negbin_fixed`, `brms_negbin_re`, `brms_pois_fixed`, `brms_pois_re`, `brms_pois_re2` is from run `ada72c9096a10e01` (2026-11-15). `rstanarm_glm_gaussian`, `rstanarm_glmer_bernoulli`, `rstanarm_glmer_nb_count`, `rstanarm_polr` is from run `6cb802c3e1828d7c` (2026-11-18). `multinma_ndmm_mspline`, `multinma_smoking_re` is from run `1d3344852145733c` (2026-11-18). `epinow2_estimate_infections`, `epinow2_estimate_secondary` is from run `94ef8fbc3a96310a` (2026-11-18). `mlumr_survival_mspline_relaxed`, `mlumr_survival_relaxed` is from run `961cf306ead263d9` (2026-11-18). `hdbayes_lm_npp`, `hdbayes_pwe_npp` is from run `9cfb9c596b1b7957` (2026-11-18). `ecoensemble_hierarchical_withdrivers`, `ecoensemble_hierarchical_withdrivers_conj` is from run `c71256c7674389d0` (2026-11-18). `beeguts_guts_sd` is from run `43bf029f4b84140f` (2026-11-18). `rbioacc_odetk` is from run `75e50003f2ef32db` (2026-11-18). `ctsem_ctsm_post4_100` is from run `caf3b9d763c10d99` (2026-12-06).
+Stanli timings in the loop-vectorization comparison are from the default run. The CmdStan timings with loop vectorization are reused from run `5a2416a79cc988ea` (2027-01-01).
 <!--/gen-->
 
 <a id="reproduction"></a>
@@ -724,10 +724,10 @@ Stanli timings in the loop-vectorization comparison are from the default run (35
 | --- | --- |
 | Scope | All <!--gen:benchmark_models-->415<!--/gen--> application models, `--corpus all` |
 | Stanli build | Release clang++, `-O3 -DNDEBUG`; full runtime, threads enabled |
-| Measured source | <!--gen:benchmark_source-->`441e8d0434923ce3b4ed32e556885a12fecb41fa`<!--/gen-->; tracked differences and executable hashes in manifests |
+| Measured source | <!--gen:benchmark_source-->`3b6388640347e3f2c948a67dff2d6dd1b7b92a40`<!--/gen-->; tracked differences and executable hashes in manifests |
 | Default reference compiler | Stock stanc3 v2.40.0 (`STANC3_UPSTREAM_SHA`), no additional flags; Stanli compiles with the seantalts/stanc3 fork (`STANC3_SRC_SHA`) |
-| CmdStan | <!--gen:benchmark_cmdstan-->`d3d5df6a22565edbe13edbd4eb40762cc8c5a4d6` (not the pinned 2.40.0)<!--/gen--> |
-| Stan Math | <!--gen:benchmark_stan_math-->`5252d51d47c1d5e78005fc043ad996fad6dd8da8`<!--/gen--> |
+| CmdStan | <!--gen:benchmark_cmdstan-->2.40.0, `a170029c337f9795047c6fe71677519f9dbddd1f`<!--/gen--> |
+| Stan Math | <!--gen:benchmark_stan_math-->`5263acd3a072d5a838ce842d969fa9afdf49b9d9`<!--/gen--> |
 | Host | <!--gen:benchmark_host-->Apple M3 Ultra, macOS-26.6.2-arm64-arm-64bit, 32 logical CPUs, 96 GiB RAM<!--/gen--> |
 
 The sweeps run one at a time on a shared development host with normal

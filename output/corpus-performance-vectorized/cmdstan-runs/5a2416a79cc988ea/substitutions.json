@@ -1,0 +1,16 @@
+{
+  "primary_run_id": "5a2416a79cc988ea",
+  "max_load": 6.0,
+  "reruns": [
+    "322c52ad47ed06ef",
+    "81c8f3a95e0d42b6"
+  ],
+  "models": {
+    "arma11": "81c8f3a95e0d42b6",
+    "ch09_m9_3": "322c52ad47ed06ef"
+  },
+  "still_loaded": [
+    "arma11"
+  ],
+  "max_spread": 0.25
+}

@@ -1,21 +1,17 @@
 {
-  "source_sha": "d58446e631b02cacc5355e373defc6092a684554",
-  "binary_sha256": "359c905c882a4263811b17636817ce349f0b8c743a07769e5348e389dc81173c",
-  "patch_sha256": "3e547cd5f2705ad97f2d1ff292371df9867261f0300228e5edff85f6fc4d3a87",
+  "source_sha": "985676e8d296c581073589814fd9aaae229a5f05",
+  "binary_sha256": "624976f70c0d6a44e4a1f993717e306c9dbb125ccded94c9e0b944b9c6d0873c",
+  "patch_sha256": "7fcf5a16f08003fce3c61a8de910cda4a5b9b467517dfe2dc6b8f3e1081bb53f",
   "optimization": "O1 plus vectorize_loops",
   "build_commands": [
-    "cwd=/Users/xitrium/.codex/worktrees/e688d4b7-0100-4415-af6a-57ad52961ceb/stanrt git clone --shared --no-checkout /Users/xitrium/.codex/worktrees/e688d4b7-0100-4415-af6a-57ad52961ceb/stanrt/deps/stanc3-src /Users/xitrium/.codex/worktrees/e688d4b7-0100-4415-af6a-57ad52961ceb/stanrt/build/corpus-current/stanc-o1vec-src",
-    "cwd=/Users/xitrium/.codex/worktrees/e688d4b7-0100-4415-af6a-57ad52961ceb/stanrt/build/corpus-current/stanc-o1vec-src git remote set-url origin https://github.com/stan-dev/stanc3.git",
-    "cwd=/Users/xitrium/.codex/worktrees/e688d4b7-0100-4415-af6a-57ad52961ceb/stanrt/build/corpus-current/stanc-o1vec-src git fetch origin",
-    "cwd=/Users/xitrium/.codex/worktrees/e688d4b7-0100-4415-af6a-57ad52961ceb/stanrt/build/corpus-current/stanc-o1vec-src git remote set-head origin --auto",
-    "cwd=/Users/xitrium/.codex/worktrees/e688d4b7-0100-4415-af6a-57ad52961ceb/stanrt/build/corpus-current/stanc-o1vec-src git checkout --detach d58446e631b02cacc5355e373defc6092a684554",
-    "cwd=/Users/xitrium/.codex/worktrees/e688d4b7-0100-4415-af6a-57ad52961ceb/stanrt/build/corpus-current/stanc-o1vec-src git rev-list --left-right --count d58446e631b02cacc5355e373defc6092a684554...origin/HEAD",
-    "cwd=/Users/xitrium/.codex/worktrees/e688d4b7-0100-4415-af6a-57ad52961ceb/stanrt/build/corpus-current/stanc-o1vec-src opam exec --switch=stanc3-55 -- dune subst",
-    "cwd=/Users/xitrium/.codex/worktrees/e688d4b7-0100-4415-af6a-57ad52961ceb/stanrt/build/corpus-current/stanc-o1vec-src git diff -- src/analysis_and_optimization/Optimize.ml",
-    "cwd=/Users/xitrium/.codex/worktrees/e688d4b7-0100-4415-af6a-57ad52961ceb/stanrt/build/corpus-current/stanc-o1vec-src opam exec --switch=stanc3-55 -- dune build -j 4 --profile release src/stanc/stanc.exe",
-    "cwd=/Users/xitrium/.codex/worktrees/e688d4b7-0100-4415-af6a-57ad52961ceb/stanrt /Users/xitrium/.codex/worktrees/e688d4b7-0100-4415-af6a-57ad52961ceb/stanrt/deps/stanc3/stanc /Users/xitrium/.codex/worktrees/e688d4b7-0100-4415-af6a-57ad52961ceb/stanrt/build/corpus-current/vectorization-sentinel.stan --O1 --debug-optimized-mir --o=/Users/xitrium/.codex/worktrees/e688d4b7-0100-4415-af6a-57ad52961ceb/stanrt/build/corpus-current/stock-sentinel.hpp",
-    "cwd=/Users/xitrium/.codex/worktrees/e688d4b7-0100-4415-af6a-57ad52961ceb/stanrt /Users/xitrium/.codex/worktrees/e688d4b7-0100-4415-af6a-57ad52961ceb/stanrt/build/corpus-current/stanc-o1vec-src/_build/default/src/stanc/stanc.exe /Users/xitrium/.codex/worktrees/e688d4b7-0100-4415-af6a-57ad52961ceb/stanrt/build/corpus-current/vectorization-sentinel.stan --O1 --debug-optimized-mir --o=/Users/xitrium/.codex/worktrees/e688d4b7-0100-4415-af6a-57ad52961ceb/stanrt/build/corpus-current/vectorized-sentinel.hpp"
+    "git clone --shared --no-checkout deps/stanc3-upstream-src build/stanc-o1vec-src",
+    "git -C build/stanc-o1vec-src checkout --detach 985676e8d296c581073589814fd9aaae229a5f05",
+    "git -C build/stanc-o1vec-src apply output/corpus-performance-vectorized/stanc-o1vec.patch",
+    "opam exec --switch=stanc3-552 -- dune subst",
+    "opam exec --switch=stanc3-552 -- dune build --profile release src/stanc/stanc.exe",
+    "deps/stanc3/stanc-pinned vectorization-sentinel.stan --O1 --debug-optimized-mir",
+    "deps/stanc3/stanc-o1vec vectorization-sentinel.stan --O1 --debug-optimized-mir"
   ],
-  "ocaml": "5.5.0",
+  "ocaml": "5.5.2",
   "dune": "3.24.2"
 }

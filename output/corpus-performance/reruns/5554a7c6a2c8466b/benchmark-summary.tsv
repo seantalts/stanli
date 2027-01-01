@@ -1,0 +1,2 @@
+model	params	stanli_compile_s	stanli_prep_s	cmdstan_stanc_s	cmdstan_build_s	stanli_ns_grad	cmdstan_ns_grad	stanli_ns_grad_mad	cmdstan_ns_grad_mad	paired_speedup	paired_speedup_mad	paired_rounds	points_kept	points_dropped	point_source	gradient_count	stanli_estimated_s	cmdstan_estimated_s	run_id	note
+arma11	4	0.005700917000000083	0.002641084	0.012309750000000008	1.776474124999993	2182.2981536477637	6360.36792005264	28.765727182805904	7.86296505798191	2.920198948288018	0.019987026722634083	6	10	0	reference_run	11165	0.03270735988547736	1.8597973828273806	5554a7c6a2c8466b	""

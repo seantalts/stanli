@@ -110,6 +110,7 @@ class NumericalGatesRegistryTest(unittest.TestCase):
             {m: (g.limit, g.lp_only) for m, g in ng.GATES.items()},
             {
                 "kronecker_gp": (1e-9, True),
+                "rbioacc_odetk": (3e-8, False),
                 "examplemodels_gp_fit_multi_output": (3e-7, True),
                 "cm_ddm": (1.6e-4, True),
                 "examplemodels_dlm_fx_equicorr": (1e-8, True),
