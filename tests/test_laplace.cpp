@@ -2896,19 +2896,23 @@ void test_block_and_diag_factorization_and_reuse() {
       W.makeCompressed();
     }
     void contract_s2_and_arg_hess(const Eigen::VectorXd& th,
-                                  const Eigen::MatrixXd&, int, double,
-                                  Eigen::VectorXd& s2, double*) override {
-      s2.setZero(th.size());
+                                  const Eigen::MatrixXd& A, int, double out_adj,
+                                  Eigen::VectorXd& s2,
+                                  double* arg_adj_out) override {
+      s2.resize(th.size());
+      for (Eigen::Index i = 0; i < th.size(); ++i) {
+        s2[i] = 0.05 * A(i, i) * (th[i] - mu[i]);
+        if (arg_adj_out) arg_adj_out[i] += out_adj * (-0.1 * s2[i]);
+      }
     }
-    void contract_arg_direct_and_implicit(const Eigen::VectorXd&,
+    void contract_arg_direct_and_implicit(const Eigen::VectorXd& th,
                                           const Eigen::VectorXd& v,
                                           double out_adj,
                                           double* arg_adj_out) override {
       if (!arg_adj_out) return;
-      // d ll / d mu = H (th - mu) is stored via caller's direct check only;
-      // here we keep arg_adj linear in v for solver-to-solver comparison.
+      const Eigen::VectorXd g = H * (th - mu);
       for (Eigen::Index i = 0; i < v.size(); ++i)
-        arg_adj_out[i] += out_adj * (v[i] * 0.25);
+        arg_adj_out[i] += out_adj * (g[i] + 0.25 * v[i]);
     }
   };
 
@@ -2981,6 +2985,8 @@ void test_block_and_diag_factorization_and_reuse() {
           "bs=" + std::to_string(bs) + " solver=" + std::to_string(solver);
       expect_true(tag + " matches analytical lmd",
                   std::fabs(lmd - exact_laplace) < 1e-9);
+      expect_true(tag + " arg_adj non-zero",
+                  arg_adj.cwiseAbs().maxCoeff() > 1e-3);
       if (solver == 1) {
         ref_lmd = lmd;
         ref_K_adj = cov.K_adj;

@@ -5,6 +5,7 @@
 // STANLI_POISON_SCRATCH=1.
 #include "model_test.hpp"
 
+#include <stanli/algebra.hpp>
 #include <stanli/compile.hpp>
 #include <stanli/data.hpp>
 #include <stanli/optable.hpp>
@@ -626,15 +627,20 @@ model {
     const ir::StanLirProgram& prog = *cm.program.program;
     const std::vector<double> p{0.1, -0.05, 0.08};
     const Eval interp = eval_interp(prog, p);
-    const Eval jit = eval_jit(prog, p, "dae_direct_jac_robertson");
-    expect_true("dae direct jac interp/jit lp bitwise equal",
-                interp.lp == jit.lp && std::isfinite(jit.lp));
-    expect_true("dae direct jac interp/jit grad size match",
-                interp.grad.size() == jit.grad.size());
-    for (size_t i = 0; i < interp.grad.size() && i < jit.grad.size(); ++i) {
-      expect_true("dae direct jac interp/jit grad[" + std::to_string(i) +
-                      "] bitwise equal",
-                  interp.grad[i] == jit.grad[i] && std::isfinite(jit.grad[i]));
+    if (ir::jit_available()) {
+      const Eval jit = eval_jit(prog, p, "dae_direct_jac_robertson");
+      expect_true("dae direct jac interp/jit lp bitwise equal",
+                  interp.lp == jit.lp && std::isfinite(jit.lp));
+      expect_true("dae direct jac interp/jit grad size match",
+                  interp.grad.size() == jit.grad.size());
+      for (size_t i = 0; i < interp.grad.size() && i < jit.grad.size(); ++i) {
+        expect_true(
+            "dae direct jac interp/jit grad[" + std::to_string(i) +
+                "] bitwise equal",
+            interp.grad[i] == jit.grad[i] && std::isfinite(jit.grad[i]));
+      }
+    } else {
+      expect_true("dae direct jac interp lp finite", std::isfinite(interp.lp));
     }
   }
 
@@ -660,7 +666,10 @@ model {
     const ir::StanLirProgram& prog = *cm.program.program;
     bool threw_reject = false;
     try {
-      (void)eval_jit(prog, {-0.5}, "dae_direct_jac_reject");
+      if (ir::jit_available())
+        (void)eval_jit(prog, {-0.5}, "dae_direct_jac_reject");
+      else
+        (void)eval_interp(prog, {-0.5});
     } catch (const std::exception& e) {
       threw_reject = std::string(e.what()).find("boom") != std::string::npos;
     }
@@ -668,33 +677,52 @@ model {
                 threw_reject);
   }
 
-  // 3. Algebra solver with data-only x_r and zero active theta (n_theta == 0,
-  //    n_xr > 0) checks direct Jacobian input slot packing.
+  // 3. Algebra solver with retained data-only x_r and zero active theta
+  //    (n_theta == 0, n_xr > 0) checks direct Jacobian input slot packing.
   {
     CompiledModel cm = compile_source("algebra_no_theta_with_xr", R"(
 functions {
-  vector sys(vector x, real a) {
-    return [x[1] * x[1] - a]';
+  vector sys(vector x, vector y, data array[] real x_r, data array[] int x_i) {
+    return [x[1] * x[1] - x_r[1]]';
   }
 }
 data { real a; }
+transformed data {
+  array[1] real x_r = {a};
+  array[0] int x_i;
+}
 parameters { real z; }
 model {
-  vector[1] x = solve_newton_tol(sys, [1.5]', 1e-10, 1e-10, 100, a);
-  vector[1] y = solve_powell_tol(sys, [1.5]', 1e-10, 1e-10, 100, a);
+  vector[0] y_empty;
+  vector[1] x = algebra_solver(sys, [1.5]', y_empty, x_r, x_i);
+  vector[1] y = algebra_solver_newton(sys, [1.5]', y_empty, x_r, x_i);
   target += -0.5 * square(z) + x[1] + y[1];
 })",
                                       R"({"a": 4.0})");
     const ir::StanLirProgram& prog = *cm.program.program;
+    bool saw_xr_only = false;
+    for (const ir::KernelSite& site : prog.module->sites) {
+      if (site.opcode == OP_ALGEBRA_SOLVER && site.udata) {
+        const auto* sp = static_cast<const AlgebraSpec*>(site.udata.get());
+        if (sp && sp->prog && sp->prog->callback.n_theta == 0 &&
+            sp->prog->callback.n_xr > 0)
+          saw_xr_only = true;
+      }
+    }
+    expect_true("algebra test actually has n_theta == 0 && n_xr > 0",
+                saw_xr_only);
     const Eval interp = eval_interp(prog, {0.3});
-    const Eval jit = eval_jit(prog, {0.3}, "algebra_no_theta_with_xr");
-    expect_true("algebra n_theta=0 xr>0 lp == -0.045 + 4",
-                std::fabs(jit.lp - (-0.5 * 0.09 + 4.0)) < 1e-9);
-    expect_true("algebra n_theta=0 xr>0 interp/jit lp bitwise equal",
-                interp.lp == jit.lp);
-    expect_true("algebra n_theta=0 xr>0 interp/jit grad bitwise equal",
-                interp.grad.size() == 1 && jit.grad.size() == 1 &&
-                    interp.grad[0] == jit.grad[0]);
+    // Legacy algebra_solver defaults to function_tolerance = 1e-6.
+    expect_true("algebra n_theta=0 xr>0 interp lp == -0.045 + 4",
+                std::fabs(interp.lp - (-0.5 * 0.09 + 4.0)) < 1e-5);
+    if (ir::jit_available()) {
+      const Eval jit = eval_jit(prog, {0.3}, "algebra_no_theta_with_xr");
+      expect_true("algebra n_theta=0 xr>0 interp/jit lp bitwise equal",
+                  interp.lp == jit.lp);
+      expect_true("algebra n_theta=0 xr>0 interp/jit grad bitwise equal",
+                  interp.grad.size() == 1 && jit.grad.size() == 1 &&
+                      interp.grad[0] == jit.grad[0]);
+    }
   }
 }
 
