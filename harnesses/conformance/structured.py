@@ -1463,6 +1463,23 @@ class StructuredCaseSpec:
             declarations.append(f"{res_decl} conformance_res = {call};")
             declarations.append(
                 f"contribution += {weight:.17g} * {helper_name}(conformance_res);")
+        elif (self.signature.name in ("rep_vector", "rep_row_vector",
+                                      "rep_matrix")
+              and isinstance(self.signature.result, AtomicType)
+              and self.signature.result.name in ("vector", "row_vector",
+                                                 "matrix")):
+            # Bind rep_vector/rep_row_vector/rep_matrix outputs to a local
+            # variable before calling the reduction helper so upstream
+            # stanc3 --O1 does not inline a var_value<Matrix> temporary into an
+            # Eigen::Matrix formal parameter.
+            res_decl = {
+                "vector": "vector[2]",
+                "row_vector": "row_vector[2]",
+                "matrix": "matrix[2, 2]",
+            }[self.signature.result.name]
+            declarations.append(f"{res_decl} conformance_res = {call};")
+            declarations.append(
+                f"contribution += {weight:.17g} * {helper_name}(conformance_res);")
         else:
             declarations.append(
                 f"contribution += {weight:.17g} * {helper_name}({call});")

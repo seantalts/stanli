@@ -1,5 +1,5 @@
 schema_version = 1
-policy_version = "2026-12-31.3"
+policy_version = "2026-12-31.4"
 
 # Two correct adaptive integrators at rtol 1e-6 each carry their own
 # O(rtol) discretization error, so their answers may legitimately differ
@@ -352,3 +352,16 @@ name = "log_mix"
 max_arity = 2
 max_ulp = 10
 abs_tol = 1e-14
+
+# Structured probes for hmm_marginal, lkj_cov_lpdf, and matrix_exp match
+# CmdStan to <= 1.22e-15 absolute / <= 1.95e-15 relative (11-15 ULP) on Linux
+# x86-64; summation order shifts gradient lanes just past the default 10 ULP.
+[[numeric_gate]]
+id = "structured-linux-x64-vjp-order"
+reason = "Structured probes for hmm_marginal, lkj_cov_lpdf, and matrix_exp match CmdStan to <= 1.22e-15 abs / <= 1.95e-15 rel (11-15 ULP) on Linux x86-64."
+names = [
+  "hmm_marginal",
+  "lkj_cov_lpdf",
+  "matrix_exp",
+]
+max_ulp = 16

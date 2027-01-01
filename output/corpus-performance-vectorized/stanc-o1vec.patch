@@ -1,8 +1,8 @@
 diff --git a/src/analysis_and_optimization/Optimize.ml b/src/analysis_and_optimization/Optimize.ml
-index f60845bdd..7cc15b456 100644
+index 59e2e0168..e162a94b5 100644
 --- a/src/analysis_and_optimization/Optimize.ml
 +++ b/src/analysis_and_optimization/Optimize.ml
-@@ -1538,7 +1538,7 @@ let level_optimizations (lvl : optimization_level) : optimization_settings =
+@@ -1737,7 +1737,7 @@ let level_optimizations (lvl : optimization_level) : optimization_settings =
        { function_inlining= true
        ; static_loop_unrolling= false
        ; one_step_loop_unrolling= false
