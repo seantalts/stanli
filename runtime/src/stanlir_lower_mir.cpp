@@ -12687,7 +12687,10 @@ void unpack_callback_args(Builder& b, const mir::FunDef& f, size_t lead,
         v.is_int = a.is_int;
         v.v = dyn_params[dyn_at++];
         vals.push_back(std::move(v));
-        vars.push_back(a.is_param && !a.is_int && !a.is_runtime_data);
+        // Keep vars aligned with the backing active IR param buffer so
+        // density lowering and pass_inline_stdlib_densities agree on activity
+        // even when a runtime-data argument shares theta/eta with active args.
+        vars.push_back(a.is_param && !a.is_int);
         break;
       }
       case RhsArgKind::KnownInt:
@@ -12722,7 +12725,10 @@ void unpack_callback_args(Builder& b, const mir::FunDef& f, size_t lead,
         if (x.valid()) v.v = a.is_int ? b.cast(CastOp::ToI32, x) : x;
         at += a.len;
         vals.push_back(std::move(v));
-        vars.push_back(a.is_param && !a.is_int && !a.is_runtime_data);
+        // Keep vars aligned with the backing active IR param buffer so
+        // density lowering and pass_inline_stdlib_densities agree on activity
+        // even when a runtime-data argument shares theta/eta with active args.
+        vars.push_back(a.is_param && !a.is_int);
         break;
       }
     }
