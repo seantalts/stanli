@@ -152,8 +152,7 @@ def accepted(lp_grad):
     """
     if not lp_grad:
         return False
-    values = [float(x) for x in lp_grad]
-    return not all(v != v for v in values)
+    return not all(v != v for v in (float(x) for x in lp_grad))
 
 
 # --- evaluation points --------------------------------------------------------
