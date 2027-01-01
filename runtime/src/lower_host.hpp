@@ -32,6 +32,7 @@
 #include <stanli/unconstrain.hpp>
 
 #include "lower_work.hpp"
+#include "mir_effects.hpp"
 #include "mir_tuples.hpp"
 
 #include <algorithm>
@@ -339,7 +340,9 @@ struct Lowering {
     return leaf ? mir::detail::output_name(leaf->base, leaf, {})->name
                 : decl_id;
   }
-  std::map<std::string, unsigned> effectful_cache;
+  std::optional<mir::MirCallGraph> effect_graph_;
+  size_t effect_graph_fun_count_ = 0;
+  const mir::MirCallGraph& effect_graph();
   // Evaluating the size of a data variable: a print in prepare_data is not
   // an effect that stops it.
   bool data_extent_scope = false;

@@ -33,6 +33,7 @@
 #include <stanli/density_registry.hpp>
 #include <tuple>
 #include "mir_builtin_tuples.hpp"
+#include "mir_effects.hpp"
 
 #include <stanli/function_ref.hpp>
 #include <stanli/function_registry.hpp>
@@ -944,129 +945,42 @@ Val make_csr_part_val(vector<double> kv, bool is_int) {
   return out;
 }
 
-template <typename StmtHit, typename ExprHit>
-bool any_mir_expr(const Expr& e, const FunMap* funs, std::set<string>* seen,
-                  bool follow_stmt_call, const StmtHit& sh, const ExprHit& eh);
-
-template <typename StmtHit, typename ExprHit>
-bool any_mir_stmt(const Stmt& s, const FunMap* funs, std::set<string>* seen,
-                  bool follow_stmt_call, const StmtHit& sh, const ExprHit& eh) {
-  if (sh(s)) return true;
-  bool found = false;
-  mir::for_each_expr(s, [&](const Expr& e) {
-    found = found || any_mir_expr(e, funs, seen, follow_stmt_call, sh, eh);
-  });
-  if (follow_stmt_call)
-    if (const auto call = mir::user_defined_statement_call(s))
-      found =
-          found || any_mir_expr(*call, funs, seen, follow_stmt_call, sh, eh);
-  for (const Stmt& child : s.body)
-    found = found || any_mir_stmt(child, funs, seen, follow_stmt_call, sh, eh);
-  return found;
-}
-
-template <typename StmtHit, typename ExprHit>
-bool any_mir_expr(const Expr& e, const FunMap* funs, std::set<string>* seen,
-                  bool follow_stmt_call, const StmtHit& sh, const ExprHit& eh) {
-  if (eh(e)) return true;
-  if (e.kind == Expr::FunApp && e.fn_lib == Expr::Lib::UserDefined && funs) {
-    const string key = mir::function_key(e);
-    const auto f = funs->find(key);
-    if (f != funs->end() && seen->insert(key).second)
-      for (const Stmt& st : f->second->body)
-        if (any_mir_stmt(st, funs, seen, follow_stmt_call, sh, eh)) return true;
-  }
-  for (const Expr& a : e.args)
-    if (any_mir_expr(a, funs, seen, follow_stmt_call, sh, eh)) return true;
-  return false;
-}
-
 // Does the code read target(), directly or in a function it calls?
 bool reads_target(const Stmt& s, const FunMap* funs, std::set<string>* seen) {
-  return any_mir_stmt(
+  return mir::any_mir_stmt(
       s, funs, seen, true, [](const Stmt&) { return false; },
       [](const Expr& e) { return mir::stateful_intrinsic_kind(e); });
-}
-
-bool has_observable_effects(const mir::FunDef* root_fn, const Expr* root_expr,
-                            const FunMap* funs, bool strict_user_calls) {
-  std::set<string> seen;
-  vector<const mir::FunDef*> todo;
-  if (root_fn) {
-    seen.insert(mir::function_key(root_fn->name, root_fn->overload));
-    todo.push_back(root_fn);
-  }
-  bool found = false;
-  auto visit_expr = [&](auto&& self, const Expr& e) -> void {
-    if (found) return;
-    if (mir::stateful_intrinsic_kind(e) ||
-        (e.kind == Expr::FunApp && e.fn_suffix == mir::FnSuffix::Rng)) {
-      found = true;
-      return;
-    }
-    const bool user_call =
-        e.kind == Expr::FunApp && e.fn_lib == Expr::Lib::UserDefined;
-    if (user_call || e.kind == Expr::Var) {
-      if (user_call && strict_user_calls && !funs) {
-        found = true;
-        return;
-      }
-      if (funs) {
-        const string key = mir::function_key(e);
-        const auto g = funs->find(key);
-        if (g == funs->end()) {
-          if (user_call && strict_user_calls) {
-            found = true;
-            return;
-          }
-        } else if (seen.insert(key).second) {
-          todo.push_back(g->second);
-        }
-      }
-    }
-    for (const Expr& a : e.args) self(self, a);
-  };
-  auto visit_stmt = [&](auto&& self, const Stmt& s) -> void {
-    if (found) return;
-    const string_view internal = mir::internal_name(s);
-    if (s.kind == Stmt::TargetPE || message_action(internal) ||
-        (strict_user_calls && internal == "FnCheck")) {
-      found = true;
-      return;
-    }
-    if (strict_user_calls)
-      if (const auto call = mir::user_defined_statement_call(s))
-        visit_expr(visit_expr, *call);
-    mir::for_each_expr(s, [&](const Expr& e) { visit_expr(visit_expr, e); });
-    for (const Stmt& child : s.body) self(self, child);
-  };
-  if (root_expr) visit_expr(visit_expr, *root_expr);
-  while (!todo.empty() && !found) {
-    const mir::FunDef* g = todo.back();
-    todo.pop_back();
-    for (const Stmt& st : g->body) visit_stmt(visit_stmt, st);
-  }
-  return found;
 }
 
 // Whether running `f` has an effect that a reduce_sum chunk must not repeat
 // or reorder: a print, reject or fatal error, a random draw, or a read or
 // change of the target, in `f` or in a function that it calls or passes on.
 bool observable_effects(const mir::FunDef& f, const FunMap* funs) {
-  return has_observable_effects(&f, nullptr, funs, false);
+  constexpr uint32_t kMask = mir::kEffectMessage | mir::kEffectTargetRead |
+                             mir::kEffectTargetWrite | mir::kEffectRng;
+  return mir::has_mir_effects(&f, nullptr, funs, kMask);
 }
 
 // Whether evaluating `e` may trigger observable effects (print, reject,
 // fatal_error, FnCheck, RNG, or target/Jacobian state), directly or through
 // any user function it calls.
 bool expr_has_observable_effects(const Expr& root, const FunMap* funs) {
-  return has_observable_effects(nullptr, &root, funs, true);
+  constexpr uint32_t kMask = mir::kEffectMessage | mir::kEffectTargetRead |
+                             mir::kEffectTargetWrite | mir::kEffectRng |
+                             mir::kEffectCheck | mir::kEffectUnknownCall;
+  return mir::has_mir_effects(nullptr, &root, funs, kMask);
+}
+
+bool is_ir_message_effect(const Op& op) {
+  return (op.kind == OpKind::Print || op.kind == OpKind::Reject ||
+          op.kind == OpKind::FatalError) &&
+         (op.flags & kEffect) != 0;
 }
 
 bool has_unsupported_check_op(const Module& m) {
   for (uint32_t oi = 0; oi < (uint32_t)m.num_ops(); ++oi) {
     const Op op = m.op(OpId{oi});
-    if (op.kind == OpKind::Reject && !(op.flags & kEffect)) return true;
+    if (op.kind == OpKind::Reject && !is_ir_message_effect(op)) return true;
   }
   return false;
 }
@@ -1115,24 +1029,20 @@ LowerResult lower_reduce_chunk(const FunMap* funs, const mir::FunDef& f,
 // it calls? A for loop's upper bound runs again before every iteration, as
 // in the C++ that stanc emits. Without these effects it gives the same
 // value every time, so it can run once.
-bool is_rng_expr(const Expr& e) {
-  return e.kind == Expr::FunApp && e.name.size() > 4 &&
-         e.name.compare(e.name.size() - 4, 4, "_rng") == 0;
-}
 bool has_effect(const Expr& e, const FunMap* funs, std::set<string>* seen) {
-  return any_mir_expr(
+  return mir::any_mir_expr(
       e, funs, seen, false,
       [](const Stmt& s) {
         return s.kind == Stmt::NRFunApp && s.fn_name == "FnPrint";
       },
-      is_rng_expr);
+      mir::is_rng_call_expr);
 }
 
 // Whether a statement or any user function it calls contains a While loop.
 // Unrolling a For around such a body duplicates the While loop (and its
 // state, containers, and code size) without enabling loop vectorization.
 bool has_while(const Stmt& s, const FunMap* funs, std::set<string>* seen) {
-  return any_mir_stmt(
+  return mir::any_mir_stmt(
       s, funs, seen, false,
       [](const Stmt& st) { return st.kind == Stmt::While; },
       [](const Expr&) { return false; });
@@ -1142,7 +1052,7 @@ bool has_while(const Stmt& s, const FunMap* funs, std::set<string>* seen) {
 // a loop, a jump or a conditional expression. An unrolled copy of such a
 // statement folds the branches that its known integers decide.
 bool branches(const Stmt& s, const FunMap* funs, std::set<string>* seen) {
-  return any_mir_stmt(
+  return mir::any_mir_stmt(
       s, funs, seen, true,
       [](const Stmt& st) {
         return st.kind == Stmt::For || st.kind == Stmt::IfElse ||
@@ -12436,11 +12346,10 @@ std::shared_ptr<StanLirProgram> finish_program(
   // (Builder::unsupported_check), which may throw but is not an effect.
   p->has_effect = false;
   for (uint32_t oi = 0; oi < (uint32_t)m->num_ops(); ++oi) {
-    const ir::Op op = m->op(OpId{oi});
-    if ((op.kind == OpKind::Print || op.kind == OpKind::Reject ||
-         op.kind == OpKind::FatalError) &&
-        (op.flags & kEffect))
+    if (is_ir_message_effect(m->op(OpId{oi}))) {
       p->has_effect = true;
+      break;
+    }
   }
   p->module = std::move(m);
   return p;
