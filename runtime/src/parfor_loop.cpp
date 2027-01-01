@@ -310,6 +310,28 @@ ValueId emit_sum_vec_call(Module& m, ValueId src_v, uint8_t variant,
   return sv;
 }
 
+ValueId emit_sum_consumer(Module& dst, const Module& src, OpId orig_sum_oi,
+                          ValueId src_v, bool active,
+                          std::vector<OpId>* out_ops = nullptr,
+                          const RegionId* dst_r = nullptr) {
+  const Op sop = src.op(orig_sum_oi);
+  if (sop.kind == OpKind::CallKernel)
+    return emit_sum_vec_call(dst, src_v, src.sites[sop.aux].variant, active,
+                             out_ops, dst_r);
+  if (sop.kind == OpKind::Reduce && (ReduceOp)sop.sub == ReduceOp::Sum) {
+    Type pt = Type::scalar(Elem::F64);
+    if (active) pt.flags |= kStaticVar;
+    const ValueId sv = new_val(dst, pt, /*clear_needs_adj=*/false);
+    Op rop;
+    rop.kind = OpKind::Reduce;
+    rop.sub = (uint16_t)ReduceOp::Sum;
+    rop.law = sop.law;
+    append_op(dst, rop, {src_v}, {sv}, out_ops, dst_r);
+    return sv;
+  }
+  return ValueId{};
+}
+
 bool is_disallowed_kernel(uint16_t opcode) {
   return opcode == OP_REDUCE_SUM || opcode == OP_PAR_FOR ||
          opcode == OP_PAR_FOR_BAIL || opcode == OP_RNG ||
@@ -577,22 +599,96 @@ bool validate_parfor_head(const Module& m, const std::vector<OpId>& def,
   return match_for_bounds(m, def, op, lo, hi, trips, reason);
 }
 
-ParForAnalysis analyze_parfor_loop_impl(const Module& m,
-                                        const std::vector<OpId>& def,
-                                        OpId for_op) {
+enum class SumSlotKind : uint8_t {
+  None = 0,
+  ScatterSum,        // vector[N] v = +0.0; ... v[idx] += delta; ... sum(v)
+  ScatterOverwrite,  // vector[N] v [= init]; ... v[idx] = val; ... sum(v)
+  ScalarSum,         // real acc = +0.0; ... acc += delta; / acc -= delta;
+};
+
+struct SumSlotPlan {
+  SumSlotKind kind = SumSlotKind::None;
+  int slot = -1;
+  bool init_is_pos_zero = false;
+  OpId sum_op{};  // CallKernel(OP_SUM_VEC) or Reduce(ReduceOp::Sum)
+  ValueId sum_out{};
+  OpId sole_tadd_op{};
+  std::vector<uint32_t> drop_ops;
+  std::vector<std::pair<uint32_t, ValueId>> op_to_delta;
+  std::vector<uint32_t> negate_delta_ops;
+  DropMaskTable drop_if_outs;
+  DropMaskTable drop_for_slots;
+  bool fast_path_ok = false;
+};
+
+bool analyze_sum_slot(const Module& m, const FnInfo& fn_info, RegionId parent_r,
+                      OpId for_op, int slot, int64_t lo, int64_t hi,
+                      SumSlotPlan* plan);
+
+ParForAnalysis analyze_parfor_loop_impl(const Module& m, uint32_t fn_idx,
+                                        const FnInfo& fn_info,
+                                        RegionId parent_r, OpId for_op,
+                                        SumSlotPlan* out_sum_plan = nullptr) {
   ParForAnalysis res;
+  const auto& def = fn_info.def_op;
   int64_t lo = 0, hi = 0, trips = 0;
-  if (!validate_parfor_head(m, def, for_op, /*carried=*/false, &lo, &hi, &trips,
+  if (!for_op.valid() || for_op.v >= m.num_ops()) {
+    res.reason = "invalid op id";
+    return res;
+  }
+  const Op op = m.op(for_op);
+  if (op.n_out == 0) {
+    if (!validate_parfor_head(m, def, for_op, /*carried=*/false, &lo, &hi,
+                              &trips, &res.reason))
+      return res;
+    BodyCheck check;
+    check.trip_work_ns = check.walk_region(m, def, op.region_id(0));
+    if (!check.safe) {
+      res.reason = check.reason;
+      return res;
+    }
+    if (!check.has_target_add) {
+      res.reason = "For body has no TargetAdd";
+      return res;
+    }
+    res.safe = true;
+    res.lo = lo;
+    res.hi = hi;
+    res.trip_count = trips;
+    res.work_ns = (double)trips * check.trip_work_ns;
+    if (out_sum_plan) *out_sum_plan = SumSlotPlan{};
+    return res;
+  }
+  if (fn_idx >= m.functions.size() ||
+      m.functions[fn_idx].role != FunctionRole::LogProb) {
+    res.reason = "carried For outlining requires LogProb function";
+    return res;
+  }
+  if (op.n_out != 1) {
+    res.reason = "For loop has loop-carried values";
+    return res;
+  }
+  if (!validate_parfor_head(m, def, for_op, /*carried=*/true, &lo, &hi, &trips,
                             &res.reason))
     return res;
   BodyCheck check;
-  check.trip_work_ns = check.walk_region(m, def, m.op(for_op).region_id(0));
+  check.trip_work_ns = check.walk_region(m, def, op.region_id(0));
   if (!check.safe) {
     res.reason = check.reason;
     return res;
   }
-  if (!check.has_target_add) {
-    res.reason = "For body has no TargetAdd";
+  if (check.has_target_add) {
+    res.reason = "For body combines TargetAdd with loop-carried values";
+    return res;
+  }
+  SumSlotPlan sp;
+  if (!analyze_sum_slot(m, fn_info, parent_r, for_op, /*slot=*/0, lo, hi,
+                        &sp)) {
+    res.reason = "For loop has loop-carried values";
+    return res;
+  }
+  if (!sp.fast_path_ok) {
+    res.reason = "sum slot requires segmented index proof";
     return res;
   }
   res.safe = true;
@@ -600,6 +696,7 @@ ParForAnalysis analyze_parfor_loop_impl(const Module& m,
   res.hi = hi;
   res.trip_count = trips;
   res.work_ns = (double)trips * check.trip_work_ns;
+  if (out_sum_plan) *out_sum_plan = std::move(sp);
   return res;
 }
 
@@ -692,16 +789,16 @@ std::optional<std::pair<int64_t, int64_t>> row_window(
 }
 
 // Clones a module op tree across (or within) modules. Supports row-windowed
-// input overrides for plain OP_PAR_FOR outlining, as well as ScatterSum slot
-// dropping/rewriting and typed OP_PAR_FOR_BAIL fallback guards for segmented
-// OP_PAR_FOR outlining.
+// input overrides for plain OP_PAR_FOR outlining, as well as SumSlotPlan slot
+// dropping/rewriting and typed OP_PAR_FOR_BAIL fallback guards.
 struct IrRegionCloner {
   const Module& src;
   Module& dst;
   std::vector<ValueId> vmap;
   std::vector<uint32_t> msg_map;
   std::vector<uint8_t> drop_ops;
-  std::vector<ValueId> insert_to_delta;
+  std::vector<ValueId> op_to_delta;
+  std::vector<uint8_t> negate_delta;
   DropMaskTable drop_if_outs;
   DropMaskTable drop_for_slots;
   std::vector<uint8_t> spec_nan_guard_ifs;
@@ -719,8 +816,9 @@ struct IrRegionCloner {
     return m && k >= 0 && k < (int)m->size() && (*m)[(size_t)k];
   }
   void mark_drop_op(uint32_t oi) { set_at<uint8_t>(drop_ops, oi, 1, 0); }
-  void set_insert_delta(uint32_t oi, ValueId dv) {
-    set_at(insert_to_delta, oi, dv);
+  void set_op_delta(uint32_t oi, ValueId dv, bool negate = false) {
+    set_at(op_to_delta, oi, dv);
+    if (negate) set_at<uint8_t>(negate_delta, oi, 1, 0);
   }
   void set_spec_guard_ew_tbl(uint32_t oi, ValueId tbl) {
     set_at(spec_guard_ew_tbl, oi, tbl);
@@ -804,10 +902,13 @@ struct IrRegionCloner {
     for (OpId oi : sreg.ops) {
       if (oi.v < drop_ops.size() && drop_ops[oi.v]) continue;
       const Op sop = src.op(oi);
-      // Rewrite ScatterSum Insert(arr, idx, old + delta) -> TargetAdd(delta).
-      if (oi.v < insert_to_delta.size() && insert_to_delta[oi.v].valid()) {
-        append_target_add(dst, map_val(insert_to_delta[oi.v]), kEffect, nullptr,
-                          &dst_r);
+      // Rewrite SumSlotPlan Insert / Add / Sub -> [Neg] TargetAdd(delta).
+      if (oi.v < op_to_delta.size() && op_to_delta[oi.v].valid()) {
+        ValueId dv = map_val(op_to_delta[oi.v]);
+        if (oi.v < negate_delta.size() && negate_delta[oi.v])
+          dv = emit_simple_op(dst, OpKind::Unary, (uint16_t)UnaryOp::Neg, {dv},
+                              dst.type(dv), nullptr, &dst_r);
+        append_target_add(dst, dv, kEffect, nullptr, &dst_r);
         has_target_add = true;
         continue;
       }
@@ -1153,13 +1254,55 @@ std::shared_ptr<ParForSpec> make_parfor_spec(ParForChildCtx& ctx, int64_t lo,
   return spec;
 }
 
+void configure_cloner_sum_slot(IrRegionCloner& cloner, const SumSlotPlan& sp) {
+  for (uint32_t d : sp.drop_ops) cloner.mark_drop_op(d);
+  for (const auto& [oi, dv] : sp.op_to_delta) cloner.set_op_delta(oi, dv);
+  for (uint32_t oi : sp.negate_delta_ops)
+    set_at<uint8_t>(cloner.negate_delta, oi, 1, 0);
+  auto merge_drops = [](DropMaskTable& dst, const DropMaskTable& src) {
+    for (const auto& [id, dv] : src) {
+      auto& out = get_drop_mask(dst, id);
+      if (out.empty()) out.assign(dv.size(), 0);
+      for (size_t j = 0; j < dv.size(); ++j) out[j] |= dv[j];
+    }
+  };
+  merge_drops(cloner.drop_if_outs, sp.drop_if_outs);
+  merge_drops(cloner.drop_for_slots, sp.drop_for_slots);
+}
+
+bool finalize_sum_slot_in_parent(Module& m, const SumSlotPlan& sp,
+                                 ValueId res_v, bool res_active,
+                                 bool has_prologue, ValueId prol_val,
+                                 bool prol_active, std::vector<OpId>* pre_ops,
+                                 pass_detail::Remap* remaps,
+                                 std::vector<OpId>* erases) {
+  if (sp.kind == SumSlotKind::ScalarSum) {
+    remaps->set(sp.sum_out, res_v);
+    return true;
+  }
+  erases->push_back(sp.sum_op);
+  ValueId total_v = res_v;
+  if (has_prologue) {
+    const ValueId psum_v =
+        emit_sum_consumer(m, m, sp.sum_op, prol_val, prol_active, pre_ops);
+    if (!psum_v.valid()) return false;
+    Type add_t = Type::scalar(Elem::F64);
+    if (res_active || prol_active) add_t.flags |= kStaticVar;
+    total_v = emit_simple_op(m, OpKind::Binary, (uint16_t)BinaryOp::Add,
+                             {psum_v, res_v}, add_t, pre_ops, nullptr, false);
+  }
+  remaps->set(sp.sum_out, total_v);
+  return true;
+}
+
 // Shared outliner: compiles any pure TargetAdd For(lo, hi) loop (`n_out == 0`)
-// — either a plain independent loop or the outer segment loop produced by
-// segmented loop staging — into a single OP_PAR_FOR child StanLirProgram.
+// or Tier-1 single-slot SumSlotPlan loop (`n_out == 1`) into a single
+// OP_PAR_FOR child StanLirProgram.
 OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
                                   const std::vector<OpId>& def, OpId for_op,
                                   const ParForAnalysis& info, int64_t chunks,
-                                  bool allow_row_windows = true) {
+                                  bool allow_row_windows = true,
+                                  const SumSlotPlan* sum_plan = nullptr) {
   OutlinedLoop out;
   const Op orig_for = m.op(for_op);
   const RegionId orig_body = orig_for.region_id(0);
@@ -1173,6 +1316,7 @@ OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
   const ValueId p_hi = ctx.p_hi;
   auto& cap_at = ctx.cap_at;
   IrRegionCloner cloner{m, *cm};
+  if (sum_plan) configure_cloner_sum_slot(cloner, *sum_plan);
 
   std::vector<std::optional<std::pair<int64_t, int64_t>>> cap_rows;
   std::vector<std::pair<uint32_t, int64_t>> rows_kmin;
@@ -1195,7 +1339,9 @@ OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
 
   const RegionId child_for_body = new_region(*cm);
   const ValueId orig_iv = m.region(orig_body).args[0];
-  cloner.clone_region_args(orig_body, child_for_body);
+  const std::vector<uint8_t> drop_top_slot{1};
+  const std::vector<uint8_t>* drop_mask = sum_plan ? &drop_top_slot : nullptr;
+  cloner.clone_region_args(orig_body, child_for_body, drop_mask);
   const ValueId new_iv = cloner.map_val(orig_iv);
 
   std::vector<OpId> index_ops;
@@ -1232,7 +1378,7 @@ OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
     };
   }
 
-  cloner.clone_region(orig_body, child_for_body);
+  cloner.clone_region(orig_body, child_for_body, drop_mask);
   out.any_compensated = cloner.any_compensated;
   out.has_effect = cloner.has_effect || cloner.has_target_add;
   if (!index_ops.empty()) {
@@ -1242,7 +1388,8 @@ OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
 
   RegionId child_root = cm->functions[ctx.child_fn].body;
   emit_for_op(*cm, orig_for.flags, p_lo, p_hi, {}, {}, child_for_body, nullptr,
-              &child_root, orig_for.law & kForBlock);
+              &child_root,
+              orig_for.n_out == 0 ? (orig_for.law & kForBlock) : 0);
 
   out.spec = make_parfor_spec(ctx, info.lo, info.hi, chunks, info.work_ns,
                               out.has_effect, "parfor_outline:core");
@@ -1335,23 +1482,47 @@ bool eval_flat_index(const Module& m, const Op& op, int first, int count,
   return true;
 }
 
+ValueId unwrap_index_wrappers(const Module& m, const std::vector<OpId>& def,
+                              ValueId v) {
+  for (int g = 0; g < 4 && v.v < def.size() && def[v.v].valid(); ++g) {
+    const Op op = m.op(def[v.v]);
+    if ((op.kind == OpKind::CheckIndex || op.kind == OpKind::Copy) &&
+        op.n_in == 1)
+      v = m.in(op, 0);
+    else
+      break;
+  }
+  return v;
+}
+
+std::optional<int64_t> iv_offset_unwrapped(const Module& m,
+                                           const std::vector<OpId>& def,
+                                           ValueId iv, ValueId idx) {
+  idx = unwrap_index_wrappers(m, def, idx);
+  if (idx == iv) return 0;
+  const OpId did = idx.v < def.size() ? def[idx.v] : OpId{};
+  if (!did.valid()) return std::nullopt;
+  const Op op = m.op(did);
+  if (op.kind != OpKind::Binary || op.n_in != 2) return std::nullopt;
+  const auto sub = (BinaryOp)op.sub;
+  if (sub != BinaryOp::IAdd && sub != BinaryOp::ISub) return std::nullopt;
+  const ValueId lhs = unwrap_index_wrappers(m, def, m.in(op, 0));
+  const ValueId rhs = unwrap_index_wrappers(m, def, m.in(op, 1));
+  int64_t k = 0;
+  if (lhs == iv && const_int_value(m, def, rhs, &k) && pass_detail::fits_i32(k))
+    return sub == BinaryOp::IAdd ? k : -k;
+  if (sub == BinaryOp::IAdd && rhs == iv && const_int_value(m, def, lhs, &k) &&
+      pass_detail::fits_i32(k))
+    return k;
+  return std::nullopt;
+}
+
 // Check if two ValueIds denote the exact same index expression inside a body.
 bool same_index_expr(const Module& m, const std::vector<OpId>& def, ValueId a,
                      ValueId b) {
   if (a == b) return true;
-  auto unwrap = [&](ValueId v) -> ValueId {
-    for (int g = 0; g < 4 && v.v < def.size() && def[v.v].valid(); ++g) {
-      const Op op = m.op(def[v.v]);
-      if ((op.kind == OpKind::CheckIndex || op.kind == OpKind::Copy) &&
-          op.n_in == 1)
-        v = m.in(op, 0);
-      else
-        break;
-    }
-    return v;
-  };
-  a = unwrap(a);
-  b = unwrap(b);
+  a = unwrap_index_wrappers(m, def, a);
+  b = unwrap_index_wrappers(m, def, b);
   if (a == b) return true;
   int64_t ca = 0, cb = 0;
   if (const_int_value(m, def, a, &ca) && const_int_value(m, def, b, &cb))
@@ -1359,37 +1530,35 @@ bool same_index_expr(const Module& m, const std::vector<OpId>& def, ValueId a,
   return false;
 }
 
-// Rewrites proven SumOnly scatter-add carried slots (`arr[idx] += delta` with
-// `sum(arr)` as sole external consumer of `arr`).
-struct ScatterSumPlan {
-  int slot = -1;
-  OpId sum_op{};
-  ValueId sum_out{};
-  bool sum_only_tadd = false;
-  OpId sole_tadd_op{};
-  std::vector<uint32_t> drop_extracts;
-  std::vector<uint32_t> drop_adds;
-  std::vector<std::pair<uint32_t, ValueId>> insert_to_delta;
-  DropMaskTable drop_if_outs;
-  DropMaskTable drop_for_slots;
-};
-
-bool is_all_zero_const(const Module& m, const std::vector<OpId>& def,
-                       ValueId v) {
+bool is_all_pos_zero_const(const Module& m, const std::vector<OpId>& def,
+                           ValueId v) {
   if (!v.valid() || v.v >= def.size() || !def[v.v].valid()) return false;
   const Op op = m.op(def[v.v]);
   if (op.kind == OpKind::Broadcast && op.n_in == 1)
-    return is_all_zero_const(m, def, m.in(op, 0));
+    return is_all_pos_zero_const(m, def, m.in(op, 0));
   if (op.kind != OpKind::Const) return false;
-  const int64_t sz = m.type(v).size();
+  const Type t = m.type(v);
+  if (t.elem != Elem::F64) return false;
+  const int64_t sz = t.size();
   if (sz <= 0 || op.aux + (size_t)sz > m.pool.size()) return false;
-  for (int64_t i = 0; i < sz; ++i)
-    if (m.pool[op.aux + (size_t)i] != 0.0) return false;
+  for (int64_t i = 0; i < sz; ++i) {
+    const double d = m.pool[op.aux + (size_t)i];
+    if (d != 0.0 || std::signbit(d)) return false;
+  }
   return true;
+}
+
+bool is_pos_zero_const(const Module& m, const std::vector<OpId>& def,
+                       ValueId v) {
+  if (!v.valid()) return false;
+  const Type t = m.type(v);
+  return t.rank == 0 && t.elem == Elem::F64 && t.size() == 1 &&
+         is_all_pos_zero_const(m, def, v);
 }
 
 bool is_unconditional_sibling_after(const Module& m, RegionId parent_r,
                                     OpId for_op, OpId target) {
+  if (!parent_r.valid() || parent_r.v >= m.regions.size()) return false;
   const auto& ops = m.region(parent_r).ops;
   bool seen_for = false;
   for (OpId oi : ops) {
@@ -1409,10 +1578,31 @@ bool is_unconditional_sibling_after(const Module& m, RegionId parent_r,
   return false;
 }
 
-bool analyze_scatter_sum_slot(const Module& m, const FnInfo& fn_info,
-                              RegionId parent_r, OpId for_op, int slot,
-                              ScatterSumPlan* plan) {
-  *plan = ScatterSumPlan{};
+bool is_scalar_f64(const Type& t) {
+  return t.rank == 0 && t.elem == Elem::F64 && t.size() == 1;
+}
+
+bool is_sum_vec_or_reduce_sum(const Module& m, const Op& sum_op) {
+  if (sum_op.n_in != 1 || sum_op.n_out != 1) return false;
+  if (sum_op.kind == OpKind::CallKernel) {
+    if (sum_op.aux >= m.sites.size()) return false;
+    const KernelSite& s = m.sites[sum_op.aux];
+    return s.opcode == OP_SUM_VEC && s.out_len == 1;
+  }
+  if (sum_op.kind == OpKind::Reduce && (ReduceOp)sum_op.sub == ReduceOp::Sum) {
+    const Type rt = m.type(m.out(sum_op, 0));
+    return is_scalar_f64(rt);
+  }
+  return false;
+}
+
+// Analyzes a single carried slot for ScalarSum, ScatterOverwrite, or
+// ScatterSum when the loop body has NO TargetAdd ops. Requires a sole
+// unconditional sibling TargetAdd sink for every kind.
+bool analyze_sum_slot(const Module& m, const FnInfo& fn_info, RegionId parent_r,
+                      OpId for_op, int slot, int64_t lo, int64_t hi,
+                      SumSlotPlan* plan) {
+  *plan = SumSlotPlan{};
   plan->slot = slot;
   const auto& def = fn_info.def_op;
   const auto& users = fn_info.users;
@@ -1420,39 +1610,50 @@ bool analyze_scatter_sum_slot(const Module& m, const FnInfo& fn_info,
   const ValueId init_v = m.in(fop, 2 + slot);
   const ValueId out_v = m.out(fop, slot);
   const Type t = m.type(out_v);
-  if (t.rank != 1 || t.elem != Elem::F64 || t.size() < 2) return false;
-  if (!is_all_zero_const(m, def, init_v)) return false;
+  if (t.elem != Elem::F64) return false;
 
-  // Sole external consumer (including Function::results) must be OP_SUM_VEC.
-  const auto sum_user = single_user_of(fn_info, out_v);
-  if (!sum_user || sum_user->second != 0) return false;
-  const OpId sum_oi = sum_user->first;
-  if (!is_unconditional_sibling_after(m, parent_r, for_op, sum_oi))
-    return false;
-  const Op sum_op = m.op(sum_oi);
-  if (sum_op.kind != OpKind::CallKernel || sum_op.n_in != 1 ||
-      sum_op.n_out != 1 || sum_op.aux >= m.sites.size())
-    return false;
-  const KernelSite& s = m.sites[sum_op.aux];
-  if (s.opcode != OP_SUM_VEC || s.out_len != 1) return false;
-  plan->sum_op = sum_oi;
-  plan->sum_out = m.out(sum_op, 0);
-  if (const auto tu_user = single_user_of(fn_info, plan->sum_out);
-      tu_user && tu_user->second == 0 &&
-      m.op(tu_user->first).kind == OpKind::TargetAdd &&
-      is_unconditional_sibling_after(m, parent_r, sum_oi, tu_user->first)) {
-    plan->sum_only_tadd = true;
+  const bool is_scalar = is_scalar_f64(t);
+  const bool is_vec = (t.rank == 1 && t.size() >= 2);
+  if (!is_scalar && !is_vec) return false;
+
+  if (is_scalar) {
+    if (!is_pos_zero_const(m, def, init_v)) return false;
+    const auto tu_user = single_user_of(fn_info, out_v);
+    if (!tu_user || tu_user->second != 0) return false;
+    if (m.op(tu_user->first).kind != OpKind::TargetAdd) return false;
+    if (!is_unconditional_sibling_after(m, parent_r, for_op, tu_user->first))
+      return false;
+    plan->kind = SumSlotKind::ScalarSum;
+    plan->init_is_pos_zero = true;
+    plan->sum_out = out_v;
+    plan->sole_tadd_op = tu_user->first;
+  } else {
+    const auto sum_user = single_user_of(fn_info, out_v);
+    if (!sum_user || sum_user->second != 0) return false;
+    const OpId sum_oi = sum_user->first;
+    if (!is_unconditional_sibling_after(m, parent_r, for_op, sum_oi))
+      return false;
+    const Op sum_op = m.op(sum_oi);
+    if (!is_sum_vec_or_reduce_sum(m, sum_op)) return false;
+    const ValueId sum_out = m.out(sum_op, 0);
+    const auto tu_user = single_user_of(fn_info, sum_out);
+    if (!tu_user || tu_user->second != 0) return false;
+    if (m.op(tu_user->first).kind != OpKind::TargetAdd) return false;
+    if (!is_unconditional_sibling_after(m, parent_r, sum_oi, tu_user->first))
+      return false;
+    plan->init_is_pos_zero = is_all_pos_zero_const(m, def, init_v);
+    plan->sum_op = sum_oi;
+    plan->sum_out = sum_out;
     plan->sole_tadd_op = tu_user->first;
   }
 
   const RegionId body_r = fop.region_id(0);
   std::vector<uint8_t> is_carrier(m.types.size(), 0);
   std::vector<uint32_t> carrier_list;
-  auto add_carrier = [&](uint32_t v) -> bool {
-    if (is_carrier[v]) return false;
+  auto add_carrier = [&](uint32_t v) {
+    if (is_carrier[v]) return;
     is_carrier[v] = 1;
     carrier_list.push_back(v);
-    return true;
   };
   add_carrier(m.region(body_r).args[1 + (size_t)slot].v);
 
@@ -1469,8 +1670,6 @@ bool analyze_scatter_sum_slot(const Module& m, const FnInfo& fn_info,
       if (o.region_id(k) == r) return {oid, k};
     return {oid, -1};
   };
-
-  bool changed = true;
   auto mark_drop = [](DropMaskTable& tbl, OpId op_id, int n_out, int idx) {
     auto& dv = get_drop_mask(tbl, op_id.v);
     if (dv.empty()) dv.assign((size_t)n_out, 0);
@@ -1478,52 +1677,62 @@ bool analyze_scatter_sum_slot(const Module& m, const FnInfo& fn_info,
   };
   auto add_for_slot = [&](OpId f_id, const Op& f_op, int sidx) -> bool {
     if (sidx < 0 || sidx >= f_op.n_out) return false;
-    const bool added_out = add_carrier(m.out(f_op, sidx).v);
-    const bool added_arg =
-        add_carrier(m.region(f_op, 0).args[1 + (size_t)sidx].v);
-    changed = changed || added_out || added_arg;
+    add_carrier(m.out(f_op, sidx).v);
+    add_carrier(m.region(f_op, 0).args[1 + (size_t)sidx].v);
     mark_drop(plan->drop_for_slots, f_id, f_op.n_out, sidx);
     return true;
   };
-  // Fixed-point propagate carrier_vals through Insert, If Yield, and For.
-  while (changed) {
-    changed = false;
-    const std::vector<uint32_t> cur = carrier_list;
-    for (uint32_t cv : cur) {
-      if (fn_info.n_uses(ValueId{cv}) != users[cv].size()) return false;
-      for (const auto& [uoi, idx] : users[cv]) {
-        if (!fn_info.within(op_reg(uoi), body_r)) return false;
-        const Op u = m.op(uoi);
-        if (u.kind == OpKind::Insert && idx == 0) {
-          if (add_carrier(m.out(u, 0).v)) changed = true;
-        } else if (u.kind == OpKind::Extract && idx == 0) {
-          // Allowed only if matched as old + delta below.
-        } else if (u.kind == OpKind::Yield) {
-          const auto [ow_op, ow_arm] = owner_of(op_reg(uoi));
-          if (!ow_op.valid()) return false;
-          (void)ow_arm;
-          const Op owner = m.op(ow_op);
-          if (owner.kind == OpKind::If) {
-            if (idx < 0 || idx >= owner.n_out) return false;
-            if (add_carrier(m.out(owner, idx).v)) changed = true;
-            mark_drop(plan->drop_if_outs, ow_op, owner.n_out, idx);
-          } else if (owner.kind == OpKind::For) {
-            if (ow_op != for_op) {
-              if (!add_for_slot(ow_op, owner, idx)) return false;
-            } else if (idx != slot) {
-              return false;
-            }
-          } else {
-            return false;
-          }
-        } else if (u.kind == OpKind::For && idx >= 2) {
-          if (!add_for_slot(uoi, u, idx - 2)) return false;
+
+  bool has_extract = false;
+  for (size_t qi = 0; qi < carrier_list.size(); ++qi) {
+    const uint32_t cv = carrier_list[qi];
+    if (fn_info.n_uses(ValueId{cv}) != users[cv].size()) return false;
+    for (const auto& [uoi, idx] : users[cv]) {
+      if (!fn_info.within(op_reg(uoi), body_r)) return false;
+      const Op u = m.op(uoi);
+      if (is_scalar && u.kind == OpKind::Binary && u.n_in == 2 &&
+          u.n_out == 1) {
+        const auto bsub = (BinaryOp)u.sub;
+        if (bsub == BinaryOp::Add && (idx == 0 || idx == 1)) {
+          add_carrier(m.out(u, 0).v);
+        } else if (bsub == BinaryOp::Sub && idx == 0) {
+          add_carrier(m.out(u, 0).v);
         } else {
           return false;
         }
+      } else if (is_vec && u.kind == OpKind::Insert && idx == 0) {
+        add_carrier(m.out(u, 0).v);
+      } else if (is_vec && u.kind == OpKind::Extract && idx == 0) {
+        has_extract = true;
+      } else if (u.kind == OpKind::Yield) {
+        const auto [ow_op, ow_arm] = owner_of(op_reg(uoi));
+        if (!ow_op.valid()) return false;
+        (void)ow_arm;
+        const Op owner = m.op(ow_op);
+        if (owner.kind == OpKind::If) {
+          if (idx < 0 || idx >= owner.n_out) return false;
+          add_carrier(m.out(owner, idx).v);
+          mark_drop(plan->drop_if_outs, ow_op, owner.n_out, idx);
+        } else if (owner.kind == OpKind::For) {
+          if (ow_op != for_op) {
+            if (!add_for_slot(ow_op, owner, idx)) return false;
+          } else if (idx != slot) {
+            return false;
+          }
+        } else {
+          return false;
+        }
+      } else if (u.kind == OpKind::For && idx >= 2) {
+        if (!add_for_slot(uoi, u, idx - 2)) return false;
+      } else {
+        return false;
       }
     }
   }
+
+  // Explicit top-level Yield closure check.
+  const auto top_yop = region_yield_op(m, body_r, fop.n_out);
+  if (!top_yop || !is_carrier[m.in(*top_yop, slot).v]) return false;
 
   auto check_drop = [&](const DropMaskTable& tbl, int n_arms, bool check_init) {
     for (const auto& [op_id, dv] : tbl) {
@@ -1544,46 +1753,96 @@ bool analyze_scatter_sum_slot(const Module& m, const FnInfo& fn_info,
       !check_drop(plan->drop_for_slots, 1, true))
     return false;
 
-  int n_inserts = 0, n_matched_inserts = 0;
-  std::vector<uint8_t> has_insert_delta(m.num_ops(), 0);
-  for (uint32_t cv : carrier_list) {
-    for (const auto& [uoi, idx] : users[cv]) {
-      if (!uoi.valid()) return false;
-      const Op u = m.op(uoi);
-      if (u.kind == OpKind::Extract && idx == 0) {
-        if (u.n_in != 2) return false;
-        const auto add_u = single_user_of(fn_info, m.out(u, 0));
-        if (!add_u) return false;
-        const auto [add_oi, add_in] = *add_u;
-        const Op add_op = m.op(add_oi);
-        if (add_op.kind != OpKind::Binary ||
-            (BinaryOp)add_op.sub != BinaryOp::Add)
+  if (is_scalar) {
+    std::vector<uint8_t> has_op_delta(m.num_ops(), 0);
+    for (uint32_t cv : carrier_list) {
+      for (const auto& [uoi, idx] : users[cv]) {
+        if (!uoi.valid()) return false;
+        const Op u = m.op(uoi);
+        if (u.kind != OpKind::Binary) continue;
+        const auto bsub = (BinaryOp)u.sub;
+        const ValueId delta = m.in(u, 1 - idx);
+        if (!is_scalar_f64(m.type(m.out(u, 0))) ||
+            !is_scalar_f64(m.type(delta)))
           return false;
-        const auto ins_u = single_user_of(fn_info, m.out(add_op, 0));
-        if (!ins_u) return false;
-        const auto [ins_oi, ins_in] = *ins_u;
-        const Op ins_op = m.op(ins_oi);
-        if (ins_op.kind != OpKind::Insert || ins_in != 2 || ins_op.n_in != 3 ||
-            (ins_op.law & kInsertRun) != 0)
-          return false;
-        if (m.in(ins_op, 0).v != cv) return false;
-        if (!same_index_expr(m, def, m.in(u, 1), m.in(ins_op, 1))) return false;
-        const ValueId delta = m.in(add_op, 1 - add_in);
         if (is_carrier[delta.v]) return false;
-        plan->drop_extracts.push_back(uoi.v);
-        plan->drop_adds.push_back(add_oi.v);
-        plan->insert_to_delta.push_back({ins_oi.v, delta});
-        if (!has_insert_delta[ins_oi.v]) {
-          has_insert_delta[ins_oi.v] = 1;
-          ++n_matched_inserts;
+        if (!has_op_delta[uoi.v]) {
+          has_op_delta[uoi.v] = 1;
+          plan->op_to_delta.push_back({uoi.v, delta});
+          if (bsub == BinaryOp::Sub) plan->negate_delta_ops.push_back(uoi.v);
         }
-      } else if (u.kind == OpKind::Insert && idx == 0) {
-        ++n_inserts;
+      }
+    }
+  } else if (has_extract) {
+    if (!plan->init_is_pos_zero) return false;
+    plan->kind = SumSlotKind::ScatterSum;
+    int n_inserts = 0, n_matched_inserts = 0;
+    std::vector<uint8_t> has_insert_delta(m.num_ops(), 0);
+    for (uint32_t cv : carrier_list) {
+      for (const auto& [uoi, idx] : users[cv]) {
+        if (!uoi.valid()) return false;
+        const Op u = m.op(uoi);
+        if (u.kind == OpKind::Extract && idx == 0) {
+          if (u.n_in != 2) return false;
+          const auto add_u = single_user_of(fn_info, m.out(u, 0));
+          if (!add_u) return false;
+          const auto [add_oi, add_in] = *add_u;
+          const Op add_op = m.op(add_oi);
+          if (add_op.kind != OpKind::Binary ||
+              (BinaryOp)add_op.sub != BinaryOp::Add)
+            return false;
+          const auto ins_u = single_user_of(fn_info, m.out(add_op, 0));
+          if (!ins_u) return false;
+          const auto [ins_oi, ins_in] = *ins_u;
+          const Op ins_op = m.op(ins_oi);
+          if (ins_op.kind != OpKind::Insert || ins_in != 2 ||
+              ins_op.n_in != 3 || (ins_op.law & kInsertRun) != 0)
+            return false;
+          if (m.in(ins_op, 0).v != cv) return false;
+          if (m.type(m.in(ins_op, 1)).size() != 1) return false;
+          if (!same_index_expr(m, def, m.in(u, 1), m.in(ins_op, 1)))
+            return false;
+          const ValueId delta = m.in(add_op, 1 - add_in);
+          const Type dt = m.type(delta);
+          if (dt.size() != 1 || dt.elem != Elem::F64) return false;
+          if (is_carrier[delta.v]) return false;
+          plan->drop_ops.push_back(uoi.v);
+          plan->drop_ops.push_back(add_oi.v);
+          if (!has_insert_delta[ins_oi.v]) {
+            has_insert_delta[ins_oi.v] = 1;
+            plan->op_to_delta.push_back({ins_oi.v, delta});
+            ++n_matched_inserts;
+          }
+        } else if (u.kind == OpKind::Insert && idx == 0) {
+          ++n_inserts;
+        }
+      }
+    }
+    if (n_inserts == 0 || n_matched_inserts != n_inserts) return false;
+  } else {
+    plan->kind = SumSlotKind::ScatterOverwrite;
+    std::vector<uint8_t> has_insert_delta(m.num_ops(), 0);
+    for (uint32_t cv : carrier_list) {
+      for (const auto& [uoi, idx] : users[cv]) {
+        if (!uoi.valid()) return false;
+        const Op u = m.op(uoi);
+        if (u.kind != OpKind::Insert || idx != 0) continue;
+        if (u.n_in != 3 || (u.law & kInsertRun) != 0) return false;
+        if (m.type(m.in(u, 1)).size() != 1) return false;
+        const ValueId val = m.in(u, 2);
+        const Type vt = m.type(val);
+        if (vt.size() != 1 || vt.elem != Elem::F64) return false;
+        if (is_carrier[val.v]) return false;
+        if (!has_insert_delta[uoi.v]) {
+          has_insert_delta[uoi.v] = 1;
+          plan->op_to_delta.push_back({uoi.v, val});
+        }
       }
     }
   }
-  if (n_inserts == 0 || n_matched_inserts != n_inserts) return false;
+  if (plan->op_to_delta.empty()) return false;
 
+  // Linear exclusivity check across all forwarding uses of each carrier.
   auto chain = [&](RegionId r) {
     std::vector<std::pair<uint32_t, int>> out;
     for (int d = 0; d < 256; ++d) {
@@ -1610,13 +1869,116 @@ bool analyze_scatter_sum_slot(const Module& m, const FnInfo& fn_info,
     for (const auto& [uoi, idx] : users[cv]) {
       if (!uoi.valid()) continue;
       const Op u = m.op(uoi);
-      if ((u.kind == OpKind::Insert && idx == 0) ||
-          (u.kind == OpKind::For && idx >= 2) || u.kind == OpKind::Yield)
-        fwd_regs.push_back(op_reg(uoi));
+      const bool is_fwd = is_scalar ? (u.kind == OpKind::Binary ||
+                                       (u.kind == OpKind::For && idx >= 2) ||
+                                       u.kind == OpKind::Yield)
+                                    : ((u.kind == OpKind::Insert && idx == 0) ||
+                                       (u.kind == OpKind::For && idx >= 2) ||
+                                       u.kind == OpKind::Yield);
+      if (is_fwd) fwd_regs.push_back(op_reg(uoi));
     }
     for (size_t i = 0; i < fwd_regs.size(); ++i)
       for (size_t j = i + 1; j < fwd_regs.size(); ++j)
         if (!is_excl(fwd_regs[i], fwd_regs[j])) return false;
+  }
+
+  // Compute Tier 1 trip-count-independent fast_path_ok.
+  if (is_scalar) {
+    plan->fast_path_ok = true;
+    return true;
+  }
+
+  if (plan->drop_for_slots.empty() && pass_detail::fits_i32(lo) &&
+      pass_detail::fits_i32(hi) && hi >= lo) {
+    const ValueId iv = m.region(body_r).args[0];
+    std::vector<uint8_t> is_target_ins(m.num_ops(), 0);
+    std::vector<uint8_t> seen_ins(m.num_ops(), 0);
+    for (const auto& [ins_oi, dv] : plan->op_to_delta) {
+      (void)dv;
+      is_target_ins[ins_oi] = 1;
+    }
+    std::vector<uint8_t> has_w(m.types.size(), 0);
+    std::vector<int32_t> min_w(m.types.size(), 0);
+    std::vector<int32_t> max_w(m.types.size(), 0);
+    const uint32_t entry_cv = m.region(body_r).args[1 + (size_t)slot].v;
+    has_w[entry_cv] = 1;
+    bool has_common_k = false;
+    int64_t common_k = 0;
+    bool ok = true;
+
+    auto walk_counts = [&](auto&& self, RegionId r) -> void {
+      for (OpId oi : m.region(r).ops) {
+        if (!ok) return;
+        const Op op = m.op(oi);
+        if (op.kind == OpKind::Insert && is_target_ins[oi.v]) {
+          const auto off = iv_offset_unwrapped(m, def, iv, m.in(op, 1));
+          if (!off || !pass_detail::fits_i32(*off)) {
+            ok = false;
+            return;
+          }
+          if (!has_common_k) {
+            has_common_k = true;
+            common_k = *off;
+          } else if (*off != common_k) {
+            ok = false;
+            return;
+          }
+          const uint32_t bv = m.in(op, 0).v;
+          const uint32_t ov = m.out(op, 0).v;
+          if (!has_w[bv]) {
+            ok = false;
+            return;
+          }
+          min_w[ov] = std::min<int32_t>(2, min_w[bv] + 1);
+          max_w[ov] = std::min<int32_t>(2, max_w[bv] + 1);
+          has_w[ov] = 1;
+          seen_ins[oi.v] = 1;
+        } else if (op.kind == OpKind::If) {
+          self(self, op.region_id(0));
+          self(self, op.region_id(1));
+          if (!ok) return;
+          if (const auto* dv = find_drop_mask(plan->drop_if_outs, oi.v)) {
+            const auto yt = region_yield_op(m, op.region_id(0), op.n_out);
+            const auto ye = region_yield_op(m, op.region_id(1), op.n_out);
+            if (!yt || !ye) {
+              ok = false;
+              return;
+            }
+            for (int k = 0; k < op.n_out; ++k) {
+              if (!(*dv)[(size_t)k]) continue;
+              const uint32_t vt = m.in(*yt, k).v;
+              const uint32_t ve = m.in(*ye, k).v;
+              if (!has_w[vt] || !has_w[ve]) {
+                ok = false;
+                return;
+              }
+              const uint32_t ov = m.out(op, k).v;
+              min_w[ov] = std::min(min_w[vt], min_w[ve]);
+              max_w[ov] = std::max(max_w[vt], max_w[ve]);
+              has_w[ov] = 1;
+            }
+          }
+        }
+      }
+    };
+    walk_counts(walk_counts, body_r);
+    for (const auto& [ins_oi, dv] : plan->op_to_delta) {
+      (void)dv;
+      if (!seen_ins[ins_oi]) ok = false;
+    }
+    const uint32_t top_yv = m.in(*top_yop, slot).v;
+    const int64_t len = t.size();
+    const int64_t trips = hi - lo + 1;
+    if (ok && has_common_k && has_w[top_yv] && lo + common_k >= 0 &&
+        hi + common_k < len && max_w[top_yv] <= 1) {
+      if (plan->kind == SumSlotKind::ScatterOverwrite &&
+          !plan->init_is_pos_zero) {
+        plan->fast_path_ok =
+            (trips == len && common_k == -lo && min_w[top_yv] == 1);
+      } else {
+        plan->fast_path_ok = true;
+      }
+    }
   }
   return true;
 }
@@ -1710,7 +2072,8 @@ struct SegTracer {
   const StageMap& stage;
   const std::vector<OpId>& def;
   const std::vector<SlotTrack>& tracks;
-  const std::vector<uint8_t>& is_scatter_sum;
+  const std::vector<uint8_t>& is_sum_slot;
+  const std::vector<uint8_t>& is_scatter_slot;
   FoldEvaluator& ev;
   int K = 0;
 
@@ -1739,6 +2102,7 @@ struct SegTracer {
   bool track_scatter_indices_ = false;
   std::vector<uint8_t> scatter_has_last_idx_;
   std::vector<int64_t> scatter_last_idx_;
+  std::vector<int64_t> scatter_must_count_;
 
   void ensure_sym_capacity() {
     const size_t nv = m.types.size();
@@ -1845,7 +2209,7 @@ struct SegTracer {
   }
 
   bool ignored_slot(int slot) const {
-    return slot < 0 || slot >= K || is_scatter_sum[(size_t)slot];
+    return slot < 0 || slot >= K || is_sum_slot[(size_t)slot];
   }
 
   void mark_slot_elem(BitTable& bits, int slot, int64_t flat,
@@ -2051,7 +2415,7 @@ struct SegTracer {
   int non_scatter_src_slot(ValueId src_arr, ValueId dst_arr) {
     if (dst_arr.valid() && src_arr == dst_arr) return -1;
     const int src_slot = overlay_slot_of(src_arr);
-    if (src_slot < 0 || is_scatter_sum[(size_t)src_slot]) return -1;
+    if (src_slot < 0 || is_sum_slot[(size_t)src_slot]) return -1;
     if (dst_arr.valid() && overlay_slot_of(dst_arr) == src_slot) return -1;
     return src_slot;
   }
@@ -2330,22 +2694,24 @@ struct SegTracer {
     if (bsv.kind != SymTag::Overlay) return set_sym(out.v, SymTag{});
     const OverlayRef ov = overlays[(size_t)bsv.id];
     const size_t sslot = (size_t)ov.slot;
-    if (is_scatter_sum[sslot]) {
-      if (track_scatter_indices_) {
+    if (is_sum_slot[sslot]) {
+      if (is_scatter_slot[sslot] && track_scatter_indices_) {
         const double* iv = lookup_data(m.in(op, 1));
         int64_t idx_val = -1;
         if (!iv || m.type(m.in(op, 1)).size() != 1 ||
             !as_int(iv[0], &idx_val) || idx_val < 0 ||
             idx_val >= tracks[sslot].len)
-          return fail("ScatterSum index is not provably in-bounds");
+          return fail("sum-slot scatter index is not provably in-bounds");
         if (scatter_has_last_idx_.size() != (size_t)K) {
           scatter_has_last_idx_.assign((size_t)K, 0);
           scatter_last_idx_.assign((size_t)K, -1);
+          scatter_must_count_.assign((size_t)K, 0);
         }
         if (scatter_has_last_idx_[sslot] && idx_val <= scatter_last_idx_[sslot])
-          return fail("ScatterSum indices must be strictly increasing");
+          return fail("sum-slot scatter indices must be strictly increasing");
         scatter_has_last_idx_[sslot] = 1;
         scatter_last_idx_[sslot] = idx_val;
+        ++scatter_must_count_[sslot];
       }
       return set_sym(out.v, bsv);
     }
@@ -2528,9 +2894,11 @@ struct SegTracer {
     const SavedMarks mk = save_marks();
     BitVec entry_scat_has, then_scat_has;
     std::vector<int64_t> entry_scat_last, then_scat_last;
+    std::vector<int64_t> entry_scat_count, then_scat_count;
     if (track_scatter_indices_) {
       entry_scat_has = scatter_has_last_idx_;
       entry_scat_last = scatter_last_idx_;
+      entry_scat_count = scatter_must_count_;
     }
     std::vector<SymTag> then_y((size_t)op.n_out), else_y((size_t)op.n_out);
     std::vector<DataVec> then_data((size_t)op.n_out);
@@ -2544,8 +2912,10 @@ struct SegTracer {
     if (track_scatter_indices_) {
       then_scat_has = scatter_has_last_idx_;
       then_scat_last = scatter_last_idx_;
+      then_scat_count = scatter_must_count_;
       scatter_has_last_idx_ = entry_scat_has;
       scatter_last_idx_ = entry_scat_last;
+      scatter_must_count_ = entry_scat_count;
     }
     {
       const OpId y1 = trace_region(op.region_id(1));
@@ -2560,7 +2930,7 @@ struct SegTracer {
     }
     rollback_to(mk.dirty);
     if (track_scatter_indices_)
-      merge_scatter_indices(then_scat_has, then_scat_last);
+      merge_scatter_indices(then_scat_has, then_scat_last, then_scat_count);
     std::vector<SymTag> merged((size_t)op.n_out);
     for (int k = 0; k < op.n_out; ++k) {
       const SymTag a = then_y[(size_t)k], b = else_y[(size_t)k];
@@ -2615,14 +2985,21 @@ struct SegTracer {
   }
 
   void merge_scatter_indices(const std::vector<uint8_t>& then_has,
-                             const std::vector<int64_t>& then_last) {
-    const size_t n = std::max(then_has.size(), scatter_has_last_idx_.size());
+                             const std::vector<int64_t>& then_last,
+                             const std::vector<int64_t>& then_count) {
+    const size_t n = std::max({then_has.size(), scatter_has_last_idx_.size(),
+                               then_count.size(), scatter_must_count_.size()});
     if (n == 0) return;
     if (scatter_has_last_idx_.size() < n) {
       scatter_has_last_idx_.resize(n, 0);
       scatter_last_idx_.resize(n, -1);
+      scatter_must_count_.resize(n, 0);
     }
     for (size_t s = 0; s < n; ++s) {
+      // Unconditional cardinality lower-bound merge (NEVER behind !h0).
+      const int64_t c0 = s < then_count.size() ? then_count[s] : 0;
+      const int64_t c1 = scatter_must_count_[s];
+      scatter_must_count_[s] = std::min(c0, c1);
       const bool h0 = s < then_has.size() && then_has[s];
       if (!h0) continue;
       if (scatter_has_last_idx_[s])
@@ -2679,6 +3056,16 @@ struct SegTracer {
       return;
     }
     // Unknown or large-trip inner For: drop KnownData, keep Overlays.
+    if (track_scatter_indices_) {
+      for (int k = 0; k < n_carry; ++k) {
+        const SymTag st = lookup_sym(m.in(op, 2 + k));
+        if (st.kind == SymTag::Overlay &&
+            is_scatter_slot[(size_t)overlays[(size_t)st.id].slot]) {
+          fail("inner For with unknown/large bounds carries scatter slot");
+          return;
+        }
+      }
+    }
     read_inputs(op);
     set_sym(br.args[0].v, SymTag{});
     for (int k = 0; k < n_carry; ++k) {
@@ -2844,7 +3231,7 @@ struct SegTracer {
     for (int k = 0; k < K; ++k) {
       const ValueId ak = br.args[1 + (size_t)k];
       const bool can_seed_data =
-          !is_scatter_sum[(size_t)k] && cur_data[(size_t)k].has_value() &&
+          !is_sum_slot[(size_t)k] && cur_data[(size_t)k].has_value() &&
           (!force_overlay || !(*force_overlay)[(size_t)k]) &&
           (int64_t)cur_data[(size_t)k]->size() == tracks[(size_t)k].len;
       if (can_seed_data) {
@@ -2861,7 +3248,7 @@ struct SegTracer {
       return false;
     }
     auto fill_wk_all = [&](int k) {
-      if (!is_scatter_sum[(size_t)k]) {
+      if (!is_sum_slot[(size_t)k]) {
         std::fill(write[(size_t)k].begin(), write[(size_t)k].end(), 1);
         std::fill(killed[(size_t)k].begin(), killed[(size_t)k].end(), 1);
       }
@@ -2877,12 +3264,12 @@ struct SegTracer {
         fill_wk_all(k);
       } else if (yv.kind == SymTag::Overlay &&
                  overlays[(size_t)yv.id].slot == k) {
-        if (!is_scatter_sum[sk]) killed[sk] = overlays[(size_t)yv.id].written;
+        if (!is_sum_slot[sk]) killed[sk] = overlays[(size_t)yv.id].written;
       } else if (yv.kind == SymTag::LocalMask &&
                  local_masks[(size_t)yv.id].copy_slot == k &&
                  local_masks[(size_t)yv.id].copied.size() == write[sk].size()) {
         const auto& lm = local_masks[(size_t)yv.id];
-        if (!is_scatter_sum[sk])
+        if (!is_sum_slot[sk])
           for (size_t e = 0; e < lm.copied.size(); ++e)
             if (!lm.copied[e]) write[sk][e] = killed[sk][e] = 1;
       } else {
@@ -2900,7 +3287,7 @@ enum class SlotClass : uint8_t {
   Private,
   Hybrid,
   DataCarried,
-  ScatterSum,
+  SumSlot,
 };
 
 struct SegPlan {
@@ -2908,7 +3295,7 @@ struct SegPlan {
   OpId for_op{};
   int K = 0;
   std::vector<SlotClass> slot_class;
-  std::vector<ScatterSumPlan> scatter_plans;
+  std::vector<SumSlotPlan> sum_plans;
   std::vector<DataVec> final_data;
   std::vector<std::vector<DataVec>> seg_inits;
   std::vector<uint8_t> data_all_const;
@@ -3036,17 +3423,25 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
   plan.info.lo = lo;
   plan.info.hi = hi;
   plan.slot_class.assign((size_t)K, SlotClass::Dead);
-  plan.scatter_plans.resize((size_t)K);
+  plan.sum_plans.resize((size_t)K);
   plan.final_data.resize((size_t)K);
   plan.seg_inits.resize((size_t)K);
   plan.data_all_const.assign((size_t)K, 0);
   plan.out_used_outside.assign((size_t)K, 0);
 
+  BodyCheck body_check;
+  const double trip_work_ns =
+      body_check.walk_region(m, def, op.region_id(0), /*check_safety=*/false);
+  const bool body_has_tadd = body_check.has_target_add;
+  plan.body_has_target_add = body_has_tadd;
+
   std::vector<SlotTrack> tracks((size_t)K);
-  std::vector<uint8_t> is_scatter_sum((size_t)K, 0);
+  std::vector<uint8_t> is_sum_slot((size_t)K, 0);
+  std::vector<uint8_t> is_scatter_slot((size_t)K, 0);
   std::vector<std::optional<DataVec>> init_data((size_t)K, std::nullopt);
-  bool any_scatter_sum = false;
-  int n_scatter_sum = 0;
+  bool any_sum_slot = false;
+  bool any_scatter_slot = false;
+  int n_sum_slot = 0;
 
   for (int k = 0; k < K; ++k) {
     const ValueId out_v = m.out(op, k);
@@ -3054,30 +3449,22 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
     tracks[(size_t)k].len = sz;
     tracks[(size_t)k].elem_tracked = (sz >= 1 && sz <= kSegMaxElemTrack);
     if (fn_info.n_uses(out_v) > 0) plan.out_used_outside[(size_t)k] = 1;
-    if (analyze_scatter_sum_slot(m, fn_info, parent_r, for_op, k,
-                                 &plan.scatter_plans[(size_t)k])) {
-      is_scatter_sum[(size_t)k] = 1;
-      any_scatter_sum = true;
-      ++n_scatter_sum;
+    if (!body_has_tadd && analyze_sum_slot(m, fn_info, parent_r, for_op, k, lo,
+                                           hi, &plan.sum_plans[(size_t)k])) {
+      is_sum_slot[(size_t)k] = 1;
+      any_sum_slot = true;
+      ++n_sum_slot;
+      if (plan.sum_plans[(size_t)k].kind != SumSlotKind::ScalarSum) {
+        is_scatter_slot[(size_t)k] = 1;
+        any_scatter_slot = true;
+      }
     }
   }
 
-  BodyCheck body_check;
-  const double trip_work_ns =
-      body_check.walk_region(m, def, op.region_id(0), /*check_safety=*/false);
-  const bool body_has_tadd = body_check.has_target_add;
-  plan.body_has_target_add = body_has_tadd;
-  if (!body_has_tadd && !any_scatter_sum)
-    return refuse("For body has no TargetAdd or SumOnly scatter output");
-  if (n_scatter_sum > 1)
-    return refuse("multiple ScatterSum slots are not supported");
-  if (body_has_tadd && any_scatter_sum) {
-    for (int k = 0; k < K; ++k) {
-      if (is_scatter_sum[(size_t)k] &&
-          !plan.scatter_plans[(size_t)k].sum_only_tadd)
-        return refuse("ScatterSum combined with body TargetAdd is non-trivial");
-    }
-  }
+  if (!body_has_tadd && !any_sum_slot)
+    return refuse("For body has no TargetAdd or SumOnly sum slot");
+  if (n_sum_slot > 1)
+    return refuse("multiple sum-reduction slots are not supported");
 
   // Construct FoldEvaluator ONCE for this loop using only bounded foldable ops
   // so symbolic-only / oversized containers allocate zero folding storage.
@@ -3147,6 +3534,15 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
     const int64_t post_lo = p_end + 1;
     const int64_t post_trips = hi - post_lo + 1;
     if (post_trips < kSegMinSegments) return false;
+    if (p_end >= lo) {
+      for (int k = 0; k < K; ++k) {
+        if (is_sum_slot[(size_t)k] &&
+            plan.sum_plans[(size_t)k].kind == SumSlotKind::ScalarSum) {
+          out_plan->info.reason = "ScalarSum with prologue is not supported";
+          return false;
+        }
+      }
+    }
 
     CachedPostA st;
     st.force_overlay.assign((size_t)K, 0);
@@ -3179,6 +3575,11 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
                           bool track_scatter) -> bool {
       tr.trace_ops_ = total_trace_ops;
       tr.track_scatter_indices_ = track_scatter;
+      if (track_scatter) {
+        tr.scatter_has_last_idx_.assign((size_t)K, 0);
+        tr.scatter_last_idx_.assign((size_t)K, -1);
+        tr.scatter_must_count_.assign((size_t)K, 0);
+      }
       *cur_data = init_data;
       for (int64_t i = lo; i <= p_end; ++i) {
         if (!trace_step(tr, i, *cur_data, next_data, seeded)) return false;
@@ -3201,10 +3602,11 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
     } else {
       bool converged = false;
       for (int attempt = 0; attempt <= K; ++attempt) {
-        SegTracer tr{m, stage, def, tracks, is_scatter_sum, ev, K};
+        SegTracer tr{m,           stage,           def, tracks,
+                     is_sum_slot, is_scatter_slot, ev,  K};
         std::vector<OptDataVec> cur_data, next_data;
         BitVec seeded;
-        if (!run_prefix(tr, &cur_data, &next_data, &seeded, any_scatter_sum))
+        if (!run_prefix(tr, &cur_data, &next_data, &seeded, any_scatter_slot))
           return false;
 
         BitTable rest_written;
@@ -3218,7 +3620,7 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
         }
         zero_bits(st.ever_written);
         for (int k = 0; k < K; ++k) {
-          if (is_scatter_sum[(size_t)k] || st.force_overlay[(size_t)k])
+          if (is_sum_slot[(size_t)k] || st.force_overlay[(size_t)k])
             all_known[(size_t)k] = 0;
         }
 
@@ -3226,7 +3628,7 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
         for (int64_t i = post_lo; i <= hi; ++i) {
           if (!trace_step(tr, i, cur_data, &next_data, &seeded)) return false;
           for (int k = 0; k < K; ++k) {
-            if (is_scatter_sum[(size_t)k]) continue;
+            if (is_sum_slot[(size_t)k]) continue;
             const size_t sk = (size_t)k;
             if (seeded[sk]) any_seeded[sk] = 1;
             if (all_known[sk]) {
@@ -3266,12 +3668,30 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
         total_trace_ops = tr.trace_ops_;
         if (early_retry) continue;
 
+        if (any_scatter_slot) {
+          for (int k = 0; k < K; ++k) {
+            if (!is_scatter_slot[(size_t)k]) continue;
+            const auto& sp = plan.sum_plans[(size_t)k];
+            if (sp.kind == SumSlotKind::ScatterOverwrite &&
+                !sp.init_is_pos_zero) {
+              const int64_t cnt = (size_t)k < tr.scatter_must_count_.size()
+                                      ? tr.scatter_must_count_[(size_t)k]
+                                      : 0;
+              if (cnt != tracks[(size_t)k].len)
+                return fail_plan(
+                    &tr,
+                    "ScatterOverwrite with non-zero init does not cover all "
+                    "elements on every path");
+            }
+          }
+        }
+
         // Because `seeded[sk]` is only set while `!st.force_overlay[sk]`,
-        // any non-scatter slot that lost `all_known` or hit a NaN guard after
+        // any non-sum slot that lost `all_known` or hit a NaN guard after
         // being seeded already triggered `early_retry` above.
         st.is_data.assign((size_t)K, 0);
         for (int k = 0; k < K; ++k) {
-          if (!is_scatter_sum[(size_t)k] && all_known[(size_t)k] &&
+          if (!is_sum_slot[(size_t)k] && all_known[(size_t)k] &&
               !is_ng_slot(tr, k))
             st.is_data[(size_t)k] = 1;
         }
@@ -3302,7 +3722,7 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
         return fail_plan(nullptr, "non-data slot retry limit exceeded");
     }
 
-    SegTracer tr{m, stage, def, tracks, is_scatter_sum, ev, K};
+    SegTracer tr{m, stage, def, tracks, is_sum_slot, is_scatter_slot, ev, K};
     std::vector<OptDataVec> cur_data, next_data;
     BitVec seeded;
     if (!run_prefix(tr, &cur_data, &next_data, &seeded, false)) return false;
@@ -3318,7 +3738,7 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
     int64_t seg_start = post_lo;
     int64_t table_elems_used = 0;
     auto is_ov_slot = [&](int k) {
-      return !st.is_data[(size_t)k] && !is_scatter_sum[(size_t)k];
+      return !st.is_data[(size_t)k] && !is_sum_slot[(size_t)k];
     };
     auto is_clean_start_now = [&]() -> bool {
       for (int k = 0; k < K; ++k) {
@@ -3401,7 +3821,7 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
                             sl);
     if (!out_plan->spec_nan_guard_ifs.empty()) {
       for (int k = 0; k < K; ++k)
-        if (!is_scatter_sum[(size_t)k] && out_plan->out_used_outside[(size_t)k])
+        if (!is_sum_slot[(size_t)k] && out_plan->out_used_outside[(size_t)k])
           return fail_plan(nullptr,
                            "speculative NaN guard with live-out carried slot");
     }
@@ -3412,8 +3832,8 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
         info.n_scatter_sum_slots = info.n_data_carried_slots = 0;
     for (int k = 0; k < K; ++k) {
       const size_t sk = (size_t)k;
-      if (is_scatter_sum[sk]) {
-        out_plan->slot_class[sk] = SlotClass::ScatterSum;
+      if (is_sum_slot[sk]) {
+        out_plan->slot_class[sk] = SlotClass::SumSlot;
         ++info.n_scatter_sum_slots;
       } else if (st.is_data[sk]) {
         out_plan->slot_class[sk] = SlotClass::DataCarried;
@@ -3525,7 +3945,7 @@ std::shared_ptr<ParForFallback> build_parfor_fallback(
   for (int k = 0; k < K; ++k) {
     const size_t sk = (size_t)k;
     fb_init_vals[sk] =
-        plan.slot_class[sk] == SlotClass::ScatterSum
+        plan.slot_class[sk] == SlotClass::SumSlot
             ? emit_zero_const(*fbm, m.type(m.out(orig_for, k)), &fb_pre_ops)
             : add_fb_cap(prol_vals[sk], prol_active[sk]);
   }
@@ -3542,11 +3962,15 @@ std::shared_ptr<ParForFallback> build_parfor_fallback(
               fb_body, nullptr, &fb_root);
 
   for (int k = 0; k < K; ++k) {
-    if (plan.slot_class[(size_t)k] != SlotClass::ScatterSum) continue;
-    const ValueId sv = emit_sum_vec_call(*fbm, fb_outs[(size_t)k], 0,
-                                         /*active=*/true, nullptr, &fb_root);
-    if (!sv.valid()) return nullptr;
-    append_target_add(*fbm, sv,
+    if (plan.slot_class[(size_t)k] != SlotClass::SumSlot) continue;
+    const auto& sp = plan.sum_plans[(size_t)k];
+    ValueId add_v = fb_outs[(size_t)k];
+    if (sp.kind != SumSlotKind::ScalarSum) {
+      add_v = emit_sum_consumer(*fbm, m, sp.sum_op, fb_outs[(size_t)k],
+                                /*active=*/true, nullptr, &fb_root);
+      if (!add_v.valid()) return nullptr;
+    }
+    append_target_add(*fbm, add_v,
                       kEffect | (fbc.any_compensated ? kCompensated : 0),
                       nullptr, &fb_root);
   }
@@ -3596,9 +4020,15 @@ bool stage_and_outline_segmented_loop(Module& m, uint32_t fn_idx,
     pc.clone_region(orig_body, prol_body);
     std::vector<ValueId> p_inits((size_t)K);
     for (int k = 0; k < K; ++k) {
-      p_inits[(size_t)k] = m.in(orig_for, 2 + k);
-      prol_vals[(size_t)k] = pc.add_val(m.type(m.out(orig_for, k)));
-      prol_active[(size_t)k] = stage.active(m.out(orig_for, k));
+      const size_t sk = (size_t)k;
+      const auto& sp = plan.sum_plans[sk];
+      p_inits[sk] =
+          (plan.slot_class[sk] == SlotClass::SumSlot &&
+           sp.kind == SumSlotKind::ScatterOverwrite && !sp.init_is_pos_zero)
+              ? emit_zero_const(m, m.type(m.out(orig_for, k)), &pre_ops)
+              : m.in(orig_for, 2 + k);
+      prol_vals[sk] = pc.add_val(m.type(m.out(orig_for, k)));
+      prol_active[sk] = stage.active(m.out(orig_for, k));
     }
     emit_for_op(m, orig_for.flags, p_lo, p_hi, p_inits, prol_vals, prol_body,
                 &pre_ops);
@@ -3646,21 +4076,8 @@ bool stage_and_outline_segmented_loop(Module& m, uint32_t fn_idx,
   }
   for (int k = 0; k < K; ++k) {
     const size_t sk = (size_t)k;
-    if (plan.slot_class[sk] != SlotClass::ScatterSum) continue;
-    const auto& sp = plan.scatter_plans[sk];
-    for (uint32_t d : sp.drop_extracts) cc.mark_drop_op(d);
-    for (uint32_t d : sp.drop_adds) cc.mark_drop_op(d);
-    for (const auto& [ins_oi, dv] : sp.insert_to_delta)
-      cc.set_insert_delta(ins_oi, dv);
-    auto merge_drops = [](DropMaskTable& dst, const DropMaskTable& src) {
-      for (const auto& [id, dv] : src) {
-        auto& out = get_drop_mask(dst, id);
-        if (out.empty()) out.assign(dv.size(), 0);
-        for (size_t j = 0; j < dv.size(); ++j) out[j] |= dv[j];
-      }
-    };
-    merge_drops(cc.drop_if_outs, sp.drop_if_outs);
-    merge_drops(cc.drop_for_slots, sp.drop_for_slots);
+    if (plan.slot_class[sk] != SlotClass::SumSlot) continue;
+    configure_cloner_sum_slot(cc, plan.sum_plans[sk]);
   }
   std::vector<ValueId> outer_vals;
   collect_outer_uses(m, orig_body, &outer_vals);
@@ -3685,10 +4102,10 @@ bool stage_and_outline_segmented_loop(Module& m, uint32_t fn_idx,
   for (int k = 0; k < K; ++k) {
     const size_t sk = (size_t)k;
     const SlotClass sc = plan.slot_class[sk];
-    if (sc == SlotClass::ScatterSum || sc == SlotClass::ReadOnly ||
+    if (sc == SlotClass::SumSlot || sc == SlotClass::ReadOnly ||
         sc == SlotClass::Dead)
       drop_top_yield[sk] = 1;
-    if (sc == SlotClass::ScatterSum) continue;
+    if (sc == SlotClass::SumSlot) continue;
     if (slot_needs_prologue(plan, k)) {
       slot_child_prol[sk] = ctx.add_capture(m, prol_vals[sk], prol_active[sk]);
       if (sc == SlotClass::ReadOnly) continue;
@@ -3792,7 +4209,7 @@ bool stage_and_outline_segmented_loop(Module& m, uint32_t fn_idx,
 
   if (!plan.spec_nan_guard_ifs.empty()) {
     for (int k = 0; k < K; ++k)
-      if (plan.slot_class[(size_t)k] != SlotClass::ScatterSum &&
+      if (plan.slot_class[(size_t)k] != SlotClass::SumSlot &&
           std::find(captured_vals.begin(), captured_vals.end(),
                     prol_vals[(size_t)k]) == captured_vals.end())
         (void)ctx.add_capture(m, prol_vals[(size_t)k], prol_active[(size_t)k]);
@@ -3843,30 +4260,11 @@ bool stage_and_outline_segmented_loop(Module& m, uint32_t fn_idx,
                  emit_const_pool(m, m.type(m.out(orig_for, k)),
                                  plan.final_data[sk].data(),
                                  plan.final_data[sk].size(), &pre_ops));
-    } else if (sc == SlotClass::ScatterSum) {
-      const auto& sp = plan.scatter_plans[sk];
-      erases.push_back(sp.sum_op);
-      ValueId psum_v{};
-      if (has_prologue) {
-        psum_v = emit_sum_vec_call(m, prol_vals[sk],
-                                   m.sites[m.op(sp.sum_op).aux].variant,
-                                   prol_active[sk], &pre_ops);
-        if (!psum_v.valid()) return false;
-      }
-      if (plan.body_has_target_add) {
-        erases.push_back(sp.sole_tadd_op);
-        if (has_prologue) append_target_add(m, psum_v, tadd_flags, &pre_ops);
-      } else {
-        ValueId total_v = res_v;
-        if (has_prologue) {
-          Type add_t = Type::scalar(Elem::F64);
-          if (any_active || prol_active[sk]) add_t.flags |= kStaticVar;
-          total_v =
-              emit_simple_op(m, OpKind::Binary, (uint16_t)BinaryOp::Add,
-                             {psum_v, res_v}, add_t, &pre_ops, nullptr, false);
-        }
-        remaps.set(sp.sum_out, total_v);
-      }
+    } else if (sc == SlotClass::SumSlot) {
+      if (!finalize_sum_slot_in_parent(
+              m, plan.sum_plans[sk], res_v, any_active, has_prologue,
+              prol_vals[sk], prol_active[sk], &pre_ops, &remaps, &erases))
+        return false;
     }
   }
 
@@ -3924,12 +4322,32 @@ void sum_outer_cap_lens(const Module& m, const StageMap& stage,
   }
 }
 
+RegionId find_op_parent_region(const Module& m, uint32_t fn_idx, OpId target) {
+  RegionId parent_r{};
+  bool found = false;
+  if (fn_idx < m.functions.size()) {
+    pass_detail::walk_region(m, m.functions[fn_idx].body,
+                             [&](OpId oi, RegionId r) {
+                               if (!found && oi == target) {
+                                 parent_r = r;
+                                 found = true;
+                               }
+                             });
+  }
+  return parent_r;
+}
+
+int pass_outline_segmented_parfor_loops_impl(
+    ir::Module& m, uint32_t fn_idx, std::vector<int64_t>* outlined_chunks,
+    const BitVec* initial_skip);
+
 }  // namespace
 
 ParForAnalysis analyze_parfor_loop(const ir::Module& m, uint32_t fn_idx,
                                    ir::OpId for_op) {
   const FnInfo fn_info = pass_detail::analyze(m, fn_idx, /*activity=*/false);
-  return analyze_parfor_loop_impl(m, fn_info.def_op, for_op);
+  const RegionId parent_r = find_op_parent_region(m, fn_idx, for_op);
+  return analyze_parfor_loop_impl(m, fn_idx, fn_info, parent_r, for_op);
 }
 
 SegmentedParForAnalysis analyze_segmented_parfor_loop(const ir::Module& m,
@@ -3939,17 +4357,7 @@ SegmentedParForAnalysis analyze_segmented_parfor_loop(const ir::Module& m,
   ir::Module mc = m;
   const FnInfo fn_info = pass_detail::analyze(mc, fn_idx, /*activity=*/false);
   const StageMap stage(mc, fn_idx);
-  ir::RegionId parent_r{};
-  bool found = false;
-  if (fn_idx < mc.functions.size()) {
-    pass_detail::walk_region(mc, mc.functions[fn_idx].body,
-                             [&](ir::OpId oi, ir::RegionId r) {
-                               if (!found && oi == for_op) {
-                                 parent_r = r;
-                                 found = true;
-                               }
-                             });
-  }
+  const ir::RegionId parent_r = find_op_parent_region(mc, fn_idx, for_op);
   return analyze_segmented_parfor_impl(mc, stage, fn_info, parent_r, for_op)
       .info;
 }
@@ -3962,13 +4370,22 @@ int64_t eval_loop_chunks(int64_t override_chunks, double work_ns,
   return compute_chunk_cap(work_ns, n_trips, overhead_fn(), frac);
 }
 
-int pass_outline_segmented_parfor_loops(ir::Module& m, uint32_t fn_idx,
-                                        std::vector<int64_t>* outlined_chunks) {
-  if (fn_idx >= m.functions.size()) return 0;
+namespace {
+
+int pass_outline_segmented_parfor_loops_impl(
+    ir::Module& m, uint32_t fn_idx, std::vector<int64_t>* outlined_chunks,
+    const BitVec* initial_skip) {
+  if (fn_idx >= m.functions.size() ||
+      m.functions[fn_idx].role != FunctionRole::LogProb)
+    return 0;
   const int64_t override_chunks = forced_chunks(ChunkLayer::Loop);
   if (override_chunks < 0) return 0;
 
   BitVec skipped_ops(m.num_ops(), 0);
+  if (initial_skip) {
+    const size_t n = std::min(skipped_ops.size(), initial_skip->size());
+    for (size_t i = 0; i < n; ++i) skipped_ops[i] = (*initial_skip)[i];
+  }
   auto mark_skip = [&](uint32_t id) { set_at<uint8_t>(skipped_ops, id, 1, 0); };
   int outlined = 0;
   for (;;) {
@@ -4034,75 +4451,128 @@ int pass_outline_segmented_parfor_loops(ir::Module& m, uint32_t fn_idx,
   return outlined;
 }
 
+}  // namespace
+
+int pass_outline_segmented_parfor_loops(ir::Module& m, uint32_t fn_idx,
+                                        std::vector<int64_t>* outlined_chunks) {
+  return pass_outline_segmented_parfor_loops_impl(m, fn_idx, outlined_chunks,
+                                                  nullptr);
+}
+
 int pass_outline_parfor_loops(ir::Module& m, uint32_t fn_idx,
                               std::vector<int64_t>* outlined_chunks) {
-  if (fn_idx >= m.functions.size()) return 0;
+  if (fn_idx >= m.functions.size() ||
+      m.functions[fn_idx].role != FunctionRole::LogProb)
+    return 0;
   const int64_t override_chunks = forced_chunks(ChunkLayer::Loop);
   if (override_chunks < 0) return 0;
 
-  const FnInfo fn_info = pass_detail::analyze(m, fn_idx, /*activity=*/false);
-  const auto& def = fn_info.def_op;
-  const StageMap stage(m, fn_idx);
-  struct Candidate {
-    RegionId region;
-    OpId for_op;
-    ParForAnalysis info;
-    int64_t chunks;
+  BitVec skipped_ops(m.num_ops(), 0);
+  BitVec below_threshold_ops(m.num_ops(), 0);
+  auto mark_skip = [&](uint32_t id) { set_at<uint8_t>(skipped_ops, id, 1, 0); };
+  auto mark_below = [&](uint32_t id) {
+    set_at<uint8_t>(below_threshold_ops, id, 1, 0);
   };
-  std::vector<Candidate> candidates;
-  for_each_if_for(
-      m, m.functions[fn_idx].body, [&](RegionId r, OpId oi, const Op& op) {
-        if (override_chunks == 0 && (op.law & kForRowPanel)) return;
-        if (ir::op_tree_has_dyn(m, op, fn_info.region_has_dyn)) return;
-        const bool is_block = (op.law & kForBlock) != 0;
-        ParForAnalysis info = analyze_parfor_loop_impl(m, def, oi);
-        if (!info.safe) return;
-        // kForBlock loops run 64-lane SIMD blocks; scale work_ns and require a
-        // higher threshold so small/medium loops stay inline while heavy ones
-        // (ldaK5) outline with kForBlock preserved.
-        if (override_chunks == 0 && is_block &&
-            (info.work_ns *= 0.25) < 500'000.0)
-          return;
-        const int64_t chunks = eval_loop_chunks(
-            override_chunks, info.work_ns, info.trip_count,
-            is_block ? 0.05 : 0.025, [&]() {
-              std::vector<ValueId> outer_vals;
-              collect_outer_uses(m, op.region_id(0), &outer_vals);
-              int64_t act_cap = 0;
-              sum_outer_cap_lens(m, stage, fn_info, outer_vals, nullptr,
-                                 &act_cap, [&](ValueId ov) {
-                                   return !stage.active(ov) ||
-                                          row_window(m, def, oi, ov, info.lo,
-                                                     info.hi)
-                                              .has_value();
-                                 });
-              return 400.0 + 1.5 * (double)act_cap;
-            });
-        if (chunks >= 2) candidates.push_back({r, oi, info, chunks});
-      });
-  if (candidates.empty())
-    return pass_outline_segmented_parfor_loops(m, fn_idx, outlined_chunks);
-
   int outlined = 0;
-  for (const Candidate& cand : candidates) {
-    OutlinedLoop ol = build_outlined_child(m, stage, def, cand.for_op,
-                                           cand.info, cand.chunks);
+  for (;;) {
+    const FnInfo fn_info = pass_detail::analyze(m, fn_idx, /*activity=*/false);
+    const auto& def = fn_info.def_op;
+    const StageMap stage(m, fn_idx);
+    bool found_one = false;
+    RegionId cand_region{};
+    OpId cand_for_op{};
+    ParForAnalysis cand_info;
+    SumSlotPlan cand_sum_plan;
+    bool cand_has_sum = false;
+    int64_t cand_chunks = 1;
+    for_each_if_for(
+        m, m.functions[fn_idx].body,
+        [&](RegionId r, OpId oi, const Op& op) {
+          if (oi.v < skipped_ops.size() && skipped_ops[oi.v]) return;
+          if (override_chunks == 0 && (op.law & kForRowPanel))
+            return mark_skip(oi.v);
+          if (ir::op_tree_has_dyn(m, op, fn_info.region_has_dyn))
+            return mark_skip(oi.v);
+          const bool is_block = op.n_out == 0 && (op.law & kForBlock) != 0;
+          SumSlotPlan sp;
+          ParForAnalysis info =
+              analyze_parfor_loop_impl(m, fn_idx, fn_info, r, oi, &sp);
+          if (!info.safe) return mark_skip(oi.v);
+          // kForBlock loops run 64-lane SIMD blocks; scale work_ns and require
+          // a higher threshold so small/medium loops stay inline while heavy
+          // ones (ldaK5) outline with kForBlock preserved.
+          if (override_chunks == 0 && is_block &&
+              (info.work_ns *= 0.25) < 500'000.0) {
+            mark_skip(oi.v);
+            return;
+          }
+          const int64_t chunks = eval_loop_chunks(
+              override_chunks, info.work_ns, info.trip_count,
+              is_block ? 0.05 : 0.025, [&]() {
+                std::vector<ValueId> outer_vals;
+                collect_outer_uses(m, op.region_id(0), &outer_vals);
+                int64_t act_cap = 0;
+                sum_outer_cap_lens(m, stage, fn_info, outer_vals, nullptr,
+                                   &act_cap, [&](ValueId ov) {
+                                     return !stage.active(ov) ||
+                                            row_window(m, def, oi, ov, info.lo,
+                                                       info.hi)
+                                                .has_value();
+                                   });
+                return 400.0 + 1.5 * (double)act_cap;
+              });
+          if (chunks < 2) {
+            mark_skip(oi.v);
+            mark_below(oi.v);
+            return;
+          }
+          found_one = true;
+          cand_region = r;
+          cand_for_op = oi;
+          cand_info = std::move(info);
+          cand_has_sum = (op.n_out == 1);
+          if (cand_has_sum) cand_sum_plan = std::move(sp);
+          cand_chunks = chunks;
+        },
+        &found_one);
+    if (!found_one) break;
+
+    OutlinedLoop ol = build_outlined_child(
+        m, stage, def, cand_for_op, cand_info, cand_chunks,
+        /*allow_row_windows=*/true, cand_has_sum ? &cand_sum_plan : nullptr);
     std::vector<OpId> rep;
-    if (!emit_parfor_call(m, ol.spec, ol.captured_vals, ol.captured_active,
-                          /*emit_target_add=*/true, ol.any_compensated, &rep,
-                          nullptr)
-             .valid())
+    bool any_active = false;
+    const ValueId res_v =
+        emit_parfor_call(m, ol.spec, ol.captured_vals, ol.captured_active,
+                         /*emit_target_add=*/!cand_has_sum, ol.any_compensated,
+                         &rep, &any_active);
+    if (!res_v.valid()) {
+      mark_skip(cand_for_op.v);
       continue;
-    if (replace_op_with_ops(m, cand.region, cand.for_op, rep)) {
-      ++outlined;
-      if (outlined_chunks) outlined_chunks->push_back(cand.chunks);
     }
+    pass_detail::Remap remaps;
+    std::vector<OpId> erases;
+    if (cand_has_sum &&
+        !finalize_sum_slot_in_parent(m, cand_sum_plan, res_v, any_active,
+                                     /*has_prologue=*/false, ValueId{}, false,
+                                     &rep, &remaps, &erases)) {
+      mark_skip(cand_for_op.v);
+      continue;
+    }
+    if (!replace_op_with_ops(m, cand_region, cand_for_op, rep)) {
+      mark_skip(cand_for_op.v);
+      continue;
+    }
+    if (!remaps.empty()) pass_detail::apply_remap(m, fn_idx, remaps);
+    if (!erases.empty()) erase_ops_in_fn(m, fn_idx, erases);
+    ++outlined;
+    if (outlined_chunks) outlined_chunks->push_back(cand_chunks);
   }
   if (outlined > 0)
     assert_function_valid(m, FuncId{fn_idx}, IrStage::High,
                           "pass_outline_parfor_loops");
-  return outlined +
-         pass_outline_segmented_parfor_loops(m, fn_idx, outlined_chunks);
+  return outlined + pass_outline_segmented_parfor_loops_impl(
+                        m, fn_idx, outlined_chunks, &below_threshold_ops);
 }
 
 // ---------------------------------------------------------------------------

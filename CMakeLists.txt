@@ -2074,6 +2074,8 @@ stanli_embed_stanc(test_sparse_indicator_mv)
 stanli_embed_stanc(test_stanlir_lower)
 # The end-to-end cases compare whole models with Stan Math.
 stanli_embed_stanc(test_stanlir_small_matrix)
+# Issue #1056 E2E CJS multistate models compile Stan source when embedded.
+stanli_embed_stanc(test_parfor_loops)
 # Pure StanLIR IR unit test: links stanli_ir without heavy Stan Math kernels,
 # SUNDIALS, MIR fixtures or the Stan Math test PCH. This is why
 # stanlir_stage.cpp and stanlir_builder.cpp, the two objects that it takes

@@ -80,12 +80,41 @@ model {
 }
 ```
 
-The same applies to `y[n] ~ ...` statements and custom per-observation
-`_lpdf` / `_lpmf` calls. Loops qualify when they have no loop-carried state,
-no `print` / RNG / stateful side effects, no nested parallel reductions, and
-static estimated work above 200 µs. Inner loops, local variables,
-`log_sum_exp`, matrix functions, and density calls are supported; `while` loops
-and solver calls (ODEs, DAEs, algebraic solvers, `integrate_1d`) stay serial.
+The same applies to `y[n] ~ ...` statements, custom per-observation
+`_lpdf` / `_lpmf` calls, and helper functions that loop over observations and
+return `log_lik` (so `generated quantities` can reuse the same function):
+
+```stan
+// 1. Vector overwrite (called as `target += sum(f(...));`)
+vector[N] log_lik;
+for (n in 1:N) log_lik[n] = lp_n;
+return log_lik;
+
+// 2. Vector accumulation (called as `target += sum(f(...));`)
+vector[N] log_lik = zeros_vector(N);
+for (n in 1:N) log_lik[n] += lp_n;
+return log_lik;
+
+// 3. Scalar accumulation (called as `target += f(...);`, including _lpdf/_lpmf)
+real log_lik = 0;
+for (n in 1:N) log_lik += lp_n;
+return log_lik;
+```
+
+All four forms (`target +=`, `log_lik[n] =`, `log_lik[n] +=`, and
+`real log_lik = 0; log_lik +=`) outline automatically into `OP_PAR_FOR` when
+the accumulator starts at `+0.0` (or, for `log_lik[n] =`, covers every element
+on every path) and feeds a single unconditional `target += ...` sink with no
+other `target +=` statements inside the loop body. Loops qualify when they have
+no other loop-carried state, no `print` / RNG / stateful side effects, no
+nested parallel reductions, and static estimated work above 200 µs. Inner loops,
+local variables, `log_sum_exp`, matrix functions, and density calls are
+supported; `while` loops and solver calls (ODEs, DAEs, algebraic solvers,
+`integrate_1d`) stay serial. Under `threads_per_chain > 1` (or `auto`), chunk
+partials are combined with pairwise summation in a fixed thread-count-independent
+order (bit-identical across `auto` and all `threads_per_chain > 1`, agreeing to
+floating-point tolerance with pinned `threads_per_chain = 1` on normal finite
+likelihoods).
 
 ### 2. Resetting-recurrence / per-subject loops (automatic, no rewrite)
 
