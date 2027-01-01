@@ -7663,7 +7663,9 @@ optional<Val> Lowerer::ranged_reduction(const Expr& e) {
       is_binary_reduction(kind))
     return nullopt;
   const Expr& arg = e.args[0];
-  if (mir::is_unsized(e, UnsizedLeaf::Int)) return nullopt;
+  if (mir::is_unsized(e, UnsizedLeaf::Int) ||
+      (kind == ReductionKind::Prod && arg.unsized.leaf == UnsizedLeaf::Int))
+    return nullopt;
 
   if (is_fixed_width_affine_slice_pure(arg)) return nullopt;
   if (should_prefer_unroll(
@@ -12239,27 +12241,32 @@ Val Lowerer::call_unary_op(const Expr& e) {
     return sum(
         integer ? a : to_real(a), integer,
         autodiff(e.args[0]) ? SumGrouping::InOrder : SumGrouping::Compensated);
-  if (e.name == "prod" && integer) {
-    if (a.scalar()) return a;
-    if (a.static_len() == 0) return known_scalar(1, true);
-    if (a.known && (int64_t)a.kv.size() == a.static_len()) {
+  if (e.name == "prod" &&
+      (integer || (e.args[0].unsized.depth == 1 &&
+                   e.args[0].unsized.leaf == UnsizedLeaf::Int))) {
+    Val r;
+    if (a.scalar()) {
+      r = a;
+    } else if (a.static_len() == 0) {
+      r = known_scalar(1, true);
+    } else if (a.known && (int64_t)a.kv.size() == a.static_len()) {
       int acc = 1;
       for (double x : a.kv) acc = int_arith(IntOp::Mul, acc, (int)x);
-      return known_scalar(acc, true);
+      r = known_scalar(acc, true);
+    } else {
+      r.is_int = true;
+      const ValueId av = materialize(a);
+      if (a.static_len() == 1) {
+        r.v = to_i32(b_, b_.extract(av, {c0()}));
+      } else {
+        r.v = for_one(b_, c0(), b_.constant_i32((int32_t)(a.static_len() - 1)),
+                      c1(), [&](ValueId i, ValueId carried) {
+                        const ValueId xi = to_i32(b_, b_.extract(av, {i}));
+                        return b_.binary(BinaryOp::IMul, carried, xi);
+                      });
+      }
     }
-    Val r;
-    r.is_int = true;
-    const ValueId av = materialize(a);
-    if (a.static_len() == 1) {
-      r.v = to_i32(b_, b_.extract(av, {c0()}));
-      return r;
-    }
-    r.v = for_one(b_, c0(), b_.constant_i32((int32_t)(a.static_len() - 1)),
-                  c1(), [&](ValueId i, ValueId carried) {
-                    const ValueId xi = to_i32(b_, b_.extract(av, {i}));
-                    return b_.binary(BinaryOp::IMul, carried, xi);
-                  });
-    return r;
+    return integer ? r : to_real(r);
   }
   // OP_PROD_VEC multiplies a vector, row vector or real array in
   // ascending order.

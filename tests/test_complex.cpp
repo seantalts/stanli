@@ -2519,6 +2519,67 @@ void test_named_complex_operators_and_high_rank_to_complex() {
   check_finite_diff_grad("named_cx_ops_rank4", cm, q, r.grad);
 }
 
+void test_nested_indexed_decomp_target_and_int_prod() {
+  // Complex decomposition MultiAssign into arbitrarily nested indexed targets
+  // (e.g. a[i][j]), plus prod(array[] int) -> real parity and clean complex
+  // variable names in assignment size diagnostics.
+  const std::string src = R"(
+    data {
+      array[3] int di;
+      int n;
+    }
+    transformed data {
+      real p_static = prod(di);
+      real p_ranged = prod(di[1:n]);
+    }
+    parameters {
+      real x;
+    }
+    model {
+      array[2, 2] complex_matrix[2, 2] U;
+      array[2, 2] complex_matrix[2, 2] T;
+      complex_matrix[2, 2] A = [[to_complex(x, 0.5), to_complex(0.2, -0.1)],
+                                [to_complex(-0.3, 0.4), to_complex(1.5, -0.2)]];
+      (U[1][2], T[2][1]) = complex_schur_decompose(A);
+      complex_matrix[2, 2] R = U[1][2] * T[2][1] * conj(U[1][2]');
+      target += -0.5 * x * x + p_static + p_ranged
+              + get_real(R[1, 1]) + get_imag(R[1, 2])
+              + get_real(R[2, 1]) + get_imag(R[2, 2]);
+    }
+  )";
+  const CompiledModel cm = compile_stan_model(
+      "nested_idx_decomp_int_prod", src, R"({"di": [2, -3, 5], "n": 2})");
+  const EvalResult r = eval_both_engines("nested_idx_decomp_int_prod", cm, {0.7});
+  // Expected: -0.5 * 0.49 + (-30) + (-6) + (0.7 + (-0.1) + (-0.3) + (-0.2))
+  const double want_lp = -0.5 * 0.7 * 0.7 + (-30.0) + (-6.0) +
+                         (0.7 + (-0.1) + (-0.3) + (-0.2));
+  expect_true("nested_idx_decomp_int_prod lp",
+              std::abs(r.lp - want_lp) < 1e-10);
+  check_finite_diff_grad("nested_idx_decomp_int_prod", cm, {0.7}, r.grad);
+
+  // Assignment size mismatch on complex array strips internal ".real" suffix.
+  const std::string bad_assign = R"(
+    transformed data {
+      array[2] complex td_complex_array;
+      td_complex_array = {to_complex(1, 0), to_complex(2, 0), to_complex(3, 0)};
+    }
+    parameters { real y; }
+    model { y ~ std_normal(); }
+  )";
+  bool caught = false;
+  std::string msg;
+  try {
+    (void)compile_stan_model("cx_assign_name", bad_assign, "{}");
+  } catch (const std::exception& err) {
+    caught = true;
+    msg = err.what();
+  }
+  expect_true("cx_assign_name throws", caught);
+  expect_true("cx_assign_name strips .real suffix (" + msg + ")",
+              msg.find("td_complex_array (2)") != std::string::npos &&
+                  msg.find(".real") == std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -2543,5 +2604,6 @@ int main() {
   test_to_vector_and_row_vector_array();
   test_p1b_complex_linalg_dispatch();
   test_named_complex_operators_and_high_rank_to_complex();
+  test_nested_indexed_decomp_target_and_int_prod();
   return finish("test_complex");
 }

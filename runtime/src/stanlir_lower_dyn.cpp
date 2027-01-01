@@ -376,18 +376,20 @@ Val Lowerer::dyn_narrow_to_static(const Val& src, const Val& target_shape,
   }
   const int64_t len = target_shape.static_len();
   const ValueId src_len = b_.dyn_dim(src.v, 0);
+  const string display_lhs = assign_display_name(lhs);
   if (target_shape.kind == ViewKind::Array) {
     reject_if_args(b_, b_.cmp(CmpOp::Ne, src_len, i32_k(b_, len)),
                    MessageError::InvalidArgument,
-                   {"assign array size: assigning variable " + lhs + " (" +
-                        std::to_string(len) + ") and right hand side (",
+                   {"assign array size: assigning variable " + display_lhs +
+                        " (" + std::to_string(len) + ") and right hand side (",
                     ") must match in size"},
                    {src_len});
   } else if (target_shape.kind == ViewKind::Vector) {
     reject_if_args(b_, b_.cmp(CmpOp::Ne, src_len, i32_k(b_, len)),
                    MessageError::InvalidArgument,
-                   {"vector assign rows: assigning variable " + lhs + " (" +
-                        std::to_string(len) + ") and right hand side rows (",
+                   {"vector assign rows: assigning variable " + display_lhs +
+                        " (" + std::to_string(len) +
+                        ") and right hand side rows (",
                     ") must match in size"},
                    {src_len});
   } else {
@@ -1489,6 +1491,8 @@ optional<Val> Lowerer::try_dyn_reduction(const Expr& e,
     }
   }
 
+  const bool int_acc =
+      integer || (kind == ReductionKind::Prod && a.is_int);
   // General fallback: rolled loop with DynLoad (supports I32, min, max, ND).
   const auto load_flat = [&](const Val& v, ValueId k) -> ValueId {
     ValueId elem;
@@ -1534,8 +1538,8 @@ optional<Val> Lowerer::try_dyn_reduction(const Expr& e,
     } else {
       elem = b_.extract(materialize(v), {k});
     }
-    if (m_.type(elem).elem == Elem::I32 && !integer) return to_f64(b_, elem);
-    if (m_.type(elem).elem == Elem::F64 && integer) return to_i32(b_, elem);
+    if (m_.type(elem).elem == Elem::I32 && !int_acc) return to_f64(b_, elem);
+    if (m_.type(elem).elem == Elem::F64 && int_acc) return to_i32(b_, elem);
     return elem;
   };
   ValueId n_val = runtime_len(a);
@@ -1550,10 +1554,12 @@ optional<Val> Lowerer::try_dyn_reduction(const Expr& e,
   const ValueId is_nonempty = b_.cmp(CmpOp::Gt, n_val, zero_i);
   Val out;
   out.is_int = integer;
-  out.v = emit_reduction_loop(
-      b_, kind, integer, !integer && !autodiff(e.args[0]), nm, n_val, zero_i,
+  ValueId res = emit_reduction_loop(
+      b_, kind, int_acc, !integer && !autodiff(e.args[0]), nm, n_val, zero_i,
       nm1, is_nonempty,
       [&](size_t idx, ValueId k) { return load_flat(args[idx], k); });
+  if (!integer && int_acc) res = to_f64(b_, res);
+  out.v = res;
   return out;
 }
 

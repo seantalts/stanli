@@ -679,18 +679,21 @@ class Desugarer {
   }
 
   void assign_expr_target(const Expr& tgt, Expr val, std::vector<Stmt>& out) {
-    if (tgt.kind == Expr::Var) {
-      out.push_back(mk_assign(tgt.name, {}, std::move(val)));
-      return;
+    std::vector<const Expr*> levels;
+    const Expr* cur = &tgt;
+    while (cur->kind == Expr::Indexed) {
+      if (cur->args.empty())
+        throw CompileError("unsupported tuple assignment target in complex call");
+      levels.push_back(cur);
+      cur = &cur->args[0];
     }
-    if (tgt.kind == Expr::Indexed && !tgt.args.empty() &&
-        tgt.args[0].kind == Expr::Var) {
-      std::vector<Expr> idxs(tgt.args.begin() + 1, tgt.args.end());
-      out.push_back(
-          mk_assign(tgt.args[0].name, std::move(idxs), std::move(val)));
-      return;
-    }
-    throw CompileError("unsupported tuple assignment target in complex call");
+    if (cur->kind != Expr::Var)
+      throw CompileError("unsupported tuple assignment target in complex call");
+    std::vector<Expr> idxs;
+    for (auto it = levels.rbegin(); it != levels.rend(); ++it)
+      for (size_t k = 1; k < (*it)->args.size(); ++k)
+        idxs.push_back((*it)->args[k]);
+    out.push_back(mk_assign(cur->name, std::move(idxs), std::move(val)));
   }
 
   Pair emit_cx_mdivide_right(const Expr& b_expr, const Expr& a_expr,

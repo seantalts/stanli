@@ -7,11 +7,22 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace stanli {
 
 enum class AssignLeaf { None, Scalar, Vector, RowVector, Matrix };
+
+// Desugared complex containers live under "<name>.real" / "<name>.imag";
+// CmdStan's assignment size diagnostics name the source variable.
+inline std::string assign_display_name(std::string_view name) {
+  if (name.size() > 5 &&
+      (name.compare(name.size() - 5, 5, ".real") == 0 ||
+       name.compare(name.size() - 5, 5, ".imag") == 0))
+    name.remove_suffix(5);
+  return std::string(name);
+}
 
 // The message stan::model::assign throws as std::invalid_argument, or ""
 // when the sizes agree. Both dims hold the array extents and then the leaf
@@ -27,11 +38,12 @@ inline std::string assign_size_mismatch(const std::string& name,
   if (leaf == AssignLeaf::None || dst.size() != levels + rank ||
       src.size() != dst.size())
     return "";
+  const std::string display = assign_display_name(name);
   const auto message = [&](const std::string& what, int64_t want,
                            const std::string& rhs, int64_t got) {
-    return what + ": assigning variable " + name + " (" + std::to_string(want) +
-           ") and right hand side" + rhs + " (" + std::to_string(got) +
-           ") must match in size";
+    return what + ": assigning variable " + display + " (" +
+           std::to_string(want) + ") and right hand side" + rhs + " (" +
+           std::to_string(got) + ") must match in size";
   };
   for (size_t d = 0; d < levels; ++d) {
     if (dst[d] == 0) return "";
@@ -76,9 +88,10 @@ inline std::string selected_assign_size_message(const std::string& name,
   else
     label = "vector[multi] assign";
   const bool size_word = array && !empty_range;
-  return label + ": assigning variable " + name + " (" + std::to_string(want) +
-         ") and right hand side" + (size_word ? " size" : "") + " (" +
-         std::to_string(got) + ") must match in size";
+  return label + ": assigning variable " + assign_display_name(name) + " (" +
+         std::to_string(want) + ") and right hand side" +
+         (size_word ? " size" : "") + " (" + std::to_string(got) +
+         ") must match in size";
 }
 
 // The message stan::model::assign throws when every index of a vector or
@@ -89,11 +102,12 @@ inline std::string omni_assign_size_mismatch(const std::string& name,
                                              AssignLeaf leaf,
                                              const std::vector<int64_t>& dst,
                                              const std::vector<int64_t>& src) {
+  const std::string display = assign_display_name(name);
   const auto message = [&](const std::string& what, int64_t want,
                            const std::string& rhs, int64_t got) {
-    return what + ": assigning variable " + name + " (" + std::to_string(want) +
-           ") and right hand side" + rhs + " (" + std::to_string(got) +
-           ") must match in size";
+    return what + ": assigning variable " + display + " (" +
+           std::to_string(want) + ") and right hand side" + rhs + " (" +
+           std::to_string(got) + ") must match in size";
   };
   if (leaf == AssignLeaf::Matrix && dst.size() == 2 && src.size() == 2) {
     if (dst[0] != src[0])
