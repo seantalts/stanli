@@ -5078,7 +5078,7 @@ void test_hoist_streaming_uniform_and_transactional() {
                        {throw_pt});
         };
 
-    // 7a. Unexpanded For (trip = 20000 > max_nested_tuples) with Log1m(theta)
+    // 7a. Unexpanded For (trip = 70000 > max_1d_tuples) with Log1m(theta)
     //     emitted without kMayThrow.
     const Prog before_for = build([&](Builder& b) {
       const ValueId th = b.param(Type::scalar());
@@ -5093,7 +5093,7 @@ void test_hoist_streaming_uniform_and_transactional() {
                 cond,
                 [&]() -> std::vector<ValueId> {
                   (void)b.for_loop(
-                      i32(b, 0), i32(b, 19999), {b.constant(0.0)},
+                      i32(b, 0), i32(b, 69999), {b.constant(0.0)},
                       [&](ValueId, const std::vector<ValueId>& ic) {
                         return std::vector<ValueId>{
                             add(b, ic[0], b.unary(UnaryOp::Log1m, th))};
