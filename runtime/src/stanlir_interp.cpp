@@ -1,3 +1,6 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 // The portable StanLIR interpreter, the tape storage, and the noexcept
 // runtime callouts that generated code shares with it.
 #include <stanli/adjoint_rules.hpp>
@@ -19,6 +22,7 @@
 #include "jit_veclift.hpp"
 #include "stanlir_block_prog.hpp"
 #include "stanlir_kernel_exec.hpp"
+#include "stanlir_tape_vm.hpp"
 #include "stanlir_vm_vec.hpp"
 
 #include <stan/math/prim/fun/log_mix.hpp>
@@ -44,9 +48,6 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
-#ifdef _WIN32
-#include <malloc.h>
-#endif
 
 namespace {
 extern "C" double jit_unary_pullback(uint32_t op, double x, double y,
@@ -124,36 +125,6 @@ void tape_regrow(T*& data, int64_t& cap, int64_t need) {
   cap = n;
 }
 
-void tape_free_aligned(double* p) noexcept {
-#ifdef _WIN32
-  _aligned_free(p);
-#else
-  std::free(p);
-#endif
-}
-
-// TapeArena::f64 must be 64-byte aligned so aligned scratch slabs
-// (kScratchAlignment = 8 doubles) land on 64-byte boundaries on every
-// platform (glibc malloc/realloc only guarantees 16-byte alignment).
-void tape_regrow_aligned(double*& data, int64_t& cap, int64_t need) {
-  int64_t n = std::max<int64_t>({need, cap * 2, 64});
-  size_t bytes = (size_t)n * sizeof(double);
-  void* fresh = nullptr;
-#ifdef _WIN32
-  fresh = _aligned_malloc(bytes, 64);
-  if (!fresh) throw std::bad_alloc();
-#else
-  if (posix_memalign(&fresh, 64, bytes) != 0 || !fresh) throw std::bad_alloc();
-#endif
-  if (data && cap > 0) std::memcpy(fresh, data, (size_t)cap * sizeof(double));
-  const int64_t old_cap = cap;
-  tape_free_aligned(data);
-  data = static_cast<double*>(fresh);
-  if (n > old_cap)
-    poison_doubles(data + old_cap, static_cast<size_t>(n - old_cap));
-  cap = n;
-}
-
 }  // namespace
 
 void TapeArena::swap(TapeArena& o) noexcept {
@@ -172,7 +143,7 @@ void TapeArena::swap(TapeArena& o) noexcept {
 }
 
 void TapeArena::release() noexcept {
-  tape_free_aligned(f64);
+  tape_vm::tape_free_f64(f64, f64_cap);
   tape_free(bits);
   tape_free(trips);
   f64 = nullptr;
@@ -185,7 +156,7 @@ void TapeArena::release() noexcept {
 void TapeArena::grow(int which, int64_t need) {
   switch (which) {
     case 0:
-      if (need > f64_cap) tape_regrow_aligned(f64, f64_cap, need);
+      if (need > f64_cap) tape_vm::tape_regrow_f64(f64, f64_cap, need);
       break;
     case 1:
       if (need > bit_cap) {
