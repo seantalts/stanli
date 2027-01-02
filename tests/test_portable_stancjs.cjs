@@ -40,9 +40,9 @@ if (typeof compileModel !== "function") fail("no stanli_compile_model() export")
 if (/%%(?:NAME|VERSION)%%/.test(fs.readFileSync(compilerPath, "utf8")))
   fail("stanli compiler has unsubstituted version metadata");
 
-// Require the exact leading Object.hasOwn polyfill line and run the parser-based
-// ES2018 compatibility gate (esbuild es2018+bigint vs esnext) so older V8
-// runtimes execute the bundle without fallback.
+// Require the exact leading Object.hasOwn polyfill line and run the mandatory
+// parser-based ES2018+BigInt AST gate (acorn, no constant folding) so older
+// V8 runtimes execute the bundle without fallback.
 {
   const src = fs.readFileSync(compilerPath, "utf8");
   const expectedPolyfill =
@@ -52,61 +52,64 @@ if (/%%(?:NAME|VERSION)%%/.test(fs.readFileSync(compilerPath, "utf8")))
   if (line1 !== expectedPolyfill)
     fail("missing leading Object.hasOwn polyfill on line 1 of " + compilerPath);
 
-  const pins = fs.readFileSync(path.join(repo, "deps/pins.env"), "utf8");
-  const pm = /^ESBUILD_VERSION=(\S+)/m.exec(pins);
-  if (!pm) fail("missing ESBUILD_VERSION in deps/pins.env");
-  const esbuildVersion = pm[1];
-  const hasLocalEsbuild =
-      spawnSync("esbuild", ["--version"], {encoding: "utf8"}).status === 0 &&
-      spawnSync("esbuild", ["--version"], {encoding: "utf8"}).stdout.trim() === esbuildVersion;
-  const esbBin = hasLocalEsbuild ? "esbuild" : "npx";
-  const esbPrefix = hasLocalEsbuild ? [] : ["--yes", "esbuild@" + esbuildVersion];
-  const body = nl === -1 ? "" : src.slice(nl + 1);
-  const runEsb = (target) => {
-    const r = spawnSync(
-        esbBin,
-        esbPrefix.concat(["--loader=js", "--target=" + target,
-                          "--minify-whitespace", "--log-level=warning"]),
-        {input: body, encoding: "utf8", maxBuffer: 1 << 28});
-    if (r.status !== 0) fail("esbuild (" + target + ") failed: " + r.stderr);
-    return r.stdout;
-  };
-  const r18 = spawnSync(
-      esbBin,
-      esbPrefix.concat(["--loader=js", "--target=es2018",
-                        "--supported:bigint=true", "--minify-whitespace",
-                        "--log-level=warning"]),
-      {input: body, encoding: "utf8", maxBuffer: 1 << 28});
-  if (r18.status !== 0) fail("esbuild (es2018) failed: " + r18.stderr);
-  const rNext = runEsb("esnext");
-  if (r18.stdout !== rNext)
-    fail(compilerPath + ": contains post-ES2018 syntax (es2018 vs esnext diff)");
+  const checkScript = [
+    'const fs = require("fs"), path = require("path");',
+    'let acornPath = null;',
+    'for (const d of (process.env.PATH || "").split(path.delimiter)) {',
+    '  const p = path.join(d, "acorn");',
+    '  if (fs.existsSync(p)) { acornPath = path.resolve(path.dirname(fs.realpathSync(p)), ".."); break; }',
+    '}',
+    'if (!acornPath) { console.error("acorn not found via npx"); process.exit(2); }',
+    'const acorn = require(acornPath);',
+    'const check = (label, code) => {',
+    '  let ast;',
+    '  try { ast = acorn.parse(code, {ecmaVersion: 2020, sourceType: "script", allowHashBang: false}); }',
+    '  catch (e) { return label + ": parse error: " + e.message; }',
+    '  const stack = [ast];',
+    '  while (stack.length) {',
+    '    const n = stack.pop();',
+    '    if (!n || typeof n !== "object") continue;',
+    '    if (n.type === "ChainExpression") return label + ": optional chaining (?.) at " + n.start;',
+    '    if (n.type === "LogicalExpression" && n.operator === "??") return label + ": nullish coalescing (??) at " + n.start;',
+    '    if (n.type === "AssignmentExpression" && (n.operator === "||=" || n.operator === "&&=" || n.operator === "??=")) return label + ": logical assignment (" + n.operator + ") at " + n.start;',
+    '    if (n.type === "CatchClause" && n.param === null) return label + ": optional catch binding at " + n.start;',
+    '    if (n.type === "PropertyDefinition" || n.type === "StaticBlock") return label + ": class field/static block (" + n.type + ") at " + n.start;',
+    '    for (const k of Object.keys(n)) {',
+    '      const v = n[k];',
+    '      if (Array.isArray(v)) { for (let i = 0; i < v.length; ++i) if (v[i] && typeof v[i].type === "string") stack.push(v[i]); }',
+    '      else if (v && typeof v.type === "string") stack.push(v);',
+    '    }',
+    '  }',
+    '  return null;',
+    '};',
+    'const file = process.argv[1];',
+    'const err = check(file, fs.readFileSync(file, "utf8"));',
+    'if (err) { console.error(err); process.exit(1); }',
+    'const ml = fs.readFileSync(process.argv[2], "utf8");',
+    'const re = /eval_string\\s+\\{\\|([\\s\\S]*?)\\|\\}/g;',
+    'let m, cnt = 0;',
+    'while ((m = re.exec(ml)) !== null) {',
+    '  ++cnt;',
+    '  const se = check("eval_string#" + cnt, "(" + m[1] + ")");',
+    '  if (se) { console.error(se); process.exit(1); }',
+    '}',
+    'if (cnt < 2) { console.error("expected >= 2 eval_string snippets"); process.exit(1); }',
+    // Self-check negative & positive cases (incl. constant-folded null?.x and 1 ?? 2).
+    'for (const bad of ["null?.x", "1 ?? 2", "`${a?.b}`", "class C { field = 1; }", "class C { static X = 1; }", "a ||= b", "a &&= b", "a ??= b", "try{}catch{}"]) {',
+    '  if (!check("neg", bad)) { console.error("ES2018 gate missed: " + bad); process.exit(1); }',
+    '}',
+    'const posErr = check("pos", "var r = /a??/; var x = 1n; var y = BigInt(2);");',
+    'if (posErr) { console.error("ES2018 gate false positive: " + posErr); process.exit(1); }',
+  ].join("\n");
 
-  // Also verify every Js.Unsafe.eval_string snippet in compiler/js/stanli_stancjs.ml
-  // is ES2018-clean (and host-endian-independent via DataView.getInt32).
   const mlPath = path.join(repo, "compiler/js/stanli_stancjs.ml");
-  const mlSrc = fs.readFileSync(mlPath, "utf8");
-  const evalRe = /eval_string\s+\{\|([\s\S]*?)\|\}/g;
-  let em;
-  let evalCount = 0;
-  while ((em = evalRe.exec(mlSrc)) !== null) {
-    ++evalCount;
-    const snip = "(" + em[1] + ")";
-    const s18 = spawnSync(
-        esbBin,
-        esbPrefix.concat(["--loader=js", "--target=es2018",
-                          "--supported:bigint=true", "--minify-whitespace",
-                          "--log-level=warning"]),
-        {input: snip, encoding: "utf8", maxBuffer: 1 << 24});
-    const sNext = spawnSync(
-        esbBin,
-        esbPrefix.concat(["--loader=js", "--target=esnext",
-                          "--minify-whitespace", "--log-level=warning"]),
-        {input: snip, encoding: "utf8", maxBuffer: 1 << 24});
-    if (s18.status !== 0 || sNext.status !== 0 || s18.stdout !== sNext.stdout)
-      fail("eval_string snippet #" + evalCount + " in stanli_stancjs.ml is not ES2018");
-  }
-  if (evalCount < 2) fail("expected >= 2 eval_string snippets in stanli_stancjs.ml");
+  const r = spawnSync(
+      "npx",
+      ["--yes", "--package=acorn@8.14.1", "--", "node", "-e", checkScript,
+       compilerPath, mlPath],
+      {encoding: "utf8", maxBuffer: 1 << 24});
+  if (r.status !== 0)
+    fail("ES2018 AST gate failed: " + (r.stderr || r.stdout));
 }
 
 // Verify execution in a context with Object.hasOwn deleted (old V8 7.8 sim).

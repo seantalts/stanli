@@ -62,38 +62,70 @@ if [ "$ACTUAL_LINE1" != "$EXPECTED_POLYFILL" ]; then
   exit 1
 fi
 
-# Parser-based ES2018 compatibility gate using pinned esbuild (when present,
-# or always when STANLI_REQUIRE_ESBUILD=1). Comparing esbuild's es2018+bigint
-# output against esnext rejects every post-ES2018 syntax construct (including
-# template optional chaining, class fields, ||=, ??, catch{}) with zero regex
-# false positives.
-ESBUILD_VERSION=$(stanc_embed_read_setup ESBUILD_VERSION)
-ESBUILD_CMD=()
-if command -v esbuild >/dev/null 2>&1 &&
-   [ "$(esbuild --version)" = "$ESBUILD_VERSION" ]; then
-  ESBUILD_CMD=(esbuild)
-elif [ "${STANLI_REQUIRE_ESBUILD:-0}" = "1" ] && command -v npx >/dev/null 2>&1; then
-  ESBUILD_CMD=(npx --yes "esbuild@${ESBUILD_VERSION}")
-elif [ "${STANLI_REQUIRE_ESBUILD:-0}" = "1" ]; then
-  echo "STANLI_REQUIRE_ESBUILD=1 but pinned esbuild ${ESBUILD_VERSION} is unavailable" >&2
+# Mandatory parser-based ES2018+BigInt compatibility gate using pinned acorn
+# (zero constant folding, zero regex false positives). Rejects optional
+# chaining (incl. null?.x and template literals), nullish coalescing (incl.
+# 1 ?? 2), logical assignment, optional catch binding, and class fields /
+# static blocks while allowing BigInt literals and regexes like /a??/.
+ACORN_VERSION=8.14.1
+if ! command -v npx >/dev/null 2>&1; then
+  echo "$bundle: npx is required for mandatory ES2018 AST validation" >&2
   exit 1
 fi
-if [ "${#ESBUILD_CMD[@]}" -gt 0 ]; then
-  TMP_IN=$(mktemp)
-  TMP_18=$(mktemp)
-  TMP_NEXT=$(mktemp)
-  tail -n +2 "$bundle" > "$TMP_IN"
-  "${ESBUILD_CMD[@]}" --loader=js --target=es2018 --supported:bigint=true \
-    --minify-whitespace --log-level=warning < "$TMP_IN" > "$TMP_18"
-  "${ESBUILD_CMD[@]}" --loader=js --target=esnext \
-    --minify-whitespace --log-level=warning < "$TMP_IN" > "$TMP_NEXT"
-  if ! cmp -s "$TMP_18" "$TMP_NEXT"; then
-    rm -f "$TMP_IN" "$TMP_18" "$TMP_NEXT"
-    echo "$bundle: contains post-ES2018 syntax (es2018 vs esnext AST diff)" >&2
-    exit 1
-  fi
-  rm -f "$TMP_IN" "$TMP_18" "$TMP_NEXT"
-fi
+npx --yes --package="acorn@${ACORN_VERSION}" -- node -e '
+  const fs = require("fs"), path = require("path");
+  let acornPath = null;
+  for (const d of (process.env.PATH || "").split(path.delimiter)) {
+    const p = path.join(d, "acorn");
+    if (fs.existsSync(p)) {
+      acornPath = path.resolve(path.dirname(fs.realpathSync(p)), "..");
+      break;
+    }
+  }
+  if (!acornPath) {
+    console.error("acorn not found via npx");
+    process.exit(1);
+  }
+  const acorn = require(acornPath);
+  const file = process.argv[1];
+  const src = fs.readFileSync(file, "utf8");
+  const ast = acorn.parse(src, {
+    ecmaVersion: 2020,
+    sourceType: "script",
+    allowHashBang: false,
+  });
+  const stack = [ast];
+  while (stack.length) {
+    const node = stack.pop();
+    if (!node || typeof node !== "object") continue;
+    let err = null;
+    if (node.type === "ChainExpression")
+      err = "optional chaining (?.) at " + node.start;
+    else if (node.type === "LogicalExpression" && node.operator === "??")
+      err = "nullish coalescing (??) at " + node.start;
+    else if (node.type === "AssignmentExpression" &&
+             (node.operator === "||=" || node.operator === "&&=" ||
+              node.operator === "??="))
+      err = "logical assignment (" + node.operator + ") at " + node.start;
+    else if (node.type === "CatchClause" && node.param === null)
+      err = "optional catch binding (catch {}) at " + node.start;
+    else if (node.type === "PropertyDefinition" || node.type === "StaticBlock")
+      err = "class field/static block (" + node.type + ") at " + node.start;
+    if (err) {
+      console.error(file + ": ES2018 compatibility failure: " + err);
+      process.exit(1);
+    }
+    for (const k of Object.keys(node)) {
+      const v = node[k];
+      if (Array.isArray(v)) {
+        for (let i = 0; i < v.length; ++i)
+          if (v[i] && typeof v[i].type === "string") stack.push(v[i]);
+      } else if (v && typeof v.type === "string") {
+        stack.push(v);
+      }
+    }
+  }
+' "$bundle"
 
 if [ -n "$built" ]; then
   for key in format stanc3_src_repo stanc3_src_sha ocaml_version \
