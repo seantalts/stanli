@@ -189,14 +189,61 @@ if [[ "$ACTUAL_ESBUILD_VERSION" != "$ESBUILD_VERSION" ]]; then
   exit 1
 fi
 "${ESBUILD_CMD[@]}" --loader=js --target=es2018 --supported:bigint=true \
-  --minify-whitespace --log-level=warning \
+  --charset=ascii --log-level=warning \
   < "$TMP_OUT" > "$TMP_ES2018"
+# Escape raw control bytes (including 0x1A / Ctrl-Z) inside string and template
+# literals. esbuild emits raw bytes such as 0x1A inside marshaled OCaml strings,
+# which truncates R's text-mode readLines() on Windows (V8$source() throws
+# SyntaxError: Unexpected end of input). Keep stanc.js pure printable ASCII+LF.
+ACORN_VERSION=8.14.1
+if ! command -v npx >/dev/null 2>&1; then
+  echo "npx is required to escape control bytes in stanc.js" >&2
+  exit 1
+fi
+npx --yes --package="acorn@${ACORN_VERSION}" -- node -e '
+  const fs = require("fs"), path = require("path");
+  let acornPath = null;
+  for (const d of (process.env.PATH || "").split(path.delimiter)) {
+    const p = path.join(d, "acorn");
+    if (fs.existsSync(p)) {
+      acornPath = path.resolve(path.dirname(fs.realpathSync(p)), "..");
+      break;
+    }
+  }
+  if (!acornPath) {
+    console.error("acorn not found via npx");
+    process.exit(1);
+  }
+  const acorn = require(acornPath);
+  const src = fs.readFileSync(process.argv[1], "utf8");
+  const out = [];
+  let last = 0;
+  function esc(s) {
+    return s.replace(/[\x00-\x1f\x7f-\uffff]/g, (ch) => {
+      const c = ch.charCodeAt(0);
+      if (c === 0x0a) return "\\n";
+      if (c === 0x0d) return "\\r";
+      if (c === 0x09) return "\\t";
+      if (c < 0x100) return "\\x" + c.toString(16).padStart(2, "0");
+      return "\\u" + c.toString(16).padStart(4, "0");
+    });
+  }
+  for (const tok of acorn.tokenizer(src, { ecmaVersion: 2020 })) {
+    if (tok.type.label === "string" || tok.type.label === "template") {
+      out.push(src.slice(last, tok.start));
+      out.push(esc(src.slice(tok.start, tok.end)));
+      last = tok.end;
+    }
+  }
+  out.push(src.slice(last));
+  fs.writeFileSync(process.argv[2], out.join(""), "utf8");
+' "$TMP_ES2018" "$TMP_OUT"
 # Polyfill Object.hasOwn (ES2022) for pre-ES2022 V8 runtimes.
 {
   printf '%s\n' 'if(!Object.hasOwn)Object.hasOwn=function(o,k){return Object.prototype.hasOwnProperty.call(o,k)};'
-  cat "$TMP_ES2018"
-} > "$TMP_OUT"
-rm -f "$TMP_ES2018"
+  cat "$TMP_OUT"
+} > "$TMP_ES2018"
+mv -f "$TMP_ES2018" "$TMP_OUT"
 ARTIFACT_SHA=$(_stanc_embed_sha256_file "$TMP_OUT")
 stanli_stancjs_expected_stamp "$STANC3_SRC_REPO" "$STANC3_SRC_SHA" \
   "$SWITCH" "$ARTIFACT_SHA" > "$TMP_STAMP"

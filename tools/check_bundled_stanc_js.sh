@@ -62,6 +62,23 @@ if [ "$ACTUAL_LINE1" != "$EXPECTED_POLYFILL" ]; then
   exit 1
 fi
 
+# Require pure printable ASCII + LF (zero 0x1A Ctrl-Z, zero raw control bytes,
+# zero non-ASCII). R's text-mode readLines() on Windows stops at 0x1A, causing
+# V8$source() to fail with SyntaxError: Unexpected end of input.
+python3 - "$bundle" <<'EOF'
+import sys
+path = sys.argv[1]
+data = open(path, "rb").read()
+bad = [(i, b) for i, b in enumerate(data) if b != 0x0a and not (0x20 <= b <= 0x7e)]
+if bad:
+    pos, byte = bad[0]
+    print(f"{path}: found {len(bad)} non-printable-ASCII bytes (first 0x{byte:02x} at offset {pos})", file=sys.stderr)
+    sys.exit(1)
+if b"\x1a" in data:
+    print(f"{path}: contains 0x1A (Ctrl-Z), which truncates Windows R readLines()", file=sys.stderr)
+    sys.exit(1)
+EOF
+
 # Mandatory parser-based ES2018+BigInt compatibility gate using pinned acorn
 # (zero constant folding, zero regex false positives). Rejects optional
 # chaining (incl. null?.x and template literals), nullish coalescing (incl.
