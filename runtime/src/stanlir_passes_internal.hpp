@@ -771,6 +771,49 @@ class FoldEvaluator {
   const double* value(ValueId v) const;
   std::vector<double> copy(ValueId v) const;
 
+  // RAII scope redirecting evaluation into a caller-owned scratch buffer of
+  // the same layout as `vals_` so speculative evaluation never mutates main
+  // evaluator state. `scratch` is initialized with prefilled Const/Arg slots
+  // on first use and reused across scopes in O(1) via vector swap.
+  class ScratchGuard {
+   public:
+    ScratchGuard(FoldEvaluator& fe, std::vector<double>& scratch)
+        : fe_(fe), scratch_(scratch) {
+      if (scratch_.size() != fe_.vals_.size()) {
+        scratch_.assign(fe_.vals_.size(), 0.0);
+        for (size_t v = 0; v < fe_.prefilled_.size(); ++v) {
+          if (!fe_.prefilled_[v]) continue;
+          const int64_t n = fe_.m_.types[v].size();
+          const int64_t off = fe_.m_.val_offset[v];
+          if (n > 0)
+            std::memcpy(scratch_.data() + off, fe_.vals_.data() + off,
+                        (size_t)n * sizeof(double));
+        }
+      }
+      std::swap(fe_.vals_, scratch_);
+      fe_.frame_.vals = fe_.vals_.data();
+    }
+    ScratchGuard(const ScratchGuard&) = delete;
+    ScratchGuard& operator=(const ScratchGuard&) = delete;
+    ~ScratchGuard() {
+      std::swap(fe_.vals_, scratch_);
+      fe_.frame_.vals = fe_.vals_.data();
+    }
+    void copy_from_main(ValueId v) const { copy_from_main_to(v, v); }
+    void copy_from_main_to(ValueId src, ValueId dst) const {
+      if (!fe_.has_value(src) || !fe_.has_value(dst)) return;
+      const int64_t n = fe_.m_.types[src.v].size();
+      if (n <= 0 || n != fe_.m_.types[dst.v].size()) return;
+      std::memcpy(fe_.vals_.data() + fe_.m_.val_offset[dst.v],
+                  scratch_.data() + fe_.m_.val_offset[src.v],
+                  (size_t)n * sizeof(double));
+    }
+
+   private:
+    FoldEvaluator& fe_;
+    std::vector<double>& scratch_;
+  };
+
  private:
   bool contains_non_core_op(OpId oi) const;
   bool contains_non_core(const std::vector<OpId>& ops) const;
@@ -1079,6 +1122,10 @@ int rewrite_binomial_inv_logit(Module& m, uint32_t fn_idx,
                                AnalysisCache* C = nullptr);
 int dce_and_cleanup(Module& m, uint32_t fn_idx, AnalysisCache& C,
                     PassStats* stats = nullptr);
+// Narrow verifier-valid carry cleanup: prunes unread loop carries / dead If
+// results and deletes any dead body ops that referenced them, updating `C`.
+int prune_carried_and_dce(Module& m, uint32_t fn_idx, AnalysisCache& C,
+                          PassStats* stats = nullptr);
 int const_fold_and_licm(Module& m, uint32_t fn_idx, AnalysisCache& C,
                         const PassOptions& opt, PassStats* stats = nullptr);
 int forward_stores_and_inplace(Module& m, uint32_t fn_idx, AnalysisCache& C,

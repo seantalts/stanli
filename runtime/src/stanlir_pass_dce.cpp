@@ -513,6 +513,20 @@ int dce_and_cleanup(Module& m, uint32_t fn_idx, AnalysisCache& C,
   }
   return total;
 }
+
+int prune_carried_and_dce(Module& m, uint32_t fn_idx, AnalysisCache& C,
+                          PassStats* stats) {
+  int total = 0;
+  for (int round = 0; round < 4; ++round) {
+    const int pruned = C.changed(prune_carried(m, fn_idx, C));
+    if (stats) stats->carried_pruned += pruned;
+    if (!pruned) break;
+    const int removed = dead_code(m, fn_idx, C);
+    if (stats) stats->ops_removed += removed;
+    total += pruned + removed;
+  }
+  return total;
+}
 }  // namespace pass_detail
 
 void pass_dce_and_cleanup(Module& m, uint32_t fn_idx, PassStats* stats) {
