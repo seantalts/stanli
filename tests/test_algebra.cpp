@@ -261,6 +261,42 @@ int main() {
                   newton_spec->prog.use_count() == after_first_newton);
       expect_true("variadic powell prog.use_count stable",
                   powell_spec->prog.use_count() == after_first_powell);
+
+      // Regression: non-finite theta (NaN / +-Inf) must make KINSOL's
+      // f_system/jacobian throw domain_error immediately rather than hanging
+      // inside KINLineSearch (where NaN <= alpha_cond is always false).
+      const Kernel* n_kernel = find_kernel(OP_ALGEBRA_SOLVER);
+      const int64_t n_out = newton_spec->prog->n_outputs();
+      const int64_t n_th = newton_spec->prog->callback.n_theta;
+      for (double bad : {std::numeric_limits<double>::quiet_NaN(),
+                         std::numeric_limits<double>::infinity(),
+                         -std::numeric_limits<double>::infinity()}) {
+        for (uint32_t var : {0u, 1u}) {
+          std::vector<double> guess(static_cast<size_t>(n_out), 1.0);
+          std::vector<double> theta(
+              static_cast<size_t>(std::max<int64_t>(1, n_th)), 0.5);
+          theta[0] = bad;
+          std::vector<double> sol(static_cast<size_t>(n_out), 0.0);
+          std::vector<double> scratch(static_cast<size_t>(n_out * n_out), 0.0);
+          KernelCtx kctx;
+          kctx.n_in = 2;
+          kctx.in[0] = Desc{guess.data(), n_out};
+          kctx.in[1] = Desc{theta.data(), static_cast<int64_t>(theta.size())};
+          kctx.out = Desc{sol.data(), n_out};
+          kctx.variant = var;
+          kctx.scratch = scratch.data();
+          kctx.udata = newton_spec;
+          bool threw_domain = false;
+          try {
+            n_kernel->forward(kctx);
+          } catch (const std::domain_error&) {
+            threw_domain = true;
+          }
+          expect_true(
+              "newton rejects non-finite system output with domain_error",
+              threw_domain);
+        }
+      }
     }
   }
 

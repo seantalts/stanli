@@ -2952,6 +2952,32 @@ def _run_fd_worker(
     return 0
 
 
+def _allocate_phase_budget(
+    remaining_s: Optional[float],
+    phase: str,
+    *,
+    has_fd: bool,
+    has_meta: bool,
+) -> Optional[float]:
+    """Split remaining wall-clock budget smoothly across remaining phases.
+
+    Returns None when unbounded, 0.0 when already expired (never granting a
+    fresh floor), and otherwise divides remaining_s evenly across the active
+    remaining phases so an earlier phase cannot starve later ones.
+    """
+    if remaining_s is None:
+        return None
+    if remaining_s <= 0.0:
+        return 0.0
+    if phase == "4way":
+        total = 1.0 + (1.0 if has_fd else 0.0) + (1.0 if has_meta else 0.0)
+        return remaining_s / total
+    if phase == "fd":
+        total = 1.0 + (1.0 if has_meta else 0.0)
+        return remaining_s / total
+    return remaining_s
+
+
 def _run_fd_checks_subprocess(
     lib_path: Path,
     valid_entries: list[tuple[str, Path, Path, str, str, dict, list[str]]],
@@ -3507,32 +3533,41 @@ def main(argv=None) -> int:
             "--seed",
             str(args.seed),
         ]
-        remaining_s = None if math.isinf(deadline) else max(5.0, deadline - time.monotonic())
+        has_fd = lib_path is not None and not args.no_fd
+        has_meta = lib_path is not None and want_meta
+        rem_4way = None if math.isinf(deadline) else (deadline - time.monotonic())
+        remaining_s = _allocate_phase_budget(
+            rem_4way, "4way", has_fd=has_fd, has_meta=has_meta
+        )
         fuzzer_rc = 0
         fuzzer_output = ""
         fuzzer_lines: list[str] = []
-        try:
-            proc = subprocess.run(
-                fuzzer_cmd,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=remaining_s,
-            )
-            fuzzer_rc = proc.returncode
-            fuzzer_output = proc.stdout + ("\n" + proc.stderr if proc.stderr else "")
-            fuzzer_lines = fuzzer_output.splitlines()
-        except subprocess.TimeoutExpired as exc:
+        if remaining_s is not None and remaining_s <= 0.0:
             fuzzer_rc = 124
-            out_s = exc.stdout or ""
-            err_s = exc.stderr or ""
-            if isinstance(out_s, bytes):
-                out_s = out_s.decode("utf-8", errors="replace")
-            if isinstance(err_s, bytes):
-                err_s = err_s.decode("utf-8", errors="replace")
-            fuzzer_output = out_s + ("\n" + err_s if err_s else "")
-            fuzzer_lines = fuzzer_output.splitlines()
-            print(f"FAIL: test_stanlir_fuzzer timed out after {remaining_s:.1f}s", flush=True)
+            print("FAIL: test_stanlir_fuzzer skipped (deadline expired)", flush=True)
+        else:
+            try:
+                proc = subprocess.run(
+                    fuzzer_cmd,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=remaining_s,
+                )
+                fuzzer_rc = proc.returncode
+                fuzzer_output = proc.stdout + ("\n" + proc.stderr if proc.stderr else "")
+                fuzzer_lines = fuzzer_output.splitlines()
+            except subprocess.TimeoutExpired as exc:
+                fuzzer_rc = 124
+                out_s = exc.stdout or ""
+                err_s = exc.stderr or ""
+                if isinstance(out_s, bytes):
+                    out_s = out_s.decode("utf-8", errors="replace")
+                if isinstance(err_s, bytes):
+                    err_s = err_s.decode("utf-8", errors="replace")
+                fuzzer_output = out_s + ("\n" + err_s if err_s else "")
+                fuzzer_lines = fuzzer_output.splitlines()
+                print(f"FAIL: test_stanlir_fuzzer timed out after {remaining_s:.1f}s", flush=True)
 
         fail_re = re.compile(r"^FAIL \[model=([^\s\]]+)")
         four_way_fails: list[str] = []
@@ -3569,27 +3604,31 @@ def main(argv=None) -> int:
         fd_checked_models = 0
         fd_checked_comps = 0
         fd_fails: list[str] = []
-        if lib_path is not None and not args.no_fd:
-            fd_remaining = (
-                None
-                if math.isinf(deadline)
-                else max(1.0, deadline - time.monotonic())
+        if has_fd:
+            rem_fd = None if math.isinf(deadline) else (deadline - time.monotonic())
+            fd_remaining = _allocate_phase_budget(
+                rem_fd, "fd", has_fd=True, has_meta=has_meta
             )
-            fd_checked_models, fd_checked_comps, fd_fails, fd_saved = (
-                _run_fd_checks_subprocess(
-                    lib_path=lib_path,
-                    valid_entries=valid_entries,
-                    work_dir=work_dir,
-                    out_dir=out_dir,
-                    by_name=by_name,
-                    seed=args.seed,
-                    n_points=args.fd_points,
-                    per_model_timeout=args.per_model_timeout,
-                    remaining_s=fd_remaining,
-                    env=env,
+            if fd_remaining is not None and fd_remaining <= 0.0:
+                line = "FAIL_FD_ABNORMAL timeout (deadline expired before FD phase)"
+                print(line, flush=True)
+                fd_fails.append(line)
+            else:
+                fd_checked_models, fd_checked_comps, fd_fails, fd_saved = (
+                    _run_fd_checks_subprocess(
+                        lib_path=lib_path,
+                        valid_entries=valid_entries,
+                        work_dir=work_dir,
+                        out_dir=out_dir,
+                        by_name=by_name,
+                        seed=args.seed,
+                        n_points=args.fd_points,
+                        per_model_timeout=args.per_model_timeout,
+                        remaining_s=fd_remaining,
+                        env=env,
+                    )
                 )
-            )
-            saved_repro = saved_repro or fd_saved
+                saved_repro = saved_repro or fd_saved
 
         # Static-vs-runtime metamorphic oracle checks in an isolated subprocess.
         meta_checked_pairs = 0
@@ -3668,27 +3707,33 @@ def main(argv=None) -> int:
                 )
                 meta_op_counts[op_name] = meta_op_counts.get(op_name, 0) + 1
             if meta_entries:
-                meta_remaining = (
-                    None
-                    if math.isinf(deadline)
-                    else max(1.0, deadline - time.monotonic())
+                rem_meta = (
+                    None if math.isinf(deadline) else (deadline - time.monotonic())
                 )
-                meta_checked_pairs, meta_checked_points, meta_fails, meta_saved = (
-                    _run_metamorphic_checks_subprocess(
-                        lib_path=lib_path,
-                        meta_entries=meta_entries,
-                        work_dir=work_dir,
-                        out_dir=out_dir,
-                        seed=args.seed,
-                        n_points=args.meta_points,
-                        rel_tol=args.meta_rel_tol,
-                        abs_tol=args.meta_abs_tol,
-                        per_model_timeout=args.per_model_timeout,
-                        remaining_s=meta_remaining,
-                        env=env,
+                meta_remaining = _allocate_phase_budget(
+                    rem_meta, "meta", has_fd=has_fd, has_meta=True
+                )
+                if meta_remaining is not None and meta_remaining <= 0.0:
+                    line = "FAIL_META_ABNORMAL timeout (deadline expired before meta phase)"
+                    print(line, flush=True)
+                    meta_fails.append(line)
+                else:
+                    meta_checked_pairs, meta_checked_points, meta_fails, meta_saved = (
+                        _run_metamorphic_checks_subprocess(
+                            lib_path=lib_path,
+                            meta_entries=meta_entries,
+                            work_dir=work_dir,
+                            out_dir=out_dir,
+                            seed=args.seed,
+                            n_points=args.meta_points,
+                            rel_tol=args.meta_rel_tol,
+                            abs_tol=args.meta_abs_tol,
+                            per_model_timeout=args.per_model_timeout,
+                            remaining_s=meta_remaining,
+                            env=env,
+                        )
                     )
-                )
-                saved_repro = saved_repro or meta_saved
+                    saved_repro = saved_repro or meta_saved
             if meta_target > 0 and meta_checked_pairs == 0 and not meta_fails and not compiler_crashes:
                 line = (
                     f"FAIL_META_EMPTY no metamorphic pairs checked "

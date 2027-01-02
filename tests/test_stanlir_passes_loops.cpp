@@ -5572,6 +5572,96 @@ void test_collapse_sym_cov_exp_loops() {
   expect_count("sym_cov_bad_chk keeps For", count_for(bad_opt.m, bad_opt.fn),
                1);
 
+  // Dynamic carried storage and dynamic distance input must be skipped
+  // cleanly without calling Type::size() on a dynamic container type.
+  {
+    const Prog dyn_carry = build([](Builder& b) {
+      const ValueId x = b.param(Type::vec(kN * kN), true, false);
+      const ValueId a = b.param(Type::scalar());
+      const ValueId rho = b.param(Type::scalar());
+      const ValueId diag = add(b, a, b.constant(0.01));
+      const ValueId k0 = b.dyn_alloc({i32(b, kN * kN)}, Elem::F64,
+                                     DynInitKind::Zero, ValueId{}, false);
+      const ValueId k_loop = b.for_loop(
+          i32(b, 1), i32(b, kN - 1), {k0},
+          [&](ValueId iv, const std::vector<ValueId>& oc) {
+            const ValueId i0 = b.binary(BinaryOp::ISub, iv, i32(b, 1));
+            const ValueId i0n = b.binary(BinaryOp::IMul, i0, i32(b, kN));
+            const ValueId didx = b.binary(BinaryOp::IAdd, i0, i0n);
+            const ValueId kd = b.dyn_store(oc[0], {didx}, diag);
+            const ValueId jlo = b.binary(BinaryOp::IAdd, iv, i32(b, 1));
+            const ValueId kin = b.for_loop(
+                jlo, i32(b, kN), {kd},
+                [&](ValueId jv, const std::vector<ValueId>& ic) {
+                  const ValueId neg_rho = b.unary(UnaryOp::Neg, rho);
+                  const ValueId j0 = b.binary(BinaryOp::ISub, jv, i32(b, 1));
+                  const ValueId j0n = b.binary(BinaryOp::IMul, j0, i32(b, kN));
+                  const ValueId idx1 = b.binary(BinaryOp::IAdd, i0, j0n);
+                  const ValueId d = b.extract(x, {idx1});
+                  const ValueId v =
+                      mul(b, a, b.unary(UnaryOp::Exp, mul(b, neg_rho, d)));
+                  const ValueId k1 = b.dyn_store(ic[0], {idx1}, v);
+                  const ValueId idx2 = b.binary(BinaryOp::IAdd, j0, i0n);
+                  return std::vector<ValueId>{b.dyn_store(k1, {idx2}, v)};
+                })[0];
+            return std::vector<ValueId>{kin};
+          })[0];
+      b.target_add(b.dyn_load(k_loop, {i32(b, 0)}));
+    });
+    Prog dyn_opt = dyn_carry;
+    pass_detail::collapse_idempotent_loops(dyn_opt.m, dyn_opt.fn, nullptr);
+    assert_function_valid(dyn_opt.m, FuncId{dyn_opt.fn}, IrStage::High,
+                          "sym_cov_dyn_carry");
+    expect_count("sym_cov_dyn_carry keeps For",
+                 count_for(dyn_opt.m, dyn_opt.fn), 1);
+  }
+  {
+    const Prog dyn_x = build([](Builder& b) {
+      const ValueId x = b.dyn_alloc({i32(b, kN * kN)}, Elem::F64,
+                                    DynInitKind::Zero, ValueId{}, false);
+      const ValueId a = b.param(Type::scalar());
+      const ValueId rho = b.param(Type::scalar());
+      const ValueId diag = add(b, a, b.constant(0.01));
+      const std::vector<double> zeros(kN * kN, 0.0);
+      const ValueId k0 = b.constant_vec(zeros);
+      const ValueId k_loop = b.for_loop(
+          i32(b, 1), i32(b, kN - 1), {k0},
+          [&](ValueId iv, const std::vector<ValueId>& oc) {
+            const ValueId i0 = b.binary(BinaryOp::ISub, iv, i32(b, 1));
+            const ValueId i0n = b.binary(BinaryOp::IMul, i0, i32(b, kN));
+            const ValueId didx = b.binary(BinaryOp::IAdd, i0, i0n);
+            const ValueId kd = b.insert(oc[0], {didx}, diag);
+            const ValueId jlo = b.binary(BinaryOp::IAdd, iv, i32(b, 1));
+            const ValueId kin = b.for_loop(
+                jlo, i32(b, kN), {kd},
+                [&](ValueId jv, const std::vector<ValueId>& ic) {
+                  const ValueId neg_rho = b.unary(UnaryOp::Neg, rho);
+                  const ValueId jc1 = b.check_index(jv, kN, "idx");
+                  const ValueId j01 = b.binary(BinaryOp::ISub, jc1, i32(b, 1));
+                  const ValueId j01n =
+                      b.binary(BinaryOp::IMul, j01, i32(b, kN));
+                  const ValueId idx1 = b.binary(BinaryOp::IAdd, i0, j01n);
+                  const ValueId d = b.dyn_load(x, {idx1});
+                  const ValueId v =
+                      mul(b, a, b.unary(UnaryOp::Exp, mul(b, neg_rho, d)));
+                  const ValueId k1 = b.insert(ic[0], {idx1}, v);
+                  const ValueId mv = b.extract(k1, {idx1});
+                  const ValueId idx3 = b.binary(BinaryOp::IAdd, j01, i0n);
+                  return std::vector<ValueId>{b.insert(k1, {idx3}, mv)};
+                })[0];
+            return std::vector<ValueId>{kin};
+          })[0];
+      const ValueId kf = b.insert(k_loop, {i32(b, kN * kN - 1)}, diag);
+      b.target_add(b.extract(kf, {i32(b, 0)}));
+    });
+    Prog dyn_opt = dyn_x;
+    pass_detail::collapse_idempotent_loops(dyn_opt.m, dyn_opt.fn, nullptr);
+    assert_function_valid(dyn_opt.m, FuncId{dyn_opt.fn}, IrStage::High,
+                          "sym_cov_dyn_x");
+    expect_count("sym_cov_dyn_x keeps For", count_for(dyn_opt.m, dyn_opt.fn),
+                 1);
+  }
+
   // Extra unvalidated OOB Extract prevents collapsing and keeps throwing.
   const Prog bad_ext_base = make_prog(false, false, false, true);
   Prog bad_ext_opt = bad_ext_base;

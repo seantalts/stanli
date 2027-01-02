@@ -6088,6 +6088,7 @@ LP_NOINLINE int collapse_sym_cov_exp_loops(Module& m, uint32_t fn_idx) {
     const int64_t n = hi + 1;
     const ValueId outer_out = m.out(outer, 0), k_init = m.in(outer, 2);
     if (m.type(outer_out).rank != 1 || m.type(outer_out).elem != Elem::F64 ||
+        m.type(outer_out).is_dyn() || m.type(k_init).is_dyn() ||
         m.type(outer_out).size() != n * n || m.type(k_init).size() != n * n ||
         I.n_uses(outer_out) != 1 || I.users[outer_out.v].size() != 1 ||
         I.users[outer_out.v][0].second != 0)
@@ -6185,7 +6186,8 @@ LP_NOINLINE int collapse_sym_cov_exp_loops(Module& m, uint32_t fn_idx) {
       continue;
     const ValueId x = m.in(xd_op, 0);
     if (m.type(x).rank != 1 || m.type(x).elem != Elem::F64 ||
-        m.type(x).size() != n * n || I.within(I.region_of(x), outer_body_id))
+        m.type(x).is_dyn() || m.type(x).size() != n * n ||
+        I.within(I.region_of(x), outer_body_id))
       continue;
 
     const bool ibody_ok =

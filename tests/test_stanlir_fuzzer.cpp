@@ -2911,6 +2911,7 @@ int parse_int_arg(const char* flag, const char* raw, int min_val, int max_val) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
   FuzzConfig cfg;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
