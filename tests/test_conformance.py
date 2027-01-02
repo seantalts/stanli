@@ -43,8 +43,9 @@ from conformance.protocol import (JsonLinesClient, ProtocolError,
                                   _exit_description)
 from conformance.report import (ConformanceReport, ReportError, Scope,
                                 SnapshotRefused, compare_snapshot,
-                                render_markdown, snapshot_for, with_snapshot,
-                                write_generated_sources, write_reproducers)
+                                load_snapshot, render_markdown, snapshot_for,
+                                with_snapshot, write_generated_sources,
+                                write_reproducers)
 from conformance.runner import (Selection, partition_for, partition_manifest,
                                 run_inventory)
 from conformance.scalar_runner import _evaluate_shard, run_scalar_phase
@@ -1735,6 +1736,30 @@ class ReportAndSnapshotTests(unittest.TestCase):
         self.assertTrue(lost.snapshot_delta.stale)
         self.assertFalse(lost.green)
         self.assertIn("coverage_regressed:1", lost.gate_issues)
+
+    def test_checked_in_baseline_carries_all_metadata_keys(self):
+        path = REPO / "docs/internal/artifacts/conformance-baseline.json.gz"
+        snapshot = load_snapshot(path)
+        self.assertIsNotNone(snapshot)
+        required_inventory = (
+            "stanc_build_id",
+            "stanc_sha256",
+            "raw_sha256",
+            "total_signatures",
+            "total_names",
+            "total_constructs",
+            "total_items",
+            "construct_catalog_sha256",
+        )
+        required_policy = ("policy_version", "sha256")
+        for key in required_inventory:
+            with self.subTest(section="inventory", key=key):
+                self.assertIn(key, snapshot["inventory"])
+                self.assertIsNotNone(snapshot["inventory"][key])
+        for key in required_policy:
+            with self.subTest(section="policy", key=key):
+                self.assertIn(key, snapshot["policy"])
+                self.assertIsNotNone(snapshot["policy"][key])
 
     def test_a_vanished_case_blocks_on_a_complete_run(self):
         baseline = snapshot_for(_report([_result("signature:f(real)=>real"),

@@ -8,6 +8,14 @@ inputs:
     description: Destination directory for the artifact
     required: false
     default: deps/stanc3
+  require-artifact:
+    description: Optional extra artifact name(s) (space-separated) that the selected wheels.yml run must also carry
+    required: false
+    default: ''
+outputs:
+  run-id:
+    description: The successful main push wheels.yml run ID used for the downloaded artifacts
+    value: ${{ steps.wheels.outputs.id }}
 runs:
   using: composite
   steps:
@@ -16,12 +24,32 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.github-token }}
+        REQUIRE_ARTIFACT: ${{ inputs.require-artifact }}
       run: |
-        id=$(gh run list -R "$GITHUB_REPOSITORY" --workflow wheels.yml \
-          --branch main --event push --status success --limit 1 \
-          --json databaseId --jq '.[0].databaseId')
-        test -n "$id"
-        echo "id=$id" >> "$GITHUB_OUTPUT"
+        runs=$(gh run list -R "$GITHUB_REPOSITORY" --workflow wheels.yml \
+          --branch main --event push --status success --limit 15 \
+          --json databaseId --jq '.[].databaseId')
+        found=""
+        for id in $runs; do
+          names=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/artifacts?per_page=100" \
+            --jq '[.artifacts[] | select(.expired | not) | .name] | join(" ")') || continue
+          ok=true
+          for req in stanc-linux-x86_64 $REQUIRE_ARTIFACT; do
+            case " $names " in
+              *" $req "*) ;;
+              *) ok=false; break ;;
+            esac
+          done
+          if [ "$ok" = true ]; then
+            found="$id"
+            break
+          fi
+        done
+        if [ -z "$found" ]; then
+          echo "No successful main push wheels.yml run carries stanc-linux-x86_64 ${REQUIRE_ARTIFACT}" >&2
+          exit 1
+        fi
+        echo "id=$found" >> "$GITHUB_OUTPUT"
     - name: Install the pinned stanc from that run
       uses: actions/download-artifact@v4
       with:
