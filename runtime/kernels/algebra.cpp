@@ -300,6 +300,10 @@ class KinsolSolve {
       stanli::checks::check_matching_sizes("", "the algebraic system's output",
                                            result, "the vector of unknowns, x,",
                                            f_eval_map);
+      // SUNDIALS KINSOL's line search never terminates on NaN/Inf norms
+      // (NaN <= alpha_cond is false and SUNMAX(0.1*rl, NaN) stays NaN).
+      stanli::checks::check_finite("solve_newton",
+                                   "the algebraic system's output", result);
       f_eval_map = result;
     });
   }
@@ -308,6 +312,14 @@ class KinsolSolve {
     return guarded(user, [&](KinsolUserData& k) {
       Eigen::Map<Eigen::VectorXd> f_eval_map(N_VGetArrayPointer(f_eval), k.N);
       k.system->jacobian(NV_DATA_S(x), k.f, k.Jf_x);
+      stanli::checks::check_matching_sizes("", "the algebraic system's output",
+                                           k.f, "the vector of unknowns, x,",
+                                           f_eval_map);
+      stanli::checks::check_finite("solve_newton",
+                                   "the algebraic system's output", k.f);
+      if (!k.Jf_x.allFinite())
+        throw std::domain_error(
+            "solve_newton: the algebraic system's Jacobian is not finite");
       f_eval_map = k.f;
       for (int j = 0; j < k.Jf_x.cols(); j++)
         for (int i = 0; i < k.Jf_x.rows(); i++)

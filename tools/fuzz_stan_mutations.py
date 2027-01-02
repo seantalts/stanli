@@ -3507,7 +3507,20 @@ def main(argv=None) -> int:
             "--seed",
             str(args.seed),
         ]
-        remaining_s = None if math.isinf(deadline) else max(5.0, deadline - time.monotonic())
+        if math.isinf(deadline):
+            remaining_s = None
+        else:
+            rem = max(5.0, deadline - time.monotonic())
+            reserve_s = 0.0
+            if lib_path is not None and not args.no_fd:
+                reserve_s += 60.0
+            if lib_path is not None and want_meta:
+                reserve_s += 60.0
+            remaining_s = (
+                max(5.0, min(rem * 0.6, rem - reserve_s))
+                if reserve_s > 0.0 and rem > reserve_s + 5.0
+                else rem
+            )
         fuzzer_rc = 0
         fuzzer_output = ""
         fuzzer_lines: list[str] = []
