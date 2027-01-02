@@ -1,4 +1,6 @@
 // AArch64 emitter: lowers allocated veclift IR to A64 + NEON (W = 2).
+#include <algorithm>
+
 #include "a64_enc.hpp"
 #include "backend.hpp"
 #include "veclift/semantics.hpp"
