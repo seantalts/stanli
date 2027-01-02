@@ -41,6 +41,8 @@ done
 require_eq ocaml_version "$(recorded ocaml_version)" \
   "$(stanc_embed_read_setup OCAML_VERSION)"
 require_eq js_of_ocaml_version "$(recorded js_of_ocaml_version)" 6.4.1
+require_eq esbuild_version "$(recorded esbuild_version)" \
+  "$(stanc_embed_read_setup ESBUILD_VERSION)"
 require_eq producer_inputs_sha256 "$(recorded producer_inputs_sha256)" \
   "$(stanli_stancjs_inputs_sha256)"
 require_eq dune_profile "$(recorded dune_profile)" release
@@ -51,9 +53,100 @@ if grep -a -F -q -e '%%NAME%%' -e '%%VERSION%%' "$bundle"; then
   exit 1
 fi
 
+# Require the exact Object.hasOwn polyfill line at line 1 (not inside a string
+# literal or after any Object.hasOwn call).
+EXPECTED_POLYFILL='if(!Object.hasOwn)Object.hasOwn=function(o,k){return Object.prototype.hasOwnProperty.call(o,k)};'
+ACTUAL_LINE1=$(head -n 1 "$bundle")
+if [ "$ACTUAL_LINE1" != "$EXPECTED_POLYFILL" ]; then
+  echo "$bundle: missing leading Object.hasOwn polyfill on line 1" >&2
+  exit 1
+fi
+
+# Require pure printable ASCII + LF (zero 0x1A Ctrl-Z, zero raw control bytes,
+# zero non-ASCII). R's text-mode readLines() on Windows stops at 0x1A, causing
+# V8$source() to fail with SyntaxError: Unexpected end of input.
+python3 - "$bundle" <<'EOF'
+import sys
+path = sys.argv[1]
+data = open(path, "rb").read()
+bad = [(i, b) for i, b in enumerate(data) if b != 0x0a and not (0x20 <= b <= 0x7e)]
+if bad:
+    pos, byte = bad[0]
+    print(f"{path}: found {len(bad)} non-printable-ASCII bytes (first 0x{byte:02x} at offset {pos})", file=sys.stderr)
+    sys.exit(1)
+if b"\x1a" in data:
+    print(f"{path}: contains 0x1A (Ctrl-Z), which truncates Windows R readLines()", file=sys.stderr)
+    sys.exit(1)
+EOF
+
+# Mandatory parser-based ES2018+BigInt compatibility gate using pinned acorn
+# (zero constant folding, zero regex false positives). Rejects optional
+# chaining (incl. null?.x and template literals), nullish coalescing (incl.
+# 1 ?? 2), logical assignment, optional catch binding, and class fields /
+# static blocks while allowing BigInt literals and regexes like /a??/.
+ACORN_VERSION=8.14.1
+if ! command -v npx >/dev/null 2>&1; then
+  echo "$bundle: npx is required for mandatory ES2018 AST validation" >&2
+  exit 1
+fi
+npx --yes --package="acorn@${ACORN_VERSION}" -- node -e '
+  const fs = require("fs"), path = require("path");
+  let acornPath = null;
+  for (const d of (process.env.PATH || "").split(path.delimiter)) {
+    const p = path.join(d, "acorn");
+    if (fs.existsSync(p)) {
+      acornPath = path.resolve(path.dirname(fs.realpathSync(p)), "..");
+      break;
+    }
+  }
+  if (!acornPath) {
+    console.error("acorn not found via npx");
+    process.exit(1);
+  }
+  const acorn = require(acornPath);
+  const file = process.argv[1];
+  const src = fs.readFileSync(file, "utf8");
+  const ast = acorn.parse(src, {
+    ecmaVersion: 2020,
+    sourceType: "script",
+    allowHashBang: false,
+  });
+  const stack = [ast];
+  while (stack.length) {
+    const node = stack.pop();
+    if (!node || typeof node !== "object") continue;
+    let err = null;
+    if (node.type === "ChainExpression")
+      err = "optional chaining (?.) at " + node.start;
+    else if (node.type === "LogicalExpression" && node.operator === "??")
+      err = "nullish coalescing (??) at " + node.start;
+    else if (node.type === "AssignmentExpression" &&
+             (node.operator === "||=" || node.operator === "&&=" ||
+              node.operator === "??="))
+      err = "logical assignment (" + node.operator + ") at " + node.start;
+    else if (node.type === "CatchClause" && node.param === null)
+      err = "optional catch binding (catch {}) at " + node.start;
+    else if (node.type === "PropertyDefinition" || node.type === "StaticBlock")
+      err = "class field/static block (" + node.type + ") at " + node.start;
+    if (err) {
+      console.error(file + ": ES2018 compatibility failure: " + err);
+      process.exit(1);
+    }
+    for (const k of Object.keys(node)) {
+      const v = node[k];
+      if (Array.isArray(v)) {
+        for (let i = 0; i < v.length; ++i)
+          if (v[i] && typeof v[i].type === "string") stack.push(v[i]);
+      } else if (v && typeof v.type === "string") {
+        stack.push(v);
+      }
+    }
+  }
+' "$bundle"
+
 if [ -n "$built" ]; then
   for key in format stanc3_src_repo stanc3_src_sha ocaml_version \
-             js_of_ocaml_version producer_inputs_sha256 \
+             js_of_ocaml_version esbuild_version producer_inputs_sha256 \
              dune_profile dune_subst; do
     if [ -z "$(recorded "$key")" ]; then
       echo "$record: missing $key" >&2

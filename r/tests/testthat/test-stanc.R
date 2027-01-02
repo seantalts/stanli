@@ -1038,6 +1038,41 @@ test_that("in-session MIR cache reuses compiled MIR, replays warnings, skips inc
   restore()
 })
 
+test_that("bundled stanc.js runs on V8 without Object.hasOwn without falling back to QuickJSR", {
+  skip_if_not_installed("V8")
+  skip_without_js_compiler()
+
+  state <- stanli:::stanc_js_ctx
+  old_compilers <- state$compilers
+  old_unusable <- state$unusable_engines
+  old_stack_size <- state$stack_size
+  on.exit({
+    state$compilers <- old_compilers
+    state$unusable_engines <- old_unusable
+    state$stack_size <- old_stack_size
+  }, add = TRUE)
+  state$compilers <- list()
+  state$unusable_engines <- NULL
+
+  orig_v8 <- V8::v8
+  local_mocked_bindings(
+    v8 = function(...) {
+      ctx <- orig_v8(...)
+      ctx$eval("delete Object.hasOwn;")
+      expect_identical(ctx$eval("typeof Object.hasOwn"), "undefined")
+      ctx
+    },
+    .package = "V8"
+  )
+
+  model_code <- "parameters { real mu; } model { mu ~ normal(0, 1); }"
+  mir <- stanli:::mir_from_js(model_code)
+  expect_true(startsWith(mir, "STANLI6:"))
+  expect_false("V8" %in% state$unusable_engines)
+  expect_identical(attr(state$compilers$V8, "engine"), "V8")
+  expect_null(state$compilers$QuickJSR)
+})
+
 test_that("old V8 failing to parse stanc.js falls back to QuickJSR and caches engine failure", {
   skip_if_not_installed("V8")
   skip_if_not_installed("QuickJSR")

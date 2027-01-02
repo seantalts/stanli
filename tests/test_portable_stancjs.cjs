@@ -40,6 +40,134 @@ if (typeof compileModel !== "function") fail("no stanli_compile_model() export")
 if (/%%(?:NAME|VERSION)%%/.test(fs.readFileSync(compilerPath, "utf8")))
   fail("stanli compiler has unsubstituted version metadata");
 
+// Require the exact leading Object.hasOwn polyfill line and run the mandatory
+// parser-based ES2018+BigInt AST gate (acorn, no constant folding) so older
+// V8 runtimes execute the bundle without fallback.
+{
+  const src = fs.readFileSync(compilerPath, "utf8");
+  const expectedPolyfill =
+      "if(!Object.hasOwn)Object.hasOwn=function(o,k){return Object.prototype.hasOwnProperty.call(o,k)};";
+  const nl = src.indexOf("\n");
+  const line1 = nl === -1 ? src : src.slice(0, nl);
+  if (line1 !== expectedPolyfill)
+    fail("missing leading Object.hasOwn polyfill on line 1 of " + compilerPath);
+
+  const checkScript = [
+    'const fs = require("fs"), path = require("path");',
+    'let acornPath = null;',
+    'for (const d of (process.env.PATH || "").split(path.delimiter)) {',
+    '  const p = path.join(d, "acorn");',
+    '  if (fs.existsSync(p)) { acornPath = path.resolve(path.dirname(fs.realpathSync(p)), ".."); break; }',
+    '}',
+    'if (!acornPath) { console.error("acorn not found via npx"); process.exit(2); }',
+    'const acorn = require(acornPath);',
+    'const check = (label, code) => {',
+    '  let ast;',
+    '  try { ast = acorn.parse(code, {ecmaVersion: 2020, sourceType: "script", allowHashBang: false}); }',
+    '  catch (e) { return label + ": parse error: " + e.message; }',
+    '  const stack = [ast];',
+    '  while (stack.length) {',
+    '    const n = stack.pop();',
+    '    if (!n || typeof n !== "object") continue;',
+    '    if (n.type === "ChainExpression") return label + ": optional chaining (?.) at " + n.start;',
+    '    if (n.type === "LogicalExpression" && n.operator === "??") return label + ": nullish coalescing (??) at " + n.start;',
+    '    if (n.type === "AssignmentExpression" && (n.operator === "||=" || n.operator === "&&=" || n.operator === "??=")) return label + ": logical assignment (" + n.operator + ") at " + n.start;',
+    '    if (n.type === "CatchClause" && n.param === null) return label + ": optional catch binding at " + n.start;',
+    '    if (n.type === "PropertyDefinition" || n.type === "StaticBlock") return label + ": class field/static block (" + n.type + ") at " + n.start;',
+    '    for (const k of Object.keys(n)) {',
+    '      const v = n[k];',
+    '      if (Array.isArray(v)) { for (let i = 0; i < v.length; ++i) if (v[i] && typeof v[i].type === "string") stack.push(v[i]); }',
+    '      else if (v && typeof v.type === "string") stack.push(v);',
+    '    }',
+    '  }',
+    '  return null;',
+    '};',
+    'const file = process.argv[1];',
+    'const err = check(file, fs.readFileSync(file, "utf8"));',
+    'if (err) { console.error(err); process.exit(1); }',
+    'const ml = fs.readFileSync(process.argv[2], "utf8");',
+    'const re = /eval_string\\s+\\{\\|([\\s\\S]*?)\\|\\}/g;',
+    'let m, cnt = 0;',
+    'while ((m = re.exec(ml)) !== null) {',
+    '  ++cnt;',
+    '  const se = check("eval_string#" + cnt, "(" + m[1] + ")");',
+    '  if (se) { console.error(se); process.exit(1); }',
+    '}',
+    'if (cnt < 2) { console.error("expected >= 2 eval_string snippets"); process.exit(1); }',
+    // Self-check negative & positive cases (incl. constant-folded null?.x and 1 ?? 2).
+    'for (const bad of ["null?.x", "1 ?? 2", "`${a?.b}`", "class C { field = 1; }", "class C { static X = 1; }", "a ||= b", "a &&= b", "a ??= b", "try{}catch{}"]) {',
+    '  if (!check("neg", bad)) { console.error("ES2018 gate missed: " + bad); process.exit(1); }',
+    '}',
+    'const posErr = check("pos", "var r = /a??/; var x = 1n; var y = BigInt(2);");',
+    'if (posErr) { console.error("ES2018 gate false positive: " + posErr); process.exit(1); }',
+  ].join("\n");
+
+  const mlPath = path.join(repo, "compiler/js/stanli_stancjs.ml");
+  const r = spawnSync(
+      "npx",
+      ["--yes", "--package=acorn@8.14.1", "--", "node", "-e", checkScript,
+       compilerPath, mlPath],
+      {encoding: "utf8", maxBuffer: 1 << 24});
+  if (r.status !== 0)
+    fail("ES2018 AST gate failed: " + (r.stderr || r.stdout));
+}
+
+// Verify execution in a context with Object.hasOwn deleted (old V8 7.8 sim).
+{
+  const oldV8 = {console};
+  vm.createContext(oldV8);
+  vm.runInContext("delete Object.hasOwn;", oldV8);
+  if (vm.runInContext("typeof Object.hasOwn", oldV8) !== "undefined")
+    fail("could not delete Object.hasOwn in test context");
+  vm.runInContext(fs.readFileSync(compilerPath, "utf8"), oldV8, {
+    filename: compilerPath,
+  });
+  const res = oldV8.stanli_compile(
+      "embedded_model", "parameters { real x; } model { x ~ std_normal(); }");
+  if (res.errors || !String(res.result).startsWith("STANLI6:"))
+    fail("compilation failed with Object.hasOwn deleted");
+}
+
+// Directly verify the endian-independent DataView.getInt32 float writer from
+// compiler/js/stanli_stancjs.ml across exact IEEE-754 bit patterns including
+// -0.0, subnormals, max finite, +/-Infinity, and canonical/signed/payload NaNs.
+{
+  const mlSrc = fs.readFileSync(
+      path.join(repo, "compiler/js/stanli_stancjs.ml"), "utf8");
+  const m = /let f64_pair =\s*Js\.Unsafe\.eval_string\s+\{\|([\s\S]*?)\|\}/.exec(mlSrc);
+  if (!m) fail("could not locate f64_pair DataView snippet in stanli_stancjs.ml");
+  const pair = vm.runInNewContext("(" + m[1] + ")");
+  const cases = [
+    ["+0.0", "0000000000000000"],
+    ["-0.0", "0000000000000080"],
+    ["min-subnormal", "0100000000000000"],
+    ["max-subnormal", "ffffffffffff0f00"],
+    ["+max-finite", "ffffffffffffef7f"],
+    ["-max-finite", "ffffffffffffefff"],
+    ["+Inf", "000000000000f07f"],
+    ["-Inf", "000000000000f0ff"],
+    ["qNaN", "000000000000f87f"],
+    ["neg-qNaN", "000000000000f8ff"],
+    ["payload-NaN", "fecaefbeadde f87f".replace(" ", "")],
+  ];
+  for (const [label, hexLE] of cases) {
+    const want = Buffer.from(hexLE, "hex");
+    const val = want.readDoubleLE(0);
+    pair.set(val);
+    const got = Buffer.alloc(8);
+    got.writeInt32LE(pair.out.lo, 0);
+    got.writeInt32LE(pair.out.hi, 4);
+    if (label.includes("NaN")) {
+      // ECMA-262 permits canonicalizing NaN payloads inside JS number values.
+      if (!Number.isNaN(got.readDoubleLE(0)))
+        fail("float hook lost NaN for " + label + ": " + got.toString("hex"));
+    } else if (!got.equals(want)) {
+      fail("float hook bit mismatch for " + label + ": got " +
+           got.toString("hex") + " want " + want.toString("hex"));
+    }
+  }
+}
+
 // importScripts executes a classic script with no CommonJS module. Evaluate
 // the generated artifact under those conditions as well as through require().
 const classic = {console};
@@ -123,6 +251,11 @@ for (const [name, relative, includes] of models) {
   const repeated = compile("embedded_model", code, includes);
   if (repeated.errors || String(repeated.result) !== encoded)
     fail(name + ": repeated JS compilation changed bytes");
+  if (typeof classic.btoa === "undefined") {
+    const noBtoa = classic.stanli_compile("embedded_model", code, includes);
+    if (noBtoa.errors || String(noBtoa.result) !== encoded)
+      fail(name + ": no-btoa fallback bytes differ from native/btoa");
+  }
   measurements.push({
     model: name,
     portable_bytes: Buffer.byteLength(encoded),
@@ -313,6 +446,39 @@ for (const missing of [undefined, null]) {
            Array.from(js.errors).join("\n"));
     if (!Buffer.from(String(js.result), "utf8").equals(native))
       fail("newly exposed RNG signatures native/JS bytes differ");
+  } finally {
+    fs.rmSync(root, {recursive: true, force: true});
+  }
+}
+
+// Edge-case IEEE-754 float literals (-0.0, subnormal, max finite, NaN, +/-Inf)
+// must encode identically across native OCaml, btoa JS, and no-btoa JS.
+{
+  const edgeCode =
+      "parameters { real x; }\n" +
+      "transformed parameters {\n" +
+      "  real z = -0.0;\n" +
+      "  real sub = 5e-324;\n" +
+      "  real big = 1.7976931348623157e+308;\n" +
+      "  real nn = not_a_number();\n" +
+      "  real pi = positive_infinity();\n" +
+      "  real ni = negative_infinity();\n" +
+      "}\n" +
+      "model { x ~ normal(z + sub + big * 0.0, 1); }\n";
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "stancjs-edge-floats-"));
+  try {
+    const model = path.join(root, "edge_floats.stan");
+    fs.writeFileSync(model, edgeCode);
+    const native = execFileSync(nativePath, [model], {maxBuffer: 1 << 28});
+    const js = compile("embedded_model", edgeCode);
+    const noBtoa = classic.stanli_compile("embedded_model", edgeCode);
+    if (js.errors || noBtoa.errors)
+      fail("edge-case floats failed in JS: " +
+           JSON.stringify([js.errors, noBtoa.errors]));
+    if (!Buffer.from(String(js.result), "utf8").equals(native))
+      fail("edge-case floats native/JS bytes differ");
+    if (String(noBtoa.result) !== String(js.result))
+      fail("edge-case floats btoa/no-btoa bytes differ");
   } finally {
     fs.rmSync(root, {recursive: true, force: true});
   }

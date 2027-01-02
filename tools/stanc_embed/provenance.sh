@@ -169,8 +169,9 @@ stanli_stancjs_expected_stamp() {
   local src_sha=${2:?stanc3 source revision}
   local opam_switch=${3:?opam switch}
   local artifact_sha=${4:-}
-  local jsoo_version
+  local jsoo_version esbuild_version
   jsoo_version=$(_stanc_embed_package_version "$opam_switch" js_of_ocaml)
+  esbuild_version=$(stanc_embed_read_setup ESBUILD_VERSION)
   printf '%s\n' \
     'format=stanli-portable-stancjs-v4' \
     "stanc3_src_repo=$src_repo" \
@@ -180,6 +181,7 @@ stanli_stancjs_expected_stamp() {
     "ocaml_target=$(_stanc_embed_ocaml_target "$opam_switch")" \
     "dune_version=$(_stanc_embed_package_version "$opam_switch" dune)" \
     "js_of_ocaml_version=$jsoo_version" \
+    "esbuild_version=$esbuild_version" \
     "producer_inputs_sha256=$(stanli_stancjs_inputs_sha256)" \
     'dune_profile=release' \
     'dune_subst=1'
@@ -217,6 +219,8 @@ stanli_stancjs_artifact_matches() {
     [[ -n "$(_stanc_embed_stamp_value "$stamp" ocaml_target)" ]] &&
     [[ -n "$(_stanc_embed_stamp_value "$stamp" dune_version)" ]] &&
     [[ -n "$(_stanc_embed_stamp_value "$stamp" js_of_ocaml_version)" ]] &&
+    [[ "$(_stanc_embed_stamp_value "$stamp" esbuild_version)" == \
+       "$(stanc_embed_read_setup ESBUILD_VERSION)" ]] &&
     [[ "$(_stanc_embed_stamp_value "$stamp" producer_inputs_sha256)" == \
        "$(stanli_stancjs_inputs_sha256)" ]] &&
     [[ "$(_stanc_embed_stamp_value "$stamp" dune_profile)" == release ]] &&
