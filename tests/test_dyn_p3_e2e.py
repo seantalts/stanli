@@ -299,7 +299,7 @@ model {
     )
     print("PASS nested_oob")
 
-    for jit in (False, True):
+    for jit in ((False, True) if JIT_ENABLED else (False,)):
         ok_lines, _ = run_stan(
             sc,
             "nested_rank5",
@@ -324,7 +324,11 @@ model {
         assert len(vals) == 2 and abs(vals[0] - 0.2) < 1e-12 and abs(vals[1] - 2.0) < 1e-12, (
             f"nested_rank5 jit={jit}: unexpected {ok_lines}"
         )
-    print("PASS nested_rank5 (interp==jit)")
+    print(
+        "PASS nested_rank5 (interp==jit)"
+        if JIT_ENABLED
+        else "PASS nested_rank5 (interp only)"
+    )
 
     run_stan(
         sc,

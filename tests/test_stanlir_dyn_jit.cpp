@@ -1156,6 +1156,10 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
+  if (!jit_available()) {
+    std::printf("test_stanlir_dyn_jit: SKIP (JIT unavailable)\n");
+    return 0;
+  }
   EvidenceReporter rep;
   auto want = [&](const char* name) {
     return filter.empty() || filter == name;
