@@ -247,6 +247,7 @@ def stancjs_expected_stamp(
         f"ocaml_target={opam_ocaml_target(opam_switch)}",
         f"dune_version={opam_package_version(opam_switch, 'dune')}",
         f"js_of_ocaml_version={opam_package_version(opam_switch, 'js_of_ocaml')}",
+        f"esbuild_version={read_setup('ESBUILD_VERSION', root)}",
         f"producer_inputs_sha256={stancjs_inputs_sha256(root)}",
         "dune_profile=release",
         "dune_subst=1",
@@ -286,6 +287,7 @@ def stancjs_artifact_matches(
         and bool(fields.get("ocaml_target"))
         and bool(fields.get("dune_version"))
         and bool(fields.get("js_of_ocaml_version"))
+        and fields.get("esbuild_version") == read_setup("ESBUILD_VERSION", root)
         and fields.get("producer_inputs_sha256") == stancjs_inputs_sha256(root)
         and fields.get("dune_profile") == "release"
         and fields.get("dune_subst") == "1"

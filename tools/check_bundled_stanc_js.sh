@@ -41,6 +41,8 @@ done
 require_eq ocaml_version "$(recorded ocaml_version)" \
   "$(stanc_embed_read_setup OCAML_VERSION)"
 require_eq js_of_ocaml_version "$(recorded js_of_ocaml_version)" 6.4.1
+require_eq esbuild_version "$(recorded esbuild_version)" \
+  "$(stanc_embed_read_setup ESBUILD_VERSION)"
 require_eq producer_inputs_sha256 "$(recorded producer_inputs_sha256)" \
   "$(stanli_stancjs_inputs_sha256)"
 require_eq dune_profile "$(recorded dune_profile)" release
@@ -51,80 +53,51 @@ if grep -a -F -q -e '%%NAME%%' -e '%%VERSION%%' "$bundle"; then
   exit 1
 fi
 
-# Self-contained ES2018 compatibility gate (works offline without extra helper
-# files or node). Rejects post-ES2018 syntax that breaks older V8 runtimes and
-# requires the Object.hasOwn polyfill guard before any Object.hasOwn usage.
-python3 - "$bundle" <<'PY'
-import re, sys
+# Require the exact Object.hasOwn polyfill line at line 1 (not inside a string
+# literal or after any Object.hasOwn call).
+EXPECTED_POLYFILL='if(!Object.hasOwn)Object.hasOwn=function(o,k){return Object.prototype.hasOwnProperty.call(o,k)};'
+ACTUAL_LINE1=$(head -n 1 "$bundle")
+if [ "$ACTUAL_LINE1" != "$EXPECTED_POLYFILL" ]; then
+  echo "$bundle: missing leading Object.hasOwn polyfill on line 1" >&2
+  exit 1
+fi
 
-path = sys.argv[1]
-src = open(path, "r", encoding="utf-8").read()
-polyfill = "if(!Object.hasOwn)Object.hasOwn="
-polyfill_pos = src.find(polyfill)
-
-def strip_strings_and_comments(text):
-    out = []
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        nxt = text[i + 1] if i + 1 < n else ""
-        if ch == "/" and nxt == "/":
-            i += 2
-            while i < n and text[i] != "\n":
-                i += 1
-            out.append(" ")
-        elif ch == "/" and nxt == "*":
-            end = text.find("*/", i + 2)
-            i = n if end == -1 else end + 2
-            out.append(" ")
-        elif ch in ("'", '"', "`"):
-            quote = ch
-            i += 1
-            while i < n:
-                c = text[i]
-                if c == "\\":
-                    i += 2
-                    continue
-                if c == quote:
-                    i += 1
-                    break
-                i += 1
-            out.append('""')
-        else:
-            out.append(ch)
-            i += 1
-    return "".join(out)
-
-code = strip_strings_and_comments(src)
-checks = [
-    ("optional chaining (?.)", r"\?\.(?!\d)"),
-    ("logical OR assignment (||=)", r"\|\|="),
-    ("logical AND assignment (&&=)", r"&&="),
-    ("nullish assignment (??=)", r"\?\?="),
-    ("nullish coalescing (??)", r"\?\?"),
-    ("optional catch binding (catch {})", r"\bcatch\s*\{"),
-    ("static class field (static x =)", r"\bstatic\s+[A-Za-z_$][A-Za-z0-9_$]*\s*="),
-]
-errors = []
-for label, pat in checks:
-    m = re.search(pat, code)
-    if m:
-        errors.append(f"{label} near offset {m.start()}: {code[max(0, m.start()-20):m.end()+20]!r}")
-
-has_own_pos = code.find("Object.hasOwn")
-if has_own_pos != -1 and (polyfill_pos == -1 or polyfill_pos > src.find("Object.hasOwn")):
-    errors.append("unguarded Object.hasOwn (missing leading polyfill)")
-
-if errors:
-    for e in errors:
-        print(f"{path}: ES2018 compatibility failure: {e}", file=sys.stderr)
-    sys.exit(1)
-PY
+# Parser-based ES2018 compatibility gate using pinned esbuild (when present,
+# or always when STANLI_REQUIRE_ESBUILD=1). Comparing esbuild's es2018+bigint
+# output against esnext rejects every post-ES2018 syntax construct (including
+# template optional chaining, class fields, ||=, ??, catch{}) with zero regex
+# false positives.
+ESBUILD_VERSION=$(stanc_embed_read_setup ESBUILD_VERSION)
+ESBUILD_CMD=()
+if command -v esbuild >/dev/null 2>&1 &&
+   [ "$(esbuild --version)" = "$ESBUILD_VERSION" ]; then
+  ESBUILD_CMD=(esbuild)
+elif [ "${STANLI_REQUIRE_ESBUILD:-0}" = "1" ] && command -v npx >/dev/null 2>&1; then
+  ESBUILD_CMD=(npx --yes "esbuild@${ESBUILD_VERSION}")
+elif [ "${STANLI_REQUIRE_ESBUILD:-0}" = "1" ]; then
+  echo "STANLI_REQUIRE_ESBUILD=1 but pinned esbuild ${ESBUILD_VERSION} is unavailable" >&2
+  exit 1
+fi
+if [ "${#ESBUILD_CMD[@]}" -gt 0 ]; then
+  TMP_IN=$(mktemp)
+  TMP_18=$(mktemp)
+  TMP_NEXT=$(mktemp)
+  tail -n +2 "$bundle" > "$TMP_IN"
+  "${ESBUILD_CMD[@]}" --loader=js --target=es2018 --supported:bigint=true \
+    --minify-whitespace --log-level=warning < "$TMP_IN" > "$TMP_18"
+  "${ESBUILD_CMD[@]}" --loader=js --target=esnext \
+    --minify-whitespace --log-level=warning < "$TMP_IN" > "$TMP_NEXT"
+  if ! cmp -s "$TMP_18" "$TMP_NEXT"; then
+    rm -f "$TMP_IN" "$TMP_18" "$TMP_NEXT"
+    echo "$bundle: contains post-ES2018 syntax (es2018 vs esnext AST diff)" >&2
+    exit 1
+  fi
+  rm -f "$TMP_IN" "$TMP_18" "$TMP_NEXT"
+fi
 
 if [ -n "$built" ]; then
   for key in format stanc3_src_repo stanc3_src_sha ocaml_version \
-             js_of_ocaml_version producer_inputs_sha256 \
+             js_of_ocaml_version esbuild_version producer_inputs_sha256 \
              dune_profile dune_subst; do
     if [ -z "$(recorded "$key")" ]; then
       echo "$record: missing $key" >&2

@@ -103,6 +103,7 @@ class StancProvenanceParityTests(unittest.TestCase):
                 "ocaml_target=x86_64-linux\n"
                 "dune_version=3.24.2\n"
                 "js_of_ocaml_version=6.4.1\n"
+                "esbuild_version=0.28.2\n"
                 f"producer_inputs_sha256={js0}\n"
                 "dune_profile=release\n"
                 "dune_subst=1\n"

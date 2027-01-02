@@ -40,54 +40,129 @@ if (typeof compileModel !== "function") fail("no stanli_compile_model() export")
 if (/%%(?:NAME|VERSION)%%/.test(fs.readFileSync(compilerPath, "utf8")))
   fail("stanli compiler has unsubstituted version metadata");
 
-// Reject post-ES2018 syntax (outside string literals/comments) and unguarded
-// Object.hasOwn so older V8 runtimes execute the bundle without fallback.
+// Require the exact leading Object.hasOwn polyfill line and run the parser-based
+// ES2018 compatibility gate (esbuild es2018+bigint vs esnext) so older V8
+// runtimes execute the bundle without fallback.
 {
   const src = fs.readFileSync(compilerPath, "utf8");
-  let code = "";
-  for (let i = 0; i < src.length; ) {
-    const ch = src[i];
-    const nxt = src[i + 1] || "";
-    if (ch === "/" && nxt === "/") {
-      i += 2;
-      while (i < src.length && src[i] !== "\n") ++i;
-      code += " ";
-    } else if (ch === "/" && nxt === "*") {
-      const end = src.indexOf("*/", i + 2);
-      i = end === -1 ? src.length : end + 2;
-      code += " ";
-    } else if (ch === "'" || ch === '"' || ch === "`") {
-      const q = ch;
-      ++i;
-      while (i < src.length) {
-        if (src[i] === "\\") { i += 2; continue; }
-        if (src[i] === q) { ++i; break; }
-        ++i;
-      }
-      code += '""';
-    } else {
-      code += ch;
-      ++i;
+  const expectedPolyfill =
+      "if(!Object.hasOwn)Object.hasOwn=function(o,k){return Object.prototype.hasOwnProperty.call(o,k)};";
+  const nl = src.indexOf("\n");
+  const line1 = nl === -1 ? src : src.slice(0, nl);
+  if (line1 !== expectedPolyfill)
+    fail("missing leading Object.hasOwn polyfill on line 1 of " + compilerPath);
+
+  const pins = fs.readFileSync(path.join(repo, "deps/pins.env"), "utf8");
+  const pm = /^ESBUILD_VERSION=(\S+)/m.exec(pins);
+  if (!pm) fail("missing ESBUILD_VERSION in deps/pins.env");
+  const esbuildVersion = pm[1];
+  const hasLocalEsbuild =
+      spawnSync("esbuild", ["--version"], {encoding: "utf8"}).status === 0 &&
+      spawnSync("esbuild", ["--version"], {encoding: "utf8"}).stdout.trim() === esbuildVersion;
+  const esbBin = hasLocalEsbuild ? "esbuild" : "npx";
+  const esbPrefix = hasLocalEsbuild ? [] : ["--yes", "esbuild@" + esbuildVersion];
+  const body = nl === -1 ? "" : src.slice(nl + 1);
+  const runEsb = (target) => {
+    const r = spawnSync(
+        esbBin,
+        esbPrefix.concat(["--loader=js", "--target=" + target,
+                          "--minify-whitespace", "--log-level=warning"]),
+        {input: body, encoding: "utf8", maxBuffer: 1 << 28});
+    if (r.status !== 0) fail("esbuild (" + target + ") failed: " + r.stderr);
+    return r.stdout;
+  };
+  const r18 = spawnSync(
+      esbBin,
+      esbPrefix.concat(["--loader=js", "--target=es2018",
+                        "--supported:bigint=true", "--minify-whitespace",
+                        "--log-level=warning"]),
+      {input: body, encoding: "utf8", maxBuffer: 1 << 28});
+  if (r18.status !== 0) fail("esbuild (es2018) failed: " + r18.stderr);
+  const rNext = runEsb("esnext");
+  if (r18.stdout !== rNext)
+    fail(compilerPath + ": contains post-ES2018 syntax (es2018 vs esnext diff)");
+
+  // Also verify every Js.Unsafe.eval_string snippet in compiler/js/stanli_stancjs.ml
+  // is ES2018-clean (and host-endian-independent via DataView.getInt32).
+  const mlPath = path.join(repo, "compiler/js/stanli_stancjs.ml");
+  const mlSrc = fs.readFileSync(mlPath, "utf8");
+  const evalRe = /eval_string\s+\{\|([\s\S]*?)\|\}/g;
+  let em;
+  let evalCount = 0;
+  while ((em = evalRe.exec(mlSrc)) !== null) {
+    ++evalCount;
+    const snip = "(" + em[1] + ")";
+    const s18 = spawnSync(
+        esbBin,
+        esbPrefix.concat(["--loader=js", "--target=es2018",
+                          "--supported:bigint=true", "--minify-whitespace",
+                          "--log-level=warning"]),
+        {input: snip, encoding: "utf8", maxBuffer: 1 << 24});
+    const sNext = spawnSync(
+        esbBin,
+        esbPrefix.concat(["--loader=js", "--target=esnext",
+                          "--minify-whitespace", "--log-level=warning"]),
+        {input: snip, encoding: "utf8", maxBuffer: 1 << 24});
+    if (s18.status !== 0 || sNext.status !== 0 || s18.stdout !== sNext.stdout)
+      fail("eval_string snippet #" + evalCount + " in stanli_stancjs.ml is not ES2018");
+  }
+  if (evalCount < 2) fail("expected >= 2 eval_string snippets in stanli_stancjs.ml");
+}
+
+// Verify execution in a context with Object.hasOwn deleted (old V8 7.8 sim).
+{
+  const oldV8 = {console};
+  vm.createContext(oldV8);
+  vm.runInContext("delete Object.hasOwn;", oldV8);
+  if (vm.runInContext("typeof Object.hasOwn", oldV8) !== "undefined")
+    fail("could not delete Object.hasOwn in test context");
+  vm.runInContext(fs.readFileSync(compilerPath, "utf8"), oldV8, {
+    filename: compilerPath,
+  });
+  const res = oldV8.stanli_compile(
+      "embedded_model", "parameters { real x; } model { x ~ std_normal(); }");
+  if (res.errors || !String(res.result).startsWith("STANLI6:"))
+    fail("compilation failed with Object.hasOwn deleted");
+}
+
+// Directly verify the endian-independent DataView.getInt32 float writer from
+// compiler/js/stanli_stancjs.ml across exact IEEE-754 bit patterns including
+// -0.0, subnormals, max finite, +/-Infinity, and canonical/signed/payload NaNs.
+{
+  const mlSrc = fs.readFileSync(
+      path.join(repo, "compiler/js/stanli_stancjs.ml"), "utf8");
+  const m = /let f64_pair =\s*Js\.Unsafe\.eval_string\s+\{\|([\s\S]*?)\|\}/.exec(mlSrc);
+  if (!m) fail("could not locate f64_pair DataView snippet in stanli_stancjs.ml");
+  const pair = vm.runInNewContext("(" + m[1] + ")");
+  const cases = [
+    ["+0.0", "0000000000000000"],
+    ["-0.0", "0000000000000080"],
+    ["min-subnormal", "0100000000000000"],
+    ["max-subnormal", "ffffffffffff0f00"],
+    ["+max-finite", "ffffffffffffef7f"],
+    ["-max-finite", "ffffffffffffefff"],
+    ["+Inf", "000000000000f07f"],
+    ["-Inf", "000000000000f0ff"],
+    ["qNaN", "000000000000f87f"],
+    ["neg-qNaN", "000000000000f8ff"],
+    ["payload-NaN", "fecaefbeadde f87f".replace(" ", "")],
+  ];
+  for (const [label, hexLE] of cases) {
+    const want = Buffer.from(hexLE, "hex");
+    const val = want.readDoubleLE(0);
+    pair.set(val);
+    const got = Buffer.alloc(8);
+    got.writeInt32LE(pair.out.lo, 0);
+    got.writeInt32LE(pair.out.hi, 4);
+    if (label.includes("NaN")) {
+      // ECMA-262 permits canonicalizing NaN payloads inside JS number values.
+      if (!Number.isNaN(got.readDoubleLE(0)))
+        fail("float hook lost NaN for " + label + ": " + got.toString("hex"));
+    } else if (!got.equals(want)) {
+      fail("float hook bit mismatch for " + label + ": got " +
+           got.toString("hex") + " want " + want.toString("hex"));
     }
   }
-  const checks = [
-    ["optional chaining (?.)", /\?\.(?!\d)/],
-    ["logical OR assignment (||=)", /\|\|=/],
-    ["logical AND assignment (&&=)", /&&=/],
-    ["nullish assignment (??=)", /\?\?=/],
-    ["nullish coalescing (??)", /\?\?/],
-    ["optional catch binding (catch {})", /\bcatch\s*\{/],
-    ["static class field (static x =)", /\bstatic\s+[A-Za-z_$][A-Za-z0-9_$]*\s*=/],
-  ];
-  for (const [label, re] of checks) {
-    const m = re.exec(code);
-    if (m) fail("ES2018 compat violation (" + label + ") at " + m.index);
-  }
-  const hasOwnGuard = "if(!Object.hasOwn)Object.hasOwn=";
-  const guardPos = src.indexOf(hasOwnGuard);
-  const firstUse = src.indexOf("Object.hasOwn");
-  if (firstUse !== -1 && (guardPos === -1 || guardPos > firstUse))
-    fail("unguarded Object.hasOwn in " + compilerPath);
 }
 
 // importScripts executes a classic script with no CommonJS module. Evaluate
@@ -387,7 +462,7 @@ for (const missing of [undefined, null]) {
       "  real ni = negative_infinity();\n" +
       "}\n" +
       "model { x ~ normal(z + sub + big * 0.0, 1); }\n";
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "stanli-edge-flt-"));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "stancjs-edge-floats-"));
   try {
     const model = path.join(root, "edge_floats.stan");
     fs.writeFileSync(model, edgeCode);

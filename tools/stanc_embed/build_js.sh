@@ -166,14 +166,26 @@ chmod 644 "$TMP_OUT"
 # Apply Safari 17 workaround on the staging copy before lowering and hashing.
 tools/stanc_embed/fix_static_newline.sh "$TMP_OUT"
 # Lower post-ES2018 syntax emitted by js_of_ocaml 6.4.1 (?. / ||= / ?? /
-# static class fields / optional catch binding) so older V8 runtimes execute
-# stanc.js directly while preserving BigInt support.
-if command -v esbuild >/dev/null 2>&1; then
+# static class fields / optional catch binding) with the exact pinned esbuild
+# version so older V8 runtimes execute stanc.js directly while preserving
+# BigInt support and deterministic CI/R byte identity.
+ESBUILD_VERSION=$(stanc_embed_read_setup ESBUILD_VERSION)
+if [[ -z "$ESBUILD_VERSION" ]]; then
+  echo "could not read ESBUILD_VERSION from deps/pins.env" >&2
+  exit 1
+fi
+if command -v esbuild >/dev/null 2>&1 &&
+   [[ "$(esbuild --version)" == "$ESBUILD_VERSION" ]]; then
   ESBUILD_CMD=(esbuild)
 elif command -v npx >/dev/null 2>&1; then
-  ESBUILD_CMD=(npx --yes esbuild@0.28.2)
+  ESBUILD_CMD=(npx --yes "esbuild@${ESBUILD_VERSION}")
 else
-  echo "esbuild (or npx) is required to lower stanc.js to ES2018" >&2
+  echo "esbuild ${ESBUILD_VERSION} (or npx) is required to lower stanc.js to ES2018" >&2
+  exit 1
+fi
+ACTUAL_ESBUILD_VERSION=$("${ESBUILD_CMD[@]}" --version)
+if [[ "$ACTUAL_ESBUILD_VERSION" != "$ESBUILD_VERSION" ]]; then
+  echo "esbuild version mismatch: got ${ACTUAL_ESBUILD_VERSION}, expected ${ESBUILD_VERSION}" >&2
   exit 1
 fi
 "${ESBUILD_CMD[@]}" --loader=js --target=es2018 --supported:bigint=true \

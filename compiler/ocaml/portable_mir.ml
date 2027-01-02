@@ -63,6 +63,7 @@ module Buffer_writer = struct
   let add_i32 w value =
     ensure_space w 4;
     let pos = w.len in
+    (* Preserves all 32 bits on 63-bit native OCaml and 32-bit JS. *)
     let v = Int32.to_int value in
     Stdlib.Bytes.unsafe_set w.buf pos (Stdlib.Char.unsafe_chr (v land 0xff));
     Stdlib.Bytes.unsafe_set w.buf (pos + 1)

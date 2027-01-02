@@ -145,27 +145,33 @@ let compile_portable ~model_only name code includes filename : stancReturn Js.t
           js_error ?printed_filename ~code ~warnings message)
 
 let install_fast_portable_hooks () =
-  (* Avoid Int64.bits_of_float + 16 boxed Int64 ops per float literal on JS. *)
+  (* Avoid Int64.bits_of_float + 16 boxed Int64 ops per float literal on JS.
+     Read both 32-bit words via DataView.getInt32(..., true) so byte order is
+     strictly little-endian regardless of host endianness. *)
   let f64_pair =
     Js.Unsafe.eval_string
       {|(function(){
           var b = new ArrayBuffer(8);
           var dv = new DataView(b);
-          var i32 = new Int32Array(b);
+          var out = {lo: 0, hi: 0};
           return {
-            set: function(x){ dv.setFloat64(0, x, true); },
-            i32: i32
+            set: function(x) {
+              dv.setFloat64(0, x, true);
+              out.lo = dv.getInt32(0, true);
+              out.hi = dv.getInt32(4, true);
+            },
+            out: out
           };
         })()|}
   in
   let f64_set = Js.Unsafe.get f64_pair (Js.string "set") in
-  let f64_i32 = Js.Unsafe.get f64_pair (Js.string "i32") in
+  let f64_out = Js.Unsafe.get f64_pair (Js.string "out") in
   Portable_mir.write_f64_le_hook :=
     Some
       (fun buf pos value ->
         ignore (Js.Unsafe.fun_call f64_set [|Js.Unsafe.inject value|]);
-        let lo : int = Js.Unsafe.get f64_i32 0 in
-        let hi : int = Js.Unsafe.get f64_i32 1 in
+        let lo : int = Js.Unsafe.get f64_out (Js.string "lo") in
+        let hi : int = Js.Unsafe.get f64_out (Js.string "hi") in
         Stdlib.Bytes.unsafe_set buf pos (Stdlib.Char.unsafe_chr (lo land 0xff));
         Stdlib.Bytes.unsafe_set buf (pos + 1)
           (Stdlib.Char.unsafe_chr ((lo lsr 8) land 0xff));
