@@ -1532,6 +1532,95 @@ model {
   }
 }
 
+void test_kinsol_nonfinite_guards_and_reuse() {
+  // 1) Finite residual with non-finite Jacobian at y = 0:
+  //    (0 * 1e200) * 1e200 - theta is -theta (finite) while its reverse-mode
+  //    derivative is (1 * 1e200) * 1e200 = +Inf. Both value-only and gradient
+  //    calls must throw domain_error promptly inside KinsolSolve::jacobian.
+  {
+    const std::string src = R"(
+      functions {
+        vector sys(vector y, vector theta) {
+          return [(y[1] * 1e200) * 1e200 - theta[1]]';
+        }
+      }
+      data { real guess; }
+      parameters { real<lower=0.1> theta; }
+      model {
+        vector[1] sol = solve_newton(sys, [guess]', [theta]');
+        target += sol[1];
+      }
+    )";
+    CompiledModel cm =
+        compile_source("kinsol_inf_jac", src, "{\"guess\": 0.0}");
+    Executor ex(std::move(cm.program));
+    ex.params_data()[0] = 1.5;
+    bool threw_val = false, threw_grad = false;
+    try {
+      (void)ex.forward_value_only();
+    } catch (const std::domain_error&) {
+      threw_val = true;
+    }
+    std::vector<double> g(1, 0.0);
+    try {
+      (void)ex.gradient(g.data());
+    } catch (const std::domain_error&) {
+      threw_grad = true;
+    }
+    expect_true("kinsol_inf_jac val threw domain_error", threw_val);
+    expect_true("kinsol_inf_jac grad threw domain_error", threw_grad);
+  }
+
+  // 2) Finite residual/Jacobian overflowing KINSOL's internal norm/dot product
+  //    into a NaN trial x while the else branch returns a finite value (1e200):
+  //    only the trial-x finiteness check prevents an infinite KINLineSearch
+  //    loop. Then flip theta > 0 on the SAME Executor to verify clean reuse
+  //    after the callback exception.
+  {
+    const std::string src = R"(
+      functions {
+        vector sys(vector y, vector theta) {
+          vector[1] r;
+          if (theta[1] > 0.0) {
+            r[1] = y[1] * y[1] - theta[1];
+          } else {
+            r[1] = y[1] < 0.0 ? 1e200 * (y[1] - 1.0) : 1e200;
+          }
+          return r;
+        }
+      }
+      parameters { real theta; }
+      model {
+        vector[1] sol = solve_newton(sys, [-1.0]', [theta]');
+        target += sol[1];
+      }
+    )";
+    CompiledModel cm = compile_source("kinsol_trial_nan_and_reuse", src);
+    Executor ex(std::move(cm.program));
+    ex.params_data()[0] = -1.0;
+    bool threw_val = false, threw_grad = false;
+    try {
+      (void)ex.forward_value_only();
+    } catch (const std::domain_error&) {
+      threw_val = true;
+    }
+    std::vector<double> g(1, 0.0);
+    try {
+      (void)ex.gradient(g.data());
+    } catch (const std::domain_error&) {
+      threw_grad = true;
+    }
+    expect_true("kinsol_trial_nan val threw domain_error", threw_val);
+    expect_true("kinsol_trial_nan grad threw domain_error", threw_grad);
+
+    // Reuse the exact same Executor on a valid smooth solve.
+    ex.params_data()[0] = 4.0;
+    const double lp = ex.gradient(g.data());
+    check_close("kinsol_reuse_after_throw lp", lp, -2.0, 1e-6);
+    check_close("kinsol_reuse_after_throw grad", g[0], -0.25, 1e-6);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1543,6 +1632,7 @@ int main() {
   test_truthful_vjp_in_ode();
   test_rk45_step_budget_resets_per_observation();
   test_kinsol_repeated_solves_bitwise_fresh();
+  test_kinsol_nonfinite_guards_and_reuse();
   test_dae_direct_jac_and_parity();
   test_direct_callback_expansion_and_runtime_data_cache();
   test_ode_bdf_sparse_16_state_and_adjoint_10_state();

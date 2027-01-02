@@ -1262,6 +1262,40 @@ class TestFuzzStanMutations(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("FAIL_META_EMPTY", buf.getvalue())
 
+    def test_allocate_phase_budget_is_smooth_and_reserves_later_phases(self):
+        self.assertIsNone(fsm._allocate_phase_budget(None, "4way", has_fd=True, has_meta=True))
+        for expired in (0.0, -5.0):
+            for phase in ("4way", "fd", "meta"):
+                self.assertEqual(
+                    fsm._allocate_phase_budget(expired, phase, has_fd=True, has_meta=True),
+                    0.0,
+                )
+        for rem in (120.0, 125.0, 126.0):
+            b4 = fsm._allocate_phase_budget(rem, "4way", has_fd=True, has_meta=True)
+            bfd = fsm._allocate_phase_budget(rem, "fd", has_fd=True, has_meta=True)
+            bmeta = fsm._allocate_phase_budget(rem, "meta", has_fd=True, has_meta=True)
+            self.assertAlmostEqual(b4, rem / 3.0)
+            self.assertAlmostEqual(bfd, rem / 2.0)
+            self.assertAlmostEqual(bmeta, rem)
+        # Smooth monotonicity across 125 -> 126 (no cliff).
+        self.assertLess(
+            fsm._allocate_phase_budget(125.0, "4way", has_fd=True, has_meta=True),
+            fsm._allocate_phase_budget(126.0, "4way", has_fd=True, has_meta=True),
+        )
+        # Single-phase / two-phase combinations.
+        self.assertAlmostEqual(
+            fsm._allocate_phase_budget(90.0, "4way", has_fd=False, has_meta=False), 90.0
+        )
+        self.assertAlmostEqual(
+            fsm._allocate_phase_budget(90.0, "4way", has_fd=True, has_meta=False), 45.0
+        )
+        self.assertAlmostEqual(
+            fsm._allocate_phase_budget(90.0, "4way", has_fd=False, has_meta=True), 45.0
+        )
+        self.assertAlmostEqual(
+            fsm._allocate_phase_budget(90.0, "fd", has_fd=True, has_meta=False), 90.0
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

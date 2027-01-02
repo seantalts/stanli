@@ -295,13 +295,17 @@ class KinsolSolve {
     return guarded(user, [&](KinsolUserData& k) {
       const Eigen::VectorXd x_eigen =
           Eigen::Map<const Eigen::VectorXd>(NV_DATA_S(x), k.N);
+      // SUNDIALS KINSOL's line search never terminates on NaN/Inf norms
+      // (NaN <= alpha_cond is false and SUNMAX(0.1*rl, NaN) stays NaN), and
+      // internal norm/dot overflows can produce a NaN trial x even when the
+      // callback branches back to a finite output.
+      stanli::checks::check_finite("solve_newton",
+                                   "the algebraic system's unknowns", x_eigen);
       Eigen::Map<Eigen::VectorXd> f_eval_map(N_VGetArrayPointer(f_eval), k.N);
       const Eigen::VectorXd result = k.system->values(x_eigen);
       stanli::checks::check_matching_sizes("", "the algebraic system's output",
                                            result, "the vector of unknowns, x,",
                                            f_eval_map);
-      // SUNDIALS KINSOL's line search never terminates on NaN/Inf norms
-      // (NaN <= alpha_cond is false and SUNMAX(0.1*rl, NaN) stays NaN).
       stanli::checks::check_finite("solve_newton",
                                    "the algebraic system's output", result);
       f_eval_map = result;
@@ -310,6 +314,9 @@ class KinsolSolve {
   static int jacobian(N_Vector x, N_Vector f_eval, SUNMatrix J, void* user,
                       N_Vector, N_Vector) {
     return guarded(user, [&](KinsolUserData& k) {
+      const Eigen::Map<const Eigen::VectorXd> x_map(NV_DATA_S(x), k.N);
+      stanli::checks::check_finite("solve_newton",
+                                   "the algebraic system's unknowns", x_map);
       Eigen::Map<Eigen::VectorXd> f_eval_map(N_VGetArrayPointer(f_eval), k.N);
       k.system->jacobian(NV_DATA_S(x), k.f, k.Jf_x);
       stanli::checks::check_matching_sizes("", "the algebraic system's output",
