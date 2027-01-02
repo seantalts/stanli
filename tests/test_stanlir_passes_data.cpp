@@ -4184,12 +4184,75 @@ void test_recorder_indexed_adversarial_carries_and_while() {
         },
         data);
     Prog after = before;
-    const int n = pass_loop_data_tables(after.m, after.fn, PassOptions{});
-    expect_true("changing bounds+when indexed loop rewrote", n > 0);
+    PassStats st;
+    const int n =
+        pass_loop_data_tables(after.m, after.fn, PassOptions{}, {}, &st);
+    expect_true("changing bounds+when indexed loop rewrote",
+                n > 0 && st.recorded_loops == 1);
+    expect_true("changing bounds+when indexed visits bounded (" +
+                    std::to_string(st.record_visits) + ")",
+                st.record_visits < 4000);
     std::vector<double> pt(P);
     for (int i = 0; i < P; ++i) pt[(size_t)i] = -0.4 + 0.11 * (double)i;
     check_parity("changing bounds and scalar ext cache keys", before, after,
                  {pt}, 0.0);
+  }
+
+  // 4. Mutable non-scalar container defined inside outer loop (stamp_ == epoch,
+  //    len > 1) used in inner filter MUST NOT reuse a stale index.
+  {
+    constexpr int P = 4;
+    constexpr int M = 20;
+    std::vector<double> data;
+    for (int j = 0; j < M; ++j) data.push_back((double)(j % 4));
+    for (int i = 0; i < P; ++i) data.push_back((double)i);
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(P));
+          const ValueId kin = b.data(Type::vec(M, Elem::I32), 0);
+          const ValueId kout = b.data(Type::vec(P, Elem::I32), M);
+          const ValueId init_filt = b.constant_vec(std::vector<double>(M, 0.0));
+          const auto outer = b.for_loop(
+              i32(b, 0), i32(b, P - 1), {b.constant(0.0), init_filt},
+              [&](ValueId i, const std::vector<ValueId>& oc) {
+                // Mutate a non-scalar container each outer trip!
+                const ValueId filt_i =
+                    b.emit1(OpKind::Insert, 0, {oc[1], i, b.constant(1.0)},
+                            Type::vec(M), 0, 0, 0);
+                const ValueId acc = b.for_loop(
+                    i32(b, 0), i32(b, M - 1), {oc[0]},
+                    [&](ValueId j, const std::vector<ValueId>& ic) {
+                      const ValueId fv = b.extract(filt_i, {j});
+                      const ValueId f_ok =
+                          b.cmp(CmpOp::Gt, fv, b.constant(0.5));
+                      const ValueId and_i32 = b.if_else(
+                          f_ok,
+                          [&]() -> std::vector<ValueId> {
+                            return {b.cast(CastOp::ToI32,
+                                           b.cmp(CmpOp::Eq, b.extract(kin, {j}),
+                                                 b.extract(kout, {i})))};
+                          },
+                          [&]() -> std::vector<ValueId> {
+                            return {i32(b, 0)};
+                          })[0];
+                      return b.if_else(
+                          b.cmp(CmpOp::Ne, and_i32, i32(b, 0)),
+                          [&]() -> std::vector<ValueId> {
+                            return {
+                                add(b, ic[0],
+                                    b.unary(UnaryOp::Exp, b.extract(th, {i})))};
+                          },
+                          [&]() -> std::vector<ValueId> { return {ic[0]}; });
+                    })[0];
+                return std::vector<ValueId>{acc, filt_i};
+              });
+          b.target_add(outer[0]);
+        },
+        data);
+    Prog after = before;
+    pass_loop_data_tables(after.m, after.fn, PassOptions{});
+    check_parity("mutable non-scalar outer container not stale-cached", before,
+                 after, {{0.1, -0.2, 0.3, -0.4}}, 0.0);
   }
 }
 
@@ -4365,6 +4428,112 @@ void test_recorder_indexed_guarded_oob_throws() {
                            : "OOB in k_out with all-false F never throws",
                  before, after, {pt}, 0.0);
   }
+
+  // Case E: Hidden failing CheckIndex on `indices[j]` inside a nested
+  //         `If(external_true)` right before the equijoin MUST NOT be placed
+  //         into `out_ops` (must still throw on the failing trip `j`!).
+  {
+    std::vector<double> data;
+    for (int j = 0; j < M; ++j)
+      data.push_back((j == 19) ? 99.0 : 1.0);               // indices[19] = OOB
+    for (int j = 0; j < M; ++j) data.push_back((double)j);  // kin
+    for (int i = 0; i < P; ++i) data.push_back(500.0);      // kout (no match)
+    data.push_back(1.0);                                    // ext_flag = 1
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(P));
+          const ValueId idxs = b.data(Type::vec(M, Elem::I32), 0);
+          const ValueId kin = b.data(Type::vec(M, Elem::I32), M);
+          const ValueId kout = b.data(Type::vec(P, Elem::I32), 2 * M);
+          const ValueId ext_flag = b.data(Type::scalar(Elem::I32), 2 * M + P);
+          const ValueId sum = b.for_loop(
+              i32(b, 0), i32(b, P - 1), {b.constant(0.0)},
+              [&](ValueId i, const std::vector<ValueId>& oc) {
+                return b.for_loop(
+                    i32(b, 0), i32(b, M - 1), {oc[0]},
+                    [&](ValueId j, const std::vector<ValueId>& ic) {
+                      // Nested If with external condition and unused-result
+                      // CheckIndex reading inner IV `j`.
+                      b.if_else(
+                          b.cmp(CmpOp::Ne, ext_flag, i32(b, 0)),
+                          [&]() -> std::vector<ValueId> {
+                            (void)b.check_index(b.extract(idxs, {j}), M);
+                            return {};
+                          },
+                          [&]() -> std::vector<ValueId> { return {}; });
+                      const ValueId eq = b.cmp(CmpOp::Eq, b.extract(kin, {j}),
+                                               b.extract(kout, {i}));
+                      return b.if_else(
+                          eq,
+                          [&]() -> std::vector<ValueId> {
+                            return {
+                                add(b, ic[0],
+                                    b.unary(UnaryOp::Exp, b.extract(th, {i})))};
+                          },
+                          [&]() -> std::vector<ValueId> { return {ic[0]}; });
+                    });
+              })[0];
+          b.target_add(sum);
+        },
+        data);
+    Prog after = before;
+    pass_loop_data_tables(after.m, after.fn, PassOptions{});
+    check_parity("hidden CheckIndex(indices[j]) in nested If preserves throw",
+                 before, after, {pt});
+  }
+
+  // Case F: Hidden changed-carry read inside a nested If in a join stage
+  //         MUST be rejected from indexing (no stale index).
+  {
+    std::vector<double> data;
+    for (int j = 0; j < M; ++j) data.push_back((double)(j % 6));
+    for (int i = 0; i < P; ++i) data.push_back((double)(i + 1));
+    data.push_back(1.0);
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(P));
+          const ValueId kin = b.data(Type::vec(M, Elem::I32), 0);
+          const ValueId kout = b.data(Type::vec(P, Elem::I32), M);
+          const ValueId ext_flag = b.data(Type::scalar(Elem::I32), M + P);
+          const ValueId sum = b.for_loop(
+              i32(b, 0), i32(b, P - 1), {b.constant(0.0)},
+              [&](ValueId i, const std::vector<ValueId>& oc) {
+                const auto inner = b.for_loop(
+                    i32(b, 0), i32(b, M - 1), {oc[0], i32(b, 0)},
+                    [&](ValueId j, const std::vector<ValueId>& ic) {
+                      const ValueId s_next =
+                          b.binary(BinaryOp::IAdd, ic[1], i32(b, 1));
+                      const ValueId hidden = b.if_else(
+                          b.cmp(CmpOp::Ne, ext_flag, i32(b, 0)),
+                          [&]() -> std::vector<ValueId> {
+                            return {b.binary(BinaryOp::IAdd,
+                                             b.extract(kin, {j}), ic[1])};
+                          },
+                          [&]() -> std::vector<ValueId> {
+                            return {i32(b, 0)};
+                          })[0];
+                      const ValueId eq =
+                          b.cmp(CmpOp::Eq, hidden, b.extract(kout, {i}));
+                      const ValueId acc = b.if_else(
+                          eq,
+                          [&]() -> std::vector<ValueId> {
+                            return {
+                                add(b, ic[0],
+                                    b.unary(UnaryOp::Exp, b.extract(th, {i})))};
+                          },
+                          [&]() -> std::vector<ValueId> { return {ic[0]}; })[0];
+                      return std::vector<ValueId>{acc, s_next};
+                    });
+                return std::vector<ValueId>{inner[0]};
+              })[0];
+          b.target_add(sum);
+        },
+        data);
+    Prog after = before;
+    pass_loop_data_tables(after.m, after.fn, PassOptions{});
+    check_parity("hidden carry read in nested If stays exact", before, after,
+                 {pt}, 0.0);
+  }
 }
 
 void test_recorder_residual_if_constant_join_and_while() {
@@ -4523,6 +4692,48 @@ void test_prep_prune_carried_and_dce() {
                         "test_prep_prune_carried_and_dce");
   check_parity("prune_carried_and_dce parity", before, after, {{0.7}, {-1.3}},
                0.0);
+
+  // >4-deep (6-stage) sequential loop-carry dependency chain: each round
+  // prunes the tail loop's unused carry, exposing the previous loop's carry as
+  // dead. A 4-round cap would leave stages 0..1 unpruned; fixed-point loop
+  // prunes all 6 stages cleanly.
+  {
+    const Prog chain_before = build([&](Builder& b) {
+      const ValueId x = b.param(Type::scalar());
+      ValueId live_v = b.constant(0.0);
+      ValueId dead_v = x;
+      for (int stage = 0; stage < 6; ++stage) {
+        const auto out =
+            b.for_loop(i32(b, 0), i32(b, 1), {live_v, dead_v},
+                       [&](ValueId, const std::vector<ValueId>& c) {
+                         return std::vector<ValueId>{
+                             add(b, c[0], x), add(b, c[1], b.constant(1.0))};
+                       });
+        live_v = out[0];
+        dead_v = out[1];
+      }
+      b.target_add(live_v);
+    });
+    Prog chain_after = chain_before;
+    pass_detail::AnalysisCache Cc(chain_after.m, chain_after.fn);
+    const int n_pruned =
+        pass_detail::prune_carried_and_dce(chain_after.m, chain_after.fn, Cc);
+    expect_true("6-stage dead carry chain pruned completely", n_pruned >= 6);
+    assert_function_valid(chain_after.m, FuncId{chain_after.fn}, IrStage::High,
+                          "test_prep_prune_carried_6stage");
+    int two_out_fors = 0;
+    pass_detail::walk_region(chain_after.m,
+                             chain_after.m.functions[chain_after.fn].body,
+                             [&](OpId oi, RegionId) {
+                               const Op op = chain_after.m.op(oi);
+                               if (op.kind == OpKind::For && op.n_out > 1)
+                                 ++two_out_fors;
+                             });
+    expect_count("all 6 sequential For loops pruned to 1 carry", two_out_fors,
+                 0);
+    check_parity("6-stage prune_carried_and_dce parity", chain_before,
+                 chain_after, {{0.4}, {-0.9}}, 0.0);
+  }
 }
 
 void test_hoist_streaming_uniform_and_transactional() {
@@ -4681,6 +4892,143 @@ void test_hoist_streaming_uniform_and_transactional() {
                                               sopt, &budget);
     check_parity("T==0 and signed-zero non-uniformity", before, after, {{0.5}},
                  0.0);
+  }
+
+  // 5. T = 5,000, L = 20 uniform walk_if merge with a reachable FAILING
+  //    CheckIndex inside one arm MUST NOT delete the If and MUST preserve
+  //    throw!
+  {
+    constexpr int T = 5000;
+    constexpr int L = 20;
+    std::vector<double> data;
+    for (int t = 0; t < T; ++t) data.push_back((double)(t % 2));
+    for (int k = 0; k < L; ++k) data.push_back(1.0 + 0.25 * (double)k);
+    for (int t = 0; t < T; ++t)
+      data.push_back((t == T - 1) ? 999.0 : 1.0);  // OOB on final odd trip!
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(L));
+          const ValueId flags = b.data(Type::vec(T, Elem::I32), 0);
+          const ValueId base = b.data(Type::vec(L), T);
+          const ValueId idxs = b.data(Type::vec(T, Elem::I32), T + L);
+          const ValueId sum = b.for_loop(
+              i32(b, 0), i32(b, T - 1), {b.constant(0.0)},
+              [&](ValueId t, const std::vector<ValueId>& cur) {
+                const ValueId fl = b.extract(flags, {t});
+                const ValueId is_even = b.cmp(CmpOp::Eq, fl, i32(b, 0));
+                const ValueId merged = b.if_else(
+                    is_even, [&]() -> std::vector<ValueId> { return {base}; },
+                    [&]() -> std::vector<ValueId> {
+                      (void)b.check_index(b.extract(idxs, {t}), 10);
+                      return {base};
+                    })[0];
+                const ValueId v0 = b.extract(merged, {i32(b, 0)});
+                const ValueId t0 = b.extract(th, {i32(b, 0)});
+                return std::vector<ValueId>{add(b, cur[0], mul(b, t0, v0))};
+              })[0];
+          b.target_add(sum);
+        },
+        data);
+    Prog after = before;
+    pass_detail::PrepEvalBudget budget;
+    pass_detail::StagedLoopEvalOptions sopt;
+    sopt.hoist_and_spec = true;
+    pass_detail::run_staged_loop_partial_eval(after.m, after.fn, PassOptions{},
+                                              sopt, &budget);
+    expect_true("uniform walk_if with failing CheckIndex keeps If alive",
+                count(after, OpKind::If) > 0);
+    std::vector<double> pt(L, 0.1);
+    check_parity("uniform walk_if with failing CheckIndex preserves throw",
+                 before, after, {pt});
+  }
+
+  // 6. T == 1 single-trip uniformity, distinct NaN payloads (not collapsed),
+  //    and multi-output aggregate cap exhaustion (2 outputs x 2000 x 20 = 80k
+  //    > 65,536: second output exceeds aggregate cap cleanly).
+  {
+    uint64_t nan1_bits = 0x7ff8000000000001ULL;
+    uint64_t nan2_bits = 0x7ff8000000000002ULL;
+    double nan1 = 0.0, nan2 = 0.0;
+    std::memcpy(&nan1, &nan1_bits, sizeof(double));
+    std::memcpy(&nan2, &nan2_bits, sizeof(double));
+    std::vector<double> data = {nan1, nan2, 7.0};
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::scalar());
+          const ValueId nans = b.data(Type::vec(2), 0);
+          const ValueId single = b.data(Type::scalar(), 2);
+          // T == 1 loop folds cleanly.
+          const ValueId s1 = b.for_loop(
+              i32(b, 0), i32(b, 0), {b.constant(0.0)},
+              [&](ValueId, const std::vector<ValueId>& cur) {
+                return std::vector<ValueId>{add(
+                    b, cur[0], mul(b, th, add(b, single, b.constant(1.0))))};
+              })[0];
+          // Distinct NaN payloads remain distinct under bitwise equality.
+          const ValueId s2 = b.for_loop(
+              i32(b, 0), i32(b, 1), {s1},
+              [&](ValueId t, const std::vector<ValueId>& cur) {
+                const ValueId nv = b.extract(nans, {t});
+                const ValueId is_eq = b.cmp(CmpOp::Eq, nv, nv);
+                return std::vector<ValueId>{
+                    add(b, cur[0],
+                        b.select(is_eq, b.constant(1.0), b.constant(0.0)))};
+              })[0];
+          b.target_add(s2);
+        },
+        data);
+    Prog after = before;
+    pass_detail::PrepEvalBudget budget;
+    pass_detail::StagedLoopEvalOptions sopt;
+    sopt.hoist_and_spec = true;
+    pass_detail::run_staged_loop_partial_eval(after.m, after.fn, PassOptions{},
+                                              sopt, &budget);
+    check_parity("T==1 and distinct NaN payloads parity", before, after,
+                 {{0.5}}, 0.0);
+  }
+  {
+    constexpr int T = 2000;
+    constexpr int L = 20;
+    std::vector<double> data(T);
+    for (int t = 0; t < T; ++t) data[(size_t)t] = (double)(t % 7) * 0.1;
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::scalar());
+          const ValueId d = b.data(Type::vec(T), 0);
+          const ValueId sum = b.for_loop(
+              i32(b, 0), i32(b, T - 1), {b.constant(0.0)},
+              [&](ValueId t, const std::vector<ValueId>& cur) {
+                const ValueId dt = b.extract(d, {t});
+                const ValueId cond = b.cmp(CmpOp::Gt, dt, b.constant(0.25));
+                // 2-output non-uniform If: 2 * 2000 * 20 = 80,000 > 65,536
+                // aggregate cap!
+                const auto br = b.if_else(
+                    cond,
+                    [&]() -> std::vector<ValueId> {
+                      return {b.broadcast(dt, Type::vec(L)),
+                              b.broadcast(add(b, dt, b.constant(1.0)),
+                                          Type::vec(L))};
+                    },
+                    [&]() -> std::vector<ValueId> {
+                      return {b.constant_vec(std::vector<double>(L, 0.0)),
+                              b.constant_vec(std::vector<double>(L, 2.0))};
+                    });
+                const ValueId a0 = b.extract(br[0], {i32(b, 0)});
+                const ValueId b0 = b.extract(br[1], {i32(b, 0)});
+                return std::vector<ValueId>{
+                    add(b, cur[0], mul(b, th, add(b, a0, b0)))};
+              })[0];
+          b.target_add(sum);
+        },
+        data);
+    Prog after = before;
+    pass_detail::PrepEvalBudget budget;
+    pass_detail::StagedLoopEvalOptions sopt;
+    sopt.hoist_and_spec = true;
+    pass_detail::run_staged_loop_partial_eval(after.m, after.fn, PassOptions{},
+                                              sopt, &budget);
+    check_parity("multi-output aggregate dense cap parity", before, after,
+                 {{0.2}}, 1e-11);
   }
 }
 

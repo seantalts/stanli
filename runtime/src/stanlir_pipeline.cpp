@@ -150,8 +150,7 @@ class ModelPipeline {
     if (!ablate(AblatePass::LoopDataTables) ||
         !ablate(AblatePass::LoopDataHoist)) {
       if (pass_detail::prune_carried_and_dce(m_, fn_, cache_, nullptr) > 0)
-        assert_function_valid(m_, FuncId{fn_}, IrStage::High,
-                              "prep_prune_carried");
+        stage("prep_prune_carried");
     }
     // Prove domain safety (e.g. OP_LCHOOSE / BinaryOp::Lbeta under dominating
     // guards) before hoist_and_spec removes passing data-only checks.

@@ -1348,8 +1348,46 @@ class Recorder {
 
     if (stages.empty()) return p;
 
-    // Validate peeled stages (pure data, zero changed-carry dependence) and
-    // find the first equi-join Cmp::Eq(k_in, k_out) stage if any.
+    // Recursive free-read and dependency summaries for any op `x` (including
+    // nested If arms and unused-result checks like CheckIndex inside them).
+    const auto collect_op_subtree_info = [&](OpId root, uint8_t* dep_out,
+                                             vector<ValueId>* free_reads_out) {
+      std::unordered_set<uint32_t> local_defs;
+      std::unordered_set<uint32_t> seen_reads;
+      uint8_t d = 0;
+      std::function<void(OpId)> mark_defs = [&](OpId oi_sub) {
+        const Op so = m_.op(oi_sub);
+        for (int r_i = 0; r_i < so.n_regions; ++r_i) {
+          for (ValueId a : m_.region(so, r_i).args) local_defs.insert(a.v);
+          for (OpId sub : m_.region(so, r_i).ops) {
+            const Op subo = m_.op(sub);
+            for (int j = 0; j < subo.n_out; ++j)
+              local_defs.insert(m_.out(subo, j).v);
+            mark_defs(sub);
+          }
+        }
+      };
+      mark_defs(root);
+      std::function<void(OpId)> scan = [&](OpId oi_sub) {
+        const Op so = m_.op(oi_sub);
+        for (int j = 0; j < so.n_in; ++j) {
+          const ValueId v = m_.in(so, j);
+          if (local_defs.count(v.v)) continue;
+          d |= dep_of(v);
+          if (free_reads_out && seen_reads.insert(v.v).second)
+            free_reads_out->push_back(v);
+        }
+        for (int j = 0; j < so.n_out; ++j) d |= dep_of(m_.out(so, j));
+        for (int r_i = 0; r_i < so.n_regions; ++r_i)
+          for (OpId sub : m_.region(so, r_i).ops) scan(sub);
+      };
+      scan(root);
+      *dep_out = d;
+    };
+
+    // Validate peeled stages (pure data, zero changed-carry dependence
+    // including inside nested If arms) and find the first equi-join
+    // Cmp::Eq(k_in, k_out) stage if any.
     for (size_t si = 0; si < stages.size(); ++si) {
       const GuardStage& st = stages[si];
       if (len(m_, st.cond) != 1 || !data_stage(st.cond) ||
@@ -1361,12 +1399,12 @@ class Recorder {
           ops_ok = false;
           break;
         }
-        const Op xo = m_.op(x);
-        for (int j = 0; j < xo.n_in; ++j)
-          if ((dep_of(m_.in(xo, j)) & kDepCarry) != 0) ops_ok = false;
-        for (int j = 0; j < xo.n_out; ++j)
-          if ((dep_of(m_.out(xo, j)) & kDepCarry) != 0) ops_ok = false;
-        if (!ops_ok) break;
+        uint8_t d_sub = 0;
+        collect_op_subtree_info(x, &d_sub, nullptr);
+        if (d_sub & kDepCarry) {
+          ops_ok = false;
+          break;
+        }
       }
       if (!ops_ok) break;
 
@@ -1404,27 +1442,27 @@ class Recorder {
               }
               const Op xo = m_.op(x);
               uint8_t d_op = 0;
-              for (int j = 0; j < xo.n_in; ++j) d_op |= dep_of(m_.in(xo, j));
-              for (int j = 0; j < xo.n_out; ++j) d_op |= dep_of(m_.out(xo, j));
+              vector<ValueId> free_reads;
+              collect_op_subtree_info(x, &d_op, &free_reads);
               if (d_op & kDepCarry) {
                 split_ok = false;
                 break;
               }
               if (d_op & kDepIV) {
-                // Ensure in_ops does not read any non-const value defined in
-                // out_ops.
-                for (int j = 0; j < xo.n_in; ++j)
-                  if (out_defs.count(m_.in(xo, j).v)) split_ok = false;
+                // Ensure in_ops (including nested If free reads) does not read
+                // any non-const value defined in out_ops.
+                for (ValueId rv : free_reads)
+                  if (out_defs.count(rv.v)) split_ok = false;
                 in_ops.push_back(x);
               } else {
-                // Ensure out_ops is self-contained (reads only consts,
-                // out_defs, pass-through carries, or values outside body).
-                for (int j = 0; j < xo.n_in; ++j) {
-                  const ValueId iv = m_.in(xo, j);
-                  if (iv.v < is_const_val_.size() && is_const_val_[iv.v])
+                // Ensure out_ops (including nested If free reads) is
+                // self-contained (reads only consts, out_defs, pass-through
+                // carries, or values outside body).
+                for (ValueId rv : free_reads) {
+                  if (rv.v < is_const_val_.size() && is_const_val_[rv.v])
                     continue;
-                  if (is_defined_in_body(iv) && !out_defs.count(iv.v) &&
-                      !passthrough_init.count(iv.v))
+                  if (is_defined_in_body(rv) && !out_defs.count(rv.v) &&
+                      !passthrough_init.count(rv.v))
                     split_ok = false;
                 }
                 for (int j = 0; j < xo.n_out; ++j)
@@ -1736,7 +1774,14 @@ class Recorder {
     const int64_t skipped = trips - executed;
     if (skipped > 0) {
       resolved_ += skipped;
-      whole_ops_ += skipped * plan.min_skipped_ops;
+      // If a fixed-point gate exists and at least one match ran, subsequent
+      // trips may have been skipped by the fixed-point prefix alone (without
+      // running the inner filter/join); conservatively credit fp_skipped_ops.
+      const int64_t per_skipped =
+          (plan.has_fp_exit && executed > 0)
+              ? std::min(plan.min_skipped_ops, plan.fp_skipped_ops)
+              : plan.min_skipped_ops;
+      whole_ops_ += skipped * per_skipped;
     }
     return bind_outs(o, cur) ? 1 : -1;
   }
@@ -4004,6 +4049,10 @@ class LoopDataHoistAndSpec {
   struct Scope {
     const Scope* parent = nullptr;
     bool inherit_nonuniform = true;
+    // True iff every op walked in this scope is guaranteed effect-free and
+    // non-throwing (either intrinsically pure/nothrow or proved/folded cleanly
+    // across all active tuples).
+    bool all_ops_clean = true;
     int64_t T = 1;
     vector<int32_t> parent_map;
     vector<LoopFrame> loops;
@@ -4260,10 +4309,17 @@ class LoopDataHoistAndSpec {
   };
 
   void walk(RegionId r, Scope& sc) {
-    if (sc.T <= 0 || budget_->eval_ops >= budget_->max_eval_ops) return;
+    if (sc.T <= 0) return;
+    if (budget_->eval_ops >= budget_->max_eval_ops) {
+      sc.all_ops_clean = false;
+      return;
+    }
     bool can_drop_top_check = (r == m_.functions[fn_].body && sc.loops.empty());
     for (OpId oi : m_.region(r).ops) {
-      if (budget_->eval_ops >= budget_->max_eval_ops) return;
+      if (budget_->eval_ops >= budget_->max_eval_ops) {
+        sc.all_ops_clean = false;
+        return;
+      }
       const Op op = m_.op(oi);
       if (op.kind == OpKind::Yield || op.kind == OpKind::Const ||
           op.kind == OpKind::Arg)
@@ -4292,8 +4348,18 @@ class LoopDataHoistAndSpec {
     }
   }
 
+  bool is_intrinsically_clean_leaf(const Op& op) const {
+    if (op.n_regions != 0 || op.kind == OpKind::CheckIndex) return false;
+    if (op.flags & (kMayThrow | kEffect)) return false;
+    if (calls_checked_math(op)) return false;
+    return pure_kind(m_, op);
+  }
+
   void walk_op(OpId oi, const Op& op, RegionId r, Scope& sc) {
-    if (op_tree_has_dyn(m_, op, reg_dyn_)) return;
+    if (op_tree_has_dyn(m_, op, reg_dyn_)) {
+      sc.all_ops_clean = false;
+      return;
+    }
     if (op.kind == OpKind::CheckIndex) {
       const ValueId in_v = m_.in(op, 0);
       const ValEntry* idx_v = lookup(in_v, sc);
@@ -4322,8 +4388,11 @@ class LoopDataHoistAndSpec {
             dead_checks_.push_back(oi);
             return;
           }
+          // Check passed on all active tuples even though output type differs.
+          return;
         }
       }
+      sc.all_ops_clean = false;
       maybe_replace_uniform_operands(oi, op, sc);
       return;
     }
@@ -4342,11 +4411,15 @@ class LoopDataHoistAndSpec {
         break;
     }
 
-    if (!eval_leaf_op(oi, op, r, sc))
+    bool eval_succeeded = false;
+    if (!eval_leaf_op(oi, op, r, sc, &eval_succeeded))
       maybe_replace_uniform_operands(oi, op, sc);
+    if (!eval_succeeded && !is_intrinsically_clean_leaf(op))
+      sc.all_ops_clean = false;
   }
 
-  bool eval_leaf_op(OpId oi, const Op& op, RegionId r, Scope& sc) {
+  bool eval_leaf_op(OpId oi, const Op& op, RegionId r, Scope& sc,
+                    bool* eval_succeeded = nullptr) {
     if (!pure_kind(m_, op) || op.n_out == 0) return false;
     bool all_uniform = true;
     int heavy = is_heavy_data_op(op) ? 1 : 0;
@@ -4388,6 +4461,7 @@ class LoopDataHoistAndSpec {
       if (!ev_->run_one(oi)) return false;
       if (!push_ev_outs(op, accs, t, &dense_used)) return false;
     }
+    if (eval_succeeded) *eval_succeeded = true;
     const int cone =
         all_uniform ? 0 : std::min(100, std::max(max_in_cone, sum_in_cone) + 1);
     bool outs_uniform = false;
@@ -4467,6 +4541,7 @@ class LoopDataHoistAndSpec {
       for (int arm = 0; arm < 2; ++arm) {
         Scope child = make_child_scope(sc);
         walk(op.region_id(arm), child);
+        if (!child.all_ops_clean) sc.all_ops_clean = false;
       }
       return;
     }
@@ -4488,6 +4563,7 @@ class LoopDataHoistAndSpec {
       const RegionId live_r = op.region_id(take_then ? 0 : 1);
       Scope child = make_child_scope(sc);
       walk(live_r, child);
+      if (!child.all_ops_clean) sc.all_ops_clean = false;
       const std::optional<Op> yop = yield_of(m_, m_.region(live_r));
       if (yop) {
         for (int j = 0; j < op.n_out; ++j) {
@@ -4503,11 +4579,19 @@ class LoopDataHoistAndSpec {
     Scope s_else = make_child_scope(sc, &else_idx);
     walk(op.region_id(0), s_then);
     walk(op.region_id(1), s_else);
+    const bool arms_clean = s_then.all_ops_clean && s_else.all_ops_clean;
+    if (!arms_clean) {
+      sc.all_ops_clean = false;
+      return;
+    }
 
     const std::optional<Op> yt = yield_of(m_, m_.region(op.region_id(0)));
     const std::optional<Op> ye = yield_of(m_, m_.region(op.region_id(1)));
     if (!yt || !ye) return;
-    bool all_outs_uniform = op.n_out > 0 && data_pure_subtree(m_, op);
+    // Only delete the entire If when both reachable arms evaluated cleanly
+    // without surviving unproven/throwing checks or effects.
+    bool all_outs_uniform =
+        op.n_out > 0 && arms_clean && data_pure_subtree(m_, op);
     bool all_outs_valid = true;
     vector<vector<double>> uvals((size_t)op.n_out);
     int64_t dense_used = 0;
@@ -4673,7 +4757,10 @@ class LoopDataHoistAndSpec {
   }
 
   void walk_for(OpId oi, const Op& op, RegionId r, Scope& sc) {
-    if ((op.law & kForReverse) || op.n_regions != 1) return;
+    if ((op.law & kForReverse) || op.n_regions != 1) {
+      sc.all_ops_clean = false;
+      return;
+    }
     int64_t lo = 0, hi = 0, trip = -1;
     const bool has_bounds = uniform_for_bounds(
         lookup(m_.in(op, 0), sc), lookup(m_.in(op, 1), sc), &lo, &hi, &trip);
@@ -4777,11 +4864,15 @@ class LoopDataHoistAndSpec {
           }
         }
         walk(body_r, child);
+        if (!can_joint || !child.all_ops_clean) sc.all_ops_clean = false;
         return;
       }
     }
 
     // Unexpanded loop: only uniform outer values remain valid inside.
+    if (!pure_subtree(m_, op, /*allow_throw=*/false, /*allow_reject=*/false,
+                      /*allow_check_index=*/false))
+      sc.all_ops_clean = false;
     Scope child = make_unexpanded_scope(sc);
     walk(body_r, child);
   }
@@ -4796,6 +4887,9 @@ class LoopDataHoistAndSpec {
           return;
       }
     }
+    if (!pure_subtree(m_, op, /*allow_throw=*/false, /*allow_reject=*/false,
+                      /*allow_check_index=*/false))
+      sc.all_ops_clean = false;
     maybe_replace_uniform_operands(oi, op, sc);
     for (int k = 0; k < op.n_regions; ++k) {
       Scope child = make_unexpanded_scope(sc);

@@ -517,7 +517,7 @@ int dce_and_cleanup(Module& m, uint32_t fn_idx, AnalysisCache& C,
 int prune_carried_and_dce(Module& m, uint32_t fn_idx, AnalysisCache& C,
                           PassStats* stats) {
   int total = 0;
-  for (int round = 0; round < 4; ++round) {
+  for (;;) {
     const int pruned = C.changed(prune_carried(m, fn_idx, C));
     if (stats) stats->carried_pruned += pruned;
     if (!pruned) break;
