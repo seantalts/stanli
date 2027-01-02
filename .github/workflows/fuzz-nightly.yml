@@ -190,9 +190,11 @@ jobs:
         run: ./deps/fetch.sh
 
       - name: Install the pinned stanc from the last green main wheels run
+        id: wheels
         uses: ./.github/actions/fetch-main-stanc
         with:
           github-token: ${{ github.token }}
+          require-artifact: browser-compilers
 
       - name: Check compiler provenance
         run: |
@@ -207,7 +209,7 @@ jobs:
         with:
           name: browser-compilers
           path: browser-compilers
-          run-id: ${{ steps.wheels.outputs.id }}
+          run-id: ${{ steps.wheels.outputs.run-id }}
           github-token: ${{ github.token }}
 
       - name: Stage stanli-compile

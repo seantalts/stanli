@@ -1301,6 +1301,37 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
         fuzz_path = ROOT / ".github/workflows/fuzz-nightly.yml"
         self.assertIn("--check-domain-rejection", fuzz_path.read_text())
 
+    def test_fuzz_nightly_fetch_main_stanc_wiring(self):
+        action = yaml.safe_load(
+            (ROOT / ".github/actions/fetch-main-stanc/action.yml").read_text())
+        fuzz = yaml.safe_load(
+            (ROOT / ".github/workflows/fuzz-nightly.yml").read_text())
+        declared_outputs = set(action.get("outputs", {}))
+        self.assertIn("run-id", declared_outputs)
+        self.assertIn("require-artifact", action.get("inputs", {}))
+        lookup_run = action["runs"]["steps"][0]["run"]
+        self.assertIn("--limit 15", lookup_run)
+        self.assertIn("select(.expired | not)", lookup_run)
+        self.assertIn("stanc-linux-x86_64", lookup_run)
+        self.assertIn("$REQUIRE_ARTIFACT", lookup_run)
+        steps = fuzz["jobs"]["stanlir-diff-fuzz"]["steps"]
+        fetch_step = next(
+            s for s in steps
+            if s.get("uses") == "./.github/actions/fetch-main-stanc")
+        self.assertEqual(fetch_step.get("id"), "wheels")
+        self.assertEqual(
+            fetch_step.get("with", {}).get("require-artifact"),
+            "browser-compilers")
+        dl_step = next(
+            s for s in steps
+            if s.get("uses") == "actions/download-artifact@v4"
+            and s.get("with", {}).get("name") == "browser-compilers")
+        run_id_expr = dl_step["with"]["run-id"]
+        refs = re.findall(r"steps\.wheels\.outputs\.([\w-]+)", run_id_expr)
+        self.assertTrue(refs, f"expected steps.wheels.outputs.* in {run_id_expr}")
+        for name in refs:
+            self.assertIn(name, declared_outputs)
+
     def test_required_gate_for_r_only_needs_the_r_tests(self):
         expected = {"changes": "success", "static_checks": "success",
                     "build": "skipped", "oracle": "skipped",
