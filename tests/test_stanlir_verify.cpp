@@ -25,6 +25,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <string>
 #if defined(__APPLE__) && !defined(__EMSCRIPTEN__) && !defined(__wasm__)
@@ -4641,9 +4642,14 @@ static void test_tape_arena_vm_growth() {
            "tape_vm: saturates growth arithmetic without signed overflow");
   }
 
-  // 2. Failure-injection tests across every allocation/remap boundary.
+  // 2. Failure-injection and exact allocation-tracking tests across every
+  //    allocation/remap boundary and page size.
   {
     struct FakeOps {
+      struct Alloc {
+        bool is_vm = false;
+        size_t bytes = 0;
+      };
       size_t ps = 4096;
       bool fail_heap_alloc = false;
       bool fail_mmap = false;
@@ -4652,9 +4658,10 @@ static void test_tape_arena_vm_growth() {
       bool fail_remap = false;
       bool wrong_remap_dst = false;
       bool bad_remap_prot = false;
-      bool fail_munmap = false;
+      int fail_munmap_countdown = 0;
       bool use_realloc = false;
       bool fail_realloc = false;
+      bool contract_ok = true;
 
       int heap_alloc_calls = 0;
       int heap_realloc_calls = 0;
@@ -4671,54 +4678,125 @@ static void test_tape_arena_vm_growth() {
 
       // Return synthetic aligned addresses without touching OS memory.
       uintptr_t next_addr = 0x100000000ULL;
+      std::map<uintptr_t, Alloc> live;
+
+      double* seed(bool is_vm, size_t bytes) {
+        uintptr_t p = next_addr;
+        next_addr += 0x10000000ULL;
+        live[p] = {is_vm, bytes};
+        return reinterpret_cast<double*>(p);
+      }
 
       size_t page_size() const noexcept { return ps; }
       bool supports_heap_realloc() const noexcept { return use_realloc; }
-      void* heap_alloc(size_t) noexcept {
+      void* heap_alloc(size_t bytes) noexcept {
         ++heap_alloc_calls;
+        if (bytes == 0) contract_ok = false;
         if (fail_heap_alloc) return nullptr;
         uintptr_t p = next_addr;
         next_addr += 0x10000000ULL;
+        live[p] = {false, bytes};
         return reinterpret_cast<void*>(p);
       }
-      void* heap_realloc(void* ptr, size_t) noexcept {
+      void* heap_realloc(void* ptr, size_t bytes) noexcept {
         ++heap_realloc_calls;
+        auto it = live.find(reinterpret_cast<uintptr_t>(ptr));
+        if (it == live.end() || it->second.is_vm || bytes == 0) {
+          contract_ok = false;
+          return nullptr;
+        }
         if (fail_realloc) return nullptr;
+        it->second.bytes = bytes;
         return ptr;
       }
       void heap_free(void* p) noexcept {
-        if (p) ++heap_free_calls;
+        if (!p) return;
+        ++heap_free_calls;
+        auto it = live.find(reinterpret_cast<uintptr_t>(p));
+        if (it == live.end() || it->second.is_vm) {
+          contract_ok = false;
+          return;
+        }
+        live.erase(it);
       }
-      void* vm_mmap(size_t) noexcept {
+      void* vm_mmap(size_t bytes) noexcept {
         ++mmap_calls;
+        if (bytes == 0 || ps == 0 || (bytes % ps) != 0) contract_ok = false;
         if (fail_mmap) return nullptr;
         uintptr_t p = next_addr + (misalign_mmap ? 32ULL : 0ULL);
         next_addr += 0x10000000ULL;
+        live[p] = {true, bytes};
         return reinterpret_cast<void*>(p);
       }
       int vm_munmap(void* p, size_t bytes) noexcept {
         ++munmap_calls;
         last_munmap_ptr = p;
         last_munmap_bytes = bytes;
-        return fail_munmap ? -1 : 0;
+        auto it = live.find(reinterpret_cast<uintptr_t>(p));
+        if (it == live.end() || !it->second.is_vm ||
+            it->second.bytes != bytes) {
+          contract_ok = false;
+          return -1;
+        }
+        if (fail_munmap_countdown > 0) {
+          --fail_munmap_countdown;
+          return -1;
+        }
+        live.erase(it);
+        return 0;
       }
-      void* vm_mremap(void*, size_t, size_t) noexcept {
+      void* vm_mremap(void* ptr, size_t old_bytes, size_t new_bytes) noexcept {
         ++mremap_calls;
+        auto it = live.find(reinterpret_cast<uintptr_t>(ptr));
+        if (it == live.end() || !it->second.is_vm ||
+            it->second.bytes != old_bytes || ps == 0 || (new_bytes % ps) != 0) {
+          contract_ok = false;
+          return nullptr;
+        }
         if (fail_mremap) return nullptr;
+        live.erase(it);
         uintptr_t p = next_addr;
         next_addr += 0x10000000ULL;
+        live[p] = {true, new_bytes};
         return reinterpret_cast<void*>(p);
       }
-      TapeRemapResult vm_remap(void* dst_ptr, void*, size_t) noexcept {
+      TapeRemapResult vm_remap(void* dst_ptr, void* src_ptr,
+                               size_t bytes) noexcept {
         ++remap_calls;
+        auto dit = live.find(reinterpret_cast<uintptr_t>(dst_ptr));
+        auto sit = live.find(reinterpret_cast<uintptr_t>(src_ptr));
+        if (dit == live.end() || !dit->second.is_vm ||
+            dit->second.bytes < bytes || sit == live.end() ||
+            !sit->second.is_vm || sit->second.bytes != bytes) {
+          contract_ok = false;
+        }
         uintptr_t dst = reinterpret_cast<uintptr_t>(dst_ptr);
         if (wrong_remap_dst) dst += 4096;
         return {!fail_remap, dst, !bad_remap_prot};
       }
-      void copy_bytes(void*, const void*, size_t) noexcept { ++copy_calls; }
-      void poison(double*, size_t n) noexcept {
+      void copy_bytes(void* dst, const void* src, size_t bytes) noexcept {
+        ++copy_calls;
+        auto dit = live.find(reinterpret_cast<uintptr_t>(dst));
+        auto sit = live.find(reinterpret_cast<uintptr_t>(src));
+        if (dit == live.end() || dit->second.bytes < bytes ||
+            sit == live.end() || sit->second.bytes < bytes) {
+          contract_ok = false;
+        }
+      }
+      void poison(double* ptr, size_t n) noexcept {
         ++poison_calls;
         last_poison_n = n;
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+        const size_t nbytes = n * sizeof(double);
+        bool found = false;
+        for (const auto& kv : live) {
+          if (addr >= kv.first && addr <= kv.first + kv.second.bytes &&
+              nbytes <= (kv.first + kv.second.bytes) - addr) {
+            found = true;
+            break;
+          }
+        }
+        if (!found) contract_ok = false;
       }
     };
 
@@ -4740,63 +4818,102 @@ static void test_tape_arena_vm_growth() {
       int64_t cap = 0;
       expect_throw([&] { tape_regrow_f64_impl(p, cap, 64, ops, true, false); },
                    "tape_vm: heap_alloc fail throws");
-      expect(p == nullptr && cap == 0 && ops.poison_calls == 0,
+      expect(p == nullptr && cap == 0 && ops.poison_calls == 0 &&
+                 ops.live.empty() && ops.contract_ok,
              "tape_vm: empty heap_alloc fail leaves state empty");
+    }
+
+    // Live heap -> heap allocation failure keeps old heap buffer intact.
+    {
+      FakeOps ops;
+      double* orig = ops.seed(false, 1024 * sizeof(double));
+      double* p = orig;
+      int64_t cap = 1024;
+      ops.fail_heap_alloc = true;
+      expect_throw(
+          [&] { tape_regrow_f64_impl(p, cap, 2048, ops, true, false); },
+          "tape_vm: live heap->heap alloc fail throws");
+      expect(p == orig && cap == 1024 && ops.heap_free_calls == 0 &&
+                 ops.copy_calls == 0 && ops.poison_calls == 0 &&
+                 ops.live.size() == 1 && ops.contract_ok,
+             "tape_vm: live heap->heap alloc fail preserves old tape");
     }
 
     // Heap -> VM mmap failure keeps old heap buffer without freeing it.
     {
       FakeOps ops;
-      ops.fail_mmap = true;
-      double* orig = reinterpret_cast<double*>(0x200000000ULL);
+      double* orig = ops.seed(false, 1024 * sizeof(double));
       double* p = orig;
       int64_t cap = 1024;
+      ops.fail_mmap = true;
       expect_throw(
           [&] { tape_regrow_f64_impl(p, cap, 40000, ops, true, false); },
           "tape_vm: heap->VM mmap fail throws");
       expect(p == orig && cap == 1024 && ops.heap_free_calls == 0 &&
-                 ops.copy_calls == 0 && ops.poison_calls == 0,
+                 ops.copy_calls == 0 && ops.poison_calls == 0 &&
+                 ops.live.size() == 1 && ops.contract_ok,
              "tape_vm: heap->VM mmap fail preserves old tape");
     }
 
     // Heap -> VM misaligned mmap unmaps reservation and keeps old buffer.
     {
       FakeOps ops;
-      ops.misalign_mmap = true;
-      double* orig = reinterpret_cast<double*>(0x200000000ULL);
+      double* orig = ops.seed(false, 1024 * sizeof(double));
       double* p = orig;
       int64_t cap = 1024;
+      ops.misalign_mmap = true;
       expect_throw(
           [&] { tape_regrow_f64_impl(p, cap, 40000, ops, true, false); },
           "tape_vm: heap->VM misaligned mmap throws");
       expect(p == orig && cap == 1024 && ops.munmap_calls == 1 &&
-                 ops.heap_free_calls == 0 && ops.copy_calls == 0,
+                 ops.heap_free_calls == 0 && ops.copy_calls == 0 &&
+                 ops.live.size() == 1 && ops.contract_ok,
              "tape_vm: heap->VM misaligned mmap unmaps via guard");
     }
 
     // Heap -> VM invalid page size never falls back to heap.
     {
       FakeOps ops;
-      ops.ps = 0;
-      double* orig = reinterpret_cast<double*>(0x200000000ULL);
+      double* orig = ops.seed(false, 1024 * sizeof(double));
       double* p = orig;
       int64_t cap = 1024;
+      ops.ps = 0;
       expect_throw(
           [&] { tape_regrow_f64_impl(p, cap, 40000, ops, true, false); },
           "tape_vm: invalid page size throws");
       expect(p == orig && cap == 1024 && ops.heap_alloc_calls == 0 &&
-                 ops.mmap_calls == 0,
+                 ops.mmap_calls == 0 && ops.live.size() == 1 && ops.contract_ok,
              "tape_vm: no heap fallback when VM page size invalid");
+    }
+
+    // VM -> VM reservation mmap failure keeps old VM buffer intact.
+    {
+      FakeOps ops;
+      double* orig = ops.seed(true, kVmTapeThresholdBytes);
+      double* p = orig;
+      int64_t cap = kVmTapeThresholdDoubles;
+      ops.fail_mmap = true;
+      expect_throw(
+          [&] {
+            tape_regrow_f64_impl(p, cap, kVmTapeThresholdDoubles * 2, ops, true,
+                                 false);
+          },
+          "tape_vm: VM->VM mmap fail throws");
+      expect(p == orig && cap == kVmTapeThresholdDoubles &&
+                 ops.remap_calls == 0 && ops.munmap_calls == 0 &&
+                 ops.copy_calls == 0 && ops.poison_calls == 0 &&
+                 ops.live.size() == 1 && ops.contract_ok,
+             "tape_vm: VM->VM mmap fail preserves old tape");
     }
 
     // macOS VM -> VM remap failure unmaps fresh reservation, never copies,
     // and keeps old VM buffer intact.
     {
       FakeOps ops;
-      ops.fail_remap = true;
-      double* orig = reinterpret_cast<double*>(0x200000000ULL);
+      double* orig = ops.seed(true, kVmTapeThresholdBytes);
       double* p = orig;
       int64_t cap = kVmTapeThresholdDoubles;
+      ops.fail_remap = true;
       expect_throw(
           [&] {
             tape_regrow_f64_impl(p, cap, kVmTapeThresholdDoubles * 2, ops, true,
@@ -4805,7 +4922,8 @@ static void test_tape_arena_vm_growth() {
           "tape_vm: remap fail throws");
       expect(p == orig && cap == kVmTapeThresholdDoubles &&
                  ops.remap_calls == 1 && ops.munmap_calls == 1 &&
-                 ops.copy_calls == 0 && ops.poison_calls == 0,
+                 ops.copy_calls == 0 && ops.poison_calls == 0 &&
+                 ops.live.size() == 1 && ops.contract_ok,
              "tape_vm: remap fail guards reservation and skips memcpy");
     }
 
@@ -4813,10 +4931,10 @@ static void test_tape_arena_vm_growth() {
     // old.
     {
       FakeOps ops;
-      ops.wrong_remap_dst = true;
-      double* orig = reinterpret_cast<double*>(0x200000000ULL);
+      double* orig = ops.seed(true, kVmTapeThresholdBytes);
       double* p = orig;
       int64_t cap = kVmTapeThresholdDoubles;
+      ops.wrong_remap_dst = true;
       expect_throw(
           [&] {
             tape_regrow_f64_impl(p, cap, kVmTapeThresholdDoubles * 2, ops, true,
@@ -4824,17 +4942,18 @@ static void test_tape_arena_vm_growth() {
           },
           "tape_vm: wrong remap dst throws");
       expect(p == orig && cap == kVmTapeThresholdDoubles &&
-                 ops.munmap_calls == 1 && ops.copy_calls == 0,
+                 ops.munmap_calls == 1 && ops.copy_calls == 0 &&
+                 ops.live.size() == 1 && ops.contract_ok,
              "tape_vm: wrong remap dst preserves old tape");
     }
 
     // macOS VM -> VM non-RW protections unmap reservation and keep old.
     {
       FakeOps ops;
-      ops.bad_remap_prot = true;
-      double* orig = reinterpret_cast<double*>(0x200000000ULL);
+      double* orig = ops.seed(true, kVmTapeThresholdBytes);
       double* p = orig;
       int64_t cap = kVmTapeThresholdDoubles;
+      ops.bad_remap_prot = true;
       expect_throw(
           [&] {
             tape_regrow_f64_impl(p, cap, kVmTapeThresholdDoubles * 2, ops, true,
@@ -4842,35 +4961,40 @@ static void test_tape_arena_vm_growth() {
           },
           "tape_vm: non-RW remap prot throws");
       expect(p == orig && cap == kVmTapeThresholdDoubles &&
-                 ops.munmap_calls == 1 && ops.copy_calls == 0,
+                 ops.munmap_calls == 1 && ops.copy_calls == 0 &&
+                 ops.live.size() == 1 && ops.contract_ok,
              "tape_vm: non-RW remap prot preserves old tape");
     }
 
-    // macOS VM -> VM munmap failure after remap success still publishes new
-    // valid mapping without throwing or reverting.
+    // macOS VM -> VM one-shot old-mapping munmap failure preserves original
+    // owner and releases the fresh reservation via TapeVmGuard (no leak).
     {
       FakeOps ops;
-      ops.fail_munmap = true;
-      double* orig = reinterpret_cast<double*>(0x200000000ULL);
+      double* orig = ops.seed(true, kVmTapeThresholdBytes);
       double* p = orig;
       int64_t cap = kVmTapeThresholdDoubles;
-      tape_regrow_f64_impl(p, cap, kVmTapeThresholdDoubles * 2, ops, true,
-                           false);
-      expect(
-          p != orig && cap == kVmTapeThresholdDoubles * 2 &&
-              ops.munmap_calls == 1 && ops.last_munmap_ptr == orig &&
-              ops.poison_calls == 1 &&
-              ops.last_poison_n == static_cast<size_t>(kVmTapeThresholdDoubles),
-          "tape_vm: munmap failure after remap keeps published mapping");
+      ops.fail_munmap_countdown = 1;
+      expect_throw(
+          [&] {
+            tape_regrow_f64_impl(p, cap, kVmTapeThresholdDoubles * 2, ops, true,
+                                 false);
+          },
+          "tape_vm: old-alias munmap fail throws");
+      expect(p == orig && cap == kVmTapeThresholdDoubles &&
+                 ops.munmap_calls == 2 && ops.copy_calls == 0 &&
+                 ops.poison_calls == 0 && ops.live.size() == 1 &&
+                 ops.live.count(reinterpret_cast<uintptr_t>(orig)) == 1 &&
+                 ops.contract_ok,
+             "tape_vm: old-alias munmap fail retains old owner without leak");
     }
 
     // Linux mremap failure keeps old VM buffer intact.
     {
       FakeOps ops;
-      ops.fail_mremap = true;
-      double* orig = reinterpret_cast<double*>(0x200000000ULL);
+      double* orig = ops.seed(true, kVmTapeThresholdBytes);
       double* p = orig;
       int64_t cap = kVmTapeThresholdDoubles;
+      ops.fail_mremap = true;
       expect_throw(
           [&] {
             tape_regrow_f64_impl(p, cap, kVmTapeThresholdDoubles * 2, ops, true,
@@ -4879,39 +5003,86 @@ static void test_tape_arena_vm_growth() {
           "tape_vm: mremap fail throws");
       expect(p == orig && cap == kVmTapeThresholdDoubles &&
                  ops.mremap_calls == 1 && ops.munmap_calls == 0 &&
-                 ops.poison_calls == 0,
+                 ops.copy_calls == 0 && ops.poison_calls == 0 &&
+                 ops.live.size() == 1 && ops.contract_ok,
              "tape_vm: mremap fail preserves old tape");
     }
 
     // Windows-style _aligned_realloc failure keeps old buffer intact.
     {
       FakeOps ops;
-      ops.use_realloc = true;
-      ops.fail_realloc = true;
-      double* orig = reinterpret_cast<double*>(0x200000000ULL);
+      double* orig = ops.seed(false, 1024 * sizeof(double));
       double* p = orig;
       int64_t cap = 1024;
+      ops.use_realloc = true;
+      ops.fail_realloc = true;
       expect_throw(
           [&] { tape_regrow_f64_impl(p, cap, 40000, ops, false, false); },
           "tape_vm: realloc fail throws");
       expect(p == orig && cap == 1024 && ops.heap_realloc_calls == 1 &&
-                 ops.heap_free_calls == 0 && ops.poison_calls == 0,
+                 ops.heap_free_calls == 0 && ops.copy_calls == 0 &&
+                 ops.poison_calls == 0 && ops.live.size() == 1 &&
+                 ops.contract_ok,
              "tape_vm: realloc fail preserves old tape");
+    }
+
+    // Growth & free sequences at 4 / 16 / 64 / 512 KiB page sizes on both
+    // macOS remap and Linux mremap paths, with deterministic zero-copy checks
+    // for every VM->VM step and exact length/family tracking on release.
+    const size_t page_sizes[] = {4096, 16384, 65536, 524288};
+    const int64_t seq[] = {64,
+                           1024,
+                           kVmTapeThresholdDoubles,
+                           kVmTapeThresholdDoubles * 2 + 1,
+                           kTapeFastGrowCapDoubles,
+                           kTapeFastGrowCapDoubles + 1000};
+    for (size_t ps : page_sizes) {
+      for (bool use_mremap : {false, true}) {
+        FakeOps ops;
+        ops.ps = ps;
+        double* p = nullptr;
+        int64_t cap = 0;
+        bool was_vm = false;
+        for (int64_t need : seq) {
+          const int copies_before = ops.copy_calls;
+          tape_regrow_f64_impl(p, cap, need, ops, true, use_mremap);
+          const bool is_vm = tape_is_vm_backed(cap, true);
+          expect(cap >= need && ops.live.size() == 1,
+                 "tape_vm: single live allocation after grow");
+          if (is_vm) {
+            expect((static_cast<size_t>(cap) * sizeof(double)) % ps == 0,
+                   "tape_vm: VM allocation rounded to page size");
+          }
+          if (was_vm && is_vm) {
+            expect(ops.copy_calls == copies_before,
+                   "tape_vm: VM->VM growth performs zero copies");
+          }
+          was_vm = is_vm;
+        }
+        tape_free_f64_impl(p, cap, ops, true);
+        expect(ops.live.empty() && ops.contract_ok,
+               "tape_vm: multi-page-size sequence releases exact allocation");
+      }
     }
 
     // Release routes by VM ownership contract (vm_enabled && cap >= threshold).
     {
       FakeOps ops;
-      double* p = reinterpret_cast<double*>(0x200000000ULL);
-      tape_free_f64_impl(p, kVmTapeThresholdDoubles - 1, ops, true);
-      expect(ops.heap_free_calls == 1 && ops.munmap_calls == 0,
+      double* p_small = ops.seed(false, (kVmTapeThresholdDoubles - 1) * 8);
+      tape_free_f64_impl(p_small, kVmTapeThresholdDoubles - 1, ops, true);
+      expect(ops.heap_free_calls == 1 && ops.munmap_calls == 0 &&
+                 ops.live.empty() && ops.contract_ok,
              "tape_vm: release below threshold calls heap_free");
-      tape_free_f64_impl(p, kVmTapeThresholdDoubles, ops, true);
+      double* p_vm = ops.seed(true, kVmTapeThresholdBytes);
+      tape_free_f64_impl(p_vm, kVmTapeThresholdDoubles, ops, true);
       expect(ops.heap_free_calls == 1 && ops.munmap_calls == 1 &&
-                 ops.last_munmap_bytes == kVmTapeThresholdBytes,
+                 ops.last_munmap_bytes == kVmTapeThresholdBytes &&
+                 ops.live.empty() && ops.contract_ok,
              "tape_vm: release at threshold calls vm_munmap");
-      tape_free_f64_impl(p, kVmTapeThresholdDoubles, ops, false);
-      expect(ops.heap_free_calls == 2 && ops.munmap_calls == 1,
+      double* p_heap = ops.seed(false, kVmTapeThresholdBytes);
+      tape_free_f64_impl(p_heap, kVmTapeThresholdDoubles, ops, false);
+      expect(ops.heap_free_calls == 2 && ops.munmap_calls == 1 &&
+                 ops.live.empty() && ops.contract_ok,
              "tape_vm: release with vm_enabled=false calls heap_free");
     }
   }
@@ -4972,38 +5143,87 @@ static void test_tape_arena_vm_growth() {
                tape.f64[written - 1] == saved_last,
            "tape_vm: overflow grow preserves live tape");
 
-    // Move ctor, move assign, swap, reset, and release.
+    // Move ctor, move assign over live storage, swap (heap <-> VM), reset with
+    // nonzero tops/cursors, release, and destructor cleanup.
     TapeArena moved(std::move(tape));
     expect(tape.f64 == nullptr && tape.f64_cap == 0 && moved.f64 == saved_ptr &&
                moved.f64_cap == saved_cap,
            "tape_vm: move ctor transfers VM tape cleanly");
-    TapeArena assigned;
-    assigned = std::move(moved);
-    expect(moved.f64 == nullptr && moved.f64_cap == 0 &&
-               assigned.f64 == saved_ptr && assigned.f64_cap == saved_cap,
-           "tape_vm: move assign transfers VM tape cleanly");
-    assigned.reset();
-    expect(assigned.f64 == saved_ptr && assigned.f64_cap == saved_cap &&
-               assigned.f64_top == 0,
-           "tape_vm: reset retains capacity");
-    assigned.release();
-    expect(assigned.f64 == nullptr && assigned.f64_cap == 0,
+
+    TapeArena heap_other;
+    heap_other.grow(0, 128);
+    heap_other.f64[0] = -7.5;
+    heap_other.f64_top = 1;
+    heap_other.f64_cursor = 1;
+    double* heap_ptr = heap_other.f64;
+    const int64_t heap_cap = heap_other.f64_cap;
+
+    // Swap live heap <-> live VM.
+    heap_other.swap(moved);
+    expect(heap_other.f64 == saved_ptr && heap_other.f64_cap == saved_cap &&
+               moved.f64 == heap_ptr && moved.f64_cap == heap_cap &&
+               moved.f64[0] == -7.5 && moved.f64_top == 1 &&
+               moved.f64_cursor == 1,
+           "tape_vm: swap exchanges live heap and VM tapes cleanly");
+
+    // Move-assign VM over existing live heap storage (and let destructor
+    // reclaim the swapped-out heap buffer cleanly).
+    moved = std::move(heap_other);
+    expect(moved.f64 == saved_ptr && moved.f64_cap == saved_cap &&
+               heap_other.f64 == heap_ptr && heap_other.f64_cap == heap_cap &&
+               heap_other.f64[0] == -7.5,
+           "tape_vm: move assign over live storage preserves both owners");
+
+    // Move-assign VM over existing live heap storage (swaps owners so the
+    // displaced heap buffer stays valid in moved until destroyed).
+    heap_other = std::move(moved);
+    expect(heap_other.f64 == saved_ptr && heap_other.f64_cap == saved_cap &&
+               moved.f64 == heap_ptr && moved.f64_cap == heap_cap,
+           "tape_vm: move assign VM over heap preserves both owners");
+
+    // Nonzero tops and cursors reset while retaining VM capacity.
+    heap_other.push_bit(true);
+    heap_other.push_trip(42);
+    heap_other.f64_top = 17;
+    heap_other.f64_cursor = 9;
+    heap_other.bit_cursor = 1;
+    heap_other.trip_cursor = 1;
+    heap_other.reset();
+    expect(heap_other.f64 == saved_ptr && heap_other.f64_cap == saved_cap &&
+               heap_other.f64_top == 0 && heap_other.f64_cursor == 0 &&
+               heap_other.bit_top == 0 && heap_other.bit_cursor == 0 &&
+               heap_other.trip_top == 0 && heap_other.trip_cursor == 0,
+           "tape_vm: reset zeroes nonzero tops/cursors and retains capacity");
+    heap_other.release();
+    expect(heap_other.f64 == nullptr && heap_other.f64_cap == 0,
            "tape_vm: release clears pointer and capacity");
+
+    // Scoped VM-backed TapeArena relies solely on destructor cleanup.
+    {
+      TapeArena scoped_vm;
+      scoped_vm.grow(0, kVmTapeThresholdDoubles * 2);
+      scoped_vm.f64[0] = 3.5;
+      scoped_vm.f64[kVmTapeThresholdDoubles * 2 - 1] = 9.25;
+      expect(scoped_vm.f64[0] == 3.5 &&
+                 scoped_vm.f64[kVmTapeThresholdDoubles * 2 - 1] == 9.25,
+             "tape_vm: scoped VM tape readable before destructor cleanup");
+    }
   }
 
 #if defined(__APPLE__) && !defined(__EMSCRIPTEN__) && !defined(__wasm__)
-  // 4. Unsanitized macOS RSS check: growing a touched 64 MiB VM tape to 128 MiB
-  //    via mach_vm_remap must not double resident memory with a memcpy copy.
+  // 4. Unsanitized macOS VM remap smoke & task_info diagnostic (zero-copy
+  //    behavior itself is enforced deterministically in FakeOps above).
   if (kTapeVmEnabled && !stanli::poison_scratch_enabled()) {
-    auto phys_footprint = []() -> uint64_t {
+    auto phys_footprint = [](uint64_t& out) -> bool {
       task_vm_info_data_t info{};
       mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
       if (task_info(mach_task_self(), TASK_VM_INFO,
                     reinterpret_cast<task_info_t>(&info),
                     &count) != KERN_SUCCESS) {
-        return 0;
+        return false;
       }
-      return static_cast<uint64_t>(info.phys_footprint);
+      out = static_cast<uint64_t>(info.phys_footprint);
+      return true;
     };
 
     TapeArena tape;
@@ -5011,7 +5231,9 @@ static void test_tape_arena_vm_growth() {
     constexpr int64_t n128 = n64 * 2;                 // 128 MiB
     tape.grow(0, n64);
     for (int64_t i = 0; i < n64; ++i) tape.f64[i] = static_cast<double>(i);
-    const uint64_t before = phys_footprint();
+    uint64_t before = 0;
+    const bool got_before = phys_footprint(before);
+    expect(got_before, "tape_vm: task_info succeeds before 64->128 MiB remap");
     tape.grow(0, n128);
     // Touch every remapped page to re-populate PTEs before measuring (XNU
     // removes the old mapping's ledger entry on munmap until faulted in).
@@ -5022,20 +5244,16 @@ static void test_tape_arena_vm_growth() {
         break;
       }
     }
-    const uint64_t after = phys_footprint();
-    const double before_mb = static_cast<double>(before) / (1024.0 * 1024.0);
-    const double after_mb = static_cast<double>(after) / (1024.0 * 1024.0);
-    const double delta_mb = after_mb - before_mb;
-    std::printf(
-        "tape_vm: macOS 64->128 MiB phys_footprint: %.1f -> %.1f MiB "
-        "(delta %.1f MiB)\n",
-        before_mb, after_mb, delta_mb);
-    // A copy-based growth adds ~64 MiB of dirty pages; mach_vm_remap stays
-    // flat (allow 16 MiB slack for allocator/runtime metadata jitter).
-    constexpr uint64_t kMaxDelta = uint64_t{16} * 1024 * 1024;
-    if (before > 0 && after > before) {
-      expect((after - before) < kMaxDelta,
-             "tape_vm: macOS 64->128 MiB VM remap avoids copy footprint spike");
+    uint64_t after = 0;
+    const bool got_after = phys_footprint(after);
+    expect(got_after, "tape_vm: task_info succeeds after 64->128 MiB remap");
+    if (got_before && got_after) {
+      const double before_mb = static_cast<double>(before) / (1024.0 * 1024.0);
+      const double after_mb = static_cast<double>(after) / (1024.0 * 1024.0);
+      std::printf(
+          "tape_vm: macOS 64->128 MiB phys_footprint: %.1f -> %.1f MiB "
+          "(delta %.1f MiB)\n",
+          before_mb, after_mb, after_mb - before_mb);
     }
     expect(ok && tape.f64[n64 - 1] == static_cast<double>(n64 - 1),
            "tape_vm: macOS 64->128 MiB VM remap preserves all elements");

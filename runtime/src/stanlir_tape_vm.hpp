@@ -8,7 +8,7 @@
 //   VM mappings exclusively with no heap fallback; failures throw
 //   std::bad_alloc without mutating the existing buffer pointer or capacity.
 //
-// Sanitizer, WASM, Windows, and unsupported Unix builds keep heap storage
+// ASan/TSan/MSan, WASM, Windows, and unsupported Unix builds keep heap storage
 // (on Windows, _aligned_malloc/_aligned_realloc/_aligned_free on every path).
 #ifndef STANLI_STANLIR_TAPE_VM_HPP
 #define STANLI_STANLIR_TAPE_VM_HPP
@@ -277,12 +277,12 @@ void tape_regrow_f64_impl(double*& data, int64_t& cap, int64_t need, Ops& ops,
     throw std::bad_alloc();
   }
 
-  double* old_data = data;
+  // Unmap the old alias before releasing the destination guard and publishing
+  // the new state. On failure, retain the original mapping and let
+  // TapeVmGuard release the fresh reservation so no alias leaks.
+  if (ops.vm_munmap(data, old_bytes) != 0) throw std::bad_alloc();
   data = static_cast<double*>(guard.release());
   cap = plan.new_cap;
-  // Release the temporary duplicate alias before poisoning the untouched tail.
-  // Cleanup failure cannot roll back an already-published valid mapping.
-  (void)ops.vm_munmap(old_data, old_bytes);
   if (plan.new_cap > old_cap)
     ops.poison(data + old_cap, static_cast<size_t>(plan.new_cap - old_cap));
 }
