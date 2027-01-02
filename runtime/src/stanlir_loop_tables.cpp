@@ -4350,9 +4350,35 @@ class LoopDataHoistAndSpec {
 
   bool is_intrinsically_clean_leaf(const Op& op) const {
     if (op.n_regions != 0 || op.kind == OpKind::CheckIndex) return false;
-    if (op.flags & (kMayThrow | kEffect)) return false;
+    if (op.flags & (kMayThrow | kEffect | kKeepUnread)) return false;
     if (calls_checked_math(op)) return false;
     return pure_kind(m_, op);
+  }
+
+  // Structural no-throw / no-effect proof for an unexpanded control op:
+  // applies the same calls_checked_math exclusions as
+  // is_intrinsically_clean_leaf across nested regions and rejects unexpanded
+  // While loops (which are not proven terminating).
+  bool is_intrinsically_clean_subtree(const Op& root) const {
+    if (root.flags & (kMayThrow | kEffect | kKeepUnread)) return false;
+    if (root.kind == OpKind::For && (root.law & (kForReverse | kLoopPushTrip)))
+      return false;
+    if (root.kind == OpKind::If && (root.law & kIfPushBit)) return false;
+    if (root.kind == OpKind::While) return false;
+    for (int k = 0; k < root.n_regions; ++k) {
+      for (OpId oi : m_.region(root, k).ops) {
+        const Op x = m_.op(oi);
+        if (x.kind == OpKind::Yield || x.kind == OpKind::Const ||
+            x.kind == OpKind::Arg)
+          continue;
+        if (is_control(x.kind)) {
+          if (!is_intrinsically_clean_subtree(x)) return false;
+          continue;
+        }
+        if (!is_intrinsically_clean_leaf(x)) return false;
+      }
+    }
+    return true;
   }
 
   void walk_op(OpId oi, const Op& op, RegionId r, Scope& sc) {
@@ -4590,8 +4616,9 @@ class LoopDataHoistAndSpec {
     if (!yt || !ye) return;
     // Only delete the entire If when both reachable arms evaluated cleanly
     // without surviving unproven/throwing checks or effects.
-    bool all_outs_uniform =
-        op.n_out > 0 && arms_clean && data_pure_subtree(m_, op);
+    bool all_outs_uniform = op.n_out > 0 && arms_clean &&
+                            !(op.flags & (kEffect | kKeepUnread)) &&
+                            !(op.law & kIfPushBit) && data_pure_subtree(m_, op);
     bool all_outs_valid = true;
     vector<vector<double>> uvals((size_t)op.n_out);
     int64_t dense_used = 0;
@@ -4757,7 +4784,8 @@ class LoopDataHoistAndSpec {
   }
 
   void walk_for(OpId oi, const Op& op, RegionId r, Scope& sc) {
-    if ((op.law & kForReverse) || op.n_regions != 1) {
+    if ((op.law & (kForReverse | kLoopPushTrip)) || (op.flags & kKeepUnread) ||
+        op.n_regions != 1) {
       sc.all_ops_clean = false;
       return;
     }
@@ -4870,15 +4898,15 @@ class LoopDataHoistAndSpec {
     }
 
     // Unexpanded loop: only uniform outer values remain valid inside.
-    if (!pure_subtree(m_, op, /*allow_throw=*/false, /*allow_reject=*/false,
-                      /*allow_check_index=*/false))
-      sc.all_ops_clean = false;
     Scope child = make_unexpanded_scope(sc);
     walk(body_r, child);
+    if (!child.all_ops_clean || !is_intrinsically_clean_subtree(op))
+      sc.all_ops_clean = false;
   }
 
   void walk_while(OpId oi, const Op& op, Scope& sc) {
-    if (data_pure_subtree(m_, op) && !any_grad_out(op)) {
+    if (!(op.flags & (kEffect | kKeepUnread)) && !(op.law & kLoopPushTrip) &&
+        data_pure_subtree(m_, op) && !any_grad_out(op)) {
       OpReads reads;
       if (lookup_op_reads(op, sc, &reads) && reads.all_uniform) {
         vector<StreamAcc> uaccs;
@@ -4887,9 +4915,10 @@ class LoopDataHoistAndSpec {
           return;
       }
     }
-    if (!pure_subtree(m_, op, /*allow_throw=*/false, /*allow_reject=*/false,
-                      /*allow_check_index=*/false))
-      sc.all_ops_clean = false;
+    // Any unexpanded While loop was not proven terminating and throw-free
+    // across active tuples (it may throw via checked math, fail budget, or
+    // diverge), so enclosing uniform-If folding must not delete it.
+    sc.all_ops_clean = false;
     maybe_replace_uniform_operands(oi, op, sc);
     for (int k = 0; k < op.n_regions; ++k) {
       Scope child = make_unexpanded_scope(sc);

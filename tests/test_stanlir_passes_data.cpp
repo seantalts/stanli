@@ -4478,15 +4478,24 @@ void test_recorder_indexed_guarded_oob_throws() {
         data);
     Prog after = before;
     pass_loop_data_tables(after.m, after.fn, PassOptions{});
+    expect_true("hidden CheckIndex(indices[j]) in nested If actually throws",
+                evaluate(*compile(before), pt).threw);
     check_parity("hidden CheckIndex(indices[j]) in nested If preserves throw",
                  before, after, {pt});
   }
 
-  // Case F: Hidden changed-carry read inside a nested If in a join stage
-  //         MUST be rejected from indexing (no stale index).
+  // Case F: Hidden changed-carry read inside a zero-output nested If in a join
+  //         stage MUST be rejected from indexing:
+  //         - the join condition Cmp::Eq(kin[j], kout[i]) is carry-independent,
+  //         - the changed carry ic[1] is updated ONLY inside the taken payload,
+  //         - the nested If has 0 outputs and a carry-independent condition
+  //           (ext_flag != 0), hiding an unused-result CheckIndex(ic[1]+1, 1).
+  //         Match at j == 2 increments ic[1] from 0 to 1; non-matching j == 3
+  //         then throws CheckIndex(2, 1). Skipping j == 3 via a buggy index
+  //         would swallow the throw.
   {
     std::vector<double> data;
-    for (int j = 0; j < M; ++j) data.push_back((double)(j % 6));
+    for (int j = 0; j < M; ++j) data.push_back(j == 2 ? 1.0 : 99.0);
     for (int i = 0; i < P; ++i) data.push_back((double)(i + 1));
     data.push_back(1.0);
     const Prog before = build(
@@ -4501,28 +4510,28 @@ void test_recorder_indexed_guarded_oob_throws() {
                 const auto inner = b.for_loop(
                     i32(b, 0), i32(b, M - 1), {oc[0], i32(b, 0)},
                     [&](ValueId j, const std::vector<ValueId>& ic) {
-                      const ValueId s_next =
-                          b.binary(BinaryOp::IAdd, ic[1], i32(b, 1));
-                      const ValueId hidden = b.if_else(
+                      (void)b.if_else(
                           b.cmp(CmpOp::Ne, ext_flag, i32(b, 0)),
                           [&]() -> std::vector<ValueId> {
-                            return {b.binary(BinaryOp::IAdd,
-                                             b.extract(kin, {j}), ic[1])};
+                            (void)b.check_index(
+                                b.binary(BinaryOp::IAdd, ic[1], i32(b, 1)), 1);
+                            return {};
                           },
-                          [&]() -> std::vector<ValueId> {
-                            return {i32(b, 0)};
-                          })[0];
-                      const ValueId eq =
-                          b.cmp(CmpOp::Eq, hidden, b.extract(kout, {i}));
-                      const ValueId acc = b.if_else(
+                          [&]() -> std::vector<ValueId> { return {}; });
+                      const ValueId eq = b.cmp(CmpOp::Eq, b.extract(kin, {j}),
+                                               b.extract(kout, {i}));
+                      const auto taken = b.if_else(
                           eq,
                           [&]() -> std::vector<ValueId> {
                             return {
                                 add(b, ic[0],
-                                    b.unary(UnaryOp::Exp, b.extract(th, {i})))};
+                                    b.unary(UnaryOp::Exp, b.extract(th, {i}))),
+                                b.binary(BinaryOp::IAdd, ic[1], i32(b, 1))};
                           },
-                          [&]() -> std::vector<ValueId> { return {ic[0]}; })[0];
-                      return std::vector<ValueId>{acc, s_next};
+                          [&]() -> std::vector<ValueId> {
+                            return {ic[0], ic[1]};
+                          });
+                      return std::vector<ValueId>{taken[0], taken[1]};
                     });
                 return std::vector<ValueId>{inner[0]};
               })[0];
@@ -4531,8 +4540,10 @@ void test_recorder_indexed_guarded_oob_throws() {
         data);
     Prog after = before;
     pass_loop_data_tables(after.m, after.fn, PassOptions{});
-    check_parity("hidden carry read in nested If stays exact", before, after,
-                 {pt}, 0.0);
+    expect_true("hidden carry read in zero-out nested If actually throws",
+                evaluate(*compile(before), pt).threw);
+    check_parity("hidden carry read in zero-out nested If preserves throw",
+                 before, after, {pt});
   }
 }
 
@@ -4938,6 +4949,8 @@ void test_hoist_streaming_uniform_and_transactional() {
     expect_true("uniform walk_if with failing CheckIndex keeps If alive",
                 count(after, OpKind::If) > 0);
     std::vector<double> pt(L, 0.1);
+    expect_true("uniform walk_if with failing CheckIndex actually throws",
+                evaluate(*compile(before), pt).threw);
     check_parity("uniform walk_if with failing CheckIndex preserves throw",
                  before, after, {pt});
   }
@@ -5029,6 +5042,154 @@ void test_hoist_streaming_uniform_and_transactional() {
                                               sopt, &budget);
     check_parity("multi-output aggregate dense cap parity", before, after,
                  {{0.2}}, 1e-11);
+  }
+
+  // 7. Enclosing uniform-output If MUST NOT be folded away when either arm
+  //    contains an unexpanded For or While with checked math (e.g. Log1m,
+  //    emitted without kMayThrow), or a pure-data While whose evaluation fails
+  //    or hits the eval budget.
+  {
+    const auto verify_kept_and_throws =
+        [](const std::string& tag, const Prog& before,
+           const std::vector<double>& valid_pt,
+           const std::vector<double>& throw_pt) {
+          Prog after = before;
+          pass_detail::PrepEvalBudget budget;
+          pass_detail::StagedLoopEvalOptions sopt;
+          sopt.hoist_and_spec = true;
+          const auto res = pass_detail::run_staged_loop_partial_eval(
+              after.m, after.fn, PassOptions{}, sopt, &budget);
+          expect_true(tag + ": no uniform-If fold",
+                      res.hoist_and_spec_rewrites == 0 &&
+                          count(after, OpKind::If) > 0 &&
+                          count(after, OpKind::Unary, UnaryOp::Log1m) > 0);
+          // Pin unread checked math on copies to confirm the preserved op
+          // actually throws identically to `before` on the out-of-domain point.
+          Prog before_chk = before;
+          Prog after_chk = after;
+          mark_unread_ops(before_chk.m, before_chk.fn, false);
+          mark_unread_ops(after_chk.m, after_chk.fn, false);
+          expect_true(tag + ": before actually throws",
+                      evaluate(*compile(before_chk), throw_pt).threw);
+          if (!valid_pt.empty())
+            check_parity(tag + ": valid domain", before_chk, after_chk,
+                         {valid_pt}, 0.0);
+          check_parity(tag + ": preserves throw", before_chk, after_chk,
+                       {throw_pt});
+        };
+
+    // 7a. Unexpanded For (trip = 20000 > max_nested_tuples) with Log1m(theta)
+    //     emitted without kMayThrow.
+    const Prog before_for = build([&](Builder& b) {
+      const ValueId th = b.param(Type::scalar());
+      const ValueId flags = b.constant_vec({0.0, 1.0, 0.0, 1.0, 0.0, 1.0});
+      const ValueId base = b.constant_vec({1.0, 2.0});
+      const ValueId sum = b.for_loop(
+          i32(b, 0), i32(b, 5), {b.constant(0.0)},
+          [&](ValueId t, const std::vector<ValueId>& cur) {
+            const ValueId cond =
+                b.cmp(CmpOp::Gt, b.extract(flags, {t}), b.constant(0.5));
+            const ValueId merged = b.if_else(
+                cond,
+                [&]() -> std::vector<ValueId> {
+                  (void)b.for_loop(
+                      i32(b, 0), i32(b, 19999), {b.constant(0.0)},
+                      [&](ValueId, const std::vector<ValueId>& ic) {
+                        return std::vector<ValueId>{
+                            add(b, ic[0], b.unary(UnaryOp::Log1m, th))};
+                      });
+                  return {base};
+                },
+                [&]() -> std::vector<ValueId> { return {base}; })[0];
+            return std::vector<ValueId>{
+                add(b, cur[0], mul(b, th, b.extract(merged, {i32(b, 0)})))};
+          })[0];
+      b.target_add(sum);
+    });
+    verify_kept_and_throws("uniform If with unexpanded For(Log1m)", before_for,
+                           {0.25}, {2.0});
+
+    // 7b. Unexpanded While (depends on theta) with Log1m(theta) emitted
+    //     without kMayThrow.
+    const Prog before_while_th = build([&](Builder& b) {
+      const ValueId th = b.param(Type::scalar());
+      const ValueId flags = b.constant_vec({0.0, 1.0, 0.0, 1.0, 0.0, 1.0});
+      const ValueId base = b.constant_vec({1.0, 2.0});
+      const ValueId sum = b.for_loop(
+          i32(b, 0), i32(b, 5), {b.constant(0.0)},
+          [&](ValueId t, const std::vector<ValueId>& cur) {
+            const ValueId cond =
+                b.cmp(CmpOp::Gt, b.extract(flags, {t}), b.constant(0.5));
+            const ValueId merged = b.if_else(
+                cond,
+                [&]() -> std::vector<ValueId> {
+                  (void)b.while_loop(
+                      {i32(b, 0), b.constant(0.0)},
+                      [&](const std::vector<ValueId>& s) {
+                        return std::make_pair(b.cmp(CmpOp::Lt, s[0], i32(b, 2)),
+                                              s);
+                      },
+                      [&](const std::vector<ValueId>& s) {
+                        return std::vector<ValueId>{
+                            b.binary(BinaryOp::IAdd, s[0], i32(b, 1)),
+                            add(b, s[1], b.unary(UnaryOp::Log1m, th))};
+                      });
+                  return {base};
+                },
+                [&]() -> std::vector<ValueId> { return {base}; })[0];
+            return std::vector<ValueId>{
+                add(b, cur[0], mul(b, th, b.extract(merged, {i32(b, 0)})))};
+          })[0];
+      b.target_add(sum);
+    });
+    verify_kept_and_throws("uniform If with unexpanded While(Log1m)",
+                           before_while_th, {0.25}, {2.0});
+
+    // 7c. Pure-data While that fails evaluation (throws Log1m(2.0) on trip 0)
+    //     and pure-data While that exhausts eval_control_op's 65536 budget
+    //     before throwing Log1m(2.0) on its final iteration (without
+    //     kMayThrow).
+    for (int limit : {1, 70000}) {
+      const Prog before_while_data = build([&](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId flags = b.constant_vec({0.0, 1.0, 0.0, 1.0, 0.0, 1.0});
+        const ValueId base = b.constant_vec({1.0, 2.0});
+        const ValueId sum = b.for_loop(
+            i32(b, 0), i32(b, 5), {b.constant(0.0)},
+            [&](ValueId t, const std::vector<ValueId>& cur) {
+              const ValueId cond =
+                  b.cmp(CmpOp::Gt, b.extract(flags, {t}), b.constant(0.5));
+              const ValueId merged = b.if_else(
+                  cond,
+                  [&]() -> std::vector<ValueId> {
+                    (void)b.while_loop(
+                        {i32(b, 0), b.constant(0.0)},
+                        [&](const std::vector<ValueId>& s) {
+                          return std::make_pair(
+                              b.cmp(CmpOp::Lt, s[0], i32(b, limit)), s);
+                        },
+                        [&](const std::vector<ValueId>& s) {
+                          const ValueId at_end =
+                              b.cmp(CmpOp::Eq, s[0], i32(b, limit - 1));
+                          const ValueId arg = b.select(at_end, b.constant(2.0),
+                                                       b.constant(0.0));
+                          return std::vector<ValueId>{
+                              b.binary(BinaryOp::IAdd, s[0], i32(b, 1)),
+                              add(b, s[1], b.unary(UnaryOp::Log1m, arg))};
+                        });
+                    return {base};
+                  },
+                  [&]() -> std::vector<ValueId> { return {base}; })[0];
+              return std::vector<ValueId>{
+                  add(b, cur[0], mul(b, th, b.extract(merged, {i32(b, 0)})))};
+            })[0];
+        b.target_add(sum);
+      });
+      verify_kept_and_throws(
+          limit == 1 ? "uniform If with failing data While(Log1m)"
+                     : "uniform If with budget-limited data While(Log1m)",
+          before_while_data, {}, {0.25});
+    }
   }
 }
 
