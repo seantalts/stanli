@@ -159,15 +159,17 @@ void test_direct_depths_and_jit() {
   InterpRunner interp(dm.m, dm.main_ad, dm.main_fn);
   InterpRunner jitted(dm.m, dm.main_ad, dm.main_fn);
 
-  JitEntries entries;
-  entries.fwd = dm.main_ad.fwd_fn;
-  entries.bwd = dm.main_ad.bwd_fn;
-  entries.plain = dm.main_fn;
-  JitPolicy policy;
-  policy.mode = JitMode::Force;
-  auto jit = JitRunner::compile(dm.m, entries, policy, "p4_direct_rec");
-  check(jit && jit->compiled(), "direct rec JIT compile succeeded");
-  if (jit && jit->compiled()) jitted.set_jit(jit);
+  if (jit_available()) {
+    JitEntries entries;
+    entries.fwd = dm.main_ad.fwd_fn;
+    entries.bwd = dm.main_ad.bwd_fn;
+    entries.plain = dm.main_fn;
+    JitPolicy policy;
+    policy.mode = JitMode::Force;
+    auto jit = JitRunner::compile(dm.m, entries, policy, "p4_direct_rec");
+    check(jit && jit->compiled(), "direct rec JIT compile succeeded");
+    if (jit && jit->compiled()) jitted.set_jit(jit);
+  }
 
   for (int depth : {1, 63, 64, 65, 100, 1000, 10000}) {
     const double x = 1.25;

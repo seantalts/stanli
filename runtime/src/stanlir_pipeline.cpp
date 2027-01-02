@@ -144,6 +144,14 @@ class ModelPipeline {
 
   // 2. Prep-Data.
   void prep_data() {
+    // Prune unread pass-through loop carries (and any dead body ops that
+    // referenced them) before prep analyses so StageMap and Recorder do not
+    // see dead gradient carries on pure data loops.
+    if (!ablate(AblatePass::LoopDataTables) ||
+        !ablate(AblatePass::LoopDataHoist)) {
+      if (pass_detail::prune_carried_and_dce(m_, fn_, cache_, nullptr) > 0)
+        stage("prep_prune_carried");
+    }
     // Prove domain safety (e.g. OP_LCHOOSE / BinaryOp::Lbeta under dominating
     // guards) before hoist_and_spec removes passing data-only checks.
     prove_no_throw_pass();
