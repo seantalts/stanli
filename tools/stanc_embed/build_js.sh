@@ -88,6 +88,7 @@ fi
 
 mkdir -p "$(dirname "$OUT")" "$(dirname "$STAMP")"
 TMP_OUT="${OUT}.tmp.$$"
+TMP_ES2018="${OUT}.es2018.$$"
 TMP_STAMP="${STAMP}.tmp.$$"
 TMP_CLI=""
 TMP_CLI_STAMP=""
@@ -100,7 +101,7 @@ fi
 OWN_WORKTREE=0
 WORKTREE_ROOT=""
 cleanup() {
-  rm -f "$TMP_OUT" "$TMP_STAMP"
+  rm -f "$TMP_OUT" "$TMP_ES2018" "$TMP_STAMP"
   if [[ -n "$TMP_CLI" ]]; then
     rm -f "$TMP_CLI" "$TMP_CLI_STAMP"
   fi
@@ -162,8 +163,28 @@ fi
 
 cp -f "$BUILT_JS" "$TMP_OUT"
 chmod 644 "$TMP_OUT"
-# Apply Safari 17 workaround on the staging copy before hashing and publishing.
+# Apply Safari 17 workaround on the staging copy before lowering and hashing.
 tools/stanc_embed/fix_static_newline.sh "$TMP_OUT"
+# Lower post-ES2018 syntax emitted by js_of_ocaml 6.4.1 (?. / ||= / ?? /
+# static class fields / optional catch binding) so older V8 runtimes execute
+# stanc.js directly while preserving BigInt support.
+if command -v esbuild >/dev/null 2>&1; then
+  ESBUILD_CMD=(esbuild)
+elif command -v npx >/dev/null 2>&1; then
+  ESBUILD_CMD=(npx --yes esbuild@0.28.2)
+else
+  echo "esbuild (or npx) is required to lower stanc.js to ES2018" >&2
+  exit 1
+fi
+"${ESBUILD_CMD[@]}" --loader=js --target=es2018 --supported:bigint=true \
+  --minify-whitespace --log-level=warning \
+  < "$TMP_OUT" > "$TMP_ES2018"
+# Polyfill Object.hasOwn (ES2022) for pre-ES2022 V8 runtimes.
+{
+  printf '%s\n' 'if(!Object.hasOwn)Object.hasOwn=function(o,k){return Object.prototype.hasOwnProperty.call(o,k)};'
+  cat "$TMP_ES2018"
+} > "$TMP_OUT"
+rm -f "$TMP_ES2018"
 ARTIFACT_SHA=$(_stanc_embed_sha256_file "$TMP_OUT")
 stanli_stancjs_expected_stamp "$STANC3_SRC_REPO" "$STANC3_SRC_SHA" \
   "$SWITCH" "$ARTIFACT_SHA" > "$TMP_STAMP"

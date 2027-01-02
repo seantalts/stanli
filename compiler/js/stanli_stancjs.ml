@@ -144,7 +144,95 @@ let compile_portable ~model_only name code includes filename : stancReturn Js.t
       | Error (Internal_error message | Unsupported message) ->
           js_error ?printed_filename ~code ~warnings message)
 
+let install_fast_portable_hooks () =
+  (* Avoid Int64.bits_of_float + 16 boxed Int64 ops per float literal on JS. *)
+  let f64_pair =
+    Js.Unsafe.eval_string
+      {|(function(){
+          var b = new ArrayBuffer(8);
+          var dv = new DataView(b);
+          var i32 = new Int32Array(b);
+          return {
+            set: function(x){ dv.setFloat64(0, x, true); },
+            i32: i32
+          };
+        })()|}
+  in
+  let f64_set = Js.Unsafe.get f64_pair (Js.string "set") in
+  let f64_i32 = Js.Unsafe.get f64_pair (Js.string "i32") in
+  Portable_mir.write_f64_le_hook :=
+    Some
+      (fun buf pos value ->
+        ignore (Js.Unsafe.fun_call f64_set [|Js.Unsafe.inject value|]);
+        let lo : int = Js.Unsafe.get f64_i32 0 in
+        let hi : int = Js.Unsafe.get f64_i32 1 in
+        Stdlib.Bytes.unsafe_set buf pos (Stdlib.Char.unsafe_chr (lo land 0xff));
+        Stdlib.Bytes.unsafe_set buf (pos + 1)
+          (Stdlib.Char.unsafe_chr ((lo lsr 8) land 0xff));
+        Stdlib.Bytes.unsafe_set buf (pos + 2)
+          (Stdlib.Char.unsafe_chr ((lo lsr 16) land 0xff));
+        Stdlib.Bytes.unsafe_set buf (pos + 3)
+          (Stdlib.Char.unsafe_chr ((lo lsr 24) land 0xff));
+        Stdlib.Bytes.unsafe_set buf (pos + 4)
+          (Stdlib.Char.unsafe_chr (hi land 0xff));
+        Stdlib.Bytes.unsafe_set buf (pos + 5)
+          (Stdlib.Char.unsafe_chr ((hi lsr 8) land 0xff));
+        Stdlib.Bytes.unsafe_set buf (pos + 6)
+          (Stdlib.Char.unsafe_chr ((hi lsr 16) land 0xff));
+        Stdlib.Bytes.unsafe_set buf (pos + 7)
+          (Stdlib.Char.unsafe_chr ((hi lsr 24) land 0xff)));
+  (* Use native btoa() when present (QuickJSR, browsers, Node >= 16), with a
+     chunked JS fallback for V8::v8() which lacks btoa. *)
+  let b64_encode =
+    Js.Unsafe.eval_string
+      {|(function(){
+          var alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+          return function(raw, magic) {
+            if (typeof btoa === "function") return magic + btoa(raw);
+            var n = raw.length;
+            var out = new Array((n + 2) / 3 | 0);
+            var k = 0;
+            var i = 0;
+            while (i + 3 <= n) {
+              var a = raw.charCodeAt(i);
+              var b = raw.charCodeAt(i + 1);
+              var c = raw.charCodeAt(i + 2);
+              out[k++] = alpha.charAt(a >> 2)
+                + alpha.charAt(((a & 3) << 4) | (b >> 4))
+                + alpha.charAt(((b & 15) << 2) | (c >> 6))
+                + alpha.charAt(c & 63);
+              i += 3;
+            }
+            if (i < n) {
+              var a = raw.charCodeAt(i);
+              if (i + 1 < n) {
+                var b = raw.charCodeAt(i + 1);
+                out[k++] = alpha.charAt(a >> 2)
+                  + alpha.charAt(((a & 3) << 4) | (b >> 4))
+                  + alpha.charAt((b & 15) << 2)
+                  + "=";
+              } else {
+                out[k++] = alpha.charAt(a >> 2)
+                  + alpha.charAt((a & 3) << 4)
+                  + "==";
+              }
+            }
+            return magic + out.join("");
+          };
+        })()|}
+  in
+  Portable_mir.encode_envelope_hook :=
+    Some
+      (fun buf len magic ->
+        let raw = Js.bytestring (Stdlib.Bytes.sub_string buf 0 len) in
+        let res =
+          Js.Unsafe.fun_call b64_encode
+            [|Js.Unsafe.inject raw; Js.Unsafe.inject (Js.bytestring magic)|]
+        in
+        Js.to_bytestring res)
+
 let () =
+  install_fast_portable_hooks ();
   let export_portable js_name ~model_only =
     Js.export js_name
       (Js.Unsafe.callback_with_arity 4 (compile_portable ~model_only)) in

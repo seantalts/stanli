@@ -40,6 +40,56 @@ if (typeof compileModel !== "function") fail("no stanli_compile_model() export")
 if (/%%(?:NAME|VERSION)%%/.test(fs.readFileSync(compilerPath, "utf8")))
   fail("stanli compiler has unsubstituted version metadata");
 
+// Reject post-ES2018 syntax (outside string literals/comments) and unguarded
+// Object.hasOwn so older V8 runtimes execute the bundle without fallback.
+{
+  const src = fs.readFileSync(compilerPath, "utf8");
+  let code = "";
+  for (let i = 0; i < src.length; ) {
+    const ch = src[i];
+    const nxt = src[i + 1] || "";
+    if (ch === "/" && nxt === "/") {
+      i += 2;
+      while (i < src.length && src[i] !== "\n") ++i;
+      code += " ";
+    } else if (ch === "/" && nxt === "*") {
+      const end = src.indexOf("*/", i + 2);
+      i = end === -1 ? src.length : end + 2;
+      code += " ";
+    } else if (ch === "'" || ch === '"' || ch === "`") {
+      const q = ch;
+      ++i;
+      while (i < src.length) {
+        if (src[i] === "\\") { i += 2; continue; }
+        if (src[i] === q) { ++i; break; }
+        ++i;
+      }
+      code += '""';
+    } else {
+      code += ch;
+      ++i;
+    }
+  }
+  const checks = [
+    ["optional chaining (?.)", /\?\.(?!\d)/],
+    ["logical OR assignment (||=)", /\|\|=/],
+    ["logical AND assignment (&&=)", /&&=/],
+    ["nullish assignment (??=)", /\?\?=/],
+    ["nullish coalescing (??)", /\?\?/],
+    ["optional catch binding (catch {})", /\bcatch\s*\{/],
+    ["static class field (static x =)", /\bstatic\s+[A-Za-z_$][A-Za-z0-9_$]*\s*=/],
+  ];
+  for (const [label, re] of checks) {
+    const m = re.exec(code);
+    if (m) fail("ES2018 compat violation (" + label + ") at " + m.index);
+  }
+  const hasOwnGuard = "if(!Object.hasOwn)Object.hasOwn=";
+  const guardPos = src.indexOf(hasOwnGuard);
+  const firstUse = src.indexOf("Object.hasOwn");
+  if (firstUse !== -1 && (guardPos === -1 || guardPos > firstUse))
+    fail("unguarded Object.hasOwn in " + compilerPath);
+}
+
 // importScripts executes a classic script with no CommonJS module. Evaluate
 // the generated artifact under those conditions as well as through require().
 const classic = {console};
@@ -123,6 +173,11 @@ for (const [name, relative, includes] of models) {
   const repeated = compile("embedded_model", code, includes);
   if (repeated.errors || String(repeated.result) !== encoded)
     fail(name + ": repeated JS compilation changed bytes");
+  if (typeof classic.btoa === "undefined") {
+    const noBtoa = classic.stanli_compile("embedded_model", code, includes);
+    if (noBtoa.errors || String(noBtoa.result) !== encoded)
+      fail(name + ": no-btoa fallback bytes differ from native/btoa");
+  }
   measurements.push({
     model: name,
     portable_bytes: Buffer.byteLength(encoded),
@@ -313,6 +368,39 @@ for (const missing of [undefined, null]) {
            Array.from(js.errors).join("\n"));
     if (!Buffer.from(String(js.result), "utf8").equals(native))
       fail("newly exposed RNG signatures native/JS bytes differ");
+  } finally {
+    fs.rmSync(root, {recursive: true, force: true});
+  }
+}
+
+// Edge-case IEEE-754 float literals (-0.0, subnormal, max finite, NaN, +/-Inf)
+// must encode identically across native OCaml, btoa JS, and no-btoa JS.
+{
+  const edgeCode =
+      "parameters { real x; }\n" +
+      "transformed parameters {\n" +
+      "  real z = -0.0;\n" +
+      "  real sub = 5e-324;\n" +
+      "  real big = 1.7976931348623157e+308;\n" +
+      "  real nn = not_a_number();\n" +
+      "  real pi = positive_infinity();\n" +
+      "  real ni = negative_infinity();\n" +
+      "}\n" +
+      "model { x ~ normal(z + sub + big * 0.0, 1); }\n";
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "stanli-edge-flt-"));
+  try {
+    const model = path.join(root, "edge_floats.stan");
+    fs.writeFileSync(model, edgeCode);
+    const native = execFileSync(nativePath, [model], {maxBuffer: 1 << 28});
+    const js = compile("embedded_model", edgeCode);
+    const noBtoa = classic.stanli_compile("embedded_model", edgeCode);
+    if (js.errors || noBtoa.errors)
+      fail("edge-case floats failed in JS: " +
+           JSON.stringify([js.errors, noBtoa.errors]));
+    if (!Buffer.from(String(js.result), "utf8").equals(native))
+      fail("edge-case floats native/JS bytes differ");
+    if (String(noBtoa.result) !== String(js.result))
+      fail("edge-case floats btoa/no-btoa bytes differ");
   } finally {
     fs.rmSync(root, {recursive: true, force: true});
   }

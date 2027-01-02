@@ -7,6 +7,10 @@ open Std
    UTF-8 validation, base64 envelope, and iterative stack-safe else-if chain
    emitter. *)
 
+let write_f64_le_hook : (bytes -> int -> float -> unit) option ref = ref None
+let encode_envelope_hook : (bytes -> int -> string -> string) option ref =
+  ref None
+
 module Buffer_writer = struct
   type t =
     { mutable buf: bytes
@@ -43,37 +47,45 @@ module Buffer_writer = struct
     w.len <- w.len + 1
 
   let add_u32 w value =
-    if value < 0 || Int64.of_int value > 0xffff_ffffL then
-      invalid_arg "portable MIR: invalid u32";
+    if value < 0 || (Sys.int_size > 32 && Int64.of_int value > 0xffff_ffffL)
+    then invalid_arg "portable MIR: invalid u32";
     ensure_space w 4;
     let pos = w.len in
-    Stdlib.Bytes.set w.buf pos (Stdlib.Char.chr (value land 0xff));
-    Stdlib.Bytes.set w.buf (pos + 1) (Stdlib.Char.chr ((value lsr 8) land 0xff));
-    Stdlib.Bytes.set w.buf (pos + 2)
-      (Stdlib.Char.chr ((value lsr 16) land 0xff));
-    Stdlib.Bytes.set w.buf (pos + 3)
-      (Stdlib.Char.chr ((value lsr 24) land 0xff));
+    Stdlib.Bytes.unsafe_set w.buf pos (Stdlib.Char.unsafe_chr (value land 0xff));
+    Stdlib.Bytes.unsafe_set w.buf (pos + 1)
+      (Stdlib.Char.unsafe_chr ((value lsr 8) land 0xff));
+    Stdlib.Bytes.unsafe_set w.buf (pos + 2)
+      (Stdlib.Char.unsafe_chr ((value lsr 16) land 0xff));
+    Stdlib.Bytes.unsafe_set w.buf (pos + 3)
+      (Stdlib.Char.unsafe_chr ((value lsr 24) land 0xff));
     w.len <- pos + 4
 
   let add_i32 w value =
     ensure_space w 4;
     let pos = w.len in
-    for shift = 0 to 3 do
-      Stdlib.Bytes.set w.buf (pos + shift)
-        (Stdlib.Char.chr
-           Int32.(to_int (logand (shift_right_logical value (shift * 8)) 0xffl)))
-    done;
+    let v = Int32.to_int value in
+    Stdlib.Bytes.unsafe_set w.buf pos (Stdlib.Char.unsafe_chr (v land 0xff));
+    Stdlib.Bytes.unsafe_set w.buf (pos + 1)
+      (Stdlib.Char.unsafe_chr ((v lsr 8) land 0xff));
+    Stdlib.Bytes.unsafe_set w.buf (pos + 2)
+      (Stdlib.Char.unsafe_chr ((v lsr 16) land 0xff));
+    Stdlib.Bytes.unsafe_set w.buf (pos + 3)
+      (Stdlib.Char.unsafe_chr ((v lsr 24) land 0xff));
     w.len <- pos + 4
 
   let add_i64_bits w value =
-    let value = Int64.bits_of_float value in
     ensure_space w 8;
     let pos = w.len in
-    for shift = 0 to 7 do
-      Stdlib.Bytes.set w.buf (pos + shift)
-        (Stdlib.Char.chr
-           Int64.(to_int (logand (shift_right_logical value (shift * 8)) 0xffL)))
-    done;
+    (match !write_f64_le_hook with
+    | Some write -> write w.buf pos value
+    | None ->
+        let bits = Int64.bits_of_float value in
+        for shift = 0 to 7 do
+          Stdlib.Bytes.unsafe_set w.buf (pos + shift)
+            (Stdlib.Char.unsafe_chr
+               Int64.(
+                 to_int (logand (shift_right_logical bits (shift * 8)) 0xffL)))
+        done);
     w.len <- pos + 8
 
   let validate_utf8 string =
@@ -194,6 +206,9 @@ let encode_envelope (w : Buffer_writer.t) =
     raise (Stanli_ir.Not_supported "portable MIR: model is too large (envelope limit)");
   let input = w.buf in
   let magic = Portable_mir_tags.magic_v6 in
+  match !encode_envelope_hook with
+  | Some fn -> fn input length magic
+  | None ->
   let magic_len = Portable_mir_tags.magic_size in
   let out_len = magic_len + ((length + 2) / 3 * 4) in
   let output = Stdlib.Bytes.create out_len in
